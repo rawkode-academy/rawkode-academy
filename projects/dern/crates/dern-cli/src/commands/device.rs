@@ -105,7 +105,7 @@ pub async fn run(ctx: &Ctx, cmd: DeviceCommand) -> Result<i32> {
 /// Reads an interactive yes/no pairing confirmation strictly from the
 /// controlling terminal (`/dev/tty`), never from `stdin`, so piped tickets
 /// cannot inject an automated `y`.
-async fn read_tty_approval(prompt: &'static str) -> bool {
+pub(crate) async fn read_tty_approval(prompt: &'static str) -> bool {
     let res = tokio::task::spawn_blocking(move || -> Result<bool> {
         #[cfg(unix)]
         {

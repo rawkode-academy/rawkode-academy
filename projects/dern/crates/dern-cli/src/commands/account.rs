@@ -651,6 +651,68 @@ pub async fn contacts_sync(ctx: &Ctx) -> Result<i32> {
     Ok(0)
 }
 
+struct VerifyUi {
+    json: bool,
+}
+
+#[async_trait::async_trait]
+impl dern_pairing::IntroductionHooks for VerifyUi {
+    async fn waiting(&self, other: &str) {
+        if !self.json {
+            eprintln!(
+                "Waiting for {} to run `dern contacts verify` naming you (up to ten minutes)...",
+                sanitize_terminal(other)
+            );
+        }
+    }
+
+    async fn approve(&self, code: &str) -> bool {
+        eprintln!();
+        eprintln!("    {}", sanitize_terminal(code));
+        eprintln!();
+        eprintln!("Read this code to the other person, or listen to theirs.");
+        eprintln!("Answer y only if their screen shows exactly the same digits.");
+        crate::commands::device::read_tty_approval("Do the codes match? [y/N] ").await
+    }
+}
+
+/// Confirms another account by comparing a short code with them
+/// (`dern_core::introduction`): both run this at once, naming each other.
+pub async fn contacts_verify(ctx: &Ctx, account: &str) -> Result<i32> {
+    let (engine, _) = ctx.engine().await?;
+    let did = crate::context::resolve_account(&engine, account).await?;
+    let peers = engine.introduction_peers(&did).await?;
+    let anchor = dern_pairing::drive_introduction(
+        engine.network(),
+        peers,
+        &VerifyUi {
+            json: ctx.is_json(),
+        },
+        dern_pairing::IntroductionTiming::default(),
+    )
+    .await
+    .map_err(|e| match e {
+        dern_core::Error::NotAuthorized(ref m) if m.contains("scope") => anyhow::anyhow!(
+            "{e}\nThis needs a newer sign-in: run `dern login` once, then try again."
+        ),
+        e => e.into(),
+    })?;
+    engine.confirm_account(&anchor).await?;
+    if ctx.is_json() {
+        print_json(&serde_json::json!({
+            "did": anchor.did,
+            "fingerprint": anchor.fingerprint,
+            "confirmed": true,
+        }))?;
+    } else {
+        println!(
+            "Confirmed {}. You can now share vaults with each other.",
+            sanitize_terminal(&anchor.did)
+        );
+    }
+    Ok(0)
+}
+
 #[derive(Debug, Default)]
 struct LocalWipeOutcome {
     local_wiped: bool,
