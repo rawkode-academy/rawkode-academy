@@ -613,9 +613,11 @@ async fn handle_run_command(
         .find(|w| w[0] == "--result-url")
         .map(|w| w[1].clone())
         .expect("bootstrap command carries --result-url");
-    let result_token = body["command"]["environment"][RESULT_TOKEN_ENV_VAR]
-        .as_str()
-        .expect("result token in command.environment")
+    let result_token = body["command"]["env_vars"]
+        .as_array()
+        .and_then(|vars| vars.iter().find(|var| var["name"] == RESULT_TOKEN_ENV_VAR))
+        .and_then(|var| var["value"].as_str())
+        .expect("result token in command.env_vars")
         .to_owned();
 
     let envelope = match behavior {
