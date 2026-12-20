@@ -705,6 +705,14 @@ impl Actor for CiLedger {
             "INTEGER NOT NULL DEFAULT 0",
         )
         .await?;
+        add_column(ctx.sql(), "ci_attempts", "runner_log_read_at_ms", "INTEGER").await?;
+        add_column(
+            ctx.sql(),
+            "ci_attempts",
+            "events_published",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+        .await?;
         let repo_id = key_id(ctx.key())?;
         let outbox = Outbox::new(format!("ci_ledger:{repo_id}"));
         // The repository's installations receive the ledger's events, a build extension's
@@ -756,6 +764,10 @@ struct ActiveAttemptRow {
     failure_reason: Option<String>,
     /// The result the runner pushed for this attempt, if it has.
     runner_result: Option<String>,
+    /// The last batch of events the runner sent; 0 while it has sent none.
+    events_seq: i64,
+    /// When the forge last read the runner's log while the attempt was silent.
+    runner_log_read_at_ms: Option<i64>,
 }
 
 impl CiLedger {
@@ -995,7 +1007,7 @@ impl CiLedger {
                         r.trigger_kind, r.ref_name, r.head_sha, r.base_sha, r.no_base_reason,
                         r.project_name, r.project_root, r.pipeline_name,
                         r.runner_image, r.cuenv_pin, r.trust_tier, r.deadline_secs,
-                        a.failure_reason, a.runner_result
+                        a.failure_reason, a.runner_result, a.events_seq, a.runner_log_read_at_ms
                  FROM ci_attempts a
                  JOIN ci_runs r ON r.run_id = a.run_id
                  WHERE a.state = ?
@@ -1027,6 +1039,8 @@ impl CiLedger {
                 deadline_secs: u64::try_from(integer(row, 18)?.max(60))?,
                 failure_reason: optional_text(row, 19)?,
                 runner_result: optional_text(row, 20)?,
+                events_seq: integer(row, 21)?,
+                runner_log_read_at_ms: optional_integer(row, 22)?,
             });
         }
         Ok(out)
@@ -1634,8 +1648,14 @@ impl CiLedger {
                 .unwrap_or(900)
                 .saturating_mul(1000);
             if now >= dispatched_at.saturating_add(deadline_ms) {
-                self.publish_runner_log(ctx, backend.as_ref(), &attempt, instance_id)
-                    .await;
+                self.publish_runner_log(
+                    ctx,
+                    backend.as_ref(),
+                    &attempt,
+                    instance_id,
+                    LogRead::Deadline,
+                )
+                .await;
                 let _ = backend.cancel(instance_id).await;
                 self.commit_attempt_outcome(
                     ctx,
@@ -1658,6 +1678,24 @@ impl CiLedger {
                 .await;
                 completed += 1;
                 continue;
+            }
+
+            // A runner that has sent nothing for a while: show its own log, so the build is
+            // never a blank page while it runs.
+            if attempt.events_seq == 0
+                && now >= dispatched_at.saturating_add(SILENT_RUNNER_MS)
+                && attempt
+                    .runner_log_read_at_ms
+                    .is_none_or(|at| now >= at.saturating_add(SILENT_RUNNER_REREAD_MS))
+            {
+                self.publish_runner_log(
+                    ctx,
+                    backend.as_ref(),
+                    &attempt,
+                    instance_id,
+                    LogRead::Silent,
+                )
+                .await;
             }
 
             // Renew lease if nearing expiry; abort/cancel attempt if the lease was lost or
@@ -3565,6 +3603,25 @@ const RUNNER_LOG_TASK: &str = "tartan:runner-log";
 /// The most lines of a runner's log the forge publishes.
 const MAX_RUNNER_LOG_LINES: usize = 2000;
 
+/// How long a runner may send nothing before the forge reads and shows its log.
+const SILENT_RUNNER_MS: i64 = 3 * 60 * 1000;
+
+/// How often the forge reads the log again while the runner stays silent.
+const SILENT_RUNNER_REREAD_MS: i64 = 5 * 60 * 1000;
+
+/// The batch number the forge gives events it publishes itself for an attempt: they are never
+/// deduplicated against, and never advance, the runner's own batch numbers.
+const FORGE_EVENTS_SEQ: i64 = 0;
+
+/// Why the forge reads a runner's log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogRead {
+    /// The runner has sent nothing yet; the attempt goes on.
+    Silent,
+    /// The attempt ran out of time without a result.
+    Deadline,
+}
+
 impl CiLedger {
     /// Reads the runner's own log from an attempt that never reported back and publishes it
     /// as the attempt's last events, so the build shows where the runner stopped.
@@ -3574,7 +3631,24 @@ impl CiLedger {
         backend: &dyn RunnerBackend,
         attempt: &ActiveAttemptRow,
         instance_id: &str,
+        read: LogRead,
     ) {
+        if read == LogRead::Silent {
+            let marked = ctx
+                .sql()
+                .execute(
+                    "UPDATE ci_attempts SET runner_log_read_at_ms = ? WHERE attempt_id = ?",
+                    Some(vec![
+                        param_integer(now_ms()),
+                        param_text(attempt.attempt_id.as_str()),
+                    ]),
+                )
+                .await;
+            if let Err(error) = marked {
+                tracing::warn!(attempt_id = %attempt.attempt_id, %error, "could not mark the runner log read");
+                return;
+            }
+        }
         let Some(log) = backend.runner_log(instance_id).await else {
             return;
         };
@@ -3600,12 +3674,12 @@ impl CiLedger {
         }));
         events.push(task(
             "Completed",
-            json!({ "name": RUNNER_LOG_TASK, "success": false, "exit_code": null, "duration_ms": 0 }),
+            json!({ "name": RUNNER_LOG_TASK, "success": read == LogRead::Silent, "exit_code": null, "duration_ms": 0 }),
         ));
         let action = RecordRunnerEvents {
             secret: crate::ci::registry::result_secret(&attempt.attempt_id, &attempt.lease_token),
             attempt_id: attempt.attempt_id.clone(),
-            seq: i64::MAX,
+            seq: FORGE_EVENTS_SEQ,
             events,
         };
         if let Err(error) = self.record_runner_events(ctx, action).await {
@@ -3629,7 +3703,8 @@ impl CiLedger {
                 let rows = tx
                     .execute(
                         "SELECT a.lease_token, a.state, a.events_seq, a.events_bytes, a.run_id,
-                            a.attempt_number, r.project_name, r.pipeline_name
+                            a.attempt_number, r.project_name, r.pipeline_name,
+                            a.events_published
                      FROM ci_attempts a JOIN ci_runs r ON r.run_id = a.run_id
                      WHERE a.attempt_id = ? AND a.repo_id = ?",
                         Some(vec![
@@ -3650,16 +3725,27 @@ impl CiLedger {
                     return Ok(None);
                 }
                 let recorded_seq = integer(row, 2)?;
-                if action.seq <= recorded_seq {
+                let forge_events = action.seq == FORGE_EVENTS_SEQ;
+                if !forge_events && action.seq <= recorded_seq {
                     return Ok(Some(false));
                 }
+                let next_seq = if forge_events {
+                    recorded_seq
+                } else {
+                    action.seq
+                };
                 let mut used = integer(row, 3)?;
                 let events = keep_within(action.events, &mut used);
+                // Published batches are numbered by the forge, so the runner's batches and the
+                // forge's own (its reads of the runner's log) form one ordered stream.
+                let published = integer(row, 8)? + i64::from(!events.is_empty());
                 tx.execute(
-                    "UPDATE ci_attempts SET events_seq = ?, events_bytes = ? WHERE attempt_id = ?",
+                    "UPDATE ci_attempts SET events_seq = ?, events_bytes = ?, events_published = ?
+                     WHERE attempt_id = ?",
                     Some(vec![
-                        param_integer(action.seq),
+                        param_integer(next_seq),
                         param_integer(used),
+                        param_integer(published),
                         param_text(action.attempt_id.as_str()),
                     ]),
                 )
@@ -3677,7 +3763,7 @@ impl CiLedger {
                         "attempt_number": integer(row, 5)?,
                         "project_name": text(row, 6)?,
                         "pipeline_name": text(row, 7)?,
-                        "seq": action.seq,
+                        "seq": published,
                         "events": events,
                     }),
                 )
