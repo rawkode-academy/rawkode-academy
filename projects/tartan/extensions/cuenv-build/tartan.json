@@ -3,7 +3,7 @@
 	"id": "cuenv-build.tartan.rawkode.academy",
 	"name": "Cuenv Build",
 	"description": "Every cuenv CI run of the repository, queued, running, failed or passed: each attempt, why it failed, and the task graph cuenv ran with each task's state, cache result, time and output, live.",
-	"version": "0.3.0",
+	"version": "0.4.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
@@ -45,13 +45,13 @@
 				"page": "builds",
 				"icon": "workflow",
 				"badge": "active",
-				"right": "read"
+				"right": "write"
 			},
 			{
 				"slot": "repo.page",
 				"id": "build-page",
 				"page": "build",
-				"right": "read"
+				"right": "write"
 			},
 			{
 				"slot": "change.panel",
@@ -59,7 +59,7 @@
 				"render": "change",
 				"title": "Builds",
 				"icon": "workflow",
-				"right": "read"
+				"right": "write"
 			}
 		],
 		"tools": [
