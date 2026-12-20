@@ -57,7 +57,7 @@ jobs:
         nix develop --command bash -c '
           set -euo pipefail
           cd apps/extension
-          DERN_CHROMIUM=$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)
-          if [ -n "$DERN_CHROMIUM" ]; then export DERN_CHROMIUM; else npx playwright install chromium; fi
+          # Playwright Chromium, as branded Chrome ignores --load-extension.
+          npx playwright install chromium
           npm run e2e
         '
