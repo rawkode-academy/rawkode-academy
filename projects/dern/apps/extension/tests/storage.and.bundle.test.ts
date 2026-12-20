@@ -253,7 +253,6 @@ describe("Zero-Secrets Browser Storage, Background Router Isolation & Bundle Int
       "activeTab",
       "scripting",
       "nativeMessaging",
-      "tabs",
       "alarms",
       "storage"
     ]);
@@ -300,6 +299,11 @@ describe("Zero-Secrets Browser Storage, Background Router Isolation & Bundle Int
     expect(confirmationHtml).not.toMatch(/\son[a-z]+\s*=/i);
     const builtManifest = JSON.parse(fs.readFileSync(path.join(chromeDir, "manifest.json"), "utf8"));
     expect(builtManifest.web_accessible_resources).toEqual([
+      { resources: ["fillConfirm.html"], matches: ["https://*/*", "http://localhost/*"], use_dynamic_url: true }
+    ]);
+    const builtFirefox = JSON.parse(fs.readFileSync(path.join(chromeDir, "..", "firefox", "manifest.json"), "utf8"));
+    // Firefox already serves extension resources at a per-install UUID origin.
+    expect(builtFirefox.web_accessible_resources).toEqual([
       { resources: ["fillConfirm.html"], matches: ["https://*/*", "http://localhost/*"] }
     ]);
 

@@ -73,6 +73,7 @@ function createRouter(
   activeTab?: {
     query: () => Promise<chrome.tabs.Tab | null>;
     send: (tabId: number, message: unknown) => Promise<unknown>;
+    prepare?: (tabId: number) => Promise<void>;
   }
 ): ExtensionBackgroundRouter {
   const state: SessionConnectionState = {
@@ -124,6 +125,7 @@ function createRouter(
     frameSender,
     activeTabQuery: activeTab?.query,
     activeTabSender: activeTab?.send,
+    prepareTab: activeTab?.prepare,
     now
   });
 }
@@ -300,6 +302,33 @@ describe("Background fill releases", () => {
       expect((failure as Error).message).not.toMatch(/not available to this origin/i);
       expect((failure as Error).message).not.toContain("agent-times-out");
     }
+  });
+
+  it("puts the content script into the tab before a popup fill reaches it", async () => {
+    const events: string[] = [];
+    const router = createRouter(
+      () => 1_000,
+      undefined,
+      {
+        query: async () => ({ id: 7, url: "https://bank.example/login" }) as chrome.tabs.Tab,
+        prepare: async (tabId) => {
+          events.push(`prepare ${tabId}`);
+        },
+        send: async (tabId, message) => {
+          events.push(`send ${tabId} ${(message as { kind: string }).kind}`);
+          return { ok: true };
+        }
+      }
+    );
+    const popup = { isExtensionPage: true, senderUrl: "chrome-extension://dern/popup.html" };
+    await router.handleMessage({ kind: "bg.triggerActiveTabFill", vault: "v1", itemId: "bank-login" }, popup);
+    await router.handleMessage({ kind: "bg.fillGeneratedInActiveTab", value: "generated" }, popup);
+    expect(events).toEqual([
+      "prepare 7",
+      "send 7 content.performFill",
+      "prepare 7",
+      "send 7 content.fillGeneratedSecret"
+    ]);
   });
 
   it("asks the page to confirm the fields when the popup fills a card, instead of sending the card", async () => {

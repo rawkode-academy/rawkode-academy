@@ -109,6 +109,11 @@ export async function buildAll() {
   const chromeManifest = structuredClone(baseManifest);
   const firefoxManifest = {
     ...structuredClone(baseManifest),
+    // Firefox has no use_dynamic_url; its moz-extension:// origin is already a
+    // per-install UUID.
+    web_accessible_resources: baseManifest.web_accessible_resources.map(
+      ({ use_dynamic_url: _dynamic, ...entry }) => entry
+    ),
     background: {
       scripts: ["background.js"],
       type: "module"

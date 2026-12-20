@@ -115,6 +115,7 @@ export class ExtensionBackgroundRouter {
   private readonly prefsStore: NonSecretPrefsStore;
   private readonly activeTabSender?: (tabId: number, message: unknown) => Promise<unknown>;
   private readonly activeTabQuery?: () => Promise<chrome.tabs.Tab | null>;
+  private readonly prepareTab?: (tabId: number) => Promise<void>;
   private readonly now: () => number;
   private readonly pendingSaves = new Map<string, PendingSaveEntry>();
   private readonly cardAndIdentityOffers = new Map<string, CardAndIdentityOffer>();
@@ -128,6 +129,12 @@ export class ExtensionBackgroundRouter {
     prefsStore: NonSecretPrefsStore;
     activeTabSender?: (tabId: number, message: unknown) => Promise<unknown>;
     activeTabQuery?: () => Promise<chrome.tabs.Tab | null>;
+    /**
+     * Makes sure the tab's top frame has the content script before a fill the
+     * user asked for in the popup. Without the all-sites permission no Dern
+     * script runs on a page until then.
+     */
+    prepareTab?: (tabId: number) => Promise<void>;
     /** Sends a message to one frame of a tab. */
     frameSender?: (tabId: number, frameId: number, message: unknown) => Promise<unknown>;
     /** The URL of the fill confirmation page for a token. */
@@ -139,6 +146,7 @@ export class ExtensionBackgroundRouter {
     this.prefsStore = opts.prefsStore;
     this.activeTabSender = opts.activeTabSender;
     this.activeTabQuery = opts.activeTabQuery;
+    this.prepareTab = opts.prepareTab;
     this.frameSender = opts.frameSender;
     this.confirmationUrl = opts.confirmationUrl ?? ((token) => `fillConfirm.html#${token}`);
     this.randomToken = opts.randomToken ?? randomConfirmationToken;
@@ -547,6 +555,7 @@ export class ExtensionBackgroundRouter {
           throw new AgentProtocolError("unauthorized", "active tab is not a strict HTTPS/localhost page");
         }
         const item = await this.getItemDetail(msg.vault, msg.itemId);
+        await this.prepareTab?.(tab.id);
         const isCardOrIdentity = item.kind === "#CreditCard" || item.kind === "#Identity";
         if (isCardOrIdentity) {
           // The popup cannot see which fields the page would receive, so the
@@ -601,6 +610,7 @@ export class ExtensionBackgroundRouter {
         if (!parsed) {
           throw new AgentProtocolError("unauthorized", "active tab is not a strict HTTPS/localhost page");
         }
+        await this.prepareTab?.(tab.id);
         return await this.activeTabSender(tab.id, {
           kind: "content.fillGeneratedSecret",
           expectedOrigin: parsed.origin,
