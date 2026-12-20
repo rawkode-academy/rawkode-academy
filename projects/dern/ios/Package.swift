@@ -6,36 +6,27 @@ let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let xcframeworkURL = packageDir.appendingPathComponent("DernMobileFFI.xcframework")
 let hasXCFramework = FileManager.default.fileExists(atPath: xcframeworkURL.path)
 
+// With the FFI xcframework, DernKit compiles the DernKit sources against the
+// generated bindings. Without it, DernSupport compiles the same sources with
+// the FFI parts left out. SwiftPM refuses two targets that share sources, so
+// only one of them is ever declared, and the tests build against that one.
+let swiftSettings: [SwiftSetting] = [.swiftLanguageMode(.v6)]
+let library = hasXCFramework ? "DernKit" : "DernSupport"
+
 var products: [Product] = [
-    .library(name: "DernSupport", targets: ["DernSupport"]),
+    .library(name: library, targets: [library]),
 ]
 
 var targets: [Target] = [
-    .target(
-        name: "DernSupport",
-        path: "DernKit",
-        sources: [
-            "Security",
-            "Auth/QRScannerSheet.swift",
-            "Autofill/CredentialIdentitySync.swift",
-            "Shims/DernBindingsBridge.swift",
-        ],
-        swiftSettings: [
-            .swiftLanguageMode(.v6),
-        ]
-    ),
     .testTarget(
         name: "DernKitTests",
-        dependencies: ["DernSupport"],
+        dependencies: [.target(name: library)],
         path: "Tests/DernKitTests",
-        swiftSettings: [
-            .swiftLanguageMode(.v6),
-        ]
+        swiftSettings: swiftSettings
     ),
 ]
 
 if hasXCFramework {
-    products.append(.library(name: "DernKit", targets: ["DernKit"]))
     targets.append(
         .binaryTarget(
             name: "dern_mobileFFI",
@@ -61,9 +52,7 @@ if hasXCFramework {
                 "Generated/dern_mobile.swift",
                 "DernKit",
             ],
-            swiftSettings: [
-                .swiftLanguageMode(.v6),
-            ],
+            swiftSettings: swiftSettings,
             linkerSettings: [
                 .linkedLibrary("resolv"),
                 .linkedFramework("Security"),
@@ -72,6 +61,20 @@ if hasXCFramework {
                 .linkedFramework("LocalAuthentication"),
                 .linkedFramework("AuthenticationServices"),
             ]
+        )
+    )
+} else {
+    targets.append(
+        .target(
+            name: "DernSupport",
+            path: "DernKit",
+            sources: [
+                "Security",
+                "Auth/QRScannerSheet.swift",
+                "Autofill/CredentialIdentitySync.swift",
+                "Shims/DernBindingsBridge.swift",
+            ],
+            swiftSettings: swiftSettings
         )
     )
 }
