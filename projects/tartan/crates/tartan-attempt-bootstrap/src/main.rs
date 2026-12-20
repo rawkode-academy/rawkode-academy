@@ -493,6 +493,14 @@ fn main() -> ExitCode {
             eprintln!("tartan-attempt-bootstrap: --detach needs --result-url");
             return ExitCode::from(2);
         }
+        // Without its token the attempt could never report: fail the start, so the forge ends
+        // the attempt now instead of at its deadline.
+        if !std::env::var(RESULT_TOKEN_ENV_VAR).is_ok_and(|token| !token.trim().is_empty()) {
+            eprintln!(
+                "tartan-attempt-bootstrap: --detach needs {RESULT_TOKEN_ENV_VAR} in the environment"
+            );
+            return ExitCode::from(2);
+        }
         return detach();
     }
     if cli.detached_child {

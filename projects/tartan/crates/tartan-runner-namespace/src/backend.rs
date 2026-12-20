@@ -31,11 +31,12 @@ use crate::auth::{
 use crate::wire::{
     CommandPayload, ConnectErrorBody, ContainerSpecPayload, CreateInstancePayload,
     DOCUMENTED_PURPOSE, EgressMatcherPayload, EgressPolicyPayload, EgressRulePayload,
-    InstanceIdPayload, InstanceMetadata, InstanceResponse, InstanceShape, LABEL_ATTEMPT_ID,
-    LABEL_FORGE_ID, LABEL_MANAGED, LABEL_POOL, LABEL_REPO_ID, LABEL_RUN_ID, ListInstancesPayload,
-    ListInstancesResponse, NetworkPolicyPayload, RPC_CREATE_INSTANCE, RPC_DESCRIBE_INSTANCE,
-    RPC_DESTROY_INSTANCE, RPC_LIST_INSTANCES, RPC_RUN_COMMAND_SYNC, RPC_WAIT_INSTANCE_SYNC,
-    RunCommandSyncPayload, RunCommandSyncResponse, format_rfc3339_ms, parse_rfc3339_ms,
+    EnvVarPayload, InstanceIdPayload, InstanceMetadata, InstanceResponse, InstanceShape,
+    LABEL_ATTEMPT_ID, LABEL_FORGE_ID, LABEL_MANAGED, LABEL_POOL, LABEL_REPO_ID, LABEL_RUN_ID,
+    ListInstancesPayload, ListInstancesResponse, NetworkPolicyPayload, RPC_CREATE_INSTANCE,
+    RPC_DESCRIBE_INSTANCE, RPC_DESTROY_INSTANCE, RPC_LIST_INSTANCES, RPC_RUN_COMMAND_SYNC,
+    RPC_WAIT_INSTANCE_SYNC, RunCommandSyncPayload, RunCommandSyncResponse, format_rfc3339_ms,
+    parse_rfc3339_ms,
 };
 
 /// Container name inside the ephemeral Namespace VM.
@@ -497,7 +498,7 @@ impl NamespaceRunnerBackend {
                         target_container_name: RUNNER_CONTAINER_NAME.to_owned(),
                         command: CommandPayload {
                             command,
-                            environment: bootstrap_env,
+                            env_vars: EnvVarPayload::list(bootstrap_env),
                         },
                     };
                     let give_up_at = tokio::time::Instant::now() + connect_grace;
@@ -656,7 +657,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
                 ],
                 // Explicitly no writable shared cache volumes and no secret/token env vars.
                 volumes: Vec::new(),
-                env: BTreeMap::new(),
+                env_vars: Vec::new(),
             }],
         };
 
@@ -1000,7 +1001,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
                     target_container_name: RUNNER_CONTAINER_NAME.to_owned(),
                     command: CommandPayload {
                         command: vec![self.options.bootstrap_bin.clone(), "--print-log".to_owned()],
-                        environment: BTreeMap::new(),
+                        env_vars: Vec::new(),
                     },
                 },
             )

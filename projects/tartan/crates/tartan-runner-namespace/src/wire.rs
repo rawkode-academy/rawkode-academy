@@ -196,9 +196,28 @@ pub struct ContainerSpecPayload {
     pub args: Vec<String>,
     /// Explicitly empty volume list (no writable shared cache volumes).
     pub volumes: Vec<String>,
-    /// Explicitly empty environment map (no Namespace/OIDC/Tartan tokens or secrets).
-    #[serde(rename = "environment")]
-    pub env: BTreeMap<String, String>,
+    /// Explicitly empty environment (no Namespace/OIDC/Tartan tokens or secrets).
+    pub env_vars: Vec<EnvVarPayload>,
+}
+
+/// `namespace.cloud.compute.v1beta.EnvironmentVariable`: one variable of a container or
+/// command. Namespace ignores fields it does not know, so the name must be exactly this.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvVarPayload {
+    /// Variable name.
+    pub name: String,
+    /// Variable value.
+    pub value: String,
+}
+
+impl EnvVarPayload {
+    /// The variables of `env`, in name order.
+    #[must_use]
+    pub fn list(env: BTreeMap<String, String>) -> Vec<Self> {
+        env.into_iter()
+            .map(|(name, value)| Self { name, value })
+            .collect()
+    }
 }
 
 /// Metadata describing one Namespace compute instance.
@@ -393,9 +412,10 @@ pub struct RunCommandSyncPayload {
 pub struct CommandPayload {
     /// Executable and arguments.
     pub command: Vec<String>,
-    /// Per-command environment variables (e.g. ephemeral registry grant, never passed in CLI argv).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub environment: BTreeMap<String, String>,
+    /// Per-command environment variables (e.g. ephemeral registry grant, never passed in CLI
+    /// argv). Namespace's field is `env_vars`; an unknown name is silently ignored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_vars: Vec<EnvVarPayload>,
 }
 
 /// Response payload for `CommandService/RunCommandSync`.
