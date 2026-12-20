@@ -573,6 +573,13 @@ fn run_attempt_inner(
     let config_dir = opts.runtime_dir.join("config");
     for dir in [&home_dir, &tmp_dir, &state_dir, &cache_dir, &config_dir] {
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        // Private to the runner: cuenv refuses a state (hook) directory any looser than 0700.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("make {} private", dir.display()))?;
+        }
     }
 
     // The registry login, if any, goes where Docker and BuildKit read it (`DOCKER_CONFIG`),
