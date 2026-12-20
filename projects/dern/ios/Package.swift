@@ -81,8 +81,11 @@ if hasXCFramework {
 
 let package = Package(
     name: "Dern",
+    // macOS only so `swift test` can build the package on the host; the
+    // app itself ships on iOS.
     platforms: [
         .iOS(.v17),
+        .macOS(.v14),
     ],
     products: products,
     targets: targets
