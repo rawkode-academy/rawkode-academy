@@ -84,6 +84,11 @@ run_fails pairing.qnt pairingLeakyWire safety 16 10
 run_fails pairing.qnt pairingWithoutRootBinding safety 16 10
 run_fails pairing.qnt pairingWithoutCommitment safety 16 10
 
+run_holds introduction.qnt introduction safety 12 8
+run_fails introduction.qnt introduction notBothPinned 12 8
+run_fails introduction.qnt introduction guestNeverRefuses 12 8
+run_fails introduction.qnt introductionWithoutCommitment safety 12 8
+
 run_holds certs.qnt certs safety 10 8
 run_fails certs.qnt certsWithoutCascade theftContained 10 8
 run_fails certs.qnt certs noDeepChain 10 8
