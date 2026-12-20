@@ -577,6 +577,11 @@ On checkout forms, select a saved card or an identity for contact details.
 For an unrecognised text field, use Android’s **Autofill** action and pick
 the exact field to fill after choosing or creating an item.
 
+When you join a shared vault on Android, compare the owner's fingerprint or
+choose **Compare a code instead**. Dern then exchanges a six-digit code with
+the owner, who runs `dern contacts verify` naming your account; join only if
+you both see the same code.
+
 After a vault has synced once, Android can open its verified local copy and
 save editor and autofill changes to the encrypted outbox without a connection.
 The cloud icon counts changes still on this device. Tap it to retry, or open

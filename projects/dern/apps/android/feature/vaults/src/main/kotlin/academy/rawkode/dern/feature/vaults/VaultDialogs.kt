@@ -1,6 +1,7 @@
 package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.core.AccountCheck
+import academy.rawkode.dern.data.PendingApproval
 import academy.rawkode.dern.ui.text.DernTextField
 import academy.rawkode.dern.ui.text.TechnicalTextField
 import academy.rawkode.dern.ui.window.DernAlertDialog
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -22,6 +24,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 
 /** Texts and tags of the vault dialogs, shared with the tests. */
@@ -41,6 +44,19 @@ object VaultDialogTexts {
     const val CANCEL = "Cancel"
     const val FINGERPRINT_TAG = "join-vault-fingerprint"
     const val OWNER_TAG = "join-vault-owner"
+    const val COMPARE_CODE_INSTEAD = "Compare a code instead"
+    const val CODE_TITLE = "Confirm the owner with a code"
+    const val CODE_REAUTH_TEXT =
+        "Confirm it is you. Dern then exchanges a six-digit code with the owner, who must start the " +
+            "same check naming your account."
+    const val CODE_WAITING_TEXT =
+        "Ask the owner to confirm you too, in a call or in person: in Dern on their computer, " +
+            "dern contacts verify with your account. A code appears here once they start."
+    const val CODE_COMPARE_TEXT =
+        "Read this code to the owner, or listen to theirs. Confirm only if they see exactly the same code."
+    const val CODES_MATCH = "Codes match"
+    const val CODES_DIFFER = "They differ"
+    const val CODE_TAG = "join-vault-owner-code"
 }
 
 /** Create vault: a name and the "Personal only" switch. */
@@ -94,6 +110,7 @@ internal fun JoinVaultDialog(
     onCheckOwner: (reference: String) -> Unit,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
+    onCompareCode: () -> Unit = {},
 ) {
     var typed by remember { mutableStateOf(reference) }
     DernAlertDialog(
@@ -138,7 +155,62 @@ internal fun JoinVaultDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !busy) { Text(VaultDialogTexts.CANCEL) }
+            Row {
+                if (owner != null && !owner.confirmed) {
+                    TextButton(onClick = onCompareCode, enabled = !busy) { Text(VaultDialogTexts.COMPARE_CODE_INSTEAD) }
+                }
+                TextButton(onClick = onDismiss, enabled = !busy) { Text(VaultDialogTexts.CANCEL) }
+            }
+        },
+    )
+}
+
+/**
+ * The code comparison with a vault's owner: while the exchange waits for
+ * them, then the six-digit code with "Codes match" and "They differ" as the
+ * only answers. Back and a tap outside do not dismiss it; a lock or the
+ * timeout refuses the code.
+ */
+@Composable
+internal fun OwnerCodeDialog(
+    owner: String,
+    approval: PendingApproval?,
+    onCancel: () -> Unit,
+) {
+    DernAlertDialog(
+        onDismissRequest = {},
+        dismissOnBackPress = false,
+        dismissOnClickOutside = false,
+        title = { Text(VaultDialogTexts.CODE_TITLE) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(owner, style = MaterialTheme.typography.labelMedium)
+                if (approval == null) {
+                    Text(VaultDialogTexts.CODE_WAITING_TEXT)
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                } else {
+                    Text(VaultDialogTexts.CODE_COMPARE_TEXT)
+                    Text(
+                        text = approval.prompt.code,
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontFamily = FontFamily.Monospace,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().testTag(VaultDialogTexts.CODE_TAG),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (approval != null) {
+                Button(onClick = approval::approve) { Text(VaultDialogTexts.CODES_MATCH) }
+            }
+        },
+        dismissButton = {
+            if (approval != null) {
+                TextButton(onClick = approval::reject) { Text(VaultDialogTexts.CODES_DIFFER) }
+            } else {
+                TextButton(onClick = onCancel) { Text(VaultDialogTexts.CANCEL) }
+            }
         },
     )
 }

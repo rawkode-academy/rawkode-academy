@@ -4,6 +4,8 @@ import academy.rawkode.dern.core.AccountCheck
 import academy.rawkode.dern.core.SearchItemSummary
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.PendingApproval
+import academy.rawkode.dern.security.SecretInput
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -12,6 +14,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,7 +39,20 @@ sealed interface VaultDialog {
         val reference: String = "",
         val owner: AccountCheck? = null,
         val busy: Boolean = false,
+        val code: OwnerCode? = null,
     ) : VaultDialog
+}
+
+/** Confirming a vault's owner by comparing a six-digit code, in place of the fingerprint. */
+sealed interface OwnerCode {
+    /** The user proves who they are first: a passphrase field when [passphraseRequired], else a device prompt. */
+    data class Reauthenticate(val passphraseRequired: Boolean) : OwnerCode
+
+    /** The exchange runs, waiting for the owner to start theirs, naming this account. */
+    data object Running : OwnerCode
+
+    /** The code to compare with the one the owner sees; [approval] takes the answer. */
+    data class Compare(val approval: PendingApproval) : OwnerCode
 }
 
 /**
@@ -96,6 +112,7 @@ class VaultsHomeViewModel(
     private var locked = false
     private var shown = false
     private var observing: Job? = null
+    private var codeExchange: Job? = null
 
     /** What the screen shows. */
     val state: StateFlow<VaultsHomeUiState> = mutableState.asStateFlow()
@@ -144,8 +161,9 @@ class VaultsHomeViewModel(
         if (!locked) mutableState.update { it.copy(dialog = VaultDialog.JoinVault()) }
     }
 
-    /** Closes the open dialog. */
+    /** Closes the open dialog, ending any code exchange. */
     fun dismissDialog() {
+        endCodeExchange()
         mutableState.update { it.copy(dialog = null) }
     }
 
@@ -193,6 +211,84 @@ class VaultsHomeViewModel(
             effects.trySend(VaultsEffect.Message("Joined “${joined.name}”"))
             effects.trySend(VaultsEffect.ShowVault(joined.reference))
             reloadVaults()
+        }
+    }
+
+    /**
+     * Confirms the owner by comparing a six-digit code with them instead of
+     * the fingerprint: first asks how the user proves who they are.
+     */
+    fun compareCodeInstead() {
+        val dialog = mutableState.value.dialog as? VaultDialog.JoinVault ?: return
+        if (dialog.owner == null || dialog.busy || dialog.code != null) return
+        updateJoin { it.copy(busy = true) }
+        launchGuarded {
+            val passphraseRequired = guarded(lockEpoch, ::failAndClose) { source.codeNeedsPassphrase() }
+                ?.getOrNull() ?: return@launchGuarded
+            updateJoin { it.copy(busy = false, code = OwnerCode.Reauthenticate(passphraseRequired)) }
+        }
+    }
+
+    /**
+     * Runs the code exchange with the owner, re-authenticated by
+     * [passphrase] (wiped once used) or a device prompt. Once the user says
+     * the codes match, the owner is confirmed and the vault joins.
+     */
+    fun confirmOwnerWithCode(passphrase: SecretInput?) {
+        val dialog = mutableState.value.dialog as? VaultDialog.JoinVault
+        val owner = dialog?.owner
+        if (locked || dialog == null || owner == null || dialog.code !is OwnerCode.Reauthenticate) {
+            passphrase?.wipe()
+            return
+        }
+        updateJoin { it.copy(busy = true, code = OwnerCode.Running) }
+        codeExchange = viewModelScope.launch {
+            coroutineScope {
+                val watch = launch {
+                    source.codeApproval.collect { pending ->
+                        updateJoin { join ->
+                            when {
+                                join.code == null -> join
+                                pending != null && pending.prompt.account == owner.did ->
+                                    join.copy(code = OwnerCode.Compare(pending))
+                                else -> join.copy(code = OwnerCode.Running)
+                            }
+                        }
+                    }
+                }
+                val confirmed = guarded(lockEpoch, ::fail) { source.confirmAccountWithCode(owner.did, passphrase) }
+                watch.cancel()
+                if (confirmed?.isSuccess != true) {
+                    updateJoin { it.copy(busy = false, code = null) }
+                    return@coroutineScope
+                }
+                updateJoin { it.copy(owner = owner.copy(confirmed = true), code = null) }
+                val joined = guarded(lockEpoch, ::failAndClose) { source.joinVault(dialog.reference, owner.fingerprint) }
+                    ?.getOrNull() ?: return@coroutineScope
+                mutableState.update { it.copy(dialog = null) }
+                effects.trySend(VaultsEffect.Message("Confirmed the owner and joined “${joined.name}”"))
+                effects.trySend(VaultsEffect.ShowVault(joined.reference))
+                reloadVaults()
+            }
+        }
+    }
+
+    /** Leaves the code comparison: a code on screen is refused, and the exchange stops. */
+    fun cancelOwnerCode() {
+        endCodeExchange()
+        updateJoin { it.copy(busy = false, code = null) }
+    }
+
+    private fun endCodeExchange() {
+        (((mutableState.value.dialog as? VaultDialog.JoinVault)?.code) as? OwnerCode.Compare)?.approval?.reject()
+        codeExchange?.cancel()
+        codeExchange = null
+    }
+
+    private fun updateJoin(change: (VaultDialog.JoinVault) -> VaultDialog.JoinVault) {
+        mutableState.update { state ->
+            val join = state.dialog as? VaultDialog.JoinVault ?: return@update state
+            state.copy(dialog = change(join))
         }
     }
 
@@ -314,6 +410,8 @@ class VaultsHomeViewModel(
         index = emptyList()
         observing?.cancel()
         observing = null
+        codeExchange?.cancel()
+        codeExchange = null
         mutableState.value = VaultsHomeUiState()
     }
 

@@ -143,4 +143,8 @@ never pins anything.
 - `dern_core::ports::IntroductionMailbox`, with an in-memory adapter for
   tests and the atproto adapter in `dern-atproto`.
 - `dern contacts verify <did-or-handle>` in the CLI.
-- Android: a "Verify with a code" action on the share and join screens.
+- `DernClient::confirm_account_with_code` in `dern-mobile`, behind a
+  confirm-account re-authentication.
+- Android: "Compare a code instead" on the join screen, beside the
+  fingerprint. A share screen does not exist on Android yet, so the owner
+  runs `dern contacts verify` on their computer.

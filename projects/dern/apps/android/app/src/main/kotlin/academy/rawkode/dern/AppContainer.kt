@@ -193,16 +193,8 @@ class AppContainer internal constructor(
     val websiteIcons: WebsiteIcons<ImageBitmap> =
         WebsiteIcons(repository, lockController, BoundedIconDecoder())
 
-    /** The vaults screens: the repository, the lock epoch, the contact card and website icons. */
+    /** The shell's sync status and its "sync now". */
     override val shellSync: ShellSyncSource = RepositoryShellSync(repository, lockController.lockEpoch)
-
-    override val vaults = VaultsDependencies(
-        source = RepositoryVaultsSource(repository),
-        lockEpoch = lockController.lockEpoch,
-        contactPicker = contactPicker,
-        contactCardLinks = PreferencesContactCardLinkStore(preferences),
-        websiteIcon = { vault, item -> websiteIcons.icon(vault, item) },
-    )
 
     /**
      * The item detail: field secrecy and every copy decided in Rust, the
@@ -241,6 +233,18 @@ class AppContainer internal constructor(
 
     /** New protections, unlock protections and re-authentication tickets, a fresh prompt every time. */
     val protection = ProtectionProvider(deviceKeys, presence, repository)
+
+    /**
+     * The vaults screens: the repository, the lock epoch, the contact card,
+     * website icons, and [protection] for confirming an owner with a code.
+     */
+    override val vaults = VaultsDependencies(
+        source = RepositoryVaultsSource(repository, protection),
+        lockEpoch = lockController.lockEpoch,
+        contactPicker = contactPicker,
+        contactCardLinks = PreferencesContactCardLinkStore(preferences),
+        websiteIcon = { vault, item -> websiteIcons.icon(vault, item) },
+    )
 
     /** How the lock screen opens the keyring, a fresh prompt or a Rust-checked passphrase every time. */
     override val unlockSource = ProtectionUnlockSource(repository, deviceKeys, protection, lockController)

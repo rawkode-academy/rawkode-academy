@@ -2,6 +2,7 @@ package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.core.SearchItemSummary
 import academy.rawkode.dern.ui.icons.ItemIcon
+import academy.rawkode.dern.ui.reauthentication.ReauthenticationDialog
 import academy.rawkode.dern.ui.text.TechnicalTextField
 import academy.rawkode.dern.ui.window.DernDropdownMenu
 import androidx.compose.foundation.clickable
@@ -122,14 +123,35 @@ fun VaultsHomeRoute(dependencies: VaultsDependencies, navigator: VaultsNavigator
                 onCreate = viewModel::createVault,
                 onDismiss = viewModel::dismissDialog,
             )
-            is VaultDialog.JoinVault -> JoinVaultDialog(
-                reference = dialog.reference,
-                owner = dialog.owner,
-                busy = dialog.busy,
-                onCheckOwner = viewModel::checkOwner,
-                onConfirm = viewModel::confirmJoin,
-                onDismiss = viewModel::dismissDialog,
-            )
+            is VaultDialog.JoinVault -> when (val code = dialog.code) {
+                null -> JoinVaultDialog(
+                    reference = dialog.reference,
+                    owner = dialog.owner,
+                    busy = dialog.busy,
+                    onCheckOwner = viewModel::checkOwner,
+                    onConfirm = viewModel::confirmJoin,
+                    onDismiss = viewModel::dismissDialog,
+                    onCompareCode = viewModel::compareCodeInstead,
+                )
+                is OwnerCode.Reauthenticate -> ReauthenticationDialog(
+                    title = VaultDialogTexts.CODE_TITLE,
+                    message = VaultDialogTexts.CODE_REAUTH_TEXT,
+                    passphraseRequired = code.passphraseRequired,
+                    busy = dialog.busy,
+                    onConfirm = viewModel::confirmOwnerWithCode,
+                    onDismissRequest = viewModel::cancelOwnerCode,
+                )
+                OwnerCode.Running -> OwnerCodeDialog(
+                    owner = dialog.owner?.did.orEmpty(),
+                    approval = null,
+                    onCancel = viewModel::cancelOwnerCode,
+                )
+                is OwnerCode.Compare -> OwnerCodeDialog(
+                    owner = dialog.owner?.did.orEmpty(),
+                    approval = code.approval,
+                    onCancel = viewModel::cancelOwnerCode,
+                )
+            }
             null -> Unit
         }
     }

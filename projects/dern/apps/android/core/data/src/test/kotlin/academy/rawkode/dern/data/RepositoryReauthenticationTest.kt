@@ -32,6 +32,7 @@ class RepositoryReauthenticationTest {
         "exportPlaintext" to "exportPlaintextWithReauth",
         "addDevice" to "addDeviceWithReauth",
         "confirmAccount" to "confirmAccountWithReauth",
+        "confirmAccountWithCode" to "confirmAccountWithCode",
         "shareVault" to "shareVaultWithReauth",
         "shareItem" to "shareItemWithReauth",
     )
