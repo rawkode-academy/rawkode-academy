@@ -175,10 +175,22 @@ if [[ "$skip_xcodebuild" == "false" ]]; then
 	if [[ "$run_tests" == "true" ]]; then
 		# DernKitTests run in the app's Dern scheme on a simulator. A host
 		# `swift test` cannot link them: the xcframework has iOS slices only.
+		# Use whichever iPhone simulator this Xcode has: runner images do not
+		# all carry the same device names.
+		simulator=$(xcrun simctl list devices available --json |
+			python3 -c 'import json, sys
+devices = [d for runtime, ds in json.load(sys.stdin)["devices"].items()
+           if "iOS" in runtime for d in ds if d["name"].startswith("iPhone")]
+print(devices[-1]["udid"] if devices else "")')
+		if [[ -z "$simulator" ]]; then
+			echo "error: no iPhone simulator is installed for this Xcode" >&2
+			xcrun simctl list runtimes >&2
+			exit 1
+		fi
 		xcodebuild test \
 			-project ios/Dern.xcodeproj \
 			-scheme Dern \
-			-destination "platform=iOS Simulator,name=iPhone 16" \
+			-destination "platform=iOS Simulator,id=$simulator" \
 			CODE_SIGNING_ALLOWED=NO
 	else
 		xcodebuild build \
