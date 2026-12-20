@@ -300,7 +300,13 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             return
         }
         let algs = req.supportedAlgorithms.map { Int64($0.rawValue) }
-        let excluded = req.excludedCredentials?.map(\.credentialID) ?? []
+        // iOS 17 hands the provider no exclusion list.
+        let excluded: [Data]
+        if #available(iOS 18.0, *) {
+            excluded = req.excludedCredentials?.map(\.credentialID) ?? []
+        } else {
+            excluded = []
+        }
         presentFlow(
             .registerPasskey(
                 rpId: identity.relyingPartyIdentifier,
