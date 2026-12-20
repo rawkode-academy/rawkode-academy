@@ -691,6 +691,9 @@ pub fn tree_class(method: &Method, target: Option<&TreeTarget>, rights: Rights) 
         Some(Resource::CiDispatch | Resource::CiRerun(_) | Resource::CiCancel(_)) if !is_get => {
             RouteClass::Write
         }
+        // CI runs and their attempts are for the repository's members (writers), as is the
+        // Cuenv Build extension that shows them; advisory checks stay readable.
+        Some(Resource::CiRuns | Resource::CiRun(_)) if is_get => RouteClass::Write,
         Some(Resource::ExtensionCall { call, .. }) if !is_get => {
             let admitted = call == "render"
                 || (call == "tools" && limited)
@@ -1099,11 +1102,11 @@ mod tests {
         );
         assert_eq!(
             class(&get, "/-/api/tree/acme/app/-/ci/runs"),
-            RouteClass::Read
+            RouteClass::Write
         );
         assert_eq!(
             class(&get, "/-/api/tree/acme/app/-/ci/runs/run_1"),
-            RouteClass::Read
+            RouteClass::Write
         );
         assert_eq!(
             class(&get, "/-/api/tree/acme/app/-/ci/checks"),

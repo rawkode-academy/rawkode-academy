@@ -29,6 +29,13 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Error> {
     serde_json::from_value(value).map_err(|e| Error::invalid(e.to_string()))
 }
 
+/// Whether the caller is a member of the repository: holds the `write` right. Builds are for
+/// the people who work on the repository, not for every reader, so the manifest gives every
+/// slot the `write` right and the tools and badge check it here too.
+fn is_member(ctx: &SlotContext) -> bool {
+    ctx.rights.iter().any(|right| right == "write")
+}
+
 /// The cuenv project an installation on a project is limited to.
 fn installed_project(ctx: &SlotContext) -> Option<String> {
     let extra = parse_json(ctx.extra.as_deref()?).ok()?;
@@ -618,6 +625,11 @@ impl Extension for CuenvBuild {
     }
 
     fn call_tool(name: String, args: Json, ctx: SlotContext) -> Result<Json, Error> {
+        if !is_member(&ctx) {
+            return Err(Error::denied(
+                "builds are shown to members of the repository only",
+            ));
+        }
         let input = parse_json(&args)?;
         let project = installed_project(&ctx);
         let response = match name.as_str() {
@@ -637,6 +649,11 @@ impl Extension for CuenvBuild {
     }
 
     fn render(renderer: String, ctx: SlotContext, props: Json) -> Result<Json, Error> {
+        if !is_member(&ctx) {
+            return Err(Error::denied(
+                "builds are shown to members of the repository only",
+            ));
+        }
         let props = props_of(&props);
         let content = match renderer.as_str() {
             "builds" => match (route_param(&ctx, "run"), route_param(&ctx, "task")) {
@@ -651,6 +668,9 @@ impl Extension for CuenvBuild {
     }
 
     fn badges(ctx: SlotContext) -> Result<Json, Error> {
+        if !is_member(&ctx) {
+            return Ok(json!({ "active": Value::Null }).to_string());
+        }
         let active = count(Outcome::Active, installed_project(&ctx).as_deref())?;
         Ok(json!({ "active": if active > 0 { json!(active) } else { Value::Null } }).to_string())
     }

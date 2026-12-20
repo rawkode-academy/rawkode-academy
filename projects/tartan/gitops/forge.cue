@@ -30,6 +30,7 @@ modules: [
 	"tartan.rawkode.academy/cuenv-build@v0.1.0",
 	"tartan.rawkode.academy/cuenv-build@v0.2.0",
 	"tartan.rawkode.academy/cuenv-build@v0.3.0",
+	"tartan.rawkode.academy/cuenv-build@v0.4.0",
 	"github.com/cuenv/cuenv@v0.86.0",
 	"github.com/cuenv/cuenv@v0.92.0",
 ]
