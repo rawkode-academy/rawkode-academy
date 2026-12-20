@@ -272,7 +272,7 @@ impl Access {
         let account_rights = self.rights_of(&authenticated.references);
         let owner = self.is_owner(&authenticated.references);
         let (kind, rights) = match authenticated.credential {
-            Credential::Session { id, kind } => {
+            Credential::Session { id, kind, .. } => {
                 (PrincipalKind::Session { id, kind }, account_rights)
             }
             Credential::Token {

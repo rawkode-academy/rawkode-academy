@@ -38,11 +38,11 @@ use tartan_forge::{
 };
 use tartan_identity_api::{
     AccountIdentity, Accounts, AdminCreateToken, Authenticate, Authenticated, CliRefusal,
-    CreateSession, CreateToken, Credential, CredentialKind, EndSession, IssueCliCode, KnowDid,
-    KnownAs, LinkAtproto, Linked, ListSessions, ListTokens, MAX_CLI_CODES_PER_DID,
-    MAX_TOKENS_PER_DID, People, Person, RedeemCliCode, RefreshIdentity, RevokeToken,
-    SWEEP_SCHEDULE, Schedules, SessionKind, SignInOidc, Sweep, TokenRefusal, TokenRequest,
-    TokenScope, UnlinkAtproto, is_account_id,
+    CreateMcpSession, CreateSession, CreateToken, Credential, CredentialKind, EndSession,
+    IssueCliCode, KnowDid, KnownAs, LinkAtproto, Linked, ListSessions, ListTokens,
+    MAX_CLI_CODES_PER_DID, MAX_TOKENS_PER_DID, MCP_SESSION_PREFIX, People, Person, RedeemCliCode,
+    RefreshIdentity, RevokeToken, SWEEP_SCHEDULE, Schedules, SessionKind, SignInOidc, Sweep,
+    TokenRefusal, TokenRequest, TokenScope, UnlinkAtproto, is_account_id,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -699,6 +699,78 @@ async fn sessions(world: &World) -> Vec<String> {
     let listing = serde_json::to_string(&listed).expect("encode");
     assert!(!listing.contains(&browser) && !listing.contains(&cli));
 
+    // An MCP session, the refresh token of an MCP OAuth client: it authenticates only as
+    // itself, carries the scope its person granted, and is listed so they can end it.
+    let mcp = world
+        .identity()
+        .send(CreateMcpSession {
+            account: owner.to_owned(),
+            device: Some("MCP connector (client.example)".to_owned()),
+            write: true,
+        })
+        .await
+        .expect("an MCP session");
+    assert!(
+        mcp.secret.starts_with(MCP_SESSION_PREFIX) && mcp.secret.len() == 64,
+        "{}",
+        mcp.secret
+    );
+    seen.push(mcp.secret.clone());
+    let mcp_kind = CredentialKind::McpSession;
+    let found = world
+        .authenticated(&mcp.secret, mcp_kind)
+        .await
+        .expect("the MCP session authenticates");
+    assert_eq!(found.account, owner);
+    assert!(matches!(
+        found.credential,
+        Credential::Session {
+            kind: SessionKind::Mcp,
+            mcp_write: true,
+            ..
+        }
+    ));
+    assert_eq!(world.authenticate(&mcp.secret, cli_kind).await, None);
+    assert_eq!(world.authenticate(&mcp.secret, browser_kind).await, None);
+    assert_eq!(world.authenticate(&cli, mcp_kind).await, None);
+    let read_only = world
+        .identity()
+        .send(CreateMcpSession {
+            account: owner.to_owned(),
+            device: None,
+            write: false,
+        })
+        .await
+        .expect("a read-only MCP session");
+    seen.push(read_only.secret.clone());
+    assert!(matches!(
+        world
+            .authenticated(&read_only.secret, mcp_kind)
+            .await
+            .map(|found| found.credential),
+        Some(Credential::Session {
+            mcp_write: false,
+            ..
+        })
+    ));
+    let listed = world
+        .identity()
+        .send(ListSessions {
+            account: owner.to_owned(),
+        })
+        .await
+        .expect("sessions");
+    let mcp_listed = listed
+        .iter()
+        .find(|session| session.id == mcp.id)
+        .expect("the MCP session is listed");
+    assert_eq!(mcp_listed.kind, SessionKind::Mcp);
+    assert!(
+        !serde_json::to_string(&listed)
+            .expect("encode")
+            .contains(&mcp.secret)
+    );
+
     // Ending a session.
     let ended = world
         .identity()
@@ -742,6 +814,10 @@ async fn sessions(world: &World) -> Vec<String> {
             world.authenticate(&busy, browser_kind).await,
             Some(owner.to_owned())
         );
+        assert_eq!(
+            world.authenticate(&mcp.secret, mcp_kind).await,
+            Some(owner.to_owned())
+        );
     }
     // 26 days in; 30 days is the absolute limit.
     world.clock.advance(3 * DAY);
@@ -749,9 +825,27 @@ async fn sessions(world: &World) -> Vec<String> {
         world.authenticate(&busy, browser_kind).await,
         Some(owner.to_owned())
     );
+    assert_eq!(
+        world.authenticate(&mcp.secret, mcp_kind).await,
+        Some(owner.to_owned())
+    );
     world.clock.advance(DAY + HOUR);
     assert_eq!(world.authenticate(&busy, browser_kind).await, None);
     assert_eq!(world.authenticate(&cli, cli_kind).await, None);
+    // An MCP session has no fixed end: each use slides its expiry 30 days ahead, so one used
+    // every few days outlives the 30-day limit, and one left unused for 30 days ends.
+    assert_eq!(
+        world.authenticate(&mcp.secret, mcp_kind).await,
+        Some(owner.to_owned())
+    );
+    assert_eq!(world.authenticate(&read_only.secret, mcp_kind).await, None);
+    world.clock.advance(29 * DAY);
+    assert_eq!(
+        world.authenticate(&mcp.secret, mcp_kind).await,
+        Some(owner.to_owned())
+    );
+    world.clock.advance(30 * DAY + HOUR);
+    assert_eq!(world.authenticate(&mcp.secret, mcp_kind).await, None);
 
     // The sweep deletes what expired.
     let report = world.sweep().await;
