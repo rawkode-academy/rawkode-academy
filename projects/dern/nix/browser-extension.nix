@@ -44,7 +44,7 @@ buildNpmPackage (finalAttrs: {
   nodejs = nodejs_24;
   # When apps/extension/package-lock.json changes, set this to lib.fakeHash,
   # run `nix build .#dern-browser-extension` and copy the hash Nix reports.
-  npmDepsHash = "sha256-jh4czUsCv2ukvjQVtAHm5HY439khp5y++reTWFnoYss=";
+  npmDepsHash = "sha256-WmMhSFsk5tQ2jeBUxqvJhBQWyYPAmeKeor8DferNXiw=";
 
   nativeBuildInputs = [ zip ];
 
