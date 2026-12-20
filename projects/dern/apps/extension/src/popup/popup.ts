@@ -1,3 +1,4 @@
+import { ALL_SITES_ORIGINS } from "../background/siteAccess.js";
 import { getBrowserApi } from "../shared/browserApi.js";
 import {
   DEFAULT_API_TOKEN_OPTIONS,
@@ -44,6 +45,32 @@ export interface PopupDeps {
   getActiveTabUrl?: () => Promise<string | undefined>;
   copyToClipboard?: (text: string) => Promise<void>;
   closePopup?: () => void;
+  siteAccess?: PopupSiteAccess;
+}
+
+/** The optional all-sites permission, as the Settings toggle sees it. */
+export interface PopupSiteAccess {
+  granted(): Promise<boolean>;
+  /** Must run inside the toggle's click: browsers only ask during a user gesture. */
+  request(): Promise<boolean>;
+  remove(): Promise<boolean>;
+}
+
+interface RawPermissionsApi {
+  contains(p: { origins: string[] }): Promise<boolean>;
+  request(p: { origins: string[] }): Promise<boolean>;
+  remove(p: { origins: string[] }): Promise<boolean>;
+}
+
+function browserPopupSiteAccess(): PopupSiteAccess {
+  const raw = (globalThis as unknown as { browser?: { permissions?: RawPermissionsApi }; chrome?: { permissions?: RawPermissionsApi } });
+  const permissions = raw.browser?.permissions ?? raw.chrome?.permissions;
+  const origins = { origins: ALL_SITES_ORIGINS };
+  return {
+    granted: async () => (permissions ? await permissions.contains(origins) : false),
+    request: async () => (permissions ? await permissions.request(origins) : false),
+    remove: async () => (permissions ? await permissions.remove(origins) : false)
+  };
 }
 
 export interface PopupController {
@@ -65,6 +92,8 @@ export async function mountPopup(deps: PopupDeps = {}): Promise<PopupController>
       }
       return res.data as T;
     });
+
+  const siteAccess = deps.siteAccess ?? browserPopupSiteAccess();
 
   const getActiveTabUrl =
     deps.getActiveTabUrl ??
@@ -428,6 +457,7 @@ export async function mountPopup(deps: PopupDeps = {}): Promise<PopupController>
 
     el<HTMLInputElement>("pref-autocopy-totp").checked = prefs.autoCopyTotp;
     el<HTMLInputElement>("pref-inline-icons").checked = prefs.showInlineIcons;
+    el<HTMLInputElement>("pref-all-sites").checked = await siteAccess.granted().catch(() => false);
 
     const meta = el<HTMLDivElement>("settings-session-meta");
     meta.textContent = `Origin: ${currentState?.origin ?? "?"} • Session: ${
@@ -708,6 +738,18 @@ export async function mountPopup(deps: PopupDeps = {}): Promise<PopupController>
     el<HTMLInputElement>("pref-inline-icons").addEventListener("change", (e) => {
       const checked = (e.target as HTMLInputElement).checked;
       void sendBg({ kind: "bg.setPrefs", prefs: { showInlineIcons: checked } });
+    });
+    el<HTMLInputElement>("pref-all-sites").addEventListener("change", (e) => {
+      const toggle = e.target as HTMLInputElement;
+      const wanted = toggle.checked;
+      const change = wanted ? siteAccess.request() : siteAccess.remove();
+      void change
+        .then(async () => {
+          toggle.checked = await siteAccess.granted();
+        })
+        .catch(() => {
+          toggle.checked = !wanted;
+        });
     });
     el<HTMLSelectElement>("pref-default-vault").addEventListener("change", (e) => {
       const val = (e.target as HTMLSelectElement).value || null;
