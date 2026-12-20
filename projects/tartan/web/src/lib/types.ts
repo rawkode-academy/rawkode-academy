@@ -562,6 +562,13 @@ export interface DraftPull {
 	head_sha: string;
 }
 
+/** A page of draft pull requests, newest first (`GET …/-/pulls`). */
+export interface DraftPullPage {
+	pulls: DraftPull[];
+	/** The `before` cursor of the next page; null on the last. */
+	next_before: number | null;
+}
+
 /** Summary view of one CI run (`GET …/-/ci/runs`). */
 export interface CiRunSummary {
 	run_id: string;

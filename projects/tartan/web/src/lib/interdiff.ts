@@ -20,7 +20,7 @@ export interface Interdiff {
 const touched = (detail: CommitDetail): string[] => detail.stats.map((stat) => stat.path);
 
 /** A file's text at `sha`, `undefined` when it does not exist there, or `null` when it can't be shown. */
-const textAt = async (org: string, repo: string, sha: string, path: string, signal?: AbortSignal) => {
+export const textAt = async (org: string, repo: string, sha: string, path: string, signal?: AbortSignal) => {
 	try {
 		const blob = await client.code.blob(org, repo, sha, path, signal);
 		if (blob.binary || blob.too_large || blob.contents === undefined) return null;

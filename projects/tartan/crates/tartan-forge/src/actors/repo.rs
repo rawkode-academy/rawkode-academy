@@ -4,7 +4,7 @@
 //! [`GitHost`]: crate::GitHost
 
 mod pulls;
-pub use pulls::{Draft, OpenDraft, ReadDraft};
+pub use pulls::{DRAFTS_PAGE_MAX, Draft, ListDrafts, OpenDraft, ReadDraft};
 
 use std::sync::Arc;
 
@@ -259,6 +259,7 @@ crate::actors::action_set!(
         RecordRefEvents,
         OpenDraft,
         ReadDraft,
+        ListDrafts,
         RepoStatusQuery,
         RepoImageQuery,
         RepoMirrorsQuery,
