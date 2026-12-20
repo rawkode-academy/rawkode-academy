@@ -21,11 +21,13 @@ on:
     - projects/dern/apps/desktop-gpui/Cargo.toml/**
     - projects/dern/apps/desktop-gpui/deny.toml
     - projects/dern/apps/desktop-gpui/deny.toml/**
+    - projects/dern/apps/desktop/**
     - projects/dern/apps/desktop/src-tauri/**
     - projects/dern/apps/desktop/src-tauri/Cargo.lock
     - projects/dern/apps/desktop/src-tauri/Cargo.lock/**
     - projects/dern/apps/desktop/src-tauri/Cargo.toml
     - projects/dern/apps/desktop/src-tauri/Cargo.toml/**
+    - projects/dern/apps/extension/**
     - projects/dern/crates/**
     - projects/dern/deny.toml
     - projects/dern/deny.toml/**
@@ -36,6 +38,7 @@ on:
     - projects/dern/flake.nix
     - projects/dern/flake.nix/**
     - projects/dern/ios/**
+    - projects/dern/nix/**
     - projects/dern/rustfmt.toml
     - projects/dern/rustfmt.toml/**
     - projects/dern/scripts/client-crypto.test.mjs
