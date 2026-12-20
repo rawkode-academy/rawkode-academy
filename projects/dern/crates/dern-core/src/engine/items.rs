@@ -1995,6 +1995,17 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     "item {} no longer exists remotely (queued on v{bv})",
                     entry.item_id
                 )),
+                // Writing on top of the winner would bury the other
+                // branches (S28): keep the draft until the user picks one.
+                (_, _, Some(cur))
+                    if !cur.plaintext.kind.is_internal()
+                        && !view.item_conflicts(&entry.item_id).is_empty() =>
+                {
+                    Some(format!(
+                        "{} has unresolved conflicting versions; resolve them first",
+                        entry.item_id
+                    ))
+                }
                 _ if matches!(&entry.op, OfflineWriteOp::Upsert(pt) if find_active_or_archived_by_name(&view,&pt.name).is_some_and(|i| i.record.item_id != entry.item_id)) => {
                     Some("A different item now has this name.".into())
                 }

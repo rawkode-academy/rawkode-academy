@@ -6411,3 +6411,27 @@ async fn revoked_vouched_device_cannot_resurrect_after_root_rotation_for_unpinne
     assert!(!verified.devices.contains_key(&revoked_id));
     assert!(verified.devices.contains_key(&active_vouched.device.id()));
 }
+
+#[tokio::test]
+async fn an_offline_edit_waits_in_the_outbox_while_branches_stand() {
+    use crate::ports::OfflineWriteOp;
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let item_id = forked_team_item(&alice, &bob, &team).await;
+
+    let mut edit = ItemPlaintext::new("api", ItemType::parse("#Login").unwrap());
+    edit.fields = BTreeMap::from([("password".into(), "offline-edit".into())]);
+    let queued = alice
+        .queue_offline_write(&team, Some(&item_id), OfflineWriteOp::Upsert(edit))
+        .await
+        .unwrap();
+
+    let report = alice.flush_outbox(Some(&team)).await.unwrap();
+    assert_eq!(report.synced, Vec::<String>::new());
+    assert_eq!(report.conflicts.len(), 1);
+    assert_eq!(report.conflicts[0].write_id, queued.id);
+    // Nothing was written: both branches are still there to choose from.
+    let conflicts = alice.list_conflicts(&team).await.unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].winner.record.version, 2);
+}
