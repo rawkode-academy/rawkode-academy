@@ -154,7 +154,8 @@ final class CredentialProviderCoordinator {
 final class CredentialProviderViewController: ASCredentialProviderViewController {
     private var coordinator: CredentialProviderCoordinator?
     private var hostingController: UIHostingController<ExtensionRootView>?
-    private var lockObservers: [NSObjectProtocol] = []
+    // Written only on the main actor; deinit reads it once nothing else can.
+    nonisolated(unsafe) private var lockObservers: [NSObjectProtocol] = []
 
     deinit {
         for observer in lockObservers {
@@ -172,11 +173,12 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         guard lockObservers.isEmpty else { return }
         let center = NotificationCenter.default
         let handleImmediateLock: @Sendable (Notification) -> Void = { [weak self] note in
+            let name = note.name
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.coordinator?.lockAndWipe(cover: true)
-                if note.name == UIApplication.protectedDataWillBecomeUnavailableNotification
-                    || note.name == NSNotification.Name.NSExtensionHostDidEnterBackground {
+                if name == UIApplication.protectedDataWillBecomeUnavailableNotification
+                    || name == NSNotification.Name.NSExtensionHostDidEnterBackground {
                     self.cancelWithError(.userCanceled)
                 }
             }
