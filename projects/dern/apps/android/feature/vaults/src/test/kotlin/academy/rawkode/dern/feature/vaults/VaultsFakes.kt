@@ -12,6 +12,7 @@ import academy.rawkode.dern.data.ContactPicker
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.SystemContact
 import academy.rawkode.dern.data.VaultList
+import academy.rawkode.dern.security.SecretInput
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -111,6 +112,9 @@ class FakeVaultsSource(
     var owner = AccountCheck(did = "did:plc:owner", fingerprint = "ab12 cd34 ef56", confirmed = false)
     var checkFailure: DernFailure? = null
     var joinFailure: DernFailure? = null
+    var codePassphraseRequired = false
+    var codeExchange: CompletableDeferred<DernFailure?>? = null
+    val codeConfirmed = mutableListOf<String>()
     var details: MutableMap<String, ItemDetail> = mutableMapOf()
     val saved = mutableListOf<Triple<String, String?, RichItemInput>>()
     val joined = mutableListOf<Pair<String, String>>()
@@ -199,6 +203,15 @@ class FakeVaultsSource(
         joinFailure?.let { throw it }
         joined += reference to fingerprint
         return vault("joined")
+    }
+
+    override suspend fun codeNeedsPassphrase(): Boolean = codePassphraseRequired
+
+    override suspend fun confirmAccountWithCode(account: String, passphrase: SecretInput?) {
+        calls += "confirmAccountWithCode"
+        passphrase?.wipe()
+        codeExchange?.await()?.let { throw it }
+        codeConfirmed += account
     }
 
     override suspend fun item(vault: String, itemId: String): ItemDetail {

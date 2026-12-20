@@ -8,9 +8,17 @@ import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SearchItemSummary
 import academy.rawkode.dern.core.VaultItemSummary
 import academy.rawkode.dern.core.VaultSummary
+import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.DernRepository
+import academy.rawkode.dern.data.PendingApproval
+import academy.rawkode.dern.data.ProtectionProvider
+import academy.rawkode.dern.data.ReauthenticationMethod
+import academy.rawkode.dern.data.ReauthenticationScope
 import academy.rawkode.dern.data.VaultList
+import academy.rawkode.dern.security.SecretInput
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.map
 
 /**
  * What the vaults screens read and change: a narrow view of
@@ -70,6 +78,25 @@ interface VaultsSource {
     /** Joins a shared vault once the user compared its owner's [fingerprint]. */
     suspend fun joinVault(reference: String, fingerprint: String): VaultSummary
 
+    /** Whether confirming an account with a code asks for the passphrase (else a device-key prompt). */
+    suspend fun codeNeedsPassphrase(): Boolean = false
+
+    /**
+     * Confirms [account] by comparing a six-digit code with its owner, who
+     * runs the same exchange naming this account. Re-authenticates first
+     * with [passphrase] (wiped once used) or a device-key prompt. The code
+     * to compare appears in [codeApproval]. Pins the account only when the
+     * user says the codes match.
+     */
+    suspend fun confirmAccountWithCode(account: String, passphrase: SecretInput?) {
+        passphrase?.wipe()
+        throw DernFailure.Failed(CODE_UNAVAILABLE_TEXT)
+    }
+
+    /** The code the user is asked to compare with an account's owner, while one is pending. */
+    val codeApproval: Flow<PendingApproval?>
+        get() = emptyFlow()
+
     /** One item, decrypted: the contact card, to merge a system contact into. */
     suspend fun item(vault: String, itemId: String): ItemDetail
 
@@ -80,8 +107,13 @@ interface VaultsSource {
     suspend fun saveItem(vault: String, itemId: String?, input: RichItemInput): ItemDetail
 }
 
+internal const val CODE_UNAVAILABLE_TEXT = "Confirming with a code is not available here."
+
 /** [VaultsSource] over the app's [DernRepository]. */
-class RepositoryVaultsSource(private val repository: DernRepository) : VaultsSource {
+class RepositoryVaultsSource(
+    private val repository: DernRepository,
+    private val protection: ProtectionProvider,
+) : VaultsSource {
     override fun observeVaults(): Flow<VaultList> = repository.observeVaults()
 
     override suspend fun cachedVaults(): List<VaultSummary> = repository.cachedVaults()
@@ -118,6 +150,19 @@ class RepositoryVaultsSource(private val repository: DernRepository) : VaultsSou
 
     override suspend fun joinVault(reference: String, fingerprint: String): VaultSummary =
         repository.joinVault(reference, fingerprint)
+
+    override suspend fun codeNeedsPassphrase(): Boolean =
+        protection.reauthenticationMethod() == ReauthenticationMethod.Passphrase
+
+    override suspend fun confirmAccountWithCode(account: String, passphrase: SecretInput?) {
+        protection.withReauthentication(ReauthenticationScope.ConfirmAccount, passphrase) { ticket ->
+            repository.confirmAccountWithCode(account, ticket)
+        }
+    }
+
+    // Only the account codes: a device pairing code is the pairing screens' to show.
+    override val codeApproval: Flow<PendingApproval?> =
+        repository.approvals.current.map { pending -> pending?.takeIf { it.prompt.account != null } }
 
     override suspend fun item(vault: String, itemId: String): ItemDetail = repository.item(vault, itemId)
 

@@ -55,6 +55,7 @@ import academy.rawkode.dern.core.ShamirSplitInfo
 import academy.rawkode.dern.core.ShareInvite
 import academy.rawkode.dern.core.SetupListener
 import academy.rawkode.dern.core.SignInListener
+import academy.rawkode.dern.core.IntroductionListener
 import academy.rawkode.dern.core.SponsorListener
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.core.SshKeyCheck
@@ -535,6 +536,25 @@ class DernRepository(
      */
     suspend fun confirmAccount(did: String, fingerprint: String, reauthentication: ReauthTicket) =
         call(CallKind.change()) { it.confirmAccountWithReauth(did, fingerprint, reauthentication) }
+
+    /**
+     * Confirms [account] (a DID or handle) by comparing a six-digit code
+     * with its owner, who runs the same exchange naming this account.
+     * The code goes to [approvals], whose answer pins the account only
+     * when the user says the codes match. Authorised by [reauthentication],
+     * a [ReauthScope.CONFIRM_ACCOUNT] ticket Rust spends before anything is
+     * sent. Returns the confirmed DID.
+     */
+    suspend fun confirmAccountWithCode(account: String, reauthentication: ReauthTicket): String {
+        val listener = object : IntroductionListener {
+            // The screen shows the waiting state from the start.
+            override fun waiting(other: String) = Unit
+
+            override fun approve(code: String): Boolean =
+                approvals.request(ApprovalPrompt(code, account = account))
+        }
+        return call(CallKind.change()) { it.confirmAccountWithCode(account, reauthentication, listener) }
+    }
 
     /**
      * Shares a vault with a confirmed account as [role] (`reader`, `writer`

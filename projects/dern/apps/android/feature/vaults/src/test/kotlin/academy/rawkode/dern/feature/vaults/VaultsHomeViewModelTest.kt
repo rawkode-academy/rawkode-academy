@@ -172,6 +172,77 @@ class VaultsHomeViewModelTest {
     }
 
     @Test
+    fun aMatchingCodeConfirmsTheOwnerThenJoins() {
+        val fakes = FakeVaults()
+        fakes.source.codePassphraseRequired = true
+        val exchange = CompletableDeferred<DernFailure?>()
+        fakes.source.codeExchange = exchange
+        val model = VaultsHomeViewModel(fakes.dependencies)
+        model.openJoinVault()
+        model.checkOwner("at:space/did:plc:owner/academy.rawkode.dern.vault/shared")
+
+        model.compareCodeInstead()
+        val asking = model.state.value.dialog as VaultDialog.JoinVault
+        assertEquals(OwnerCode.Reauthenticate(passphraseRequired = true), asking.code)
+
+        model.confirmOwnerWithCode(null)
+        val running = model.state.value.dialog as VaultDialog.JoinVault
+        assertEquals(OwnerCode.Running, running.code)
+        assertEquals("nothing joins while the codes are compared", 0, fakes.source.count("joinVault"))
+
+        exchange.complete(null)
+
+        assertEquals(listOf("did:plc:owner"), fakes.source.codeConfirmed)
+        assertEquals(
+            listOf("at:space/did:plc:owner/academy.rawkode.dern.vault/shared" to "ab12 cd34 ef56"),
+            fakes.source.joined,
+        )
+        assertNull(model.state.value.dialog)
+        assertTrue(VaultsEffect.Message("Confirmed the owner and joined “joined”") in model.effects())
+    }
+
+    @Test
+    fun aRefusedCodeReturnsToTheFingerprintWithoutJoining() {
+        val fakes = FakeVaults()
+        val exchange = CompletableDeferred<DernFailure?>()
+        fakes.source.codeExchange = exchange
+        val model = VaultsHomeViewModel(fakes.dependencies)
+        model.openJoinVault()
+        model.checkOwner("at:space/x")
+        model.compareCodeInstead()
+        model.confirmOwnerWithCode(null)
+
+        exchange.complete(DernFailure.Failed("the codes did not match"))
+
+        val dialog = model.state.value.dialog as VaultDialog.JoinVault
+        assertNull(dialog.code)
+        assertFalse(dialog.busy)
+        assertEquals(0, fakes.source.count("joinVault"))
+        assertEquals(
+            listOf("the codes did not match"),
+            model.effects().filterIsInstance<VaultsEffect.Failure>().map { it.failure.userMessage },
+        )
+    }
+
+    @Test
+    fun cancellingTheCodeStopsTheExchange() {
+        val fakes = FakeVaults()
+        fakes.source.codeExchange = CompletableDeferred()
+        val model = VaultsHomeViewModel(fakes.dependencies)
+        model.openJoinVault()
+        model.checkOwner("at:space/x")
+        model.compareCodeInstead()
+        model.confirmOwnerWithCode(null)
+
+        model.cancelOwnerCode()
+
+        val dialog = model.state.value.dialog as VaultDialog.JoinVault
+        assertNull(dialog.code)
+        assertTrue(fakes.source.codeConfirmed.isEmpty())
+        assertEquals(0, fakes.source.count("joinVault"))
+    }
+
+    @Test
     fun aJoinWithoutAComparedOwnerDoesNothing() {
         val fakes = FakeVaults()
         val model = VaultsHomeViewModel(fakes.dependencies)
