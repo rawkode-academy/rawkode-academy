@@ -28,11 +28,11 @@ use rivetkit::prelude::*;
 use rivetkit::{CronEveryOptions, Handler, action};
 use tartan_identity_api::{
     Accounts, AdminCreateToken, AdminListTokens, AdminRevokeToken, Authenticate, BeginAuth,
-    CompleteAuth, CreateSession, CreateToken, EndSession, GetJetstreamCursor, IssueCliCode,
-    KnowDid, KnownAs, LinkAtproto, ListSessions, ListTokens, People, PutOutcome, RecordSignature,
-    RedeemCliCode, RefreshIdentity, ReproveSignature, RevokeToken, SWEEP_SCHEDULE, Schedules,
-    SetJetstreamCursor, SignInCapacity, SignInOidc, SignatureRecordQuery, SignerStanding, Sweep,
-    TakeOutcome, UnlinkAtproto, WatchedDids, WithdrawSignature,
+    CompleteAuth, CreateMcpSession, CreateSession, CreateToken, EndSession, GetJetstreamCursor,
+    IssueCliCode, KnowDid, KnownAs, LinkAtproto, ListSessions, ListTokens, People, PutOutcome,
+    RecordSignature, RedeemCliCode, RefreshIdentity, ReproveSignature, RevokeToken, SWEEP_SCHEDULE,
+    Schedules, SetJetstreamCursor, SignInCapacity, SignInOidc, SignatureRecordQuery,
+    SignerStanding, Sweep, TakeOutcome, UnlinkAtproto, WatchedDids, WithdrawSignature,
 };
 
 use accounts::require_account;
@@ -93,7 +93,8 @@ const SCHEMA: &str = "
         device TEXT,
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL,
-        last_used_at INTEGER NOT NULL
+        last_used_at INTEGER NOT NULL,
+        mcp_write INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS sessions_account ON sessions (account);
     CREATE INDEX IF NOT EXISTS sessions_expires ON sessions (expires_at);
@@ -189,6 +190,7 @@ impl Actor for Identity {
         RefreshIdentity,
         People,
         CreateSession,
+        CreateMcpSession,
         Authenticate,
         ListSessions,
         EndSession,
@@ -226,6 +228,13 @@ impl Actor for Identity {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
         crate::actors::add_column(ctx.sql(), "tokens", "tool_grant", "TEXT").await?;
+        crate::actors::add_column(
+            ctx.sql(),
+            "sessions",
+            "mcp_write",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+        .await?;
         Ok(Self {
             outbox: Outbox::new(SOURCE.to_owned()),
             sweeping: tokio::sync::Mutex::new(()),

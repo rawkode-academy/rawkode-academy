@@ -24,6 +24,8 @@ pub const TOKEN_PREFIX: &str = "tartan_pat_";
 
 /// The prefix of a CLI session's secret (design D6).
 pub const CLI_SESSION_PREFIX: &str = "tartan_cli_";
+/// The prefix of an MCP session's secret: the refresh token an MCP OAuth client holds.
+pub const MCP_SESSION_PREFIX: &str = "tartan_oauth_refresh_";
 
 /// The most unexpired, unrevoked access tokens one DID may hold.
 pub const MAX_TOKENS_PER_DID: usize = 50;
@@ -352,6 +354,10 @@ pub enum SessionKind {
     Browser,
     /// A `tartan_cli_` bearer secret held by `tt`.
     Cli,
+    /// A `tartan_oauth_refresh_` refresh token held by an MCP OAuth client, such as a Claude or
+    /// ChatGPT connector. It is only ever redeemed at the gateway's OAuth token endpoint, never
+    /// accepted as a bearer.
+    Mcp,
 }
 
 impl SessionKind {
@@ -360,6 +366,7 @@ impl SessionKind {
         match self {
             Self::Browser => "browser",
             Self::Cli => "cli",
+            Self::Mcp => "mcp",
         }
     }
 }
@@ -390,6 +397,21 @@ pub struct NewSession {
 }
 
 identity_action!(CreateSession, "createSession", NewSession);
+
+/// Creates an MCP session for `account`: the grant behind an MCP OAuth client's refresh token.
+/// Unlike a browser or CLI session it slides: every use moves its expiry a lifetime ahead, so a
+/// connector in regular use stays connected until its person ends the session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateMcpSession {
+    /// The account.
+    pub account: String,
+    /// The client it was granted to, as shown in the session list.
+    pub device: Option<String>,
+    /// Whether the person granted `repo:write` as well as `repo:read`.
+    pub write: bool,
+}
+
+identity_action!(CreateMcpSession, "createMcpSession", NewSession);
 
 /// A session as its person sees it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,6 +458,8 @@ pub enum CredentialKind {
     BrowserSession,
     /// A `tartan_cli_` bearer secret.
     CliSession,
+    /// A `tartan_oauth_refresh_` MCP refresh token, or a gateway grant derived from one.
+    McpSession,
     /// A `tartan_pat_` access token.
     Token,
 }
@@ -475,8 +499,11 @@ pub enum Credential {
     Session {
         /// The session's id.
         id: String,
-        /// Browser or CLI.
+        /// Browser, CLI or MCP.
         kind: SessionKind,
+        /// For an MCP session, whether its person granted `repo:write`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mcp_write: bool,
     },
     /// An access token: an agent acting for the person.
     Token {

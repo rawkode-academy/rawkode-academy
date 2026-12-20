@@ -283,10 +283,10 @@ export interface AuthProviders {
 	atproto_link: boolean;
 }
 
-/** A browser or CLI session of the caller (`GET /-/api/sessions`). */
+/** A browser, CLI or MCP connector session of the caller (`GET /-/api/sessions`). */
 export interface SessionInfo {
 	id: string;
-	kind: "browser" | "cli";
+	kind: "browser" | "cli" | "mcp";
 	device: string | null;
 	created_at: number;
 	last_used_at: number;

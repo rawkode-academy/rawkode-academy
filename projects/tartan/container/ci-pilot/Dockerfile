@@ -142,21 +142,22 @@ COPY --from=nix-closure --chown=root:root /nix /nix
 COPY --from=npm-cache --chown=root:root /opt/tartan-cache/npm /opt/tartan-cache/npm
 COPY --from=cue-gen --chown=root:root /opt/tartan-cache/cue-gen /opt/tartan-cache/cue-gen
 
-# Configure Nix for unprivileged read-only local store evaluation (`hooks.onEnter.nix` as UID 1000)
-# without requiring a running `nix-daemon`.
+# Single-user Nix owned by the runner (UID 1000), no `nix-daemon`. The store must be writable:
+# `hooks.onEnter.nix` runs `nix print-dev-env` on a flake inside the checkout's git tree, and Nix
+# copies that source into the store before it evaluates, which a read-only store refuses (the
+# hook exits 1). The VM and its store are thrown away after the one attempt.
 RUN mkdir -p /etc/nix \
 	&& printf 'experimental-features = nix-command flakes\nsandbox = false\nbuild-users-group =\n' > /etc/nix/nix.conf \
 	&& chmod 0644 /etc/nix/nix.conf \
-	&& chmod -R a+rX /nix/var/nix/db /nix/var/nix/profiles \
+	&& chown -R runner:runner /nix \
 	&& chmod -R a-w /opt/tartan-cache/npm /opt/tartan-cache/cue-gen
 
 ENV PATH="/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin" \
-	NIX_REMOTE="local?read-only=true" \
 	NIX_SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt" \
 	SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
 
-# Verify unprivileged runner (UID 1000) can invoke Nix against the pre-baked read-only store.
-RUN su -s /bin/bash runner -c 'nix --version'
+# Verify the runner (UID 1000) can use the pre-baked store, writing to it included.
+RUN su -s /bin/bash runner -c 'nix --version && nix store add-file /etc/nix/nix.conf >/dev/null'
 
 # Container PID 1 starts in `--standby` mode so `CommandService/RunCommandSync` invokes the actual
 # attempt (`tartan-attempt-bootstrap --spec-b64 ...`) strictly once; bootstrap runs as UID 0 to
