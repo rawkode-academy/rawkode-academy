@@ -19,7 +19,14 @@ npm install
 npm run typecheck
 npm test
 npm run build
+npm run e2e      # loads dist/chrome into a headless Chromium
 ```
+
+`npm run e2e` checks that, with no permission granted, the extension runs
+no code on web pages: no host permission, no content scripts, the page's
+`navigator.credentials` untouched and no Dern UI added. It uses Playwright's
+Chromium, or the one named by `DERN_CHROMIUM`. CI runs it in
+`.github/workflows/dern-extension.yml`.
 
 Build outputs:
 - `dist/chrome/` — Chrome / Edge / Safari MV3 bundle (`background.service_worker`)
