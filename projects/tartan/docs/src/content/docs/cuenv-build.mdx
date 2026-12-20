@@ -7,6 +7,8 @@ sidebar:
 
 Cuenv Build (`cuenv-build.tartan.rawkode.academy`) shows the runs of a repository's [Tartan CI](/ci/) pipelines. It adds a **Builds** tab, a page for each run and a **Builds** panel on each change.
 
+Builds are for the repository's members: people who hold the `write` right. Readers and participants don't see the tab, the run pages or the change panel, and the tools refuse them. Until the forge has membership per repository, its members are the forge's owners. A read-only access token can't see builds either, so give an agent that needs them a token with the `write` scope.
+
 ## Install it
 
 Add it to the repository's `tartan.cue`. The operator must publish the module and list it in the forge's `modules`.
@@ -21,7 +23,7 @@ A repository that is one project installs Cuenv Build on the repository. Its **B
 package tartan
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.3.0"
+	version: "0.4.0"
 	settings: {}
 }
 ```
@@ -36,7 +38,7 @@ package tartan
 let build = extensions."cuenv-build.tartan.rawkode.academy"
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.3.0"
+	version: "0.4.0"
 	settings: {}
 }
 
@@ -66,7 +68,7 @@ The pages refresh when a new `ci.run.updated` or `ci.attempt.events` arrives, so
 
 ## Tools
 
-Agents can use two read tools through [MCP](/agents/):
+Members' agents can use two tools through [MCP](/agents/). Neither changes anything, but both need the `write` right:
 
 | Tool | Input | Output |
 | --- | --- | --- |

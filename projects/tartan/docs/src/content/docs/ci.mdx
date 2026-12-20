@@ -45,8 +45,8 @@ Repository routes live under `/-/api/tree/<repo>/-/ci/` and inherit repository t
 | `POST /-/api/tree/<repo>/-/ci/dispatch` | writer | Manually dispatch a run (`project`, `pipeline`, `ref_name`, `head_sha`, mutually exclusive `base_sha` or `no_base_reason`, optional `idempotency_key`) |
 | `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/rerun` | writer | Create a new attempt on the same `run_id` / `head_sha` and cancel any prior active attempt |
 | `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/cancel` | writer | Cancel any active attempt on `<run_id>` |
-| `GET /-/api/tree/<repo>/-/ci/runs` | reader | List runs (optional filters: `ref`, `project`, `pipeline`, `head_sha`, `limit`) |
-| `GET /-/api/tree/<repo>/-/ci/runs/<run_id>` | reader | Read one run and all of its attempts |
+| `GET /-/api/tree/<repo>/-/ci/runs` | writer | List runs (optional filters: `ref`, `project`, `pipeline`, `head_sha`, `limit`) |
+| `GET /-/api/tree/<repo>/-/ci/runs/<run_id>` | writer | Read one run and all of its attempts |
 | `GET /-/api/tree/<repo>/-/ci/checks` | reader | List advisory checks (optional filters: `ref`, `project`, `pipeline`) |
 | `GET /-/api/ci/admissions` | owner | Read global admissions state, concurrency cap, and active slot count |
 | `PUT /-/api/ci/admissions` | owner | Toggle global `admissions_enabled`, optional `drain_cancel_inflight`, and optional `max_concurrent` |

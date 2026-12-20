@@ -454,8 +454,21 @@ async fn test_normal_pass_stored_report_and_events(env: &CiTestEnv) {
     env.reconcile(&env.repo_id, false).await;
     env.reconcile(&env.repo_id, false).await;
 
-    // Reader can inspect run detail, runs list, and checks.
-    let get_resp = env.get_run(&env.reader_token, &detail1.run.run_id).await;
+    // Runs are for members (writers); a reader sees checks only.
+    let refused = env.get_run(&env.reader_token, &detail1.run.run_id).await;
+    assert_eq!(refused.status(), 403, "a reader may not read a run");
+    let refused = env
+        .http
+        .get(format!(
+            "{}/-/api/tree/{}/-/ci/runs",
+            env.base, env.repo_path
+        ))
+        .bearer_auth(&env.reader_token)
+        .send()
+        .await
+        .expect("list runs");
+    assert_eq!(refused.status(), 403, "a reader may not list runs");
+    let get_resp = env.get_run(&env.writer_token, &detail1.run.run_id).await;
     assert_eq!(get_resp.status(), 200);
     let done: CiRunDetail = get_resp.json().await.expect("done detail");
     assert_eq!(done.run.state, "passed");
@@ -545,7 +558,7 @@ async fn test_explicit_passed_no_work(env: &CiTestEnv) {
     env.reconcile(&env.repo_id, false).await;
 
     let done: CiRunDetail = env
-        .get_run(&env.reader_token, &detail.run.run_id)
+        .get_run(&env.writer_token, &detail.run.run_id)
         .await
         .json()
         .await
@@ -627,7 +640,7 @@ async fn test_report_validation_failures(env: &CiTestEnv) {
         env.reconcile(&env.repo_id, false).await;
 
         let done: CiRunDetail = env
-            .get_run(&env.reader_token, &detail.run.run_id)
+            .get_run(&env.writer_token, &detail.run.run_id)
             .await
             .json()
             .await
@@ -664,7 +677,7 @@ async fn test_task_failure_and_quota_error(env: &CiTestEnv) {
     env.reconcile(&env.repo_id, false).await;
     env.reconcile(&env.repo_id, false).await;
     let done: CiRunDetail = env
-        .get_run(&env.reader_token, &detail.run.run_id)
+        .get_run(&env.writer_token, &detail.run.run_id)
         .await
         .json()
         .await
@@ -690,7 +703,7 @@ async fn test_task_failure_and_quota_error(env: &CiTestEnv) {
     let detail: CiRunDetail = resp.json().await.expect("detail");
     env.reconcile(&env.repo_id, false).await;
     let done: CiRunDetail = env
-        .get_run(&env.reader_token, &detail.run.run_id)
+        .get_run(&env.writer_token, &detail.run.run_id)
         .await
         .json()
         .await
@@ -742,7 +755,7 @@ async fn test_crash_during_dispatch_recovers_via_find_by_attempt(env: &CiTestEnv
     // error after FakeRunnerBackend actually created the instance.
     env.reconcile(&env.repo_id, false).await;
     let mid: CiRunDetail = env
-        .get_run(&env.reader_token, &detail.run.run_id)
+        .get_run(&env.writer_token, &detail.run.run_id)
         .await
         .json()
         .await
@@ -768,7 +781,7 @@ async fn test_crash_during_dispatch_recovers_via_find_by_attempt(env: &CiTestEnv
     );
 
     let done: CiRunDetail = env
-        .get_run(&env.reader_token, &detail.run.run_id)
+        .get_run(&env.writer_token, &detail.run.run_id)
         .await
         .json()
         .await
@@ -876,7 +889,7 @@ async fn test_dropped_wake_cursor_reconciliation(env: &CiTestEnv) {
     env.reconcile(&env.repo_id, true).await;
     env.reconcile(&env.repo_id, true).await;
 
-    let runs = env.list_runs(&env.reader_token).await;
+    let runs = env.list_runs(&env.writer_token).await;
     let matching: Vec<&CiRunSummary> = runs
         .iter()
         .filter(|r| r.ref_name == "refs/heads/cursor-recovery")
@@ -911,7 +924,7 @@ async fn test_rerun_creates_new_attempt_and_cancels_prior(env: &CiTestEnv) {
     // Dispatch attempt #1 -> running (hanging).
     env.reconcile(&env.repo_id, false).await;
     let running: CiRunDetail = env
-        .get_run(&env.reader_token, &created.run.run_id)
+        .get_run(&env.writer_token, &created.run.run_id)
         .await
         .json()
         .await
@@ -955,7 +968,7 @@ async fn test_rerun_creates_new_attempt_and_cancels_prior(env: &CiTestEnv) {
     env.reconcile(&env.repo_id, false).await;
     env.reconcile(&env.repo_id, false).await;
     let done: CiRunDetail = env
-        .get_run(&env.reader_token, &created.run.run_id)
+        .get_run(&env.writer_token, &created.run.run_id)
         .await
         .json()
         .await
@@ -981,7 +994,7 @@ async fn test_rerun_creates_new_attempt_and_cancels_prior(env: &CiTestEnv) {
     let mut auto_dispatched = false;
     for _ in 0..40 {
         let cur: CiRunDetail = env
-            .get_run(&env.reader_token, &created.run.run_id)
+            .get_run(&env.writer_token, &created.run.run_id)
             .await
             .json()
             .await
@@ -998,7 +1011,7 @@ async fn test_rerun_creates_new_attempt_and_cancels_prior(env: &CiTestEnv) {
     );
     env.reconcile(&env.repo_id, false).await;
     let done3: CiRunDetail = env
-        .get_run(&env.reader_token, &created.run.run_id)
+        .get_run(&env.writer_token, &created.run.run_id)
         .await
         .json()
         .await
@@ -1026,7 +1039,7 @@ async fn test_cancellation_and_timeout(env: &CiTestEnv) {
     let created: CiRunDetail = resp.json().await.expect("created");
     env.reconcile(&env.repo_id, false).await;
     let running: CiRunDetail = env
-        .get_run(&env.reader_token, &created.run.run_id)
+        .get_run(&env.writer_token, &created.run.run_id)
         .await
         .json()
         .await
@@ -1084,7 +1097,7 @@ async fn test_cancellation_and_timeout(env: &CiTestEnv) {
     let created: CiRunDetail = resp.json().await.expect("created");
     env.reconcile(&env.repo_id, false).await;
     let running: CiRunDetail = env
-        .get_run(&env.reader_token, &created.run.run_id)
+        .get_run(&env.writer_token, &created.run.run_id)
         .await
         .json()
         .await
@@ -1096,7 +1109,7 @@ async fn test_cancellation_and_timeout(env: &CiTestEnv) {
     env.reconcile(&env.repo_id, false).await;
 
     let timed_out: CiRunDetail = env
-        .get_run(&env.reader_token, &created.run.run_id)
+        .get_run(&env.writer_token, &created.run.run_id)
         .await
         .json()
         .await
@@ -1135,7 +1148,7 @@ async fn test_stop_and_drain_admissions_switch(env: &CiTestEnv) {
     assert_eq!(status.active_slots, 0);
 
     let after_drain: CiRunDetail = env
-        .get_run(&env.reader_token, &inflight.run.run_id)
+        .get_run(&env.writer_token, &inflight.run.run_id)
         .await
         .json()
         .await
@@ -1182,7 +1195,7 @@ async fn test_stop_and_drain_admissions_switch(env: &CiTestEnv) {
     env.reconcile(&env.repo_id, false).await;
     assert_eq!(env.fake.create_calls().len(), creates_before);
     let still_queued: CiRunDetail = env
-        .get_run(&env.reader_token, &queued.run.run_id)
+        .get_run(&env.writer_token, &queued.run.run_id)
         .await
         .json()
         .await
@@ -1197,7 +1210,7 @@ async fn test_stop_and_drain_admissions_switch(env: &CiTestEnv) {
     env.reconcile(&env.repo_id, false).await;
     env.reconcile(&env.repo_id, false).await;
     let resumed: CiRunDetail = env
-        .get_run(&env.reader_token, &queued.run.run_id)
+        .get_run(&env.writer_token, &queued.run.run_id)
         .await
         .json()
         .await
@@ -1256,7 +1269,7 @@ async fn test_stale_success_fencing_out_of_order_completion(env: &CiTestEnv) {
     // Run A records its real historical result (`passed`), BUT ci_checks MUST remain on SHA_B
     // in `running` state — superseded attempt A CANNOT green head B!
     let done_a: CiRunDetail = env
-        .get_run(&env.reader_token, &run_a.run.run_id)
+        .get_run(&env.writer_token, &run_a.run.run_id)
         .await
         .json()
         .await
@@ -1544,7 +1557,7 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv) {
         .expect("att_id")
         .to_owned();
     let raw_get: Value = env
-        .get_run(&env.reader_token, &run_id)
+        .get_run(&env.writer_token, &run_id)
         .await
         .json()
         .await
@@ -1590,7 +1603,7 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv) {
     let dis_detail: CiRunDetail = resp.json().await.expect("detail");
     env.reconcile(&env.repo_id, false).await;
     let dis_done: CiRunDetail = env
-        .get_run(&env.reader_token, &dis_detail.run.run_id)
+        .get_run(&env.writer_token, &dis_detail.run.run_id)
         .await
         .json()
         .await
@@ -1633,7 +1646,7 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv) {
     env.reconcile(&env.repo_id, false).await; // running -> passed, reap fails!
 
     let reap_done: CiRunDetail = env
-        .get_run(&env.reader_token, &reap_detail.run.run_id)
+        .get_run(&env.writer_token, &reap_detail.run.run_id)
         .await
         .json()
         .await
@@ -1695,7 +1708,7 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv) {
     env.reconcile(&env.repo_id, false).await;
 
     let lost_done: CiRunDetail = env
-        .get_run(&env.reader_token, &lost_detail.run.run_id)
+        .get_run(&env.writer_token, &lost_detail.run.run_id)
         .await
         .json()
         .await
@@ -1752,7 +1765,7 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv) {
     env.reconcile(&env.repo_id, false).await;
 
     let stale_done: CiRunDetail = env
-        .get_run(&env.reader_token, &stale_manual.run.run_id)
+        .get_run(&env.writer_token, &stale_manual.run.run_id)
         .await
         .json()
         .await
@@ -1778,7 +1791,7 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv) {
             "{}/-/api/tree/{}/-/ci/runs?limit=0",
             env.base, env.repo_path
         ))
-        .bearer_auth(&env.reader_token)
+        .bearer_auth(&env.writer_token)
         .send()
         .await
         .expect("limit 0");
@@ -1792,7 +1805,7 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv) {
             "{}/-/api/tree/{}/-/ci/runs?limit=99999",
             env.base, env.repo_path
         ))
-        .bearer_auth(&env.reader_token)
+        .bearer_auth(&env.writer_token)
         .send()
         .await
         .expect("limit huge");
