@@ -49,8 +49,7 @@
           )
         );
 
-      # Keep in step with apps/android/gradle/libs.versions.toml and
-      # apps/flutter/android/app/build.gradle.kts.
+      # Keep in step with apps/android/gradle/libs.versions.toml.
       androidPlatform = "36";
       androidBuildTools = "36.0.0";
       androidNdk = "28.2.13676358";
@@ -318,8 +317,7 @@
                 pkgs.cargo-fuzz
                 # scripts/e2e.sh reads devnet.json.
                 pkgs.jq
-                # apps/flutter, and its Android build.
-                pkgs.flutter
+                # The Android build.
                 pkgs.jdk17
                 pkgs.cargo-ndk
                 # scripts/android-verify-bundle.sh reads the release bundle's

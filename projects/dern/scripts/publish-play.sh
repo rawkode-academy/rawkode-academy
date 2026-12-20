@@ -63,8 +63,8 @@ else
   build_number="$(git -C "$repo_root" rev-list --count HEAD)"
 fi
 release_name="${DERN_RELEASE_NAME:-${GITHUB_SHA:-local}}"
-# The Flutter app's versionName (apps/flutter/pubspec.yaml), so users see the
-# same version line.
+# The versionName the Flutter app shipped, so users see the same version
+# line.
 build_name="${DERN_BUILD_NAME:-0.1.0}"
 
 export DERN_REQUIRE_RELEASE_SIGNING=true

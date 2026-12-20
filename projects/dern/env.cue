@@ -12,7 +12,7 @@ name:        "dern"
 displayName: "Dern"
 group:       "Applications"
 
-// Tools (Rust, Node 24, jq, cargo-deny, cargo-fuzz, Flutter, JDK 17, the
+// Tools (Rust, Node 24, jq, cargo-deny, cargo-fuzz, JDK 17, the
 // Android SDK and NDK, cargo-ndk and bundletool) come from flake.nix, locally
 // and in CI.
 
@@ -85,8 +85,7 @@ let _androidSources = [
 ]
 
 // The native app's own modules: the repository over DernClient (core/data),
-// the feature screens and the app that wires them to :platform. The Flutter
-// release never builds them, so they feed the android check only. Every
+// the feature screens and the app that wires them to :platform. Every
 // feature module matches, so a new one needs no change here.
 let _nativeAndroidSources = [
 	"apps/android/core/data/build.gradle.kts",
@@ -98,16 +97,14 @@ let _nativeAndroidSources = [
 	"apps/android/app/src/**",
 ]
 
-// The shared Android Kotlin and the Flutter Android shell that builds it, with
-// the scripts that bundle dern-mobile and check them.
+// The Android Kotlin, with the scripts that bundle dern-mobile and check
+// them.
 let _androidInputs = list.Concat([
 	_androidSources,
 	_nativeAndroidSources,
 	[
-		"apps/flutter/android/**",
 		"scripts/android.sh",
 		"scripts/android-signer.test.mjs",
-		"scripts/android-single-copy.test.mjs",
 		"scripts/android-secret-release.test.mjs",
 		"scripts/android-conformance.test.mjs",
 		"scripts/android-verify-bundle.sh",
@@ -121,8 +118,7 @@ let _androidInputs = list.Concat([
 ])
 
 // The Play release builds the native app's Android App Bundle (apps/android)
-// with dern-mobile bundled, checks it and uploads it. The Flutter app no longer
-// feeds it; its emergency releases come from the flutter-maintenance branch.
+// with dern-mobile bundled, checks it and uploads it.
 let _playInputs = list.Concat([
 	_rust,
 	_androidSources,
@@ -459,16 +455,16 @@ tasks: {
 	}
 
 	// The Android modules, with dern-mobile bound for arm64-v8a: the signing
-	// pin, the single-copy check, no secret read outside Rust's release in the
+	// pin, no secret read outside Rust's release in the
 	// autofill and credential classes, no client-side cryptography, the JVM and
 	// Robolectric tests (including the custom Lint checks' own tests and the
 	// security conformance suite, whose map the conformance script checks) and
 	// lint with those checks. The release bundle check and the Play uploader are
 	// tested here too, so a change that breaks either fails before a release.
 	android: schema.#Task & {
-		description: "Check the Android signing pin, single copy, secret release and client-side cryptography, then test and lint the Android modules"
+		description: "Check the Android signing pin, secret release and client-side cryptography, then test and lint the Android modules"
 		command:     "bash"
-		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-single-copy.test.mjs && node --test scripts/android-secret-release.test.mjs && node --test scripts/android-conformance.test.mjs && node --test --test-name-pattern='android|obvious' scripts/client-crypto.test.mjs && node --test scripts/android-verify-bundle.test.mjs && node --test scripts/publish-play.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest :core:security:test :lint-rules:test lintDebug"]
+		args: ["-euo", "pipefail", "-c", "node scripts/android-signer.test.mjs && node --test scripts/android-secret-release.test.mjs && node --test scripts/android-conformance.test.mjs && node --test --test-name-pattern='android|obvious' scripts/client-crypto.test.mjs && node --test scripts/android-verify-bundle.test.mjs && node --test scripts/publish-play.test.mjs && scripts/android.sh --abis arm64-v8a && cd apps/android && ./gradlew --no-daemon testDebugUnitTest :core:security:test :lint-rules:test lintDebug"]
 		inputs: list.Concat([_rust, _androidInputs])
 		ci: github: steps: before: [_gradleCacheStep, _gradleWrapperValidationStep]
 	}

@@ -61,12 +61,12 @@ reaching a PDS is sealed or signed with the keys above.
 
 The design is hexagonal. `dern-core` is sans-IO (pure domain logic, state
 machines and narrow `TrustStore` sub-trait ports); the remaining 10 workspace
-crates are adapters, bridges, engines and clients, alongside five platform
-apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
+crates are adapters, bridges, engines and clients, alongside four platform
+apps (`apps/desktop`, `apps/extension`, `apps/android`, `ios/`).
 
 ```text
-          ┌───────────────── dern (CLI) / desktop / extension / flutter / ios ──────────────────┐
-          │          clap CLI · Tauri v2 · MV3 + dern-nmh · Flutter · SwiftUI/DernKit           │
+          ┌───────────────── dern (CLI) / desktop / extension / android / ios ──────────────────┐
+          │      clap CLI · Tauri v2 · MV3 + dern-nmh · Kotlin Compose · SwiftUI/DernKit        │
           └──────┬──────────────────────┬───────────────────────┬───────────────────────┬───────┘
                  │                      │                       │                       │
      ┌───────────▼──────────┐ ┌─────────▼──────────┐ ┌──────────▼─────────┐ ┌───────────▼──────────┐
@@ -88,7 +88,7 @@ apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
      dern-cue             dern-watchtower  dern-import        dern-mobile          fuzz/ & specs/
   rscue (pure Rust)       HIBP k-Anon,     1Password, BW,     UniFFI `DernClient`  8 fuzz targets,
   in-memory overlay       reuse HMAC,      keepass KDBX,      (Android, iOS &      6 Quint models
-  (no disk, no network)   2FA/passkeys     CSV/CXF/`.dern-backup` Flutter via FFI) (run + verify)
+  (no disk, no network)   2FA/passkeys     CSV/CXF/`.dern-backup` & iOS via FFI)  (run + verify)
 ```
 
 ### Workspace Crates (11)
@@ -104,16 +104,15 @@ apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
 | `dern-session` | `crates/dern-session` | Sans-IO security policy every client shares: boot-clock session deadlines and lock reasons, the lock generation, the wrong-secret limiter, clipboard policy, re-auth tickets, and the secret-field, file-name, website-icon and autofill rules and trusted browsers ([client conformance](docs/client-conformance.md)) |
 | `dern-watchtower` | `crates/dern-watchtower` | `WatchtowerEngine`: k-Anonymity HIBP `/range` (`Add-Padding: true`), local password strength scorer, ephemeral `HKDF`/`HMAC-SHA256` reuse detector, `http://` checks, offline `2fa.directory` / `passkeys.directory`, lifecycle alerts, and `WatchtowerDismissal`s |
 | `dern-import` | `crates/dern-import` | Importers (`.1pux`, 1P CSV, Bitwarden JSON/CSV, `keepass` `.kdbx` v3/v4 with pre-decryption `ImportLimits`, Apple/Chrome/Edge/Firefox CSV, `.env`, JSON secrets, FIDO CXF), dry-run `ImportPreview` & conflict policies, `.dern-backup` archives, and `ExportAuthorization`-gated plaintext CSV/JSON export (CSV is spreadsheet-safe by default: cells starting with `=`, `+`, `-`, `@`, tab or CR get a leading `'`; `dern export --format plaintext-csv --exact` or `exactCsv: true` on mobile writes exact values for migration) |
-| `dern-mobile` | `crates/dern-mobile` | `UniFFI` client (`DernClient`) shared by Android, iOS, and Flutter native shells, evaluating CUE with rscue (pure Rust, no extra native library), supporting PDS purge (`preview_purge_pds*`/`purge_pds*`), shared `dern-core::totp`, and `Protection`-verified `ExportAuthorization` |
+| `dern-mobile` | `crates/dern-mobile` | `UniFFI` client (`DernClient`) shared by the Android and iOS apps, evaluating CUE with rscue (pure Rust, no extra native library), supporting PDS purge (`preview_purge_pds*`/`purge_pds*`), shared `dern-core::totp`, and `Protection`-verified `ExportAuthorization` |
 | `dern` | `crates/dern-cli` | The `dern` CLI binary (`--home`, `--json`, core-dump suppression, terminal control-char sanitisation, `dern-agent` session reuse, `dern account purge-pds`, `dern agent start`) |
 
-### Client Applications (5)
+### Client Applications (4)
 
 | Client | Path | Stack & Key Security Properties |
 | --- | --- | --- |
 | Desktop | `apps/desktop` | Tauri v2 (`src-tauri` + React/TypeScript) with strict `connect-src 'none'` WebView CSP, zero raw secrets crossing WebView IPC, masked inspector fields, `ConcealedClipboard`, SSH algorithm policy feedback, and CUE Studio |
 | Browser Extension | `apps/extension` | Manifest V3 (Chromium + Firefox `dern@rawkode.academy`), communicating via `dern-nmh` over ephemeral X-Wing + XChaCha20-Poly1305 + 6-digit SAS, zero secrets in `chrome.storage`, closed Shadow DOM autofill, and `MAIN`-world WebAuthn L3 passkey interception |
-| Flutter | `apps/flutter` | Flutter for Android and iOS only, being replaced by native clients (there is no Flutter web client: `dern-agent` has no loopback HTTP bridge for a browser page to reach); `MethodChannelBridge` to hardware-wrapped keys & `DernClient` UniFFI, `Random.secure()`, pure-Dart RFC 6238 TOTP, GF(256) Shamir, EFF Diceware, QR matrix encoder, and PDS purge |
 | iOS | `ios/` | Native SwiftUI (`DernApp`), `DernKit` framework, and `ASCredentialProviderViewController` (`DernCredentialProvider`) over `DernMobileFFI.xcframework`, Apple Secure Enclave P-256 ECIES (`.biometryCurrentSet`), App Group `NSFileProtectionCompleteUnlessOpen` storage, `Protection`-verified CXF/plaintext export auth, and Danger Zone / fresh-device PDS purge (see [ios/README.md](ios/README.md)) |
 
 ### State Machines & Trust Rules
@@ -418,10 +417,6 @@ dern workload secret-provider --policy policy.json --jwks jwks.json --vault Prod
 - `apps/android` — Gradle build whose `:platform` library holds the Android
   Kotlin every Android app shares: autofill, the credential provider, the
   Keystore, the clipboard, auto-lock, the OAuth keep-alive and recovery.
-- `apps/flutter` — Flutter app for Android & iOS via `MethodChannelBridge` +
-  `dern-mobile`, being replaced by native clients. There is no Flutter web
-  client. Its Android app builds `apps/android/platform` and keeps only its
-  Flutter shell.
 - `ios/` — iOS SwiftUI app, `DernKit`, and `DernCredentialProvider`.
 - `lexicons/`, `specs/`, `fuzz/`, `devnet/`, `scripts/`, `flake.nix`,
   `env.cue`, `deny.toml`.
@@ -458,14 +453,12 @@ cargo deny check advisories sources licenses    # or: cuenv task deny
 
 ### Shared Android Kotlin (`apps/android`)
 
-The security-critical Android code lives once, in `apps/android/platform`.
-The Flutter Android app includes that module; no Kotlin source exists in
-both trees (`scripts/android-single-copy.test.mjs` checks it in CI).
+The security-critical Android code lives in `apps/android/platform`.
 
 ```sh
 scripts/android.sh [--release] [--abis arm64-v8a]   # dern-mobile for Android + Kotlin bindings into apps/android/platform
 (cd apps/android && ./gradlew testDebugUnitTest lintDebug)   # JVM security tests and lint
-cuenv task android                              # both, plus the signing-pin and single-copy checks
+cuenv task android                              # both, plus the signing-pin check
 ```
 
 Without the generated bindings, `:platform` compiles its stub sources.
@@ -491,10 +484,9 @@ DERN_KEYSTORE_PATH=<upload.jks> DERN_KEYSTORE_PASSWORD=<password> DERN_KEY_ALIAS
   scripts/android-verify-bundle.sh apps/android/app/build/outputs/bundle/release/app-release.aab
 ```
 
-### Flutter (`apps/flutter`)
+### Using the Android app
 
-On Android, use a build with `--with-rust-android` and select Dern as the
-autofill service. On a login field, tap **New login** or open **Choose from
+Select Dern as the autofill service. On a login field, tap **New login** or open **Choose from
 Dern** and select **New login**. Enter a password or keep the generated one,
 then tap **Save & fill**. Choose a distinct item name for each login.
 On checkout forms, select a saved card or an identity for contact details.
@@ -521,12 +513,6 @@ when the checkpoint is missing, the head moves, or delta reads are unavailable.
 Other writers' changed repositories still use full listings. Both paths verify
 the resulting snapshot before saving its cursor.
 
-```sh
-scripts/flutter.sh all                          # flutter analyze --fatal-infos, flutter test, Web build (compile check only; Flutter web is unsupported)
-scripts/flutter.sh apk [--with-rust-android]    # Android APK (optionally bundles dern-mobile UniFFI)
-scripts/flutter.sh aab --with-rust-android      # Android release App Bundle (arm64-v8a, armeabi-v7a); Play now ships the native app
-scripts/flutter.sh ios [--with-rust-ios]        # macOS: iOS Runner build (optionally bundles DernMobileFFI)
-```
 
 ### iOS (`ios/`)
 
