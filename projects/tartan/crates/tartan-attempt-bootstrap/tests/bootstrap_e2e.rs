@@ -140,6 +140,10 @@ cp "$CTX" "{ctx_copy}"
 MODE="$(stat -c '%a' "$CTX")"
 test "$MODE" = "444"
 
+# cuenv refuses a state directory that is not private to its user.
+test "$(stat -c '%a' "$CUENV_STATE_DIR")" = "700"
+test "$(stat -c '%u' "$CUENV_STATE_DIR")" = "$(id -u)"
+
 # Dump child environment and report FD number for assertions.
 env | sort > "{env_dump}"
 printf '%s' "$RFD" > "{fd_record}"
