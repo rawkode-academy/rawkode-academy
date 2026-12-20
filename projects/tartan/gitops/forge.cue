@@ -52,8 +52,11 @@ participants: "signed_in"
 // "tartan-ci" with audience "federation.namespaceapis.com". (Fly machine tokens are refused:
 // Namespace only accepts Fly orgs it has linked itself.) The signing key is the Fly secret
 // TARTAN_CI_OIDC_KEY_B64, written to a file by deploy/fly/entrypoint.sh.
-// Runner VMs block egress except for the forge itself and ghcr.io (with its blob host), which the
-// VM needs to pull the runner image: without them the container never starts.
+// Runner VMs block egress except for the hosts below. The forge and ghcr.io (with its blob host)
+// are needed to pull the runner image and report back: without them the container never starts.
+// The rest are what `cuenv ci` and the `image` pipeline fetch: CUE modules, the Nix cache, and the
+// Tartan Dockerfile's base images, Debian packages, crates, npm packages and GitHub sources.
+// A blocked host is not refused but dropped, so a fetch from one hangs until the deadline.
 ci: {
 	max_concurrent:        1
 	default_deadline_secs: 2700
@@ -68,7 +71,24 @@ ci: {
 		region_endpoint: "https://eu.compute.namespaceapis.com"
 		iam_endpoint:    "https://iam.namespaceapis.com"
 		tenant_id:       "tenant_dbjdlqg1sjeoq"
-		egress_allowlist: ["code.rawkode.academy:443", "ghcr.io:443", "pkg-containers.githubusercontent.com:443"]
+		egress_allowlist: [
+			"code.rawkode.academy:443",
+			"ghcr.io:443",
+			"pkg-containers.githubusercontent.com:443",
+			"registry.cue.works:443",
+			"cache.nixos.org:443",
+			"registry-1.docker.io:443",
+			"auth.docker.io:443",
+			"production.cloudflare.docker.com:443",
+			"deb.debian.org:443",
+			"index.crates.io:443",
+			"static.crates.io:443",
+			"registry.npmjs.org:443",
+			"github.com:443",
+			"codeload.github.com:443",
+			"objects.githubusercontent.com:443",
+			"release-assets.githubusercontent.com:443",
+		]
 		auth: {
 			kind:     "oidc"
 			audience: "federation.namespaceapis.com"

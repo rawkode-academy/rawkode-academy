@@ -440,13 +440,29 @@ pub fn run_attempt(spec: &BootstrapLaunchSpec, opts: &BootstrapOptions) -> Boots
     );
     let _enter = root_span.enter();
 
-    match run_attempt_inner(
+    let stream = opts.events.clone().map(events::EventStream::open);
+    let mut steps = Steps {
+        emitter: stream.as_ref().map(events::EventStream::emitter),
+        open: None,
+    };
+    let outcome = run_attempt_inner(
         spec,
         opts,
+        &mut steps,
         &mut head_sha_verified,
         &mut base_sha_resolved,
         started,
-    ) {
+    );
+    if let Err(error) = &outcome {
+        steps.fail(&format!("{error:#}"));
+    }
+    steps.end(true);
+    drop(steps);
+    if let Some(stream) = stream {
+        stream.finish();
+    }
+
+    match outcome {
         Ok(envelope) => envelope,
         Err(error) => BootstrapEnvelope {
             exit_code: 2,
@@ -463,9 +479,79 @@ pub fn run_attempt(spec: &BootstrapLaunchSpec, opts: &BootstrapOptions) -> Boots
     }
 }
 
+/// What the attempt is doing, reported to the build as a task of its own (`tartan:checkout`,
+/// `tartan:cuenv`) when the forge takes events.
+struct Steps {
+    emitter: Option<events::Emitter>,
+    open: Option<(&'static str, Instant)>,
+}
+
+impl Steps {
+    /// Ends the open step, as passed, and starts `task`.
+    fn begin(&mut self, task: &'static str, command: &str) {
+        self.end(true);
+        if let Some(emitter) = &self.emitter {
+            emitter.started(task, command);
+        }
+        self.open = Some((task, Instant::now()));
+    }
+
+    /// A line of progress for the open step.
+    fn say(&self, line: &str) {
+        if let (Some(emitter), Some((task, _))) = (&self.emitter, &self.open) {
+            emitter.output(task, "stdout", line);
+        }
+    }
+
+    /// Ends the open step.
+    fn end(&mut self, success: bool) {
+        self.end_with(success, None);
+    }
+
+    fn end_with(&mut self, success: bool, exit_code: Option<i32>) {
+        if let Some((task, at)) = self.open.take()
+            && let Some(emitter) = &self.emitter
+        {
+            emitter.completed(task, success, exit_code, at.elapsed());
+        }
+    }
+
+    /// The open step failed with `error`.
+    fn fail(&mut self, error: &str) {
+        if let (Some(emitter), Some((task, _))) = (&self.emitter, &self.open) {
+            for line in error.lines() {
+                emitter.output(task, "stderr", line);
+            }
+        }
+        self.end(false);
+    }
+}
+
+/// Time the runner keeps back from the attempt's deadline to stop `cuenv ci` and send its
+/// result and log before the forge gives the attempt up.
+pub const RESULT_MARGIN: Duration = Duration::from_secs(240);
+
+/// When `cuenv ci` must be stopped: [`RESULT_MARGIN`] (at most a quarter of the deadline)
+/// before the attempt's deadline, counted from when the runner started, or after
+/// `execution_timeout` when the spec has no deadline.
+fn cuenv_deadline(
+    spec: &BootstrapLaunchSpec,
+    opts: &BootstrapOptions,
+    started: Instant,
+) -> Instant {
+    match spec.deadline_secs {
+        Some(secs) => {
+            let deadline = Duration::from_secs(secs);
+            started + deadline - RESULT_MARGIN.min(deadline / 4)
+        }
+        None => Instant::now() + opts.execution_timeout,
+    }
+}
+
 fn run_attempt_inner(
     spec: &BootstrapLaunchSpec,
     opts: &BootstrapOptions,
+    steps: &mut Steps,
     head_sha_verified: &mut bool,
     base_sha_resolved: &mut bool,
     started: Instant,
@@ -533,6 +619,10 @@ fn run_attempt_inner(
     let child_drop_target = drop_privileges_before_untrusted_work(opts, drop_target)?;
 
     // 3. Pristine Git checkout of exact head_sha (and optional base_sha) with zero stored credentials.
+    steps.begin(
+        "tartan:checkout",
+        &format!("git fetch {} {}", spec.clone_url, spec.head_sha),
+    );
     let checkout_started = Instant::now();
     let checkout_info = tracing::info_span!("bootstrap.git_checkout").in_scope(|| {
         pristine_git_checkout(
@@ -553,6 +643,11 @@ fn run_attempt_inner(
     );
     *head_sha_verified = checkout_info.head_sha_verified;
     *base_sha_resolved = checkout_info.base_sha_resolved;
+    steps.say(&format!(
+        "checked out {} in {}s",
+        spec.head_sha,
+        checkout_started.elapsed().as_secs()
+    ));
 
     // 4. Restore optional pre-baked cue.mod/gen (gitignored Terraform provider schemas) only when
     //    the repository has a real (non-symlink) `cue.mod/` directory, copying strictly those files
@@ -640,23 +735,38 @@ fn run_attempt_inner(
 
     // 6. Create zero-unsafe inherited report pipe (FD >= 3, FD_CLOEXEC cleared via POSIX F_DUPFD).
     let cuenv_started = Instant::now();
+    steps.begin(
+        "tartan:cuenv",
+        &format!(
+            "cuenv ci --pipeline {} --path {}",
+            spec.pipeline_name, spec.project_root
+        ),
+    );
     let outcome = tracing::info_span!(
         "bootstrap.cuenv_ci",
         pipeline = %spec.pipeline_name,
         project_root = %spec.project_root
     )
     .in_scope(|| {
-        spawn_cuenv_with_report_fd(
+        spawn_cuenv_with_report_fd(CuenvLaunch {
             spec,
             opts,
-            &context_path,
-            &child_env,
-            child_drop_target,
-            *head_sha_verified,
-            *base_sha_resolved,
+            context_path: &context_path,
+            child_env: &child_env,
+            drop_target: child_drop_target,
+            head_sha_verified: *head_sha_verified,
+            base_sha_resolved: *base_sha_resolved,
             started,
-        )
+            steps,
+        })
     })?;
+    if outcome.timed_out {
+        steps.say(&format!(
+            "stopped: cuenv ci was still running {}s before the attempt's deadline",
+            RESULT_MARGIN.as_secs()
+        ));
+    }
+    steps.end_with(outcome.exit_code == 0, Some(outcome.exit_code));
     tracing::info!(
         phase = "cuenv_ci",
         exit_code = outcome.exit_code,
@@ -1332,16 +1442,30 @@ fn drop_privileges_before_untrusted_work(
 
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
-fn spawn_cuenv_with_report_fd(
-    spec: &BootstrapLaunchSpec,
-    opts: &BootstrapOptions,
-    context_path: &Path,
-    child_env: &BTreeMap<String, String>,
+struct CuenvLaunch<'a> {
+    spec: &'a BootstrapLaunchSpec,
+    opts: &'a BootstrapOptions,
+    context_path: &'a Path,
+    child_env: &'a BTreeMap<String, String>,
     drop_target: Option<(u32, u32)>,
     head_sha_verified: bool,
     base_sha_resolved: bool,
     started: Instant,
-) -> Result<BootstrapEnvelope> {
+    steps: &'a Steps,
+}
+
+fn spawn_cuenv_with_report_fd(launch: CuenvLaunch<'_>) -> Result<BootstrapEnvelope> {
+    let CuenvLaunch {
+        spec,
+        opts,
+        context_path,
+        child_env,
+        drop_target,
+        head_sha_verified,
+        base_sha_resolved,
+        started,
+        steps,
+    } = launch;
     use std::os::fd::AsRawFd as _;
     use std::os::unix::process::ExitStatusExt as _;
 
@@ -1360,14 +1484,14 @@ fn spawn_cuenv_with_report_fd(
     // cuenv's event stream, when the forge takes it and this cuenv can write it: a pipe set up
     // like the report's.
     let events_pipe = match &opts.events {
-        Some(sink) if cuenv_writes_events(&opts.cuenv_bin) => {
+        Some(_) if steps.emitter.is_some() && cuenv_writes_events(&opts.cuenv_bin) => {
             let (reader, writer) = io::pipe().context("create events pipe")?;
             let inheritable = rustix::io::fcntl_dupfd_cloexec(&writer, 3)
                 .map_err(|err| anyhow!("dup events pipe writer to fd >= 3: {err}"))?;
             rustix::io::fcntl_setfd(&inheritable, rustix::io::FdFlags::empty())
                 .map_err(|err| anyhow!("clear FD_CLOEXEC on events pipe writer: {err}"))?;
             drop(writer);
-            Some((reader, inheritable, sink.clone()))
+            Some((reader, inheritable))
         }
         _ => None,
     };
@@ -1383,7 +1507,7 @@ fn spawn_cuenv_with_report_fd(
         .arg(context_path)
         .arg("--report-fd")
         .arg(report_fd.to_string());
-    if let Some((_, writer, _)) = &events_pipe {
+    if let Some((_, writer)) = &events_pipe {
         cmd.arg("--events-fd").arg(writer.as_raw_fd().to_string());
     }
     cmd.env_clear()
@@ -1400,13 +1524,36 @@ fn spawn_cuenv_with_report_fd(
 
     // Close the parent's copy of the write FD immediately so report_reader sees EOF when cuenv closes it.
     drop(inheritable_writer);
-    let event_stream = events_pipe.map(|(reader, writer, sink)| {
+    let cuenv_events = events_pipe.map(|(reader, writer)| {
         drop(writer);
-        events::EventStream::start(reader, sink)
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let emitter = steps.emitter.clone();
+        std::thread::spawn(move || {
+            if let Some(emitter) = emitter {
+                emitter.forward(reader);
+            }
+            let _ = done_tx.send(());
+        });
+        done_rx
     });
 
-    let child_stdout = child.stdout.take();
-    let child_stderr = child.stderr.take();
+    // cuenv's own output reaches the build line by line, as the `tartan:cuenv` step's.
+    let tee = |stream: &'static str| {
+        let emitter = steps.emitter.clone();
+        move |line: &str| {
+            if let Some(emitter) = &emitter {
+                emitter.output("tartan:cuenv", stream, line);
+            }
+        }
+    };
+    let child_stdout = child
+        .stdout
+        .take()
+        .map(|out| events::LineTee::new(out, tee("stdout")));
+    let child_stderr = child
+        .stderr
+        .take()
+        .map(|err| events::LineTee::new(err, tee("stderr")));
 
     let (report_tx, report_rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -1429,11 +1576,8 @@ fn spawn_cuenv_with_report_fd(
         let _ = err_tx.send(data);
     });
 
-    let effective_timeout = spec
-        .deadline_secs
-        .map(Duration::from_secs)
-        .unwrap_or(opts.execution_timeout);
-    let deadline = Instant::now() + effective_timeout;
+    let deadline = cuenv_deadline(spec, opts, started);
+    let effective_timeout = deadline.saturating_duration_since(Instant::now());
 
     let (exit_code, signal, timed_out) = match wait_child_with_deadline(&mut child, deadline)? {
         Some(status) => {
@@ -1484,8 +1628,8 @@ fn spawn_cuenv_with_report_fd(
     };
 
     let log_tail = combine_log_tail(&stdout_tail, &stderr_tail);
-    if let Some(stream) = event_stream {
-        stream.finish();
+    if let Some(done) = cuenv_events {
+        let _ = done.recv_timeout(PIPE_DRAIN_GRACE);
     }
 
     Ok(BootstrapEnvelope {

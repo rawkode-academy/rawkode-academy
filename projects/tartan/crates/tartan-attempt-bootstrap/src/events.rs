@@ -58,41 +58,193 @@ impl EventsSink {
     }
 }
 
-/// A running stream: join it once cuenv has exited.
+/// A running stream: finish it once the attempt is over.
 pub struct EventStream {
     sender: JoinHandle<()>,
+    events: mpsc::Sender<Value>,
 }
 
 impl EventStream {
-    /// Read events from `source` and stream them to `sink` until `source` ends.
-    pub fn start<R: Read + Send + 'static>(source: R, sink: EventsSink) -> Self {
-        let (events_tx, events_rx) = mpsc::channel::<Value>();
-        std::thread::spawn(move || {
-            for line in BufReader::new(source).lines() {
-                let Ok(line) = line else { break };
-                if line.len() > MAX_BATCH_BYTES {
-                    continue;
-                }
-                match serde_json::from_str::<Value>(&line) {
-                    Ok(event) if event.is_object() => {
-                        if events_tx.send(event).is_err() {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        });
+    /// Stream to `sink` what [`Self::read_from`] sources and [`Emitter`]s send.
+    #[must_use]
+    pub fn open(sink: EventsSink) -> Self {
+        let (events, events_rx) = mpsc::channel::<Value>();
         let sender = std::thread::spawn(move || send_batches(&events_rx, &sink));
-        Self { sender }
+        Self { sender, events }
     }
 
-    /// Wait, at most [`DRAIN_WINDOW`], for the stream to send what cuenv wrote.
+    /// Read events from `source` and stream them to `sink` until `source` ends.
+    pub fn start<R: Read + Send + 'static>(source: R, sink: EventsSink) -> Self {
+        let stream = Self::open(sink);
+        stream.read_from(source);
+        stream
+    }
+
+    /// Stream the JSON-object lines of `source` (cuenv's `--events-fd`) until it ends.
+    pub fn read_from<R: Read + Send + 'static>(&self, source: R) {
+        let emitter = self.emitter();
+        std::thread::spawn(move || emitter.forward(source));
+    }
+
+    /// Reports the runner's own steps in the shape cuenv reports a task's.
+    #[must_use]
+    pub fn emitter(&self) -> Emitter {
+        Emitter(self.events.clone())
+    }
+
+    /// Wait, at most [`DRAIN_WINDOW`], for the stream to send what it was given. Every
+    /// [`Emitter`] and source must be done by then.
     pub fn finish(self) {
+        drop(self.events);
         let deadline = Instant::now() + DRAIN_WINDOW;
         while !self.sender.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+/// The longest line of a step's output that is sent; longer ones are cut.
+pub const MAX_LINE_BYTES: usize = 4 * 1024;
+
+/// Sends the runner's own steps (checkout, setup, cuenv's own output) as cuenv task events,
+/// so a build shows them like any task, from the moment the attempt starts.
+#[derive(Clone)]
+pub struct Emitter(mpsc::Sender<Value>);
+
+impl Emitter {
+    /// Sends each JSON-object line of `source` (cuenv's `--events-fd`) until it ends.
+    pub fn forward<R: Read>(&self, source: R) {
+        for line in BufReader::new(source).lines() {
+            let Ok(line) = line else { break };
+            if line.len() > MAX_BATCH_BYTES {
+                continue;
+            }
+            match serde_json::from_str::<Value>(&line) {
+                Ok(event) if event.is_object() => {
+                    if self.0.send(event).is_err() {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `task` started running `command`.
+    pub fn started(&self, task: &str, command: &str) {
+        self.task(
+            "Started",
+            serde_json::json!({ "name": task, "command": command, "hermetic": false }),
+        );
+    }
+
+    /// One line `task` wrote to `stream` (`stdout` or `stderr`).
+    pub fn output(&self, task: &str, stream: &str, line: &str) {
+        let mut end = line.len().min(MAX_LINE_BYTES);
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.task(
+            "Output",
+            serde_json::json!({ "name": task, "stream": stream, "content": &line[..end] }),
+        );
+    }
+
+    /// `task` ended.
+    pub fn completed(&self, task: &str, success: bool, exit_code: Option<i32>, took: Duration) {
+        self.task(
+            "Completed",
+            serde_json::json!({
+                "name": task,
+                "success": success,
+                "exit_code": exit_code,
+                "duration_ms": u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+            }),
+        );
+    }
+
+    fn task(&self, event: &str, data: Value) {
+        let _ = self.0.send(serde_json::json!({
+            "timestamp": rfc3339_now(),
+            "source": { "target": "tartan::bootstrap" },
+            "category": { "type": "Task", "data": { "event": event, "data": data } },
+        }));
+    }
+}
+
+/// Now, as an RFC 3339 UTC timestamp with milliseconds.
+fn rfc3339_now() -> String {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    rfc3339(since)
+}
+
+fn rfc3339(since_epoch: Duration) -> String {
+    let secs = since_epoch.as_secs();
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let rem = secs % 86_400;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60,
+        since_epoch.subsec_millis()
+    )
+}
+
+/// A reader that hands each complete line it passes through to `line`, so output can be
+/// streamed and still kept.
+pub struct LineTee<R, F> {
+    inner: R,
+    line: F,
+    pending: Vec<u8>,
+}
+
+impl<R, F: FnMut(&str)> LineTee<R, F> {
+    /// Passes `inner` through, handing each line to `line`.
+    pub fn new(inner: R, line: F) -> Self {
+        Self {
+            inner,
+            line,
+            pending: Vec::new(),
+        }
+    }
+
+    fn flush_line(&mut self) {
+        let text = String::from_utf8_lossy(&self.pending);
+        (self.line)(text.trim_end_matches(['\r', '\n']));
+        self.pending.clear();
+    }
+}
+
+impl<R: Read, F: FnMut(&str)> Read for LineTee<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            if !self.pending.is_empty() {
+                self.flush_line();
+            }
+            return Ok(0);
+        }
+        for &byte in &buf[..n] {
+            if byte == b'\n' {
+                self.flush_line();
+            } else if self.pending.len() < MAX_LINE_BYTES {
+                self.pending.push(byte);
+            }
+        }
+        Ok(n)
     }
 }
 
@@ -227,6 +379,76 @@ mod tests {
         assert_eq!(sink.url, "https://forge.example/-/ci/attempts/att_1/events");
         assert!(EventsSink::beside_result("https://forge.example/x", String::new()).is_none());
         assert!(!format!("{sink:?}").contains("\"t\""));
+    }
+
+    #[test]
+    fn timestamps_are_rfc3339_utc() {
+        assert_eq!(rfc3339(Duration::ZERO), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            rfc3339(Duration::from_millis(1_797_728_103_296)),
+            "2026-12-20T00:55:03.296Z"
+        );
+        assert_eq!(
+            rfc3339(Duration::from_secs(951_782_400)),
+            "2000-02-29T00:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn a_tee_hands_on_each_line_and_passes_every_byte_through() {
+        let mut lines = Vec::new();
+        let mut kept = Vec::new();
+        LineTee::new(
+            std::io::Cursor::new(b"one\r\ntwo\nthree".to_vec()),
+            |line: &str| {
+                lines.push(line.to_owned());
+            },
+        )
+        .read_to_end(&mut kept)
+        .expect("read");
+        assert_eq!(lines, ["one", "two", "three"]);
+        assert_eq!(kept, b"one\r\ntwo\nthree");
+    }
+
+    #[test]
+    fn steps_are_sent_as_cuenv_task_events() {
+        let (url, bodies) = forge();
+        let stream = EventStream::open(EventsSink {
+            url,
+            token: "t".to_owned(),
+        });
+        let emitter = stream.emitter();
+        emitter.started("tartan:checkout", "git fetch");
+        emitter.output("tartan:checkout", "stderr", "fatal: unreachable");
+        emitter.completed(
+            "tartan:checkout",
+            false,
+            Some(128),
+            Duration::from_millis(5),
+        );
+        drop(emitter);
+        stream.finish();
+        let bodies = bodies.lock().expect("lock");
+        let events: Vec<Value> = bodies
+            .iter()
+            .flat_map(|body| {
+                serde_json::from_str::<Value>(body).expect("json")["events"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect();
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|e| e["category"]["data"]["event"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(kinds, ["Started", "Output", "Completed"]);
+        assert!(events.iter().all(|e| e["category"]["type"] == "Task"));
+        assert_eq!(
+            events[1]["category"]["data"]["data"]["content"],
+            "fatal: unreachable"
+        );
+        assert_eq!(events[2]["category"]["data"]["data"]["exit_code"], 128);
     }
 
     #[test]
