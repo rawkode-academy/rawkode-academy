@@ -8,12 +8,13 @@ use dern_core::audit_log::AuditEntry;
 use dern_core::cert::AccountRecords;
 use dern_core::encoding::sha256;
 use dern_core::engine::PERSONAL_SKEY;
+use dern_core::introduction::{IntroductionPost, IntroductionRole};
 use dern_core::membership::Role;
 use dern_core::nsid;
 use dern_core::pairing::PairingPost;
 use dern_core::ports::{
-    Directory, PairingMailbox, Publisher, RecordPrecondition, RepoDelta, RepoSnapshot, SpacePolicy,
-    SyncCursor, UploadedBlob, VaultSnapshot, VaultTransport,
+    Directory, IntroductionMailbox, PairingMailbox, Publisher, RecordPrecondition, RepoDelta,
+    RepoSnapshot, SpacePolicy, SyncCursor, UploadedBlob, VaultSnapshot, VaultTransport,
 };
 use dern_core::records::{
     DeviceRecord, RawRecord, RevocationRecord, RootRecord, RootRotationRecord, to_value,
@@ -557,7 +558,8 @@ impl AtprotoNetwork {
 
     async fn query_with_space_credential(
         &self,
-        vault: &VaultRef,
+        space: &str,
+        authority: &str,
         host: &str,
         audience: &str,
         nsid: &str,
@@ -566,7 +568,7 @@ impl AtprotoNetwork {
         for attempt in 0..2 {
             let cred = self
                 .credentials
-                .credential(&self.session, self.resolver.as_ref(), vault)
+                .space_credential(&self.session, self.resolver.as_ref(), space, authority)
                 .await?;
             let headers = self.credentials.headers(&cred, audience)?;
             match self.session.xrpc().query(host, nsid, params, headers).await {
@@ -579,7 +581,7 @@ impl AtprotoNetwork {
                     }),
                 ) if attempt == 0 => {
                     let _ = &e;
-                    self.credentials.invalidate(vault).await;
+                    self.credentials.invalidate_space(space).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -591,7 +593,7 @@ impl AtprotoNetwork {
     /// session (own repo) or by a space credential (anyone else's).
     async fn list_space_records(
         &self,
-        vault: Option<&VaultRef>,
+        authority: Option<&str>,
         space: &str,
         repo: &str,
         use_credential: bool,
@@ -617,11 +619,12 @@ impl AtprotoNetwork {
                 params.push(("cursor", &cursor));
             }
             let res = if use_credential {
-                let vault = vault.ok_or_else(|| {
-                    Error::Protocol("space credential requested without VaultRef".into())
+                let authority = authority.ok_or_else(|| {
+                    Error::Protocol("space credential requested without the space's host".into())
                 })?;
                 self.query_with_space_credential(
-                    vault,
+                    space,
+                    authority,
                     &pds,
                     repo,
                     "com.atproto.space.listRecords",
@@ -683,7 +686,8 @@ impl AtprotoNetwork {
             }
             let res = self
                 .query_with_space_credential(
-                    vault,
+                    vault.as_str(),
+                    vault.authority(),
                     &host,
                     vault.authority(),
                     "com.atproto.space.listWriters",
@@ -809,7 +813,12 @@ impl AtprotoNetwork {
         }
         let own = did == self.session.did();
         let records = match self
-            .list_space_records(Some(vault), vault.as_str(), &did, use_credential && !own)
+            .list_space_records(
+                Some(vault.authority()),
+                vault.as_str(),
+                &did,
+                use_credential && !own,
+            )
             .await
         {
             Err(Error::NotFound(_)) if own => vec![],
@@ -1210,7 +1219,12 @@ impl VaultTransport for AtprotoNetwork {
             return Ok(delta);
         }
         let records = match self
-            .list_space_records(Some(vault), vault.as_str(), repo_did, !personal && !own)
+            .list_space_records(
+                Some(vault.authority()),
+                vault.as_str(),
+                repo_did,
+                !personal && !own,
+            )
             .await
         {
             Err(Error::NotFound(_)) if own => vec![],
@@ -1369,6 +1383,153 @@ impl PairingMailbox for AtprotoNetwork {
             .await
         {
             Ok(_) | Err(Error::NotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The introduction mailbox `host` runs for `session`
+/// ([`dern_core::introduction::session_id`], 32 hex digits).
+fn introduction_space(host: &str, session: &str) -> Result<String> {
+    if session.len() != 32 || !session.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::malformed(
+            "introduction session",
+            "expected 32 hex digits",
+        ));
+    }
+    if !host.starts_with("did:") || host.contains('/') || host.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(Error::malformed("introduction host", "expected a DID"));
+    }
+    Ok(format!(
+        "at:space/{host}/{}/{session}",
+        nsid::INTRODUCTION_SPACE
+    ))
+}
+
+#[async_trait]
+impl IntroductionMailbox for AtprotoNetwork {
+    async fn open_introduction(&self, guest: &str, session: &str) -> Result<()> {
+        let space = introduction_space(self.session.did(), session)?;
+        let body = json!({
+            "spaceType": nsid::INTRODUCTION_SPACE,
+            "skey": session,
+            "policy": { "$type": "com.atproto.memberspace.policy" },
+        });
+        match self
+            .session
+            .procedure("com.atproto.space.createSpace", &body)
+            .await
+        {
+            Ok(_)
+            | Err(Error::Port {
+                port: "conflict", ..
+            }) => {}
+            Err(Error::Protocol(detail)) if detail.contains("SpaceAlreadyExists") => {}
+            Err(e) => return Err(e),
+        }
+        self.session
+            .procedure(
+                "com.atproto.memberspace.putMembers",
+                &json!({
+                    "space": space,
+                    "members": [{ "did": guest, "read": true, "write": true }],
+                }),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn post_introduction(
+        &self,
+        host: &str,
+        session: &str,
+        post: &IntroductionPost,
+    ) -> Result<()> {
+        let space = introduction_space(host, session)?;
+        let mut record =
+            serde_json::to_value(post).map_err(|e| Error::malformed("introduction message", e))?;
+        record["$type"] = json!(nsid::INTRODUCTION_MESSAGE);
+        self.session
+            .procedure(
+                "com.atproto.space.putRecord",
+                &json!({
+                    "space": space,
+                    "repo": self.session.did(),
+                    "collection": nsid::INTRODUCTION_MESSAGE,
+                    "rkey": post.rkey(),
+                    "record": record,
+                    "validate": false,
+                }),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn introduction_posts(
+        &self,
+        host: &str,
+        guest: &str,
+        session: &str,
+    ) -> Result<Vec<IntroductionPost>> {
+        let space = introduction_space(host, session)?;
+        let me = self.session.did();
+        let mut out = Vec::new();
+        // Each side's posts sit in its own repo in the space, and a post
+        // counts only from the repo of the role it claims.
+        for (repo, role) in [
+            (host, IntroductionRole::Host),
+            (guest, IntroductionRole::Guest),
+        ] {
+            let records = self
+                .list_space_records(Some(host), &space, repo, repo != me)
+                .await?;
+            out.extend(
+                records
+                    .into_iter()
+                    .filter(|r| r.collection == nsid::INTRODUCTION_MESSAGE)
+                    .filter_map(|r| {
+                        let post: IntroductionPost = serde_json::from_value(r.value).ok()?;
+                        (post.from == role && r.rkey == post.rkey()).then_some(post)
+                    }),
+            );
+        }
+        Ok(out)
+    }
+
+    async fn close_introduction(&self, host: &str, session: &str) -> Result<()> {
+        let space = introduction_space(host, session)?;
+        let me = self.session.did();
+        let result = if host == me {
+            self.session
+                .procedure("com.atproto.space.deleteSpace", &json!({ "space": space }))
+                .await
+                .map(|_| ())
+        } else {
+            let mut last = Ok(());
+            for rkey in ["guest-0", "guest-r"] {
+                let r = self
+                    .session
+                    .procedure(
+                        "com.atproto.space.deleteRecord",
+                        &json!({
+                            "space": space,
+                            "repo": me,
+                            "collection": nsid::INTRODUCTION_MESSAGE,
+                            "rkey": rkey,
+                        }),
+                    )
+                    .await;
+                if let Err(e) = r
+                    && !matches!(e, Error::NotFound(_))
+                {
+                    last = Err(e);
+                }
+            }
+            last
+        };
+        match result {
+            Ok(()) | Err(Error::NotFound(_)) => Ok(()),
             Err(e) => Err(e),
         }
     }
