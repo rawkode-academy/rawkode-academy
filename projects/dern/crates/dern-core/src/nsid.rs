@@ -27,6 +27,12 @@ pub const ITEM: &str = "academy.rawkode.dern.item";
 pub const PAIRING_SPACE: &str = "academy.rawkode.dern.pairing";
 /// Space record: one pairing message.
 pub const PAIRING_MESSAGE: &str = "academy.rawkode.dern.pairingMessage";
+/// Space type of an introduction: a short-lived mailbox on the host
+/// account's PDS, keyed by [`crate::introduction::session_id`], where two
+/// accounts exchange the nonces behind a short matching code.
+pub const INTRODUCTION_SPACE: &str = "academy.rawkode.dern.introduction";
+/// Space record: one introduction message.
+pub const INTRODUCTION_MESSAGE: &str = "academy.rawkode.dern.introductionMessage";
 /// Bundle format identifier for machine deliveries.
 pub const BUNDLE: &str = "academy.rawkode.dern.bundle";
 /// Signed revocation list snapshot for offline machine bundle verification.
