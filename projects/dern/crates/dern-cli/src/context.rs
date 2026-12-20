@@ -1034,6 +1034,18 @@ pub fn parse_duration(s: &str) -> Result<u64> {
         .with_context(|| format!("bad duration {s:?}"))
 }
 
+/// Opens (creating if needed) the OAuth refresh lock file, owner-only.
+fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 #[cfg(test)]
 mod tests {
     use dern_core::engine::Engine;
@@ -1368,16 +1380,4 @@ mod tests {
         };
         assert!(!revoke_oauth_session(&password_session).await.unwrap());
     }
-}
-
-/// Opens (creating if needed) the OAuth refresh lock file, owner-only.
-fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options.open(path)
 }
