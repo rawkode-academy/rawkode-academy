@@ -514,6 +514,11 @@ stay in the outbox. Shared links must be edited in the source vault. Opening
 a new vault, changing membership and registering passkeys still require the
 network.
 
+On a phone with a screen lock, set-up protects the keyring with a Keystore
+key unlocked by that screen lock, so there is no passphrase to choose. Pick
+**Passphrase** on the set-up screen to use one instead; a phone without a
+screen lock always asks for one.
+
 Sync reuses unchanged writer revisions. For this account's changed repository
 it requests paginated `com.atproto.space.listRepoOps` changes, including the
 last verified commit as a continuity check. It falls back to listing records
