@@ -25,6 +25,25 @@ const active = computed(() => {
 	return "";
 });
 watch(active, (path) => path && treeNav.reveal(path), { immediate: true });
+// A monorepo opens on its projects, which the tree lists in place of a page of its own, and a
+// project's page opens its repository. The repository's page lists its projects for the tree.
+const pageRepo = computed(() => {
+	if (typeof route.params.repo === "string") return active.value;
+	if (route.name !== "node" || !active.value) return "";
+	// A node's page is a repository's when its parent lists it as one.
+	const parent = active.value.split("/").slice(0, -1).join("/");
+	const listed = treeNav.listing(parent).children?.find((child) => child.path === active.value);
+	return listed?.kind === "repo" ? active.value : "";
+});
+watch(
+	() => {
+		if (!pageRepo.value) return null;
+		const listed = treeNav.knownProjects(pageRepo.value);
+		return typeof route.params.project === "string" || (listed?.length ?? 0) >= 2 ? pageRepo.value : null;
+	},
+	(repo) => repo && treeNav.open(repo),
+	{ immediate: true },
+);
 watch(
 	() => settings.sandbox,
 	() => {

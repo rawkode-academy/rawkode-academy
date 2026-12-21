@@ -30,8 +30,8 @@ Names are lowercase letters, digits, `.`, `_` and `-`, starting with a letter or
 
 Set `group: *"Rawkode Academy" | string` in a parent directory's `package cuenv` and
 `displayName: "Website"` in the website project. A child directory can choose another
-group by setting a concrete string. The project index groups the evaluated labels and
-lets you filter by group, display name, project name or path. Both labels are optional.
+group by setting a concrete string. The sidebar tree groups the evaluated labels, and
+the header's project switcher finds a project by group, display name or name. Both labels are optional.
 Projects without a display name show their unique `name`.
 
 ## When projects are found
@@ -118,7 +118,7 @@ An unknown project, or an extension the project does not install, answers 404.
 
 ## In the web
 
-A repository with two or more projects is shown project first. Its landing page lists its projects, with their directories and installed extensions, and a filter. The header has a project switcher, whose first entry, **Repository**, is the repository's own installations (such as the issues an [import](#importing-issues) brought in).
+A repository with two or more projects is shown project first. The sidebar tree lists its projects below the repository, in a folder for each cuenv `group` (ungrouped projects last), and opens them when you visit the repository or one of its projects. Each project expands into its tabs: the pages its own installations contribute to the `repo.tab` slot, with the same titles and badges as its header. The repository's landing page is its overview, as for any repository. The header has a project switcher, whose first entry, **Repository**, is the repository's own installations (such as the issues an [import](#importing-issues) brought in).
 
 Each project has an overview at `/<repo>/-/p/<name>`, with the README and recent changes of its directory, and its tabs are its own installations' pages, at `/<repo>/-/p/<name>/x/<extension>/…` (or the tab's short name, `/<repo>/-/p/<name>/issues`).
 

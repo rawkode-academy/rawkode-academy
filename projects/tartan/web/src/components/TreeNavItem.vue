@@ -1,22 +1,27 @@
 <script setup lang="ts">
-/** One node of the sidebar tree; a group lists its children when expanded. */
+/**
+ * One node of the sidebar tree; a group lists its children when expanded, and a repository its
+ * cuenv projects or its tabs (see `TreeRepoRows`).
+ */
 import { computed } from "vue";
-import { RouterLink } from "vue-router";
+import { RouterLink, useRoute } from "vue-router";
 import { css } from "styled-system/css";
 import { nodeLocation } from "../lib/paths.ts";
 import { treeNav } from "../lib/tree-nav.ts";
 import type { TreeChild } from "../lib/types.ts";
 import Icon from "./ui/Icon.vue";
 import Avatar from "./ds/Avatar.vue";
+import TreeRepoRows from "./tree/TreeRepoRows.vue";
 
 defineOptions({ name: "TreeNavItem" });
 const props = defineProps<{ node: TreeChild; active: string; depth: number }>();
 
 const group = computed(() => props.node.kind === "group");
-const expanded = computed(() => group.value && treeNav.isExpanded(props.node.path));
-const listing = computed(() => (expanded.value ? treeNav.listing(props.node.path) : undefined));
+const expanded = computed(() => treeNav.isExpanded(props.node.path));
+const listing = computed(() => (group.value && expanded.value ? treeNav.listing(props.node.path) : undefined));
 /** The page shows this node, or something under it. */
-const current = computed(() => props.active === props.node.path);
+const route = useRoute();
+const current = computed(() => props.active === props.node.path && typeof route.params.project !== "string");
 const within = computed(() => props.active.startsWith(`${props.node.path}/`));
 
 const styles = {
@@ -32,7 +37,6 @@ const styles = {
 		cursor: "pointer",
 		focusRing: "outside",
 	}),
-	spacer: css({ w: "5", flexShrink: 0 }),
 	link: css({
 		display: "flex",
 		alignItems: "center",
@@ -58,10 +62,9 @@ const styles = {
 </script>
 
 <template>
-	<li role="treeitem" :aria-expanded="group ? expanded : undefined" :aria-current="current ? 'page' : undefined">
+	<li role="treeitem" :aria-expanded="expanded" :aria-current="current ? 'page' : undefined">
 		<div :class="[styles.row, current && styles.current]" :style="{ paddingLeft: `${props.depth * 12}px` }">
 			<button
-				v-if="group"
 				type="button"
 				:class="styles.toggle"
 				:aria-label="`${expanded ? 'Collapse' : 'Expand'} ${props.node.path}`"
@@ -70,7 +73,6 @@ const styles = {
 			>
 				<Icon :name="expanded ? 'chevron-down' : 'chevron-right'" :size="14" />
 			</button>
-			<span v-else :class="styles.spacer" />
 			<RouterLink
 				:to="nodeLocation(props.node.path)"
 				:class="[styles.link, within && styles.within]"
@@ -82,6 +84,7 @@ const styles = {
 				<span :class="styles.name">{{ props.node.slug }}</span>
 			</RouterLink>
 		</div>
+		<TreeRepoRows v-if="!group && expanded" :repo-path="props.node.path" :depth="props.depth + 1" />
 		<ul v-if="expanded && listing" :class="styles.children" role="group">
 			<li v-if="listing.loading && !listing.children" :class="styles.muted" :style="{ paddingLeft: `${(props.depth + 1) * 12 + 20}px` }">Loading…</li>
 			<li v-else-if="listing.error" :class="styles.muted" :style="{ paddingLeft: `${(props.depth + 1) * 12 + 20}px` }">Could not list.</li>
