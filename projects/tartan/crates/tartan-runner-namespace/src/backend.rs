@@ -658,6 +658,11 @@ impl RunnerBackend for NamespaceRunnerBackend {
                 // Explicitly no writable shared cache volumes and no secret/token env vars.
                 volumes: Vec::new(),
                 env_vars: Vec::new(),
+                // An image task builds with rootless BuildKit as UID 1000, and rootlesskit must
+                // create a user namespace, which the default container seccomp profile refuses
+                // ("fork/exec /proc/self/exe: operation not permitted"). The task itself stays
+                // unprivileged; the instance is thrown away after the attempt.
+                privileged: true,
             }],
         };
 

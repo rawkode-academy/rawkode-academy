@@ -701,6 +701,7 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
     );
     assert_eq!(container["volumes"], json!([]));
     assert_eq!(container["env_vars"], json!([]));
+    assert_eq!(container["privileged"], json!(true));
     assert!(container.get("environment").is_none());
     let payload_text = payload.to_string();
     assert!(!payload_text.contains("super-secret-ns-token"));
