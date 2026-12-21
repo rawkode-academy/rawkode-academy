@@ -1,5 +1,6 @@
 //! `dern item ...`: item CRUD, TOTP, generator, partial/editor editing, blobs, and sharing.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal as _, Read, Write as _};
 use std::path::{Path, PathBuf};
@@ -315,7 +316,9 @@ pub enum ItemCommand {
         vault: String,
         /// Item name.
         name: String,
-        /// Print only this field's value, derived fields included.
+        /// Print only this field's value, derived fields included. A custom
+        /// field is named by its label, or `Section:Label` when the label is
+        /// not unique.
         #[arg(long)]
         field: Option<String>,
     },
@@ -645,6 +648,7 @@ pub async fn run(ctx: &Ctx, cmd: ItemCommand) -> Result<i32> {
                     detail.version,
                     &detail.vault,
                     &detail.evaluated,
+                    &detail.sections,
                     detail.notes.as_deref(),
                     detail.needs_rotation,
                     field.as_deref(),
@@ -1375,6 +1379,65 @@ fn print_search_hit(
     );
 }
 
+/// The custom sections a person may see and edit: all but the one holding
+/// passkey private keys.
+fn editable_sections(sections: &[CustomSection]) -> Vec<&CustomSection> {
+    sections
+        .iter()
+        .filter(|s| s.title != PASSKEY_SECTION_TITLE)
+        .collect()
+}
+
+/// Finds the value `--field` names: a typed or derived field, else a custom
+/// field by its label or as `Section:Label`.
+fn select_field<'a>(
+    name: &str,
+    value: &'a serde_json::Value,
+    sections: &[CustomSection],
+    field: &str,
+) -> Result<Cow<'a, serde_json::Value>> {
+    if let Some(typed) = value.get(field) {
+        return Ok(Cow::Borrowed(typed));
+    }
+    let custom: Vec<(&str, &CustomField)> = editable_sections(sections)
+        .into_iter()
+        .flat_map(|s| s.fields.iter().map(|f| (s.title.as_str(), f)))
+        .collect();
+    let mut matches: Vec<_> = custom.iter().filter(|(_, f)| f.label == field).collect();
+    if matches.is_empty() {
+        matches = custom
+            .iter()
+            .filter(|(title, f)| {
+                field
+                    .strip_prefix(title)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                    == Some(f.label.as_str())
+            })
+            .collect();
+    }
+    match matches.as_slice() {
+        [(_, found)] => Ok(Cow::Owned(serde_json::Value::from(found.value.as_str()))),
+        [] => bail!(
+            "{} has no field {:?}",
+            sanitize_terminal(name),
+            sanitize_terminal(field)
+        ),
+        several => {
+            let titles: Vec<String> = several
+                .iter()
+                .map(|(title, _)| format!("{:?}", sanitize_terminal(title)))
+                .collect();
+            bail!(
+                "{} has {} custom fields called {:?}, in sections {}; name one as `Section:Label`, or leave out --field to see them all",
+                sanitize_terminal(name),
+                several.len(),
+                sanitize_terminal(field),
+                titles.join(", ")
+            )
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // formatting helper accepting decoupled agent/engine item fields
 fn print_item_output(
     name: &str,
@@ -1382,6 +1445,7 @@ fn print_item_output(
     version: u64,
     vault: &str,
     value: &serde_json::Value,
+    sections: &[CustomSection],
     notes: Option<&str>,
     needs_rotation: bool,
     field: Option<&str>,
@@ -1389,13 +1453,8 @@ fn print_item_output(
 ) -> Result<()> {
     let is_tty = std::io::stdout().is_terminal();
     if let Some(field) = field {
-        let matched = value.get(field).ok_or_else(|| {
-            anyhow::anyhow!(
-                "{} has no field {:?}",
-                sanitize_terminal(name),
-                sanitize_terminal(field)
-            )
-        })?;
+        let matched = select_field(name, value, sections, field)?;
+        let matched = matched.as_ref();
         if json {
             print_json(&serde_json::json!({
                 "name": name,
@@ -1431,6 +1490,7 @@ fn print_item_output(
             "version": version,
             "vault": vault,
             "fields": value,
+            "sections": editable_sections(sections),
             "notes": notes,
             "needsRotation": needs_rotation,
         });
@@ -1467,6 +1527,7 @@ async fn get_item(
         item.version,
         item.vault.as_str(),
         &item.value,
+        &item.plaintext.sections,
         item.plaintext.notes.as_deref(),
         item.plaintext.needs_rotation,
         field,
@@ -2329,11 +2390,6 @@ pub fn apply_partial_edit(
 }
 
 fn serialize_editable_json(pt: &ItemPlaintext) -> Result<Zeroizing<String>> {
-    let editable_sections: Vec<&CustomSection> = pt
-        .sections
-        .iter()
-        .filter(|s| s.title != PASSKEY_SECTION_TITLE)
-        .collect();
     let doc = serde_json::json!({
         "name": pt.name,
         "type": pt.kind.as_str(),
@@ -2343,7 +2399,7 @@ fn serialize_editable_json(pt: &ItemPlaintext) -> Result<Zeroizing<String>> {
         "favorite": pt.favorite,
         "archived": pt.archived,
         "urls": pt.urls,
-        "sections": editable_sections,
+        "sections": editable_sections(&pt.sections),
     });
     Ok(Zeroizing::new(serde_json::to_string_pretty(&doc)?))
 }
@@ -2664,6 +2720,40 @@ mod tests {
     use crate::context::Ctx;
     use crate::masking::prepare_command;
     use crate::secret_ref::extract_item_totp_secret;
+
+    #[test]
+    fn get_finds_custom_fields_but_never_the_passkey_section() {
+        let section = |title: &str, label: &str, value: &str| CustomSection {
+            title: title.into(),
+            fields: vec![CustomField {
+                label: label.into(),
+                value: value.into(),
+                kind: CustomFieldKind::Concealed,
+            }],
+        };
+        let sections = [
+            section("Recovery", "PIN", "1234"),
+            section("Door", "PIN", "9876"),
+            section("Door", "username", "shadowed"),
+            section("Door", "Memorable word", "pebble"),
+            section(super::PASSKEY_SECTION_TITLE, "private", "never"),
+        ];
+        let value = serde_json::json!({ "username": "alice" });
+        let get = |field: &str| {
+            super::select_field("Bank", &value, &sections, field)
+                .map(|v| v.as_str().unwrap().to_owned())
+        };
+        assert_eq!(get("username").unwrap(), "alice");
+        assert_eq!(get("Door:username").unwrap(), "shadowed");
+        assert_eq!(get("Memorable word").unwrap(), "pebble");
+        assert_eq!(get("Door:PIN").unwrap(), "9876");
+        let ambiguous = get("PIN").unwrap_err().to_string();
+        assert!(ambiguous.contains("Recovery") && ambiguous.contains("Door"));
+        assert!(!ambiguous.contains("1234") && !ambiguous.contains("9876"));
+        assert!(get("private").is_err());
+        assert!(get("Passkey:private").is_err());
+        assert_eq!(super::editable_sections(&sections).len(), 4);
+    }
 
     proptest! {
         /// Whatever the case, loader and Dern variables are refused.
