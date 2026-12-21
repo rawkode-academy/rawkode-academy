@@ -341,11 +341,14 @@ dern audit
 dern audit --online-breach --fail-on high --json
 
 # Importers (auto-detects 1pux, 1p-csv, bitwarden-json/csv, kdbx, browser CSVs, dotenv, json, cxf, dern-backup)
+# An item another manager exported that a vault's type refuses (such as a login
+# without a password) is kept as a #Note holding every value, with a warning.
 dern import ./export.1pux --dry-run
 dern import ./vault.kdbx --keyfile ./db.key --on-conflict merge
 dern import ./.env --vault api-prod --on-conflict skip
 
-# Encrypted portable `.dern-backup` archives (Argon2id + XChaCha20-Poly1305)
+# Encrypted portable `.dern-backup` archives (Argon2id + XChaCha20-Poly1305), up to
+# 512 MiB; use --vault to back up one vault at a time. Phones restore up to 64 MiB.
 dern export -o ./backup.dern-backup --format dern-backup
 # Unencrypted CSV/JSON and FIDO CXF exports require keyring re-auth + explicit risk acknowledgement
 dern export -o ./passkeys.cxf.json --format cxf --acknowledge-risk
