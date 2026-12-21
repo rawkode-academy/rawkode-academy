@@ -101,6 +101,30 @@ RUN mkdir -p /opt/tartan-cache/cue-gen \
 # ---- Stage 6: Rootless BuildKit binaries (static) ---------------------------------------------
 FROM --platform=linux/amd64 ${BUILDKIT_IMAGE} AS buildkit
 
+# ---- Stage 6b: Portable newuidmap/newgidmap for runners on a bare VM ----------------------------
+# Rootless BuildKit maps the runner's /etc/subuid range with setuid newuidmap/newgidmap. A runner
+# on a Namespace VM (`runner: "vm"`) gets the image's files copied onto a minimal BusyBox system
+# without them, so they ship here with their own glibc: the loader and every library they link sit
+# in /opt/tartan-uidmap/lib, named by absolute interpreter and RPATH (setuid ignores
+# LD_LIBRARY_PATH), all root-owned and outside the runner-owned Nix store.
+FROM --platform=linux/amd64 docker.io/library/debian:${DEBIAN_RELEASE}-slim AS uidmap
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends uidmap patchelf \
+	&& rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+	out=/opt/tartan-uidmap; mkdir -p "$out/bin" "$out/lib"; \
+	for tool in newuidmap newgidmap; do \
+		cp /usr/bin/$tool "$out/bin/$tool"; \
+		ldd /usr/bin/$tool | awk '/=> \//{print $3} /^\t\/lib/{print $1}' \
+			| xargs -r -I{} cp -L {} "$out/lib/"; \
+	done; \
+	cp -L /lib64/ld-linux-x86-64.so.2 "$out/lib/ld-linux-x86-64.so.2"; \
+	for tool in newuidmap newgidmap; do \
+		patchelf --set-interpreter "$out/lib/ld-linux-x86-64.so.2" --force-rpath --set-rpath "$out/lib" "$out/bin/$tool"; \
+	done; \
+	chown -R root:root "$out"; chmod 0755 "$out" "$out/bin" "$out/lib"; chmod 4755 "$out/bin/"*; \
+	env -i "$out/bin/newuidmap" 2>&1 | grep -q usage
+
 # ---- Stage 7: Ephemeral pilot runner runtime ---------------------------------------------------
 FROM --platform=linux/amd64 docker.io/library/debian:${DEBIAN_RELEASE}-slim AS runtime
 ARG CUENV_VERSION
@@ -136,6 +160,7 @@ COPY --from=cuenv-fetch --chown=root:root --chmod=0755 /out/cuenv /usr/local/bin
 
 # Rootless, daemonless BuildKit: an image task runs `buildctl-daemonless.sh build ...` as UID 1000,
 # which starts buildkitd under rootlesskit for the one build and pushes with $DOCKER_CONFIG.
+COPY --from=uidmap /opt/tartan-uidmap /opt/tartan-uidmap
 COPY --from=buildkit --chown=root:root --chmod=0755 \
 	/usr/bin/buildctl /usr/bin/buildctl-daemonless.sh /usr/bin/buildkitd \
 	/usr/bin/buildkit-runc /usr/bin/rootlesskit /usr/local/bin/
