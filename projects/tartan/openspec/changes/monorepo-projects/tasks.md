@@ -25,7 +25,7 @@
 
 - [x] 4.1 Add `GET …/-/projects`, `GET …/projects/<name>` and the `…/projects/<name>/extensions/…` tool, render and action routes with the same statuses as repository routes; gateway tests
 - [x] 4.2 Add the project switcher (with a "Repository" entry), `/-/p/:project` overview (README, code tree at the root path) and `/-/p/:project/x/:ext/…` pages; vitest for routing
-- [x] 4.4 Make a repository with two or more projects project focused (project index as landing page, tabs from the current project); one project or none stays as today; vitest with 0, 1 and 3 projects in the sandbox
+- [x] 4.4 Make a repository with two or more projects project focused (projects in the sidebar tree by cuenv group, each with its tabs; the repository keeps its overview; tabs from the current project); one project or none stays as today; vitest with 0, 1 and 3 projects in the sandbox
 - [x] 4.3 Issues needs no project argument in a project installation (its own database); the legacy root-path argument stays for the repository
 
 ## 5. Moving issues

@@ -9,7 +9,6 @@ import { Badge, Button, Picker, Popover } from "../components/ds/index.ts";
 import type { Option } from "../components/ds/types.ts";
 import AgentSetup from "../components/AgentSetup.vue";
 import ProjectMap from "../components/projects/ProjectMap.vue";
-import ProjectIndex from "../components/projects/ProjectIndex.vue";
 import CopyButton from "../components/ui/CopyButton.vue";
 import Avatar from "../components/ds/Avatar.vue";
 import Icon from "../components/ui/Icon.vue";
@@ -30,6 +29,7 @@ import type { ConfigStatus, RepoView } from "../lib/types.ts";
 import type { Refs } from "../lib/code.ts";
 import { refsRead } from "../lib/page-reads.ts";
 import { settings } from "../lib/settings.ts";
+import { treeNav } from "../lib/tree-nav.ts";
 import { ancestry, joinPath, nodeLocation, projectLocation, repoLocation, repoParams, scopeOf, unscope } from "../lib/paths.ts";
 
 /** `overview`: show the repository's overview (its path's own page) instead of a routed page. */
@@ -61,6 +61,8 @@ const projects = useResource(async (signal) => {
 	}
 }, sources);
 const projectList = computed(() => projects.data.value ?? []);
+// The sidebar tree lists the same projects, without reading them again.
+watch(() => projects.data.value, (listed) => listed && treeNav.rememberProjects(joinPath(props.org, props.repo), listed));
 /** With two or more projects the repository is shown project first. */
 const focused = computed(() => projectList.value.length >= 2);
 /** With one project, its tabs join the repository's. */
@@ -326,7 +328,7 @@ const styles = {
 						:class="tabStyles.tab"
 						:aria-current="onOverview ? 'page' : undefined"
 					>
-						<Icon :name="focused && !project ? 'folder' : 'repo'" :size="15" :class="styles.tabIcon" /> {{ focused && !project ? "Projects" : "Overview" }}
+						<Icon name="repo" :size="15" :class="styles.tabIcon" /> Overview
 					</RouterLink>
 					<RouterLink
 						:to="codeLocation"
@@ -385,8 +387,7 @@ const styles = {
 			<ProblemAlert v-if="projects.error.value" title="Couldn’t load projects" :error="projects.error.value" compact @retry="projects.reload()" />
 			<ProjectMap v-else :org="props.org" :repo="props.repo" :projects="projects.data.value"
 				:refs="refs" :config="config" @refresh="refreshExtensions" />
-			<ProjectIndex v-if="focused" :org="props.org" :repo="props.repo" :projects="projectList" />
-			<RepoOverview v-else :config="config" :refs="refs" />
+			<RepoOverview :config="config" :refs="refs" />
 		</template>
 		<RouterView v-else />
 		<PageDialog />

@@ -1,6 +1,6 @@
 /**
  * Monorepo projects in the web (spec monorepo-projects): a repository with two or more cuenv
- * projects lands on its project index and gains a project switcher, each project has its own
+ * projects lists them in the sidebar tree, by cuenv group, and gains a project switcher, each project has its own
  * overview and extension pages below `/-/p/<name>`, and a repository with one project or none
  * looks as it always has.
  */
@@ -61,28 +61,30 @@ describe("routes", () => {
 });
 
 describe("pages", () => {
-	test("a repository with several projects lands on their index, with a switcher", async () => {
+	test("a repository with several projects lands on its overview and lists them in the tree, with a switcher", async () => {
 		const { calls } = as(sampleOwner(), withProjects([project("api", "services/api"), project("site", "site"), project("tools", "")]));
 		const { wrapper } = await mountAt("/acme/platform/web", App);
-		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists());
-		const links = wrapper.findAll("[data-testid=project-index] a").map((a) => [a.text().trim(), a.attributes("href")]);
+		const tree = "[data-testid='tree-repo-acme/platform/web']";
+		await settleUntil(() => wrapper.findAll(`${tree} a`).length === 3);
+		const links = wrapper.findAll(`${tree} a`).map((a) => [a.text().trim(), a.attributes("href")]);
 		expect(links).toEqual([
 			["api", "/acme/platform/web/-/p/api"],
 			["site", "/acme/platform/web/-/p/site"],
 			["tools", "/acme/platform/web/-/p/tools"],
 		]);
-		expect(wrapper.find("[data-testid=project-switcher]").exists()).toBe(true);
-		expect(calls).toContain("GET /-/api/tree/acme/platform/web/-/projects");
+		await settleUntil(() => wrapper.find("[data-testid=project-switcher]").exists());
+		expect(wrapper.find("[data-testid=project-index]").exists()).toBe(false);
+		expect(calls.filter((c) => c === "GET /-/api/tree/acme/platform/web/-/projects")).toHaveLength(1);
 		wrapper.unmount();
 	});
 
-	test("a project's configured image appears on its card and in its header", async () => {
+	test("a project's configured image appears in the tree and in its header", async () => {
 		const image = "https://example.com/api.svg";
 		as(sampleOwner(), withProjects([{ ...project("api", "services/api"), image }, project("site", "site")]));
 		const index = await mountAt("/acme/platform/web", App);
-		await settleUntil(() => index.wrapper.find("[data-testid=project-api]").exists());
-		expect(index.wrapper.find(`[data-testid=project-api] img[src="${image}"]`).exists()).toBe(true);
-		expect(index.wrapper.find("[data-testid=project-site] img").exists()).toBe(false);
+		await settleUntil(() => index.wrapper.find("[data-testid='tree-project-acme/platform/web/-/p/api']").exists());
+		expect(index.wrapper.find(`[data-testid='tree-project-acme/platform/web/-/p/api'] img[src="${image}"]`).exists()).toBe(true);
+		expect(index.wrapper.find("[data-testid='tree-project-acme/platform/web/-/p/site'] img").exists()).toBe(false);
 		index.wrapper.unmount();
 
 		const page = await mountAt("/acme/platform/web/-/p/api", App);
@@ -91,7 +93,7 @@ describe("pages", () => {
 		page.wrapper.unmount();
 	});
 
-	test("project indexing automatically replaces an empty overview when discovery completes", async () => {
+	test("the tree lists projects once discovery completes", async () => {
 		const state = withProjects([]);
 		const repo = state.orgs.get("acme")!.groups.get("platform")!.repos.get("web")!;
 		const commit = SAMPLE_COMMITS[0]!.sha;
@@ -100,21 +102,18 @@ describe("pages", () => {
 			applied: { commit }, pending: { commit, waiting_on: "evaluation" },
 			projects: { state: "pending", ...report },
 		};
-		const { calls } = as(sampleOwner(), state);
+		as(sampleOwner(), state);
 		const { wrapper } = await mountAt("/acme/platform/web", App);
 		await settleUntil(() => wrapper.text().includes("Indexing cuenv projects"));
 		expect(wrapper.get("[data-testid=project-map]").text()).toContain("Indexing cuenv projects");
-		expect(wrapper.find("[data-testid=project-index]").exists()).toBe(false);
+		expect(wrapper.find("[data-testid='tree-project-acme/platform/web/-/p/site']").exists()).toBe(false);
 		repo.projects = [project("api", "apps/api"), project("site", "site")];
 		repo.config = {
 			applied: { commit }, pending: null,
 			projects: { ...report, state: "ready", count: 2, mapCommit: repo.projects[0]!.sha },
 		};
-		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists(), 6500);
-		expect(wrapper.get("[data-testid=project-index]").text()).toContain("site");
+		await settleUntil(() => wrapper.find("[data-testid='tree-project-acme/platform/web/-/p/site']").exists(), 6500);
 		expect(wrapper.get("[data-testid=project-map]").text()).toContain("Verified for main");
-		expect(calls.filter((c) => c.endsWith("/-/projects"))).toHaveLength(2);
-		expect(calls.filter((c) => c.endsWith("/-/code/refs"))).toHaveLength(1);
 		wrapper.unmount();
 	}, 12000);
 
@@ -138,121 +137,39 @@ describe("pages", () => {
 		wrapper.unmount();
 	});
 
-	test("filtering by open work preserves a direct link to the project installation", async () => {
-		as(sampleOwner(), withProjects([
-			{ ...project("site", "apps/web"), open_issues: 3, displayName: "Website" },
-			{ ...project("docs", "apps/docs"), open_issues: 0 },
-		]));
-		const { wrapper } = await mountAt("/acme/platform/web", App);
-		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists());
-		const index = wrapper.get("[data-testid=project-index]");
-		const work = index.get("button[aria-pressed]");
-		expect(work.text()).toContain("3 open issues");
-		await work.trigger("click");
-		expect(index.find("[data-testid=project-docs]").exists()).toBe(false);
-		expect(index.get("a[aria-label='Open issues in Website (3)']").attributes("href"))
-			.toContain("/acme/platform/web/-/p/site/x/issues.tartan.rawkode.academy");
-		await work.trigger("click");
-		expect(index.find("[data-testid=project-docs]").exists()).toBe(true);
-		wrapper.unmount();
-	});
-
-	test("groups display names and filters by group, title or stable name", async () => {
-		as(sampleOwner(), withProjects([
-			{ ...project("site", "apps/web"), group: "Academy", displayName: "Website" },
-			{ ...project("portal", "apps/docs"), group: "Docs", displayName: "Website" },
-			project("tools", "scripts"),
-		]));
-		const { wrapper } = await mountAt("/acme/platform/web", App);
-		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists());
-		const index = wrapper.get("[data-testid=project-index]");
-		expect(index.findAll("h2").map((h) => h.text())).toEqual(["Academy", "Docs", "Ungrouped"]);
-		const filter = index.get("input");
-		await filter.setValue("ACADEMY");
-		expect(index.findAll("a")).toHaveLength(1);
-		expect(index.get("a").text()).toBe("Website");
-		expect(index.get("a").attributes("href")).toBe("/acme/platform/web/-/p/site");
-		await filter.setValue("website");
-		expect(index.findAll("a")).toHaveLength(2);
-		await filter.setValue("portal");
-		expect(index.get("h2").text()).toBe("Docs");
-		wrapper.unmount();
-	});
-
-	test("group navigator focuses a group, syncs ?group= in the URL, and returns to all groups", async () => {
+	test("the tree puts projects under their cuenv groups, ungrouped ones last", async () => {
 		as(sampleOwner(), withProjects([
 			{ ...project("site", "apps/web"), group: "Academy", displayName: "Website" },
 			{ ...project("portal", "apps/docs"), group: "Docs", displayName: "Portal" },
 			project("tools", "scripts"),
 		]));
-		const { wrapper, router } = await mountAt("/acme/platform/web", App);
-		await settleUntil(() => wrapper.find("[data-testid=project-groups]").exists());
-		const nav = wrapper.get("[data-testid=project-groups]");
-		const academyBtn = nav.findAll("button").find((b) => b.text().includes("Academy"))!;
-		await academyBtn.trigger("click");
-		await settleUntil(() => router.currentRoute.value.query.group === "Academy");
-		const index = wrapper.get("[data-testid=project-index]");
-		expect(index.findAll("h2").map((h) => h.text())).toEqual(["Academy"]);
-		expect(index.find("[data-testid=project-site]").exists()).toBe(true);
-		expect(index.find("[data-testid=project-portal]").exists()).toBe(false);
-		const allBtn = index.findAll("button").find((b) => b.text().includes("All groups"))!;
-		await allBtn.trigger("click");
-		await settleUntil(() => router.currentRoute.value.query.group === undefined);
-		expect(index.findAll("h2").map((h) => h.text())).toEqual(["Academy", "Docs", "Ungrouped"]);
+		const { wrapper } = await mountAt("/acme/platform/web", App);
+		const tree = "[data-testid='tree-repo-acme/platform/web']";
+		await settleUntil(() => wrapper.find("[data-testid='tree-toggle-acme/platform/web/-/g/Academy']").exists());
+		const rows = () => wrapper.get(tree).findAll(":scope > li").map((li) => li.text().trim());
+		expect(rows()).toEqual(["Academy1", "Docs1", "tools"]);
+		expect(wrapper.find("[data-testid='tree-project-acme/platform/web/-/p/site']").exists()).toBe(false);
+		await wrapper.get("[data-testid='tree-toggle-acme/platform/web/-/g/Academy']").trigger("click");
+		const site = wrapper.get("[data-testid='tree-project-acme/platform/web/-/p/site']");
+		expect(site.text()).toBe("Website");
+		expect(site.attributes("href")).toBe("/acme/platform/web/-/p/site");
 		wrapper.unmount();
 	});
 
-	test("groups can collapse and expand, and filtering auto-expands matches", async () => {
-		as(sampleOwner(), withProjects([
-			{ ...project("site", "apps/web"), group: "Academy", displayName: "Website" },
-			{ ...project("portal", "apps/docs"), group: "Docs", displayName: "Portal" },
+	test("a project's page opens its group and row, which lists the project's tabs", async () => {
+		const { calls } = as(sampleOwner(), withProjects([
+			{ ...project("api", "services/api"), group: "Services" },
+			project("site", "site"),
 		]));
-		const { wrapper } = await mountAt("/acme/platform/web", App);
-		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists());
-		const index = wrapper.get("[data-testid=project-index]");
-		const academyToggle = index.get("button[aria-expanded]");
-		expect(academyToggle.attributes("aria-expanded")).toBe("true");
-		await academyToggle.trigger("click");
-		expect(academyToggle.attributes("aria-expanded")).toBe("false");
-		expect(index.find("[data-testid=project-site]").exists()).toBe(false);
-		const filter = index.get("input");
-		await filter.setValue("website");
-		expect(index.find("[data-testid=project-site]").exists()).toBe(true);
-		await filter.setValue("");
-		expect(index.find("[data-testid=project-site]").exists()).toBe(false);
-		wrapper.unmount();
-	});
-
-	test("sorting by issues orders projects within each group by open_issues descending", async () => {
-		as(sampleOwner(), withProjects([
-			{ ...project("alpha", "apps/alpha"), group: "Platform", displayName: "Alpha", open_issues: 1 },
-			{ ...project("beta", "apps/beta"), group: "Platform", displayName: "Beta", open_issues: 7 },
-			{ ...project("gamma", "apps/gamma"), group: "Platform", displayName: "Gamma", open_issues: 3 },
-		]));
-		const { wrapper } = await mountAt("/acme/platform/web", App);
-		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists());
-		const index = wrapper.get("[data-testid=project-index]");
-		const cards = () => index.findAll("li[data-testid^='project-']").map((li) => li.attributes("data-testid"));
-		expect(cards()).toEqual(["project-alpha", "project-beta", "project-gamma"]);
-		const issuesRadio = index.findAll("[role=radio]").find((b) => b.text().trim() === "Issues")!;
-		await issuesRadio.trigger("click");
-		expect(issuesRadio.attributes("aria-checked")).toBe("true");
-		expect(cards()).toEqual(["project-beta", "project-gamma", "project-alpha"]);
-		wrapper.unmount();
-	});
-
-	test("shared group root prefix moves to the group header while cards keep full path in title", async () => {
-		as(sampleOwner(), withProjects([
-			{ ...project("videos", "projects/rawkode.academy/platform/videos"), group: "Platform", displayName: "Videos" },
-			{ ...project("episodes", "projects/rawkode.academy/platform/episodes"), group: "Platform", displayName: "Episodes" },
-		]));
-		const { wrapper } = await mountAt("/acme/platform/web", App);
-		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists());
-		const index = wrapper.get("[data-testid=project-index]");
-		expect(index.get("code").text()).toBe("projects/rawkode.academy/platform/");
-		const videosCard = index.get("[data-testid=project-videos]");
-		const rootSpan = videosCard.get("[title='projects/rawkode.academy/platform/videos']");
-		expect(rootSpan.text()).toBe("videos");
+		const { wrapper } = await mountAt("/acme/platform/web/-/p/api", App);
+		await settleUntil(() => wrapper.find("[data-testid='tree-project-acme/platform/web/-/p/api']").exists());
+		const row = wrapper.get("[data-testid='tree-project-acme/platform/web/-/p/api']").element.closest("li")!;
+		expect(row.getAttribute("aria-current")).toBe("page");
+		expect(row.getAttribute("aria-expanded")).toBe("true");
+		await settleUntil(() => row.querySelectorAll("[data-testid^='tree-tab-']").length > 0, 2000);
+		const tabs = [...row.querySelectorAll("[data-testid^='tree-tab-']")].map((a) => a.getAttribute("href"));
+		expect(tabs.every((href) => href?.startsWith("/acme/platform/web/-/p/api/"))).toBe(true);
+		expect(calls).toContain("GET /-/api/tree/acme/platform/web/-/projects/api/contributions");
 		wrapper.unmount();
 	});
 
@@ -312,7 +229,7 @@ describe("pages", () => {
 		as(sampleOwner(), withProjects(projects));
 		const { wrapper } = await mountAt("/acme/platform/web", App);
 		await settleUntil(() => wrapper.text().includes("Overview"));
-		expect(wrapper.find("[data-testid=project-index]").exists()).toBe(false);
+		expect(wrapper.find("[data-testid='tree-repo-acme/platform/web']").exists()).toBe(false);
 		expect(wrapper.find("[data-testid=project-switcher]").exists()).toBe(false);
 		wrapper.unmount();
 	});

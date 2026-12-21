@@ -57,11 +57,11 @@ When the project graph changes, the forge SHALL record `projects.changed` with t
 - **THEN** each project has its name, root path and installations
 
 ### Requirement: The web is project focused when a repository has several projects
-A repository with two or more projects SHALL be shown project first. Its landing page SHALL list its projects (name, root path, installed extensions) instead of the repository overview. Each project SHALL have its own overview at `/<repo path>/-/p/<name>`, with its README at its root path, its code tree rooted there, and a tab for each page its installations contribute. A project's extension pages SHALL be at `/<repo path>/-/p/<name>/x/<extension>/…`. The header SHALL show the current project with a switcher, and a repository's own installations (such as the issues an import brought in) SHALL appear as a "Repository" entry in that switcher. A repository with one project or none SHALL be shown as it is today, with the single project's installations as tabs of the repository. An unknown project name SHALL show the not-found page.
+A repository with two or more projects SHALL be shown project first. The sidebar tree SHALL list its projects below the repository, under a folder for each cuenv group with ungrouped projects last, and SHALL open them when the repository's or a project's page is shown; each project SHALL expand into the tabs its installations contribute to the `repo.tab` slot. The repository's landing page SHALL be its overview, with no separate project index page. Each project SHALL have its own overview at `/<repo path>/-/p/<name>`, with its README at its root path, its code tree rooted there, and a tab for each page its installations contribute. A project's extension pages SHALL be at `/<repo path>/-/p/<name>/x/<extension>/…`. The header SHALL show the current project with a switcher, and a repository's own installations (such as the issues an import brought in) SHALL appear as a "Repository" entry in that switcher. A repository with one project or none SHALL be shown as it is today, with the single project's installations as tabs of the repository. An unknown project name SHALL show the not-found page.
 
 #### Scenario: Monorepo landing
 - **WHEN** a reader opens `/rawkode-academy/rawkode-academy`, which has 76 projects
-- **THEN** they see the list of projects, not the repository overview
+- **THEN** the sidebar tree lists its projects under their cuenv groups, and the page is the repository overview
 
 #### Scenario: Project issues
 - **WHEN** a reader opens `/rawkode-academy/rawkode-academy/-/p/rawkode-chat/x/issues`
