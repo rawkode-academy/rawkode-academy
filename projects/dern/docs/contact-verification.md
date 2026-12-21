@@ -7,8 +7,8 @@ Status: design, building alongside. Tracks the teammate trust step from the
 
 Dern never trusts another account's root key on first use. Before you share a
 vault with someone, or open one they shared with you, you compare their root
-key fingerprint out of band: a 64-digit hex string from `dern anchor`, a
-`_dern.<handle>` DNS TXT record, or the fingerprint in a `dern://join` link.
+key fingerprint out of band: a 64-digit hex string from `dern anchor`, or
+the fingerprint in a `dern://join` link.
 Reading 64 hex digits to a teammate on a call is slow and people skip it.
 
 This replaces the comparison with a six-digit code that both people read out

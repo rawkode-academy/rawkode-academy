@@ -720,7 +720,7 @@ mod tests {
                 .command,
             Command::Vault(VaultCommand::Sweep { auto: true, .. })
         ));
-        assert!(matches!(
+        assert!(
             Cli::try_parse_from([
                 "dern",
                 "vault",
@@ -728,43 +728,8 @@ mod tests {
                 "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/academy.rawkode.dern.vault/team",
                 "--dns-trust"
             ])
-            .unwrap()
-            .command,
-            Command::Vault(VaultCommand::Join {
-                dns_trust: true,
-                handle: None,
-                ..
-            })
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
-                "dern",
-                "vault",
-                "join",
-                "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/academy.rawkode.dern.vault/team",
-                "--dns-trust",
-                "--handle",
-                "alice.example.com"
-            ])
-            .unwrap()
-            .command,
-            Command::Vault(VaultCommand::Join {
-                dns_trust: true,
-                handle: Some(ref h),
-                ..
-            }) if h == "alice.example.com"
-        ));
-        assert!(
-            Cli::try_parse_from([
-                "dern",
-                "vault",
-                "join",
-                "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/academy.rawkode.dern.vault/team",
-                "--handle",
-                "alice.example.com"
-            ])
             .is_err(),
-            "--handle is only for --dns-trust"
+            "DNS anchors are gone"
         );
         assert!(
             Cli::try_parse_from(["dern", "device", "add", "--yes"]).is_err(),

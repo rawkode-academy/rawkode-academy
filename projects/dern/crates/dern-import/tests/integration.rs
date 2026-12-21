@@ -3225,6 +3225,12 @@ async fn shared_target_requires_consent_and_rejects_membership_changes() {
     let net = MemoryNetwork::new();
     let alice = make_engine(&net, "did:plc:alice").await;
     let bob = make_engine(&net, "did:plc:bob").await;
+    // Bob lets Alice read his identity, as confirming her would.
+    bob.share_identity_with(&std::collections::BTreeSet::from([
+        "did:plc:alice".to_owned()
+    ]))
+    .await
+    .unwrap();
     alice
         .confirm_account(&bob.trust_anchor().await.unwrap())
         .await

@@ -527,7 +527,7 @@ where
     }
 
     async fn publish_device(&self, cert: &DeviceRecord) -> Result<()> {
-        Ok(self.network().publish_device(cert).await?)
+        Ok(Engine::publish_device(self, cert).await?)
     }
 
     async fn wrap_for_new_device(&self, device: &DevicePublic) -> Result<usize> {
@@ -6109,25 +6109,21 @@ async fn complete_oauth_exchange(
     let pds_used = session.pds().to_owned();
     let oauth_session = session.oauth_grant().await.as_ref().map(from_oauth_grant);
     let net = AtprotoNetwork::new(session, resolver);
-    let records = net.account_records(&did).await?;
-    let account_exists = records.root.is_some()
-        || !records.devices.is_empty()
-        || !records.revocations.is_empty()
-        || !records.root_rotations.is_empty();
-    let (root_fingerprint, active_device_count) = if records.root.is_some() {
-        match VerifiedAccount::verify(&did, &records, None, &BTreeSet::new()) {
-            Ok(verified) => {
-                let fp = records
-                    .root
-                    .as_ref()
-                    .map(|r| TrustAnchor::for_root(&did, r.root_key.as_slice()).fingerprint);
-                (fp, Some(verified.devices.len()))
-            }
-            Err(_) => (None, None),
-        }
-    } else {
-        (None, None)
+    // The account's own identity space: absent or empty means no account.
+    let served = match net.identity_records(&did).await {
+        Ok(served) => served,
+        Err(dern_core::Error::NotFound(_)) => Vec::new(),
+        Err(e) => return Err(e.into()),
     };
+    let account_exists = !served.is_empty();
+    let (root_fingerprint, active_device_count) =
+        match dern_core::identity::check(&did, &served, None, None, &BTreeSet::new()) {
+            Ok(commit) => (
+                Some(TrustAnchor::for_root(&did, commit.account.root.as_slice()).fingerprint),
+                Some(commit.account.devices.len()),
+            ),
+            Err(_) => (None, None),
+        };
     let session_config = SessionConfig {
         pds: pds_used.clone(),
         identifier: handle.clone(),

@@ -17,9 +17,7 @@ use crate::pairing::{
     Sponsor, SponsorContext, SponsorEffect, SponsorEvent,
 };
 use crate::ports::memory::{MemoryClient, MemoryNetwork, MemoryTrust};
-use crate::ports::{
-    Clock, Directory as _, ItemMark, Publisher as _, SpacePolicy, SystemClock, VaultTransport as _,
-};
+use crate::ports::{Clock, ItemMark, SpacePolicy, SystemClock, VaultTransport as _};
 use crate::records::{ItemRecord, RootRecord};
 use crate::vault::VaultKey;
 use crate::view::{self, ViewContext};
@@ -38,12 +36,34 @@ async fn account(net: &MemoryNetwork, did: &str) -> (TestEngine, AccountKeys) {
     .unwrap()
 }
 
+/// What the identity space of `did` holds now, verified from scratch.
+fn identity_now(net: &MemoryNetwork, did: &str) -> crate::identity::IdentityCommit {
+    crate::identity::check(did, &net.identity_of(did), None, None, &BTreeSet::new()).unwrap()
+}
+
+/// Lets each account read the other's identity, as both do when they start
+/// a short-code introduction.
+async fn let_read<C1: Clock, C2: Clock>(
+    a: &Engine<MemoryClient, MemoryTrust, C1>,
+    b: &Engine<MemoryClient, MemoryTrust, C2>,
+) {
+    let a_did = a.identity().did.clone();
+    let b_did = b.identity().did.clone();
+    a.share_identity_with(&BTreeSet::from([b_did]))
+        .await
+        .unwrap();
+    b.share_identity_with(&BTreeSet::from([a_did]))
+        .await
+        .unwrap();
+}
+
 /// Has each account confirm the other's fingerprint, as two people would by
 /// comparing `dern anchor` output out of band.
 async fn introduce<C1: Clock, C2: Clock>(
     a: &Engine<MemoryClient, MemoryTrust, C1>,
     b: &Engine<MemoryClient, MemoryTrust, C2>,
 ) {
+    let_read(a, b).await;
     a.confirm_account(&b.trust_anchor().await.unwrap())
         .await
         .unwrap();
@@ -292,7 +312,7 @@ async fn pair<C: Clock>(
                         for e2 in fx2 {
                             match e2 {
                                 SponsorEffect::PublishDevice(c) => {
-                                    sponsor_engine.network().publish_device(&c).await?;
+                                    sponsor_engine.publish_device(&c).await?;
                                 }
                                 SponsorEffect::Send(m) => to_joiner.push(m),
                                 _ => {}
@@ -531,21 +551,47 @@ async fn a_stolen_device_cannot_add_devices_once_revoked() {
         0,
     )
     .unwrap();
-    laptop.network().publish_device(&cert).await.unwrap();
+    // The host serves it beside the covered records: no head lists it.
+    net.tamper_identity("did:plc:alice", |records| {
+        records.push(crate::identity::device_raw("did:plc:alice", &cert));
+    });
     let devices = laptop.devices().await.unwrap();
     assert!(!devices.devices.contains_key(&evil.id()));
     let thief = device_of(&net, "did:plc:alice", &evil, "evil");
     assert!(thief.open_vault(&v).await.is_err());
-    // Even if the host hides the revocation, this device remembers it.
-    net.tamper_account("did:plc:alice", |recs| recs.revocations.clear());
-    assert!(
-        !laptop
-            .devices()
-            .await
-            .unwrap()
-            .devices
-            .contains_key(&evil.id())
-    );
+    // A head the stolen key signs is refused: it no longer counts.
+    forge_head(&net, "did:plc:alice", &stolen, |records| {
+        records.devices.push(cert.clone());
+    });
+    assert!(matches!(
+        laptop.devices().await,
+        Err(Error::NotAuthorized(_))
+    ));
+}
+
+/// Writes the next identity head of `did` as `signer`, covering what the
+/// newest head covers changed by `change`, as a thief with the account's
+/// PDS session and a device key might.
+fn forge_head(
+    net: &MemoryNetwork,
+    did: &str,
+    signer: &DeviceKeys,
+    change: impl FnOnce(&mut crate::cert::AccountRecords),
+) {
+    let served = net.identity_of(did);
+    let state = crate::identity::writer_state(did, &served, None).unwrap();
+    let mut records = state.records;
+    change(&mut records);
+    let head =
+        crate::identity::sign_head(did, state.head, &records, &signer.id(), signer.signer(), 1);
+    net.tamper_identity(did, |served| {
+        for raw in crate::identity::raws(did, &records) {
+            if !served.iter().any(|s| s.rkey == raw.rkey) {
+                served.push(raw);
+            }
+        }
+        served.push(head.raw());
+    });
 }
 
 #[tokio::test]
@@ -605,7 +651,7 @@ async fn forged_vouches_are_ignored() {
         &f_by_g,
         &g_by_f,
     ] {
-        laptop.network().publish_device(cert).await.unwrap();
+        laptop.publish_device(cert).await.unwrap();
     }
     let devices = laptop.devices().await.unwrap();
     for keys in [&dev_a, &dev_b, &dev_c, &dev_d, &dev_e, &dev_f, &dev_g] {
@@ -666,6 +712,7 @@ async fn revoked_devices_lose_access_to_new_epochs() {
     let (alice, kit) = account(&net, "did:plc:alice").await;
     let v = personal("did:plc:alice");
     alice.put_item(&v, login("github", "pw")).await.unwrap();
+    let before_revocation = net.identity_of("did:plc:alice");
 
     let stolen = DeviceKeys::generate();
     alice
@@ -702,16 +749,15 @@ async fn revoked_devices_lose_access_to_new_epochs() {
     assert_eq!(view.epoch(), 2);
     assert!(view.item("github").unwrap().plaintext.needs_rotation);
 
-    // A PDS that later hides the revocation does not bring the device back.
-    net.tamper_account("did:plc:alice", |recs| recs.revocations.clear());
-    assert!(
-        alice
-            .devices()
-            .await
-            .unwrap()
-            .revoked
-            .contains(&stolen.id())
-    );
+    // A PDS that later hides the revocation by serving the identity as it
+    // was before does not bring the device back: the head is too old.
+    net.tamper_identity("did:plc:alice", |r| *r = before_revocation);
+    assert!(matches!(alice.devices().await, Err(Error::Rollback(_))));
+    // Nor does one that withholds only the revocation record.
+    net.tamper_identity("did:plc:alice", |r| {
+        r.retain(|rec| rec.collection != nsid::REVOCATION);
+    });
+    assert!(matches!(alice.devices().await, Err(Error::Rollback(_))));
 }
 
 #[tokio::test]
@@ -1363,6 +1409,10 @@ async fn accounts_are_pinned_only_after_confirmation() {
         async move { trust.pinned_root(did).await.unwrap() }
     };
 
+    let_read(&alice, &bob).await;
+    let_read(&alice, &carol).await;
+    let_read(&bob, &carol).await;
+
     // Looking an account up, as `dern vault share` does before it asks,
     // pins nothing; nor does a rejected confirmation.
     let shown = alice.published_anchor("did:plc:bob").await.unwrap();
@@ -1431,6 +1481,7 @@ async fn join_refuses_a_forged_authority_root() {
     let net = MemoryNetwork::new();
     let (alice, _) = account(&net, "did:plc:alice").await;
     let (bob, _) = account(&net, "did:plc:bob").await;
+    let_read(&alice, &bob).await;
     alice
         .confirm_account(&bob.trust_anchor().await.unwrap())
         .await
@@ -1450,17 +1501,9 @@ async fn join_refuses_a_forged_authority_root() {
     // one it controls.
     let elsewhere = MemoryNetwork::new();
     let (mallory, _) = account(&elsewhere, "did:plc:alice").await;
-    let forged = elsewhere
-        .client("did:plc:alice", "x")
-        .account_records("did:plc:alice")
-        .await
-        .unwrap();
-    let genuine = net
-        .client("did:plc:bob", "x")
-        .account_records("did:plc:alice")
-        .await
-        .unwrap();
-    net.tamper_account("did:plc:alice", |r| *r = forged.clone());
+    let forged = elsewhere.identity_of("did:plc:alice");
+    let genuine = net.identity_of("did:plc:alice");
+    net.tamper_identity("did:plc:alice", |r| *r = forged.clone());
 
     assert!(
         matches!(bob.open_vault(&team).await, Err(Error::NotAuthorized(_))),
@@ -1481,7 +1524,7 @@ async fn join_refuses_a_forged_authority_root() {
 
     // With the genuine records and the fingerprint alice read out, the
     // join succeeds and pins her root.
-    net.tamper_account("did:plc:alice", |r| *r = genuine);
+    net.tamper_identity("did:plc:alice", |r| *r = genuine);
     let view = bob.join_vault(&team, Some(&real)).await.unwrap();
     assert_eq!(view.item("aws").unwrap().plaintext.fields["password"], "pw");
     assert!(bob.is_confirmed("did:plc:alice").await.unwrap());
@@ -1905,16 +1948,7 @@ async fn init_refuses_an_account_that_already_uses_dern() {
     let net = MemoryNetwork::new();
     let (alice, _kit) = account(&net, "did:plc:alice").await;
     let anchor = alice.trust_anchor().await.unwrap();
-    let records = |net: &MemoryNetwork| {
-        let net = net.clone();
-        async move {
-            net.client("did:plc:alice", "did:plc:alice.test")
-                .account_records("did:plc:alice")
-                .await
-                .unwrap()
-        }
-    };
-    let before = records(&net).await;
+    let before = net.identity_of("did:plc:alice");
 
     // A second `init`, from a fresh device, is refused and writes nothing.
     let again = Engine::test_account(
@@ -1930,16 +1964,13 @@ async fn init_refuses_an_account_that_already_uses_dern() {
     );
     let message = again.err().unwrap().to_string();
     assert!(message.contains("dern device join") && message.contains("dern recover"));
-    let after = records(&net).await;
-    assert_eq!(
-        after.root.map(|r| r.root_key),
-        before.root.map(|r| r.root_key)
-    );
-    assert_eq!(after.devices.len(), before.devices.len());
+    assert_eq!(net.identity_of("did:plc:alice"), before);
     assert_eq!(alice.trust_anchor().await.unwrap(), anchor);
 
-    // A leftover device or revocation without a root still counts as in use.
-    net.tamper_account("did:plc:alice", |recs| recs.root = None);
+    // A leftover device or head without a root still counts as in use.
+    net.tamper_identity("did:plc:alice", |recs| {
+        recs.retain(|r| r.collection != nsid::ROOT);
+    });
     assert!(matches!(
         Engine::<MemoryClient, MemoryTrust, SystemClock>::ensure_new_account(
             &net.client("did:plc:alice", "did:plc:alice.test")
@@ -2140,23 +2171,17 @@ async fn trust_anchor_requires_pinned_root_and_rejects_root_change() {
     // the mismatch against the locally pinned root.
     let elsewhere = MemoryNetwork::new();
     let (_evil, _) = account(&elsewhere, "did:plc:alice").await;
-    let forged = elsewhere
-        .client("did:plc:alice", "x")
-        .account_records("did:plc:alice")
-        .await
-        .unwrap();
-    let genuine = net
-        .client("did:plc:alice", "x")
-        .account_records("did:plc:alice")
-        .await
-        .unwrap();
-    net.tamper_account("did:plc:alice", |r| *r = forged);
+    let forged = elsewhere.identity_of("did:plc:alice");
+    let genuine = net.identity_of("did:plc:alice");
+    net.tamper_identity("did:plc:alice", |r| *r = forged);
+    // The forged space restarts the head chain this device already
+    // verified, so it is refused as a rollback before its root is compared.
     assert!(matches!(
         alice.trust_anchor().await,
-        Err(Error::RootKeyChanged { did }) if did == "did:plc:alice"
+        Err(Error::Rollback(_))
     ));
 
-    net.tamper_account("did:plc:alice", |r| *r = genuine);
+    net.tamper_identity("did:plc:alice", |r| *r = genuine);
     assert_eq!(alice.trust_anchor().await.unwrap(), real_anchor);
 }
 
@@ -2357,6 +2382,9 @@ async fn join_vault_always_verifies_supplied_trust_anchor_even_when_pinned() {
     let (alice, _) = account(&net, "did:plc:alice").await;
     let (bob, _) = account(&net, "did:plc:bob").await;
     let (carol, _) = account(&net, "did:plc:carol").await;
+    let_read(&alice, &bob).await;
+    let_read(&alice, &carol).await;
+    let_read(&bob, &carol).await;
     alice
         .confirm_account(&bob.trust_anchor().await.unwrap())
         .await
@@ -3208,6 +3236,9 @@ async fn encrypted_synced_contacts_auto_import_after_local_root_verification() {
     let (laptop, _) = account(&net, "did:plc:alice").await;
     let (bob, bob_kit) = account(&net, "did:plc:bob").await;
     let (carol, _) = account(&net, "did:plc:carol").await;
+    let_read(&laptop, &bob).await;
+    let_read(&laptop, &carol).await;
+    let_read(&bob, &carol).await;
 
     // Laptop confirms Bob: saved encrypted in Personal vault `dern.contacts`.
     let bob_anchor = bob.trust_anchor().await.unwrap();
@@ -3239,8 +3270,12 @@ async fn encrypted_synced_contacts_auto_import_after_local_root_verification() {
     laptop.confirm_account(&carol_anchor).await.unwrap();
     // Tamper Carol's published RootRecord on the PDS before tablet syncs!
     let rogue = AccountKeys::generate();
-    net.tamper_account("did:plc:carol", |recs| {
-        recs.root = Some(cert::sign_root("did:plc:carol", &rogue, 99));
+    net.tamper_identity("did:plc:carol", |recs| {
+        recs.retain(|r| r.collection != nsid::ROOT);
+        recs.push(crate::identity::root_raw(
+            "did:plc:carol",
+            &cert::sign_root("did:plc:carol", &rogue, 99),
+        ));
     });
     let (root2, certifier2) = laptop.vouching_certifier().await.unwrap();
     let tablet = engine_for(
@@ -3340,6 +3375,7 @@ async fn encrypted_file_attachments_upload_download_tamper_and_delete() {
 
     // Sharing an item with attachments copies encrypted attachments into the new share vault.
     let (carol, _) = account(&net, "did:plc:carol").await;
+    let_read(&alice, &carol).await;
     alice
         .confirm_account(&carol.trust_anchor().await.unwrap())
         .await
@@ -3959,6 +3995,7 @@ async fn incremental_delta_sync_and_authority_compaction() {
     let net = MemoryNetwork::new();
     let (alice, _) = account(&net, "did:plc:alice").await;
     let (bob, _) = account(&net, "did:plc:bob").await;
+    let_read(&alice, &bob).await;
     alice
         .confirm_account(&bob.trust_anchor().await.unwrap())
         .await
@@ -4156,6 +4193,7 @@ async fn encrypted_account_index_and_invite_links_and_discovery() {
 
     // In-app invite discovery: Alice creates invite for Bob; Bob sees unconfirmed first, then confirmed!
     let bob_anchor = bob.trust_anchor().await.unwrap();
+    let_read(&laptop, &bob).await;
     laptop.confirm_account(&bob_anchor).await.unwrap();
     let invitation = laptop
         .create_invite(&shared, "did:plc:bob", Role::Writer, None)
@@ -4896,6 +4934,9 @@ async fn audit_log_survives_duplicate_seq_and_deleted_entries() {
         .share(&team, "did:plc:carol", Role::Reader, None)
         .await
         .unwrap();
+    // Bob lets the new member read his identity the next time he opens the
+    // vault; until then Carol cannot verify his entries.
+    bob.open_vault(&team).await.unwrap();
     let seen_by_carol = carol.audit_log(&team).await.unwrap();
     assert_eq!(
         seen_by_carol.entries(),
@@ -5091,7 +5132,7 @@ async fn passkey_recovery_independent_credentials_and_tampering() {
         let item = fresh.get_item(&vault, "Example").await.unwrap();
         assert_eq!(item.plaintext.fields["password"], "synthetic");
     }
-    let devices = &client().account_records(did).await.unwrap().devices;
+    let devices = &identity_now(&net, did).records.devices;
     assert!(devices.iter().all(|d| d.name == "Device"));
     assert!(recover(0, 1, false, false).await.is_err());
     assert!(recover(0, 0, true, false).await.is_err());
@@ -5133,7 +5174,7 @@ async fn passkey_recovery_independent_credentials_and_tampering() {
             .fields["password"],
         "fresh"
     );
-    let before = client().account_records(did).await.unwrap().devices.len();
+    let before = identity_now(&net, did).records.devices.len();
     let root = original.verified_account(did).await.unwrap().root;
     net.tamper(&vault, did, |records| {
         let record = records
@@ -5145,10 +5186,7 @@ async fn passkey_recovery_independent_credentials_and_tampering() {
         record["slots"].as_array_mut().unwrap().pop();
     });
     assert!(recover(1, 1, false, false).await.is_err());
-    assert_eq!(
-        client().account_records(did).await.unwrap().devices.len(),
-        before
-    );
+    assert_eq!(identity_now(&net, did).records.devices.len(), before);
 }
 
 #[tokio::test]
@@ -5795,7 +5833,9 @@ async fn replacing_recovery_passkeys_survives_vaults_it_cannot_rotate() {
         .share(&team, "did:plc:carol", Role::Reader, None)
         .await
         .unwrap();
-    net.tamper_account("did:plc:carol", |records| records.root = None);
+    net.tamper_identity("did:plc:carol", |records| {
+        records.retain(|r| r.collection != nsid::ROOT);
+    });
 
     let personal = TestEngine::personal_vault(did).unwrap();
     let epoch = alice.open_vault(&personal).await.unwrap().epoch();
@@ -6119,11 +6159,9 @@ async fn discovered_invites_take_role_and_expiry_from_the_membership_log() {
         &phone.me.device.id(),
         SystemClock.now(),
     );
-    laptop
-        .network()
-        .publish_revocation(&revocation)
-        .await
-        .unwrap();
+    forge_head(&net, "did:plc:alice", &laptop.me.device, |records| {
+        records.revocations.push(revocation);
+    });
     let found = bob.discover_invites().await.unwrap();
     assert_eq!(found[0].vault_name.as_deref(), Some("Team"));
     assert_eq!(found[0].role, Some(Role::Reader));
@@ -6271,7 +6309,6 @@ async fn superseded_recovery_is_deleted_even_when_the_root_rotation_fails_late()
 
 #[tokio::test]
 async fn a_forged_successor_of_a_retired_root_cannot_replace_the_real_one() {
-    use crate::ports::Publisher as _;
     let net = MemoryNetwork::new();
     let did = "did:plc:alice";
     let (alice, old_keys) = account(&net, did).await;
@@ -6283,16 +6320,11 @@ async fn a_forged_successor_of_a_retired_root_cannot_replace_the_real_one() {
     // An attempt that published its rotation but not its root is withdrawn
     // by the next rotation instead of becoming a second successor.
     let abandoned = AccountKeys::generate();
-    net.client(did, "alice.test")
-        .publish_root_rotation(&cert::sign_root_rotation(
-            did,
-            old_keys.root(),
-            &abandoned,
-            1,
-            SystemClock.now(),
-        ))
-        .await
-        .unwrap();
+    let abandoned =
+        cert::sign_root_rotation(did, old_keys.root(), &abandoned, 1, SystemClock.now());
+    forge_head(&net, did, &alice.me.device, |records| {
+        records.root_rotations.push(abandoned);
+    });
     let new_keys = AccountKeys::generate();
     let real = alice.rotate_root_key(&old_keys, &new_keys).await.unwrap();
     assert_eq!(
@@ -6306,14 +6338,23 @@ async fn a_forged_successor_of_a_retired_root_cannot_replace_the_real_one() {
     // replaced, so Carol, who still pins the retired root, sees two
     // successors and trusts neither.
     let forged = AccountKeys::generate();
-    let attacker = net.client(did, "alice.test");
     let fork = cert::sign_root_rotation(did, old_keys.root(), &forged, real.seq, real.rotated_at);
     assert_ne!(fork.rkey(did), real.rkey(did));
-    attacker.publish_root_rotation(&fork).await.unwrap();
-    attacker
-        .publish_root(&cert::sign_root(did, &forged, real.rotated_at))
-        .await
-        .unwrap();
+    let attacker = DeviceKeys::generate();
+    let attacker_cert = cert::certify_device(
+        did,
+        forged.root(),
+        &attacker.public(),
+        "attacker",
+        DeviceKind::Full,
+        real.rotated_at,
+    )
+    .unwrap();
+    forge_head(&net, did, &attacker, |records| {
+        records.root_rotations.push(fork);
+        records.root = Some(cert::sign_root(did, &forged, real.rotated_at));
+        records.devices.push(attacker_cert);
+    });
     assert!(matches!(
         carol.verified_account(did).await,
         Err(Error::RootKeyChanged { .. })
@@ -6401,11 +6442,7 @@ async fn revoked_vouched_device_cannot_resurrect_after_root_rotation_for_unpinne
     // Even if a fresh unpinned verifier sees the post-rotation records with all
     // R1-signed revocations stripped, the revoked vouched device stays rejected
     // while the active vouched device stays certified under R1.
-    let mut recs = net
-        .client("did:plc:alice", "did:plc:alice.test")
-        .account_records("did:plc:alice")
-        .await
-        .unwrap();
+    let mut recs = identity_now(&net, "did:plc:alice").records;
     recs.revocations.clear();
     let verified = VerifiedAccount::verify("did:plc:alice", &recs, None, &BTreeSet::new()).unwrap();
     assert!(!verified.devices.contains_key(&revoked_id));
@@ -6432,6 +6469,7 @@ async fn introduce_with_code(
             _ => None,
         })
     };
+    let_read(host, guest).await;
     let host_did = host.me.did.clone();
     let guest_did = guest.me.did.clone();
     let h = Host::new(host.introduction_peers(&guest_did).await.unwrap()).unwrap();
@@ -6492,17 +6530,14 @@ async fn a_pds_serving_a_fake_root_cannot_get_a_teammate_pinned() {
     let net = MemoryNetwork::new();
     let (alice, _) = account(&net, "did:plc:alice").await;
     let (bob, _) = account(&net, "did:plc:bob").await;
+    let_read(&alice, &bob).await;
     let alice_peers = alice.introduction_peers("did:plc:bob").await.unwrap();
 
     // A well-formed account for Alice's DID under keys the attacker holds.
     let elsewhere = MemoryNetwork::new();
     let _ = account(&elsewhere, "did:plc:alice").await;
-    let fake = elsewhere
-        .client("did:plc:mallory", "mallory.test")
-        .account_records("did:plc:alice")
-        .await
-        .unwrap();
-    net.tamper_account("did:plc:alice", |records| *records = fake);
+    let fake = elsewhere.identity_of("did:plc:alice");
+    net.tamper_identity("did:plc:alice", |records| *records = fake);
     let bob_peers = bob.introduction_peers("did:plc:alice").await.unwrap();
     assert_ne!(
         bob_peers.other_fingerprint, alice_peers.my_fingerprint,
@@ -6554,4 +6589,36 @@ async fn an_offline_edit_waits_in_the_outbox_while_branches_stand() {
     let conflicts = alice.list_conflicts(&team).await.unwrap();
     assert_eq!(conflicts.len(), 1);
     assert_eq!(conflicts[0].winner.record.version, 2);
+}
+
+#[tokio::test]
+async fn a_vault_member_whose_identity_vanishes_blocks_writes_but_one_never_read_does_not() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let (dave, _) = account(&net, "did:plc:dave").await;
+    introduce(&alice, &dave).await;
+    alice
+        .share(&team, "did:plc:dave", Role::Reader, None)
+        .await
+        .unwrap();
+
+    // Bob has never read Dave's identity: Dave has not opened the vault since
+    // he joined. Bob's write goes ahead and says why Dave went unchecked.
+    bob.put_item(&team, login("db", "from-bob")).await.unwrap();
+    let view = bob.open_vault(&team).await.unwrap();
+    assert!(
+        view.warnings
+            .iter()
+            .any(|w| w.contains("cannot verify vault member did:plc:dave yet")),
+        "{:?}",
+        view.warnings
+    );
+
+    // Alice has read Dave's identity. When his host stops serving it, which is
+    // how it would hide a revocation, her writes stop.
+    net.delete_identity("did:plc:dave");
+    assert!(matches!(
+        alice.put_item(&team, login("aws", "rotated")).await,
+        Err(Error::NotFound(_))
+    ));
 }

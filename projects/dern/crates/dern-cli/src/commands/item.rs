@@ -28,8 +28,8 @@ use dern_store::sealed_scheme;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::context::{
-    Ctx, check_unopened_vaults, confirm_account_with_dns, parse_duration, print_join, print_json,
-    print_warnings, resolve_account, resolve_vault, sanitize_terminal,
+    Ctx, check_unopened_vaults, confirm_account_interactive, parse_duration, print_join,
+    print_json, print_warnings, resolve_account, resolve_vault, sanitize_terminal,
     sanitize_terminal_keep_newlines, write_private_new,
 };
 pub use crate::masking::spawn_env;
@@ -474,10 +474,6 @@ pub enum ItemCommand {
         /// Skip the fingerprint check for an account not seen before.
         #[arg(long)]
         yes: bool,
-        /// Verify the recipient's root anchor against `_dern.<handle>` DNS TXT
-        /// records before prompting.
-        #[arg(long)]
-        dns_trust: bool,
     },
 }
 
@@ -1125,19 +1121,8 @@ pub async fn run(ctx: &Ctx, cmd: ItemCommand) -> Result<i32> {
             role,
             ttl,
             yes,
-            dns_trust,
         } => {
-            share_item(
-                &engine,
-                &vault,
-                &name,
-                &account,
-                &role,
-                ttl.as_deref(),
-                yes,
-                dns_trust,
-            )
-            .await?;
+            share_item(&engine, &vault, &name, &account, &role, ttl.as_deref(), yes).await?;
         }
     }
     Ok(0)
@@ -1557,11 +1542,10 @@ async fn share_item(
     role: &str,
     ttl: Option<&str>,
     yes: bool,
-    dns_trust: bool,
 ) -> Result<()> {
     let vault = resolve_vault(engine, vault).await?;
     let did = resolve_account(engine, account).await?;
-    confirm_account_with_dns(engine, &did, Some(account), yes, dns_trust).await?;
+    confirm_account_interactive(engine, &did, yes).await?;
     let expires = ttl
         .map(parse_duration)
         .transpose()?
@@ -3275,6 +3259,12 @@ mod tests {
         )
         .await
         .unwrap();
+        // Bob lets Alice read his identity, as confirming her would.
+        bob.share_identity_with(&std::collections::BTreeSet::from([
+            "did:plc:alice".to_owned()
+        ]))
+        .await
+        .unwrap();
         alice
             .confirm_account(&bob.trust_anchor().await.unwrap())
             .await
@@ -3432,6 +3422,12 @@ mod tests {
             SystemClock,
             "laptop",
         )
+        .await
+        .unwrap();
+        // Bob lets Alice read his identity, as confirming her would.
+        bob.share_identity_with(&std::collections::BTreeSet::from([
+            "did:plc:alice".to_owned()
+        ]))
         .await
         .unwrap();
         alice

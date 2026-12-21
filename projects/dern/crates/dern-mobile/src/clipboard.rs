@@ -674,7 +674,7 @@ mod tests {
     use dern_core::item::{CustomField, CustomFieldKind, CustomSection, ItemType};
     use dern_core::keys::{DeviceKind, LocalIdentity};
     use dern_core::ports::memory::MemoryNetwork;
-    use dern_core::ports::{Directory as _, SpacePolicy, SystemClock, VaultTransport as _};
+    use dern_core::ports::{SpacePolicy, SystemClock, VaultTransport as _};
     use dern_cue::CueEvaluator;
     use dern_session::clock::ManualClock;
     use dern_store::{AccountProfile, OAuthSession, SessionConfig, TursoTrustStore};
@@ -1285,11 +1285,7 @@ mod tests {
         for item in items {
             engine.put_rich_item(&vault, item).await.unwrap();
         }
-        let records = net
-            .client(did, "alice.test")
-            .account_records(did)
-            .await
-            .unwrap();
+        let records = net.identity_commit(did).records;
         let pinned = VerifyingKey::from_bytes(&records.root.as_ref().unwrap().root_key).unwrap();
         let snapshot = net
             .client(did, "alice.test")
@@ -1349,7 +1345,10 @@ mod tests {
         {
             let store = client.store(&contents).await.unwrap();
             store.pin_root(did, &pinned).await.unwrap();
-            store.cache_account(did, &records).await.unwrap();
+            store
+                .commit_identity(did, &net.identity_commit(did))
+                .await
+                .unwrap();
             store.remember_vault(&vault).await.unwrap();
             store.cache_snapshot(&snapshot).await.unwrap();
         }

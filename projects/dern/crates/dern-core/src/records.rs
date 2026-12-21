@@ -94,12 +94,6 @@ impl RootRotationRecord {
         )
     }
 
-    /// Record key older versions published a rotation at (`r<seq>`).
-    #[must_use]
-    pub fn legacy_rkey(&self) -> String {
-        format!("r{:012}", self.seq)
-    }
-
     /// Transcript the previous root key (`old_root_key`) signs.
     #[must_use]
     pub fn transcript(&self, did: &str) -> Transcript {

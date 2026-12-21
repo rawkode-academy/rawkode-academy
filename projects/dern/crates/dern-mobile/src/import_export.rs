@@ -745,8 +745,8 @@ mod tests {
     use dern_core::fsm::StateMachine as _;
     use dern_core::item::ItemType;
     use dern_core::keys::{DeviceKind, LocalIdentity};
+    use dern_core::ports::VaultTransport as _;
     use dern_core::ports::memory::MemoryNetwork;
-    use dern_core::ports::{Directory as _, VaultTransport as _};
     use dern_store::{AccountProfile, SessionConfig};
 
     use crate::Protection;
@@ -812,11 +812,7 @@ mod tests {
             .snapshot(&personal, None)
             .await
             .unwrap();
-        let recs = mem
-            .client(did, "alice.test")
-            .account_records(did)
-            .await
-            .unwrap();
+        let recs = mem.identity_commit(did).records;
         let root_vk = VerifyingKey::from_bytes(&recs.root.as_ref().unwrap().root_key).unwrap();
 
         let client = DernClient::new(dir.path().to_string_lossy().into_owned());
@@ -869,7 +865,10 @@ mod tests {
         {
             let store = client.store(&contents).await.unwrap();
             store.pin_root(did, &root_vk).await.unwrap();
-            store.cache_account(did, &recs).await.unwrap();
+            store
+                .commit_identity(did, &mem.identity_commit(did))
+                .await
+                .unwrap();
             store.remember_vault(&personal).await.unwrap();
             store.cache_snapshot(&snap).await.unwrap();
         }

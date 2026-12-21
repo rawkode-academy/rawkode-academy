@@ -1,11 +1,10 @@
 //! Dern's network ports, implemented against atproto.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use dern_core::audit_log::AuditEntry;
-use dern_core::cert::AccountRecords;
 use dern_core::encoding::sha256;
 use dern_core::engine::PERSONAL_SKEY;
 use dern_core::introduction::{IntroductionPost, IntroductionRole};
@@ -16,9 +15,7 @@ use dern_core::ports::{
     Directory, IntroductionMailbox, PairingMailbox, Publisher, RecordPrecondition, RepoDelta,
     RepoSnapshot, SpacePolicy, SyncCursor, UploadedBlob, VaultSnapshot, VaultTransport,
 };
-use dern_core::records::{
-    DeviceRecord, RawRecord, RevocationRecord, RootRecord, RootRotationRecord, to_value,
-};
+use dern_core::records::RawRecord;
 use dern_core::shamir::RecoveryShareRecord;
 use dern_core::vault::VaultRef;
 use dern_core::{Error, Result};
@@ -147,7 +144,11 @@ pub struct PdsPurgePlan {
     pub pairing_spaces: Vec<String>,
     /// Shared Dern vault space references owned by other DIDs that appear in `listSpaces`.
     pub shared_vault_spaces: Vec<String>,
-    /// Total number of own records across all discovered vault and pairing spaces.
+    /// The account's identity space (`at:space/...`), if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_space: Option<String>,
+    /// Total number of own records across all discovered vault, pairing and
+    /// identity spaces.
     pub own_space_record_count: usize,
 }
 
@@ -166,6 +167,7 @@ impl PdsPurgePlan {
             && self.owned_vault_spaces.is_empty()
             && self.pairing_spaces.is_empty()
             && self.shared_vault_spaces.is_empty()
+            && self.identity_space.is_none()
             && self.own_space_record_count == 0
     }
 }
@@ -186,6 +188,9 @@ pub struct PdsPurgeReport {
     pub deleted_pairing_spaces: Vec<String>,
     /// Shared vault space references owned by other DIDs that were left intact.
     pub skipped_shared_spaces: Vec<String>,
+    /// The identity space deleted from the PDS, if there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_identity_space: Option<String>,
 }
 
 impl PdsPurgeReport {
@@ -198,6 +203,7 @@ impl PdsPurgeReport {
             && self.deleted_vault_spaces.is_empty()
             && self.deleted_pairing_spaces.is_empty()
             && self.skipped_shared_spaces.is_empty()
+            && self.deleted_identity_space.is_none()
     }
 }
 
@@ -213,6 +219,7 @@ struct PurgeInventory {
     owned_vault_spaces: BTreeMap<String, Vec<(String, String)>>,
     pairing_spaces: BTreeMap<String, Vec<(String, String)>>,
     shared_spaces: BTreeMap<String, Vec<(String, String)>>,
+    identity_space: Option<(String, Vec<(String, String)>)>,
 }
 
 fn validate_nsid(nsid: &str) -> Result<()> {
@@ -479,80 +486,6 @@ impl AtprotoNetwork {
             Some(SpacePolicy::Personal) => true,
             Some(SpacePolicy::Members) => false,
             None => vault.skey() == PERSONAL_SKEY,
-        }
-    }
-
-    async fn put_public(&self, collection: &str, rkey: &str, record: Value) -> Result<()> {
-        self.session
-            .procedure(
-                "com.atproto.repo.putRecord",
-                &json!({
-                    "repo": self.session.did(),
-                    "collection": collection,
-                    "rkey": rkey,
-                    "record": record,
-                    "validate": false,
-                }),
-            )
-            .await
-            .map(|_| ())
-    }
-
-    async fn list_public<T: serde::de::DeserializeOwned>(
-        &self,
-        pds: &str,
-        did: &str,
-        collection: &str,
-    ) -> Result<Vec<T>> {
-        let mut out = Vec::new();
-        let mut cursor = String::new();
-        let mut seen_cursors = HashSet::new();
-        let mut pages = 0usize;
-        loop {
-            pages += 1;
-            if pages > MAX_PAGES {
-                return Err(Error::Protocol(format!(
-                    "{collection}: pagination exceeded {MAX_PAGES} pages"
-                )));
-            }
-            let mut params = vec![("repo", did), ("collection", collection), ("limit", "100")];
-            if !cursor.is_empty() {
-                params.push(("cursor", &cursor));
-            }
-            let res = self
-                .session
-                .xrpc()
-                .query(
-                    pds,
-                    "com.atproto.repo.listRecords",
-                    &params,
-                    HeaderMap::new(),
-                )
-                .await?;
-            let records = res["records"]
-                .as_array()
-                .ok_or_else(|| Error::malformed("listRecords", "missing records array"))?;
-            for rec in records {
-                if out.len() >= MAX_RECORDS {
-                    return Err(Error::Protocol(format!(
-                        "{collection}: pagination exceeded {MAX_RECORDS} records"
-                    )));
-                }
-                let value: T = serde_json::from_value(rec["value"].clone())
-                    .map_err(|e| Error::malformed("public record", e))?;
-                out.push(value);
-            }
-            match res["cursor"].as_str() {
-                Some(c) if !c.is_empty() => {
-                    if !seen_cursors.insert(c.to_owned()) {
-                        return Err(Error::Protocol(format!(
-                            "{collection}: pagination cursor cycle detected"
-                        )));
-                    }
-                    c.clone_into(&mut cursor);
-                }
-                _ => return Ok(out),
-            }
         }
     }
 
@@ -841,33 +774,27 @@ impl Directory for AtprotoNetwork {
         .await
     }
 
-    async fn account_records(&self, did: &str) -> Result<AccountRecords> {
+    async fn identity_records(&self, did: &str) -> Result<Vec<RawRecord>> {
         identity::validate_did(did, self.session.xrpc().allow_insecure_local())?;
-        let pds = self.resolver.pds_endpoint(did).await?;
-        let root = match self
-            .session
-            .xrpc()
-            .query(
-                &pds,
-                "com.atproto.repo.getRecord",
-                &[("repo", did), ("collection", nsid::ROOT), ("rkey", "self")],
-                HeaderMap::new(),
+        let space = dern_core::identity::space_for(did);
+        let own = did == self.session.did();
+        self.list_space_records(Some(did), &space, did, !own).await
+    }
+}
+
+impl AtprotoNetwork {
+    fn identity_space(&self) -> String {
+        dern_core::identity::space_for(self.session.did())
+    }
+
+    async fn identity_members(&self, members: Vec<Value>) -> Result<()> {
+        self.session
+            .procedure(
+                "com.atproto.memberspace.putMembers",
+                &json!({ "space": self.identity_space(), "members": members }),
             )
             .await
-        {
-            Ok(res) => Some(
-                serde_json::from_value(res["value"].clone())
-                    .map_err(|e| Error::malformed("root record", e))?,
-            ),
-            Err(Error::NotFound(_)) => None,
-            Err(e) => return Err(e),
-        };
-        Ok(AccountRecords {
-            root,
-            devices: self.list_public(&pds, did, nsid::DEVICE).await?,
-            revocations: self.list_public(&pds, did, nsid::REVOCATION).await?,
-            root_rotations: self.list_public(&pds, did, nsid::ROOT_ROTATION).await?,
-        })
+            .map(|_| ())
     }
 }
 
@@ -877,20 +804,36 @@ impl Publisher for AtprotoNetwork {
         self.session.did()
     }
 
-    async fn publish_root(&self, record: &RootRecord) -> Result<()> {
-        self.put_public(nsid::ROOT, "self", to_value(record)).await
+    async fn create_identity_space(&self) -> Result<()> {
+        let body = json!({
+            "spaceType": nsid::IDENTITY_SPACE,
+            "skey": dern_core::identity::IDENTITY_SKEY,
+            "policy": { "$type": "com.atproto.memberspace.policy" },
+        });
+        match self
+            .session
+            .procedure("com.atproto.space.createSpace", &body)
+            .await
+        {
+            Ok(_)
+            | Err(Error::Port {
+                port: "conflict", ..
+            }) => Ok(()),
+            Err(Error::Protocol(detail)) if detail.contains("SpaceAlreadyExists") => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
-    async fn publish_root_rotation(&self, record: &RootRotationRecord) -> Result<()> {
-        // createRecord, unlike putRecord, never replaces an existing record.
+    async fn put_identity_record(&self, record: &RawRecord) -> Result<()> {
         self.session
             .procedure(
-                "com.atproto.repo.createRecord",
+                "com.atproto.space.putRecord",
                 &json!({
+                    "space": self.identity_space(),
                     "repo": self.session.did(),
-                    "collection": nsid::ROOT_ROTATION,
-                    "rkey": record.rkey(self.session.did()),
-                    "record": to_value(record),
+                    "collection": record.collection,
+                    "rkey": record.rkey,
+                    "record": record.value,
                     "validate": false,
                 }),
             )
@@ -898,24 +841,100 @@ impl Publisher for AtprotoNetwork {
             .map(|_| ())
     }
 
-    async fn withdraw_root_rotation(&self, record: &RootRotationRecord) -> Result<()> {
-        for rkey in [record.rkey(self.session.did()), record.legacy_rkey()] {
-            self.delete_public_record(nsid::ROOT_ROTATION, &rkey)
+    async fn create_identity_record(&self, record: &RawRecord) -> Result<()> {
+        // createRecord, unlike putRecord, never replaces an existing record.
+        // A taken key comes back as a `conflict` port error.
+        self.session
+            .procedure(
+                "com.atproto.space.createRecord",
+                &json!({
+                    "space": self.identity_space(),
+                    "repo": self.session.did(),
+                    "collection": record.collection,
+                    "rkey": record.rkey,
+                    "record": record.value,
+                    "validate": false,
+                }),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn delete_identity_record(&self, collection: &str, rkey: &str) -> Result<()> {
+        self.delete_space_record(&self.identity_space(), collection, rkey)
+            .await
+            .map(|_| ())
+    }
+
+    async fn identity_readers(&self) -> Result<BTreeSet<String>> {
+        let space = self.identity_space();
+        let mut out = BTreeSet::new();
+        let mut cursor = String::new();
+        let mut seen_cursors = HashSet::new();
+        for _ in 0..MAX_PAGES {
+            let mut params = vec![("space", space.as_str()), ("limit", "1000")];
+            if !cursor.is_empty() {
+                params.push(("cursor", &cursor));
+            }
+            let res = self
+                .session
+                .query("com.atproto.memberspace.listMembers", &params)
                 .await?;
+            let members = res["members"]
+                .as_array()
+                .ok_or_else(|| Error::malformed("memberspace.listMembers", "missing members"))?;
+            for m in members {
+                if out.len() >= MAX_RECORDS {
+                    return Err(Error::Protocol(format!(
+                        "memberspace.listMembers: exceeded {MAX_RECORDS} members"
+                    )));
+                }
+                if let Some(did) = m["did"].as_str()
+                    && m["read"].as_bool() == Some(true)
+                {
+                    out.insert(did.to_owned());
+                }
+            }
+            match res["cursor"].as_str() {
+                Some(c) if !c.is_empty() && !members.is_empty() => {
+                    if !seen_cursors.insert(c.to_owned()) {
+                        return Err(Error::Protocol(
+                            "memberspace.listMembers: pagination cursor cycle detected".into(),
+                        ));
+                    }
+                    c.clone_into(&mut cursor);
+                }
+                _ => return Ok(out),
+            }
         }
-        Ok(())
+        Err(Error::Protocol(format!(
+            "memberspace.listMembers: pagination exceeded {MAX_PAGES} pages"
+        )))
     }
 
-    async fn publish_device(&self, record: &DeviceRecord) -> Result<()> {
-        self.put_public(nsid::DEVICE, &record.device_id.0, to_value(record))
-            .await
+    async fn grant_identity_readers(&self, dids: &BTreeSet<String>) -> Result<()> {
+        let members: Vec<Value> = dids
+            .iter()
+            .filter(|d| d.as_str() != self.session.did())
+            .map(|did| json!({ "did": did, "read": true, "write": false }))
+            .collect();
+        if members.is_empty() {
+            return Ok(());
+        }
+        self.identity_members(members).await
     }
 
-    async fn publish_revocation(&self, record: &RevocationRecord) -> Result<()> {
-        let tag = dern_core::encoding::hex(&sha256(record.sig.as_slice())[..8]);
-        let rkey = format!("{}-{tag}", record.device_id.0);
-        self.put_public(nsid::REVOCATION, &rkey, to_value(record))
+    async fn revoke_identity_readers(&self, dids: &BTreeSet<String>) -> Result<()> {
+        if dids.is_empty() {
+            return Ok(());
+        }
+        self.session
+            .procedure(
+                "com.atproto.memberspace.removeMembers",
+                &json!({ "space": self.identity_space(), "dids": dids }),
+            )
             .await
+            .map(|_| ())
     }
 }
 
@@ -1854,12 +1873,27 @@ impl AtprotoNetwork {
             }
         }
 
+        // A PDS can answer an empty list for a space that does not exist, so
+        // an empty identity space counts only when the PDS lists it.
+        let identity_raw = dern_core::identity::space_for(&me);
+        let listed = self
+            .list_spaces_by_type(nsid::IDENTITY_SPACE, Some(&me))
+            .await?
+            .iter()
+            .any(|space| space.raw == identity_raw);
+        let identity_space = self
+            .list_own_space_record_refs(&identity_raw, true)
+            .await?
+            .filter(|records| listed || !records.is_empty())
+            .map(|records| (identity_raw, records));
+
         Ok(PurgeInventory {
             did: me,
             public_records,
             owned_vault_spaces,
             pairing_spaces,
             shared_spaces,
+            identity_space,
         })
     }
 
@@ -1936,6 +1970,7 @@ impl AtprotoNetwork {
             .values()
             .chain(inv.pairing_spaces.values())
             .chain(inv.shared_spaces.values())
+            .chain(inv.identity_space.iter().map(|(_, records)| records))
             .map(Vec::len)
             .sum();
         Ok(PdsPurgePlan {
@@ -1944,6 +1979,7 @@ impl AtprotoNetwork {
             owned_vault_spaces,
             pairing_spaces,
             shared_vault_spaces,
+            identity_space: inv.identity_space.map(|(space, _)| space),
             own_space_record_count,
         })
     }
@@ -2009,6 +2045,21 @@ impl AtprotoNetwork {
             }
             if self.delete_space_idempotent(space).await? {
                 report.deleted_pairing_spaces.push(space.clone());
+            }
+        }
+
+        // Last, so a purge that stops part way leaves an account that still
+        // verifies.
+        if let Some((space, records)) = &inv.identity_space {
+            for (collection, rkey) in records {
+                match self.delete_space_record(space, collection, rkey).await {
+                    Ok(true) => report.deleted_space_records += 1,
+                    Ok(false) | Err(Error::NotAuthorized(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if self.delete_space_idempotent(space).await? {
+                report.deleted_identity_space = Some(space.clone());
             }
         }
 
@@ -2138,18 +2189,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_public_rejects_cursor_cycles_and_malformed_revocations() {
+    async fn identity_records_reads_the_identity_space_and_fails_closed() {
         let (net_cycle, _) = mock_session(|req| {
             if req.contains("createSession") {
                 (
                     200,
                     json!({ "did": DID_A, "accessJwt": "at", "refreshJwt": "rt" }).to_string(),
                 )
-            } else if req.contains("getRecord") {
-                (
-                    400,
-                    json!({ "error": "RecordNotFound", "message": "missing" }).to_string(),
-                )
+            } else if !req.contains("academy.rawkode.dern.identity") {
+                (400, json!({ "error": "InvalidRequest" }).to_string())
             } else if req.contains("cursor=c1") {
                 (200, json!({ "records": [], "cursor": "c2" }).to_string())
             } else {
@@ -2157,50 +2205,28 @@ mod tests {
             }
         })
         .await;
-        let err = net_cycle.account_records(DID_A).await.unwrap_err();
+        let err = net_cycle.identity_records(DID_A).await.unwrap_err();
         assert!(err.to_string().contains("cycle"), "{err}");
 
-        let (net_malformed, _) = mock_session(|req| {
-            if req.contains("createSession") {
-                (
-                    200,
-                    json!({ "did": DID_A, "accessJwt": "at", "refreshJwt": "rt" }).to_string(),
-                )
-            } else if req.contains("getRecord") {
-                (
-                    400,
-                    json!({ "error": "RecordNotFound", "message": "missing" }).to_string(),
-                )
-            } else if req.contains(nsid::REVOCATION) {
-                (
-                    200,
-                    json!({ "records": [{ "value": { "corrupt": true } }] }).to_string(),
-                )
-            } else {
-                (200, json!({ "records": [] }).to_string())
-            }
-        })
-        .await;
-        assert!(net_malformed.account_records(DID_A).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn account_records_does_not_swallow_generic_400() {
-        let (net, _) = mock_session(|req| {
-            if req.contains("createSession") {
-                (
-                    200,
-                    json!({ "did": DID_A, "accessJwt": "at", "refreshJwt": "rt" }).to_string(),
-                )
-            } else {
-                (
-                    400,
-                    json!({ "error": "InvalidRequest", "message": "bad input" }).to_string(),
-                )
-            }
-        })
-        .await;
-        assert!(net.account_records(DID_A).await.is_err());
+        // Any failure, a missing space included, is an error: there is no
+        // fallback to anything public.
+        for (status, error) in [(400, "InvalidRequest"), (400, "SpaceNotFound"), (500, "x")] {
+            let (net, _) = mock_session(move |req| {
+                if req.contains("createSession") {
+                    (
+                        200,
+                        json!({ "did": DID_A, "accessJwt": "at", "refreshJwt": "rt" }).to_string(),
+                    )
+                } else {
+                    (
+                        status,
+                        json!({ "error": error, "message": "no" }).to_string(),
+                    )
+                }
+            })
+            .await;
+            assert!(net.identity_records(DID_A).await.is_err());
+        }
     }
 
     #[tokio::test]
@@ -3176,17 +3202,28 @@ mod tests {
         let pairing = format!("at:space/{DID_A}/{}/sess-1", nsid::PAIRING_SPACE);
         let other_app_space = format!("at:space/{DID_A}/app.example.chat/room-1");
 
-        let state = Arc::new(Mutex::new(populated_mock_pds_state(
+        let identity = dern_core::identity::space_for(DID_A);
+        let mut initial = populated_mock_pds_state(
             &personal,
             &team_owned,
             &team_bob,
             &pairing,
             &other_app_space,
-        )));
+        );
+        initial.spaces.insert(
+            identity.clone(),
+            vec![
+                (nsid::ROOT.into(), "r00".into()),
+                (nsid::DEVICE.into(), "d00".into()),
+                (nsid::IDENTITY_HEAD.into(), "h000000000000".into()),
+            ],
+        );
+        let state = Arc::new(Mutex::new(initial));
         let net = spawn_mock_purge_pds(Arc::clone(&state)).await;
 
         let plan = net.plan_purge_pds().await.unwrap();
         assert_eq!(plan.did, DID_A);
+        assert_eq!(plan.identity_space.as_deref(), Some(identity.as_str()));
         assert!(!plan.is_empty());
         assert_eq!(plan.total_public_records(), 8);
         assert_eq!(plan.public_records.get(nsid::ROOT), Some(&1));
@@ -3199,10 +3236,10 @@ mod tests {
         );
         assert_eq!(plan.pairing_spaces, vec![pairing.clone()]);
         assert_eq!(plan.shared_vault_spaces, vec![team_bob.clone()]);
-        assert_eq!(plan.own_space_record_count, 9);
+        assert_eq!(plan.own_space_record_count, 12);
 
         let plan_json = serde_json::to_value(&plan).unwrap();
-        assert_eq!(plan_json["ownSpaceRecordCount"], 9);
+        assert_eq!(plan_json["ownSpaceRecordCount"], 12);
         {
             let st = state.lock().await;
             assert_eq!(st.deleted_public, Vec::<(String, String)>::new());
@@ -3217,7 +3254,11 @@ mod tests {
         assert_eq!(report.did, DID_A);
         assert!(!report.is_empty());
         assert_eq!(report.deleted_public_records, 8);
-        assert_eq!(report.deleted_space_records, 9);
+        assert_eq!(report.deleted_space_records, 12);
+        assert_eq!(
+            report.deleted_identity_space.as_deref(),
+            Some(identity.as_str())
+        );
         assert_eq!(
             report.deleted_vault_spaces,
             vec![personal.clone(), team_owned.clone()]
@@ -3234,6 +3275,10 @@ mod tests {
         assert!(!st.spaces.contains_key(&personal));
         assert!(!st.spaces.contains_key(&team_owned));
         assert!(!st.spaces.contains_key(&pairing));
+        assert!(!st.spaces.contains_key(&identity));
+        // The identity space goes last, so an interrupted purge still leaves
+        // a verifiable account.
+        assert_eq!(st.deleted_spaces.last(), Some(&identity));
         assert_eq!(st.spaces.get(&team_bob), Some(&Vec::new()));
         assert!(!st.deleted_spaces.contains(&team_bob));
         assert!(!st.deleted_spaces.contains(&other_app_space));

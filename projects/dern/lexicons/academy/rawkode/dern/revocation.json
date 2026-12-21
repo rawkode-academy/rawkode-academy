@@ -5,7 +5,7 @@
   "defs": {
     "main": {
       "type": "record",
-      "description": "Revokes a device. Public. Record key is the device id.",
+      "description": "Revokes a device. In the account's identity space. Record key is x<digest of the record>, created once and never replaced.",
       "key": "any",
       "record": {
         "type": "object",

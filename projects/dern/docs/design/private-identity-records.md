@@ -485,3 +485,48 @@ Implementation, one pull request per step, each with its tests: the identity
 space and head chain with `commit_identity`; anchors; grants and
 invitations; recovery hint and restoration; deleting the public and DNS
 paths.
+
+## As built (first step)
+
+The first pull request builds B1, B2, the grants of B3 without anchors, B7
+and the purge and scope of B8, and deletes the public records and DNS anchors
+in the same release. Where it differs from the sections above:
+
+- **Only a full device signs a head.** The root never does. `dern init`
+  certifies the first device and that device signs the first head; recovery
+  certifies the new device under the recovered root and the new device signs.
+  Every change the root makes (a rotation, a recovery) also re-certifies a
+  device that counts, so a head always has a signer. Readers refuse a head
+  signed by a machine or by a device that does not count.
+- **Record keys are content-addressed.** A record's key is a prefix (`r`
+  root, `o` rotation, `d` device, `x` revocation) and the digest of the
+  record, written once and never replaced. A rotation therefore never
+  overwrites the root a reader is still checking, and a record a head lists
+  is found by its key. The head (`h<seq>`, twelve digits) lists the record
+  digests themselves, sorted, not a digest over them.
+- **Markers only for pinned accounts.** A marker kept for an account the
+  device has not pinned would let a host that serves a forged identity on
+  first contact leave a marker that refuses the genuine identity later.
+  `identity::check` ignores the marker unless the account is pinned, and
+  `IdentityCommit::head` is `None` for an unpinned one.
+- **Members who have not opened the vault yet.** A member is granted read
+  access to the others' identities when they sync the vault. Until a member
+  has done so, the others cannot read their identity: a write then goes ahead
+  with a warning that names them. A member whose identity this device has
+  read before and that is now unreadable stops writes, as any unverifiable
+  member did before, since that is how a host would hide a revocation.
+- **Publishing is retried, not queued.** A writer that loses the race for a
+  head re-reads and retries up to five times. A change interrupted between
+  its records and its head is finished by the next change, whose head covers
+  what is there; a valid uncovered revocation is applied meanwhile.
+- **The public repo scope is delete-only.** OAuth asks for
+  `repo:<collection>?action=delete` for the four old collections, so purge
+  can still delete what an older client left there. Nothing writes there.
+- **Confirmation needs both sides.** Reading an account's identity needs
+  their grant. `confirm_account` and `introduction_peers` grant first, so
+  `dern contacts verify` works when both run it, and a one-sided
+  confirmation fails with a message saying what the other side must do.
+
+Anchors in membership entries (B3), invitation spaces (B4), the recovery hint
+and snapshot (B6) and exact reader reconciliation from the clients follow in
+their own pull requests.
