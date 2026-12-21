@@ -1,11 +1,10 @@
 # Design: keep identity records out of the public repo
 
-Status: the privacy requirement is approved. Option B below is the
-recommended architecture. This revision answers the re-review of b12d20a
-(recovery bootstrap, validating before committing trusted state, public
-fallback and cutover, the revocation gate for item writes, introductions,
-contact grants, head signatures and space references). It needs sign-off
-before any code is written. Tracks
+Status: approved. Option B is the architecture. David answered the open
+questions on 2026-12-21: Dern has no active users, so there is one way to do
+each thing and nothing old is kept. There is no migration, no dual-write and
+no public fallback; the public records, the `_dern` TXT record and every code
+path that reads or writes them are deleted. Tracks
 [rawkode/dern#55](https://github.com/rawkode/dern/issues/55) (S27). It should
 land before records are frozen for v1.
 
@@ -34,8 +33,8 @@ The PDS operator still sees what it sees today; this design does not try to
 hide anything from it.
 
 Deleting records that were already published does not undo that disclosure.
-The firehose and any archive of it keep them. Migration stops future
-disclosure only, and the docs and migration command say so.
+The firehose and any archive of it keep them. The cutover (B7) stops future
+disclosure only, and the docs say so.
 
 ## Constraints any option must meet
 
@@ -142,8 +141,7 @@ check and one commit:
    trusted value as it was.
 
 The existing `verified_account` side effects are moved into this call, not
-duplicated, so public-repo verification in release N uses the same
-check-then-commit order.
+duplicated. There is no other verification path.
 
 **Marker.** `identity_head(did) -> Option<(seq, digest)>`, kept for every
 account this device has verified, pinned or not, and cleared by purge.
@@ -160,20 +158,16 @@ to its own identity space. Each of its full devices reconciles on every sync:
 **Adding** a grant is idempotent and happens as soon as any source names a
 DID.
 
-**Removing** a grant needs positive evidence, never an absence:
+**Reconciling** is exact, and happens only after a complete read. In a sync
+where the personal vault's contact list, its vault index and the snapshot of
+every vault in that index were all read fresh, the grant list is set to the
+computed set: missing grants are added and every other grant is removed. If
+any source could not be read, nothing changes and the sync warns.
 
-- the DID was removed from a vault in an authority-signed membership entry,
-  or a contact tombstone for it exists in the personal vault, or an
-  invitation to it was declined, cancelled or expired (B4); and
-- in this sync, the personal vault's contact list and the snapshot of every
-  vault in the account's vault index were all read fresh, and none of them
-  names the DID.
-
-If any source could not be read, reconciliation only adds. A grant with no
-evidence either way (for example, one left by an older client) is kept and
-listed by `dern identity grants`, where the user can remove it by hand. An
-incomplete inventory can therefore leave a grant in place for longer, but it
-can never remove one that is still needed.
+A host can only make the computed set smaller by withholding a source, which
+removes grants. That fails closed: the affected members cannot verify this
+account and refuse its writes (below). It never widens who can read. There is
+no manual grant list and no grant kept "just in case".
 
 **Root confirmation through anchors (protocol change).** Today the
 membership log maps DID → role and binds no root, so a non-authority
@@ -191,23 +185,20 @@ member's root is verified but never pinned.
 - `specs/membership.qnt` gains anchors; its must-fail check gets a variant
   in which the host substitutes a member's root.
 
-**First anchors for existing logs.** Existing entries have no anchors. When
-the authority's client first runs a release with anchors:
+**Anchors are required.** Every membership entry that adds a member carries
+that member's anchor, and the vault's first entry anchors the authority
+itself. A member without an anchor is not a member: its records are left out
+of the view and writes are refused until the authority anchors it. There is
+no unanchored mode and no backfill, because there are no existing logs to
+keep (B7).
 
-1. It waits until it can verify every member through their identity spaces
-   (members grant it on their own next sync, since it is in every one of
-   their vaults).
-2. For each member it has pinned, it uses the pinned root. For each member it
-   has verified but not pinned, it asks the owner to confirm them (short code
-   or fingerprint) first.
-3. It writes one `anchors` entry, signed like any membership entry, naming
-   every confirmed member. Members not yet confirmed are left out.
-
-Until a member has an anchor, other members treat its root exactly as today
-(verified, not pinned) and record it in their identity-head marker. When the
-anchor arrives it must match that root or a verified rotation of it, or the
-member is refused. So the upgrade never accepts less than today, and anchors
-only add authentication.
+Each member trusts other members through the authority's anchors rather than
+confirming every other member directly. That is the stronger choice, not the
+weaker one: the authority already decides who is a member at all, so direct
+member-to-member confirmation would not remove any trust in the authority,
+and against the host both are equal (a substituted root fails either check).
+Direct confirmation would add one short code per pair of members for no
+security gain, and a check people skip is weaker than one they never see.
 
 **Admission.** The authority must verify an invitee before wrapping a key, so
 the invitee grants the authority read access when it accepts (B4). After
@@ -235,10 +226,9 @@ writer, then Bob as reader. Assert that Bob cannot verify Carol until Carol
 has synced and granted him; that Carol's item write is refused while Bob's
 grant to her is missing; that Bob then verifies Carol's items against the
 anchor Alice wrote; and that Carol's rotation and a key rotation by Alice go
-through only once every grant is in place. Add a legacy-log case: a vault
-created before anchors gets its first `anchors` entry, and a host that
-substitutes Carol's root before or after it is refused. The devnet test does
-the same with real grants.
+through only once every grant is in place. A host that substitutes Carol's
+root is refused, and so is a member added without an anchor. The devnet test
+does the same with real grants.
 
 ## B4. Invitations and introductions
 
@@ -252,7 +242,7 @@ host grants the guest write access, each side writes
 Each side fetches the other's root itself. With B that fetch needs a grant,
 so each side grants the other read on its identity space when the exchange
 starts, and removes it again if the exchange fails and no other source names
-the other account (B3 evidence: a `reject` or a timeout).
+the other account (the next exact reconciliation, B3, drops it).
 
 **Invitations** use a separate space type, because the inviter is not always
 the DID that sorts first and a pair can have several invitations open:
@@ -279,12 +269,12 @@ the DID that sorts first and a pair can have several invitations open:
 
 | Case | What happens |
 | --- | --- |
-| Declined | Bob writes `invitationDecline`; Alice's next sync deletes the offer and counts it as removal evidence (B3). |
-| Cancelled | Alice deletes the offer; her sync counts it as removal evidence. |
+| Declined | Bob writes `invitationDecline`; Alice's next sync deletes the offer, and reconciliation (B3) drops the grant. |
+| Cancelled | Alice deletes the offer; reconciliation drops the grant. |
 | Expired | Offers expire after 7 days. Alice's sync deletes them; Bob ignores an expired offer even if it is still served. |
 | Accepted | Alice deletes the offer after admission. |
-| Bob leaves or is removed from the last shared vault | Grant removed under B3's evidence rule, unless he is still a confirmed contact. |
-| Contact removed | A contact tombstone in the personal vault is the evidence; the grant goes unless a shared vault still names him. |
+| Bob leaves or is removed from the last shared vault | Reconciliation drops the grant unless he is still a confirmed contact. |
+| Contact removed | Reconciliation drops the grant unless a shared vault still names him. |
 
 Removing a grant stops future reads. It does not undo what Bob already read,
 and the docs say so.
@@ -325,11 +315,10 @@ only if all three hold:
    swaps the hint makes opening fail;
 3. the opened `AccountKeys` derive the same root public key.
 
-Then the set's signature is checked against that root, as today. Existing
-recovery sets already have the root in their AEAD context, so they need only
-the hint, which the account's clients write during migration step 1 (B7)
-while the root is still verifiable from the public records. No envelope is
-re-sealed.
+Then the set's signature is checked against that root, as today. The hint is
+written in the same step as the recovery set it belongs to, every time one is
+created or extended, so every set has one. A set without a hint cannot be
+used for recovery.
 
 **Authenticated identity snapshot.** Each identity change also writes an
 `identitySnapshot` into the personal vault: every identity record verbatim,
@@ -370,72 +359,40 @@ same records and a higher head, and that another member's client accepts it.
 A swapped hint fails to open. An older snapshot served to a client with a
 marker is refused.
 
-## B7. Migration and cutover (review point 3)
+## B7. Cutover: one way, nothing old kept
 
-**No decision depends on why a read failed.** A spaces read can return
-`SpaceNotFound` when access is denied
-([`authorizeSpaceSync`](https://github.com/bluesky-social/atproto/blob/main/lexicons/com/atproto/space/authorizeSpaceSync.json)),
-so NotFound, a missing grant, a refusal and a network error are all treated
-as one outcome: "identity space unavailable". Whether public records may be
-used is decided by the client's release and the reader's own durable state,
-never by the error.
+Dern has no active users, so there is no migration. One breaking release
+(`feat(dern)!`) switches every client at once:
 
-**Why release N can read public records safely.** In release N every client
-of a migrating account writes each identity change to the public repo first
-and then to the space. Older clients write only to the public repo. So during
-N the public set is always complete, and the space is a subset of it. N
-readers therefore verify from the public records, as today, and use the space
-as a cross-check.
+- **Identity is read only from the identity space.** Any failed read (a
+  missing space, `SpaceNotFound`, which the PDS also returns when access is
+  denied, a refusal or a network error) means the account is unverifiable.
+  The client never asks why a read failed, and there is no public fallback,
+  so the error code decides nothing
+  ([`authorizeSpaceSync`](https://github.com/bluesky-social/atproto/blob/main/lexicons/com/atproto/space/authorizeSpaceSync.json)).
+- **Identity is written only to the identity space.** `Publisher`'s
+  public-repo writes for the four record kinds are deleted, as is reading
+  them in `Network::account_records`.
+- **DNS anchors are deleted.** Dern stops resolving `_dern.<handle>` TXT
+  records and the docs stop telling people to publish one. A root is
+  confirmed by the short code or the fingerprint in a `dern://join` link,
+  which are the two ways that remain (contact-verification.md and README are
+  updated in the same release).
+- **Old records are not migrated.** Existing test accounts run `dern purge`
+  and `dern init` again. Purge already deletes the public records; the
+  release notes list the `_dern` TXT record for anyone who set one, since
+  Dern cannot delete DNS.
+- **Old clients stop working.** A client from before the release finds no
+  public records and fails closed. Nothing on the new side reads or writes
+  what it expects.
+- **Recovery sets are created with their hint** (B6) from the start; there
+  are no older sets to backfill.
+- **Membership logs start with anchors** (B3); there are no older logs.
 
-**Reader rules.**
-
-| Reader | Rule |
-| --- | --- |
-| Release N, no marker with `migrated: true` for the account | Verify from public records, as today. If the space is readable and has a head, its covered records must be a subset of the public set (by digest); if not, refuse and warn. Record the head marker. |
-| Release N, has seen a head with `migrated: true` | Space only. Never read public records for that account again. |
-| Release N+1 and later | Space only, for every account. Unavailable means unverifiable, never public. |
-
-The `migrated: true` marker is stored with the head marker, so this
-eligibility is durable on each device.
-
-**Writer state.** An `identityMigration` record in the personal vault,
-signed like a head: `state` ∈ {`copying`, `dual`, `switched`}, the digest of
-the public set at the last copy, and timestamps. Every step is idempotent.
-Any full device resumes from the recorded state.
-
-1. `copying` (release N): write the recovery root hints (B6), create the
-   space, copy every public record verbatim, reconcile grants, write head 1.
-   Interrupted here: the space has no head or a partial one, and N readers
-   still use the public set.
-2. `dual` (release N): each change goes public first, then space. On every
-   sync, diff the two and copy any public-only record (from an older client,
-   or a change interrupted between the two writes) into the space. Never copy
-   the other way.
-3. `switched` (release N+1): re-diff, copy, then write a head with `migrated:
-   true`, and only then delete the public records. The command lists the
-   `_dern` TXT record to remove (B8). Interrupted after the head: the next
-   start finishes the deletion.
-
-**Old clients after the switch.** An older client of the same account that
-writes a device or revocation to the public repo after `switched` is not read
-by anyone on N+1. The account's N+1 clients look for `academy.rawkode.dern.*`
-records in the public repo on every sync; any they find are verified, copied
-into the space under a new head, deleted publicly, and the user is told which
-device needs updating. Other accounts' clients older than N+1 stop verifying
-a switched account once its public records are gone, which fails closed.
-
-**Residual risk, stated.** After the switch, a host could replay deleted
-public records to a reader still on N that never saw the account's
-`migrated` head. That reader is exposed to stale records, which is the same
-exposure it has today to a host that withholds public revocations. Upgrading
-to N+1 removes it.
-
-**Accounts that miss the window.** An account that never ran N and starts on
-N+1 migrates itself first; its own keys are enough. Until then other N+1
-clients see it as unverifiable with "Bob has not moved his identity yet".
-
-**Dual-write length.** The one-release window is a proposal only, deferred
-until the mixed-client and interruption tests below pass.
+The lexicons keep the four record kinds (they now live in the space), and the
+`identityHead`, `identitySnapshot`, `recoveryRoot` and invitation lexicons are
+added. Nothing named for migration (`identityMigration`, `migrated`, release
+N or N+1 rules) exists.
 
 ## B8. Account lifecycle
 
@@ -445,16 +402,16 @@ until the mixed-client and interruption tests below pass.
   need `dern login` once; the client detects the missing scope and asks, as
   with the introduction scope.
 - **Purge.** `collect_purge_inventory` adds the identity space, every
-  invitation space the account hosts, the `identitySnapshot`,
-  `identityMigration` and `recoveryRoot` records, and the local markers.
+  invitation space the account hosts, the `identitySnapshot` and
+  `recoveryRoot` records, and the local markers. It keeps deleting any
+  `academy.rawkode.dern.*` records left in the public repo, so a test account
+  from before the cutover can be cleaned up.
   Purge deletes the identity space last, so a purge interrupted mid-way still
   leaves a verifiable account.
 - **Reinitialisation after purge.** `dern init` creates a new identity space
   with a new root. Former contacts see a different root and must confirm
   again (`RootKeyChanged` as today).
-- **DNS.** Dern only resolves `_dern` TXT records; it cannot delete them.
-  Migration prints the exact record to remove, then re-resolves it on each
-  start and warns until it is gone.
+- **DNS.** None. Dern no longer reads or writes `_dern` TXT records (B7).
 
 ## Decisions
 
@@ -463,13 +420,13 @@ until the mixed-client and interruption tests below pass.
 | Space key | `literal:self`, one identity space per account, address derivable from the DID. |
 | Verifier | `VerifiedAccount::verify` with pins and remembered revocations, plus the head chain and marker, as a pure check before one atomic commit. Not `verify_chain`. |
 | Head signers | A full device that counts, with its vouching chain, or the root during set-up and recovery. |
-| Who grants | Each account grants its own space; adds from any source, removes only on evidence after a complete read. |
-| Non-authority roots | Anchors in authority-signed membership entries (protocol change), with a first `anchors` entry for existing logs. |
+| Grants | Each account grants its own space. Exact reconciliation after a complete fresh read; no change otherwise. No manual list. |
+| Non-authority roots | Anchors in authority-signed membership entries, required for every member. No direct member-to-member confirmation. |
 | Writes with an unverifiable member | Refused, item writes included, as today. |
-| Recovery bootstrap | Unsigned root hint beside each recovery set, accepted only when a passkey slot opens under it and the recovered keys derive it. |
-| Public fallback | Release N reads public records (complete under dual-write) unless a migrated head was seen; N+1 never does. Never decided from an error code. |
+| Recovery bootstrap | Unsigned root hint written with each recovery set, accepted only when a passkey slot opens under it and the recovered keys derive it. |
+| Public records and DNS | Deleted. No dual-write, no fallback, no migration; test accounts purge and re-init. |
 | Contacts and the account index | Stay encrypted in the personal vault. No team directory. |
-| Opt-in discoverability | Possible later (`--public`); not built until asked for. |
+| Opt-in discoverability | Not built. |
 
 ## Testing
 
@@ -484,8 +441,8 @@ Devnet acceptance tests, each asserted explicitly:
 - No `_dern.<handle>` TXT record is created and the DID document is
   unchanged.
 - A second create at an existing head rkey is refused by the PDS (B1).
-- Three accounts, including a legacy vault getting its first anchors (B3).
-- A short-code introduction between two migrated accounts, with the
+- Three accounts with anchors and grants (B3).
+- A short-code introduction between two accounts, with the
   identity grants made and, on failure, removed (B4).
 - OAuth: an install with the old scope is asked to `dern login`, and works
   afterwards.
@@ -493,13 +450,13 @@ Devnet acceptance tests, each asserted explicitly:
   markers are gone; the new root is refused by a former contact until
   confirmed.
 - Grants: a declined, a cancelled and an expired invitation, removal from the
-  last shared vault and a contact removal each remove the grant; an
-  unreadable vault during the same sync keeps it.
-- Mixed clients and interruption: kill the client during `copying`, during
-  `dual` between the public and space writes, and after the `migrated` head
-  but before the public deletion; restart and assert it converges. An old
-  client adds a device during `dual` and after `switched`; both are copied.
-  An N reader and an N+1 reader verify the same account at each step.
+  last shared vault and a contact removal each remove the grant; a stray
+  grant added by hand on the PDS is removed; an unreadable vault in the same
+  sync changes nothing.
+- Interrupted publication: kill the client between an identity record and
+  its head; restart and assert the head is written and readers converge.
+- A pre-cutover account: its public records and `_dern` TXT record are never
+  read, and `dern purge` deletes its public records.
 - Recovery from an empty store with the identity space absent (B6).
 
 Scenario tests in `engine/tests.rs` against a malicious network:
@@ -509,28 +466,22 @@ Scenario tests in `engine/tests.rs` against a malicious network:
 - A head chain with a gap, a fork or a lower `seq` than the marker is
   refused, and the pin, revocations, cache and marker are unchanged
   afterwards.
-- A host that returns `SpaceNotFound` for a migrated account is refused, not
-  answered from public records.
-- A host that substitutes a member's root before or after its first anchor is
-  refused.
+- A host that returns `SpaceNotFound` (or any error) for the identity space
+  gets the account refused, even with valid public records present.
+- A host that substitutes a member's root is refused by the anchor check, and
+  a member without an anchor is refused.
 - An item write with a member whose identity is unavailable is refused.
 - A swapped recovery root hint fails to open any slot.
 
 Quint: `specs/certs.qnt` models the identity space with its head chain as the
 single source and a host that withholds, forks or rolls it back;
-`specs/membership.qnt` adds anchors and the first-anchor step. Each keeps its
+`specs/membership.qnt` adds required anchors. Each keeps its
 must-fail check failing. Fuzz targets for the new records (`identityHead`,
 `identitySnapshot`, `recoveryRoot`, invitation records).
 
-## Open questions for sign-off
-
-1. Is a vault-scoped pin through anchors acceptable, or should every member
-   confirm every other member directly (more short codes, no transitive
-   trust)?
-2. Should `dern identity grants` also offer to remove grants with no evidence
-   automatically after a long quiet period, or stay manual?
-3. After the tests above pass, how long should `dual` run?
-
 ## Next step
 
-Sign-off on this revision, or changes to it. Code starts only after that.
+Implementation, one pull request per step, each with its tests: the identity
+space and head chain with `commit_identity`; anchors; grants and
+invitations; recovery hint and restoration; deleting the public and DNS
+paths.
