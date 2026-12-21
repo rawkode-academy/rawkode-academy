@@ -22,7 +22,7 @@ probe() {
 		uname -srm
 		sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null || true
 		id
-		for tool in docker ctr git bash useradd systemd-run setsid newuidmap; do
+		for tool in docker ctr git bash getent useradd adduser systemd-run setsid newuidmap; do
 			printf '%s=%s ' "$tool" "$(command -v "$tool" || echo -)"
 		done
 		echo
@@ -52,7 +52,9 @@ if [ ! -e "$prepared" ]; then
 
 	# The build runs as UID 1000, as in the container. It needs a name (`id -un`), and
 	# rootless BuildKit needs subordinate IDs for it.
-	if ! getent passwd 1000 >/dev/null 2>&1; then
+	# Read /etc/passwd directly: a minimal VM (BusyBox) has no getent.
+	uid_name() { awk -F: '$3 == 1000 { print $1; exit }' /etc/passwd; }
+	if [ -z "$(uid_name)" ]; then
 		if command -v useradd >/dev/null 2>&1; then
 			useradd --uid 1000 --user-group --home-dir /workspace/runtime/home --no-create-home \
 				--shell /bin/sh runner || fail "could not add the runner user"
@@ -61,7 +63,8 @@ if [ ! -e "$prepared" ]; then
 			echo 'runner:x:1000:' >>/etc/group
 		fi
 	fi
-	runner=$(getent passwd 1000 | cut -d: -f1)
+	runner=$(uid_name)
+	[ -n "$runner" ] || fail "UID 1000 has no name in /etc/passwd after adding the runner"
 	for file in /etc/subuid /etc/subgid; do
 		touch "$file"
 		if ! grep -q "^$runner:" "$file"; then
