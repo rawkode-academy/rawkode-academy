@@ -138,7 +138,11 @@ tasks: {
 
 	image: schema.#Task & {
 		description: "The forge's container image, pushed to the CI attempt's registry quarantine (Tartan CI only)"
-		command:     "bash"
+		// The runner hands the registry login (DOCKER_CONFIG, TARTAN_CI_IMAGE_PREFIX,
+		// TARTAN_CI_REVISION) to cuenv in its environment; a hermetic task would not see it,
+		// and a pushed image is not a cacheable result anyway.
+		hermetic: false
+		command:  "bash"
 		args: ["-euo", "pipefail", "-c", """
 			: "${TARTAN_CI_IMAGE_PREFIX:?the image task runs only on Tartan CI}"
 			export XDG_RUNTIME_DIR="$HOME/.run"
