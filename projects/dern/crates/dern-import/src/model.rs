@@ -140,6 +140,12 @@ impl fmt::Display for ImportSource {
     }
 }
 
+/// Largest `.dern-backup` archive written, and the largest restored by
+/// default, so a backup that was written can always be restored.
+///
+/// Attachments are stored as base64, so this holds about 380 MiB of files.
+pub const MAX_BACKUP_BYTES: usize = 512 * 1024 * 1024;
+
 /// Security bounds enforced while parsing untrusted import archives and KDFs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImportLimits {
@@ -151,6 +157,8 @@ pub struct ImportLimits {
     pub max_attachment_bytes: usize,
     /// Maximum total decompressed bytes across an entire archive.
     pub max_total_decompressed_bytes: u64,
+    /// Maximum size in bytes of a `.dern-backup` archive.
+    pub max_backup_bytes: usize,
     /// Maximum allowed decompressed-to-compressed ratio above `ratio_threshold_bytes`.
     pub max_compression_ratio: u64,
     /// Uncompressed entry size above which `max_compression_ratio` is enforced.
@@ -176,6 +184,7 @@ impl Default for ImportLimits {
             max_metadata_bytes: 64 * 1024 * 1024,
             max_attachment_bytes: MAX_BLOB_PLAINTEXT_BYTES,
             max_total_decompressed_bytes: 256 * 1024 * 1024,
+            max_backup_bytes: MAX_BACKUP_BYTES,
             max_compression_ratio: 100,
             ratio_threshold_bytes: 1024 * 1024,
             max_kdf_memory_bytes: 1024 * 1024 * 1024,
@@ -195,10 +204,13 @@ impl ImportLimits {
     /// A phone can be killed for allocating the 1 GiB that
     /// [`ImportLimits::default`] allows an untrusted Argon2 header to ask
     /// for, so memory is capped at 256 MiB and memory times iterations at
-    /// 4 GiB: 64 MiB for 64 passes still opens.
+    /// 4 GiB: 64 MiB for 64 passes still opens. A backup is held in memory
+    /// several times over while it is restored, so it is capped at 64 MiB;
+    /// the CLI and desktop app restore larger ones.
     #[must_use]
     pub fn mobile() -> Self {
         Self {
+            max_backup_bytes: 64 * 1024 * 1024,
             max_kdf_memory_bytes: 256 * 1024 * 1024,
             max_argon2_memory_iteration_product: 4 * 1024 * 1024 * 1024,
             ..Self::default()

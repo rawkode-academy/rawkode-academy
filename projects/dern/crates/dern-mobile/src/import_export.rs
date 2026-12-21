@@ -593,6 +593,13 @@ fn parse_import_sync(
         .filter(|s| !s.is_empty())
         .unwrap_or("Personal");
     let limits = ImportLimits::mobile();
+    if matches!(source, ImportSourceFormat::DernBackup) && data.len() > limits.max_backup_bytes {
+        return Err(DernError::new(format!(
+            "this backup is over {} MiB, too large to restore on a phone; restore it with the \
+             desktop app or the command line",
+            limits.max_backup_bytes / (1024 * 1024)
+        )));
+    }
     if data.len() > limits.max_metadata_bytes {
         return Err(DernError::new(format!(
             "import file exceeds maximum size of {} bytes",

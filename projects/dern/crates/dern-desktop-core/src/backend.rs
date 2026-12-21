@@ -69,11 +69,12 @@ use dern_cue::core_types;
 use dern_import::{
     ApplyOptions, ApplyReport, BackupHeader, BackupOptions, ConflictReason, DotEnvMode,
     DuplicatePolicy, ExistingItemSummary, ImportBatch, ImportLimits, ImportPreview,
-    KdbxCredentials, WarningCode, apply_import, build_preview, collect_engine_batch, export_backup,
-    import_1password_csv, import_1pux_with_limits, import_apple_passwords_csv, import_backup,
-    import_bitwarden_csv, import_bitwarden_json, import_browser_csv, import_chrome_csv,
-    import_cxf_batch, import_dotenv, import_edge_csv, import_firefox_csv, import_json_secrets,
-    import_kdbx_with_limits, inspect_backup_header, restore_engine_backup,
+    KdbxCredentials, MAX_BACKUP_BYTES, WarningCode, apply_import, build_preview,
+    collect_engine_batch, export_backup, import_1password_csv, import_1pux_with_limits,
+    import_apple_passwords_csv, import_backup, import_bitwarden_csv, import_bitwarden_json,
+    import_browser_csv, import_chrome_csv, import_cxf_batch, import_dotenv, import_edge_csv,
+    import_firefox_csv, import_json_secrets, import_kdbx_with_limits, inspect_backup_header,
+    restore_engine_backup,
 };
 use dern_pairing::{
     JoinerHooks, MailboxChannel, PairingTicket, SponsorHooks, drive_joiner, drive_sponsor,
@@ -137,8 +138,8 @@ const LOWER: &str = "abcdefghijkmnopqrstuvwxyz";
 const UPPER: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ";
 const DIGITS: &str = "23456789";
 const SYMBOLS: &str = "!#$%&()*+,-./:;<=>?@[]^_{|}~";
+/// Largest file read from another password manager.
 const MAX_IMPORT_FILE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_IMPORT_B64_BYTES: usize = 96 * 1024 * 1024;
 
 /// Object-safe engine boundary abstracting `Engine<N, T, C>` for both live
 /// PDS/Turso production runtime and deterministic in-memory cryptographic tests.
@@ -4935,7 +4936,7 @@ impl DesktopBackend {
     /// Inspects the authenticated unencrypted header of a `.dern-backup` archive
     /// without running Argon2id key derivation.
     pub fn inspect_dern_backup(&self, data_b64: Option<&str>) -> Result<BackupHeaderDto> {
-        let bytes = read_import_bytes(data_b64)?;
+        let bytes = read_import_bytes(data_b64, MAX_BACKUP_BYTES)?;
         let header = inspect_backup_header(&bytes)?;
         Ok(map_backup_header(&header))
     }
@@ -5028,7 +5029,7 @@ impl DesktopBackend {
                 "backup password must not be empty".into(),
             ));
         }
-        let bytes = read_import_bytes(data_b64)?;
+        let bytes = read_import_bytes(data_b64, MAX_BACKUP_BYTES)?;
         let engine = self.active_engine().await?;
         let options = ApplyOptions {
             destination: None,
@@ -7011,34 +7012,36 @@ fn map_strength(st: &GeneratorStrength) -> GeneratorStrengthDto {
 ///
 /// There is deliberately no path form: a path from the `WebView` would let
 /// script there read any file the user can.
-fn read_import_bytes(data_b64: Option<&str>) -> Result<Zeroizing<Vec<u8>>> {
+fn read_import_bytes(data_b64: Option<&str>, max_bytes: usize) -> Result<Zeroizing<Vec<u8>>> {
     let Some(b64) = data_b64.filter(|s| !s.trim().is_empty()) else {
         return Err(DesktopError::InvalidInput(
             "provide the file contents as base64".into(),
         ));
     };
     let trimmed = b64.trim();
-    if trimmed.len() > MAX_IMPORT_B64_BYTES {
-        return Err(DesktopError::InvalidInput(
-            "import payload exceeds 64 MiB limit".into(),
-        ));
+    let too_large = || {
+        DesktopError::InvalidInput(format!(
+            "import payload exceeds {} MiB limit",
+            max_bytes / (1024 * 1024)
+        ))
+    };
+    if trimmed.len() > max_bytes.div_ceil(3) * 4 {
+        return Err(too_large());
     }
     let decoded = Zeroizing::new(
         BASE64_STD
             .decode(trimmed)
             .map_err(|e| DesktopError::InvalidInput(format!("invalid base64 import: {e}")))?,
     );
-    if decoded.len() > MAX_IMPORT_FILE_BYTES {
-        return Err(DesktopError::InvalidInput(
-            "import payload exceeds 64 MiB limit".into(),
-        ));
+    if decoded.len() > max_bytes {
+        return Err(too_large());
     }
     Ok(decoded)
 }
 
 fn read_optional_bytes(data_b64: Option<&str>) -> Result<Option<Zeroizing<Vec<u8>>>> {
     if data_b64.is_some_and(|s| !s.trim().is_empty()) {
-        Ok(Some(read_import_bytes(data_b64)?))
+        Ok(Some(read_import_bytes(data_b64, MAX_IMPORT_FILE_BYTES)?))
     } else {
         Ok(None)
     }
@@ -7051,7 +7054,12 @@ fn utf8_from_bytes(bytes: &[u8]) -> Result<Zeroizing<String>> {
 }
 
 fn parse_import_input(input: &ImportPreviewInput) -> Result<ImportBatch> {
-    let bytes = read_import_bytes(input.data_b64.as_deref())?;
+    let max_bytes = if matches!(input.format, ImportFormatDto::DernBackup) {
+        MAX_BACKUP_BYTES
+    } else {
+        MAX_IMPORT_FILE_BYTES
+    };
+    let bytes = read_import_bytes(input.data_b64.as_deref(), max_bytes)?;
     let limits = ImportLimits::default();
     let vname = input
         .vault_name
