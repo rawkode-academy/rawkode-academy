@@ -58,11 +58,15 @@ const failing = computed(() => (branches.data.value ?? []).filter((b) => b.cover
 
 /** How many violations a notice lists when no signer is disallowed. */
 const SHOWN = 5;
-/** The commits whose signer the rule does not allow; the rest are counted, not listed. */
+/**
+ * The commits whose signer the rule does not allow; the rest are counted, not listed. The
+ * branch listing carries only the first few violations, disallowed ones first, and their total
+ * in `violations_count`.
+ */
 const listed = (branch: RefSignature): { shown: SigningViolation[]; more: number } => {
 	const disallowed = branch.violations.filter((v) => !v.allowed);
-	const shown = disallowed.length > 0 ? disallowed : branch.violations.slice(0, SHOWN);
-	return { shown, more: branch.violations.length - shown.length };
+	const shown = (disallowed.length > 0 ? disallowed : branch.violations).slice(0, SHOWN);
+	return { shown, more: (branch.violations_count ?? branch.violations.length) - shown.length };
 };
 
 const waiting = computed(() => config.data.value?.pending?.waiting_on === "signature_check" ? config.data.value.pending : null);

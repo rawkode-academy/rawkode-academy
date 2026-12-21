@@ -295,6 +295,25 @@ impl Repo {
     }
 }
 
+/// How many violations each branch in the listing carries. A branch pushed from elsewhere can
+/// fail on every commit it holds (867 on one imported repository), and the whole listing is one
+/// actor reply, which must stay under the engine's 1 MiB message limit.
+pub(crate) const LISTED_VIOLATIONS: usize = 5;
+
+/// Cuts a listed ref answer's `violations` to [`LISTED_VIOLATIONS`], the disallowed signers
+/// first as the banner shows them, and records the full number in `violations_count`.
+/// `signatures?ref=` still answers every violation.
+pub(crate) fn trim_violations(view: &mut Value) {
+    let Some(Value::Array(violations)) = view.get_mut("violations") else {
+        return;
+    };
+    let count = violations.len();
+    // Stable: disallowed signers first, each group in stored order.
+    violations.sort_by_key(|v| v["allowed"].as_bool().unwrap_or(false));
+    violations.truncate(LISTED_VIOLATIONS);
+    view["violations_count"] = json!(count);
+}
+
 /// The stored-result shape of design D15 for an object with no stored result (a deferred
 /// object, or a judged head without one): every field present, with no signer, record or proof.
 pub(crate) fn bare_view(oid: &str, status: &str, detail: Option<String>) -> Value {
@@ -388,7 +407,8 @@ impl Handler<BranchSignatures> for Repo {
             let mut out = Vec::new();
             for row in &refs.rows {
                 let ref_name = text(row, 0)?;
-                if let Some(view) = self.ref_view(&ctx, &ref_name).await? {
+                if let Some(mut view) = self.ref_view(&ctx, &ref_name).await? {
+                    trim_violations(&mut view);
                     out.push(view);
                 }
             }
@@ -753,7 +773,30 @@ impl Handler<RecheckSignature> for Repo {
 
 #[cfg(test)]
 mod tests {
-    use super::bare_view;
+    use super::{LISTED_VIOLATIONS, bare_view, trim_violations};
+    use serde_json::json;
+
+    #[test]
+    fn a_listed_branch_carries_a_few_violations_and_their_count() {
+        let violations: Vec<_> = (0..900)
+            .map(|i| json!({"oid": format!("{i:040x}"), "problem": "is unsupported_format", "did": null, "allowed": i != 700}))
+            .collect();
+        let mut view = json!({"ref": "refs/heads/main", "violations": violations});
+        trim_violations(&mut view);
+        assert_eq!(view["violations_count"], 900);
+        let kept = view["violations"].as_array().expect("violations");
+        assert_eq!(kept.len(), LISTED_VIOLATIONS);
+        assert_eq!(kept[0]["oid"], format!("{:040x}", 700), "disallowed first");
+        assert_eq!(kept[1]["oid"], format!("{:040x}", 0), "then stored order");
+    }
+
+    #[test]
+    fn a_compliant_branch_counts_no_violations() {
+        let mut view = json!({"violations": []});
+        trim_violations(&mut view);
+        assert_eq!(view["violations_count"], 0);
+        assert_eq!(view["violations"], json!([]));
+    }
 
     #[test]
     fn a_deferred_object_answers_the_full_stored_shape() {
