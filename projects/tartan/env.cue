@@ -152,6 +152,10 @@ tasks: {
 			: "${TARTAN_CI_IMAGE_PREFIX:?the image task runs only on Tartan CI}"
 			export XDG_RUNTIME_DIR="$HOME/.run"
 			mkdir -p "$XDG_RUNTIME_DIR"
+			# buildkitd takes its rootless defaults (state under $HOME, sockets under
+			# $XDG_RUNTIME_DIR) only when $USER names a user other than root, and cuenv clears it.
+			export USER="$(id -un)"
+			export BUILDKITD_FLAGS="--oci-worker-no-process-sandbox"
 			buildctl-daemonless.sh build \\
 			  --frontend dockerfile.v0 --local context=. --local dockerfile=. \\
 			  --opt platform=linux/amd64 \\
