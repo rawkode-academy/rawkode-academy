@@ -182,7 +182,8 @@ An attempt can build container images and push them to the forge's own [registry
 The pilot runner image ships rootless BuildKit, so an image task builds and pushes without a daemon or root:
 
 ```sh
-export XDG_RUNTIME_DIR="$HOME/.run" && mkdir -p "$XDG_RUNTIME_DIR"
+export XDG_RUNTIME_DIR="$HOME/.run" && mkdir -p "$XDG_RUNTIME_DIR" "$HOME/.local/share/buildkit"
+export BUILDKITD_FLAGS="--root=$HOME/.local/share/buildkit --oci-worker-no-process-sandbox"
 buildctl-daemonless.sh build \
   --frontend dockerfile.v0 --local context=. --local dockerfile=. \
   --output "type=image,name=$TARTAN_CI_IMAGE_PREFIX/worker:$TARTAN_CI_REVISION,push=true,annotation-manifest.org.opencontainers.image.revision=$TARTAN_CI_REVISION"

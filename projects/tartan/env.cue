@@ -151,7 +151,10 @@ tasks: {
 		args: ["-euo", "pipefail", "-c", """
 			: "${TARTAN_CI_IMAGE_PREFIX:?the image task runs only on Tartan CI}"
 			export XDG_RUNTIME_DIR="$HOME/.run"
-			mkdir -p "$XDG_RUNTIME_DIR"
+			mkdir -p "$XDG_RUNTIME_DIR" "$HOME/.local/share/buildkit"
+			# Inside rootlesskit buildkitd still defaults to /var/lib/buildkit, which UID 1000
+			# can't create; and a container can't mount a fresh procfs for each build step.
+			export BUILDKITD_FLAGS="--root=$HOME/.local/share/buildkit --oci-worker-no-process-sandbox"
 			buildctl-daemonless.sh build \\
 			  --frontend dockerfile.v0 --local context=. --local dockerfile=. \\
 			  --opt platform=linux/amd64 \\
