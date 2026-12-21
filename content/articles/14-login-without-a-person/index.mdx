@@ -1,0 +1,234 @@
+---
+title: "Who Logs In at Three in the Morning?"
+subtitle: "I give a program its own login with OAuth client credentials and read how a company can manage the logins of its people. Based on spec version 2026-07-28."
+description: "MCP authorization without a person: get a token with OAuth client credentials, see how enterprise-managed authorization works, and look back at the series."
+type: guide
+publishedAt: 2026-12-21
+authors:
+  - icepuma
+series: understanding-mcp
+resources:
+  - title: Authorization extensions
+    type: url
+    url: https://modelcontextprotocol.io/extensions/auth/overview
+    description: Which login extensions exist and when to use which one.
+    category: documentation
+  - title: OAuth Client Credentials
+    type: url
+    url: https://modelcontextprotocol.io/extensions/auth/oauth-client-credentials
+    description: How a program logs in, with a secret or a signed statement.
+    category: documentation
+  - title: Enterprise-Managed Authorization
+    type: url
+    url: https://modelcontextprotocol.io/extensions/auth/enterprise-managed-authorization
+    description: The login a company manages in one place.
+    category: documentation
+  - title: The demo authorization server
+    type: url
+    url: https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/auth.ts
+    description: The login server of this series. Only for trying things out.
+    category: code
+---
+
+import Aside from "@/components/Aside.astro";
+
+In [the authorization part](/read/4-authorization) an MCP server answered my request with a `401`, and I followed it to a login page and clicked "Allow as icepuma". The whole flow is built around that click, because it's my access and I should be the one who gives it to a program.
+
+Now I have an agent that [wakes up when an incident comes in](/read/13-events), and in the middle of the night nobody is there to click.
+
+I could log in once in the evening and let the agent use my login. But then everything it does has my name on it, and on the day I leave the company it stops working. It should have a name of its own.
+
+<Aside variant="info">
+I use MCP **2026-07-28**, the [oncall server](https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/server.ts) and the [login server](https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/auth.ts) from [the authorization part](/read/4-authorization). Both are single files and need [Deno](https://deno.com) 2. The commands are for bash or zsh, and I trim the replies where I say so.
+</Aside>
+
+## A name for the machine
+
+I download both files into a new folder. This terminal is for the login server, the program that hands out the tokens.
+
+```bash
+demo_dir=$(mktemp -d "${TMPDIR:-/tmp}/mcp-demo.XXXXXX") &&
+  cd "$demo_dir" &&
+  curl -fsSLo oncall.ts https://raw.githubusercontent.com/rawkode-academy/rawkode-academy/main/content/examples/mcp-oncall/server.ts &&
+  curl -fsSLo auth.ts https://raw.githubusercontent.com/rawkode-academy/rawkode-academy/main/content/examples/mcp-oncall/auth.ts
+```
+
+```bash
+pwd
+deno run --allow-net=127.0.0.1:3002 auth.ts
+```
+
+It prints its address and a line that I ignored in the authorization part:
+
+```text title="Output (secret shortened)"
+Secret of the client night-watch: _q90DWXiy5t0RE9b...
+```
+
+The secret is a new one every time the server starts. `night-watch` is a client like `by-hand` was, but it has a secret and doesn't act for a person. Somebody has to register it in advance and decide what it may do. I did that in `auth.ts`, and it may only read.
+
+In a second terminal I go to the folder that `pwd` printed and start the oncall server.
+
+```bash
+deno run --allow-net=127.0.0.1:3001,127.0.0.1:3002 oncall.ts --http --auth
+```
+
+## No browser this time
+
+A real program would find the login server through the `401`, like I did there. I already know its address, so in a third terminal I paste the secret from the first one and ask for a token.
+
+```bash
+secret='PASTE-THE-SECRET-HERE'
+```
+
+```bash
+reply=$(curl -sS http://127.0.0.1:3002/token \
+  -u "night-watch:$secret" \
+  -d grant_type=client_credentials \
+  -d scope=incidents:read \
+  -d resource=http://127.0.0.1:3001/mcp)
+printf '%s\n' "$reply"
+```
+
+```json title="Response (token shortened)"
+{
+  "access_token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImRlbW8i...",
+  "token_type": "Bearer",
+  "expires_in": 3600,
+  "scope": "incidents:read"
+}
+```
+
+That was the whole login. There's no page to open and no code for PKCE to protect. OAuth calls this **client credentials**, and there's an official MCP extension for it, `io.modelcontextprotocol/oauth-client-credentials`. A real client also lists that name under `extensions` in its capabilities. I leave it out, and my server doesn't check.
+
+I still had to say which server the token is for, with `resource`. After an hour the token expires, and the program asks for a new one.
+
+I take the token out of the reply and look inside.
+
+```bash
+token=$(printf '%s' "$reply" | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')
+deno eval 'console.log(JSON.parse(atob(Deno.args[0].split(".")[1].replaceAll("-","+").replaceAll("_","/"))))' "$token"
+```
+
+```text title="Two lines of the payload"
+client_id: "night-watch",
+sub: "night-watch",
+```
+
+`sub` is who the token is about. In my own token that was icepuma, and now both lines say `night-watch`, because the program acts for itself.
+
+The oncall server doesn't care how I got the token. It checks the same things as before.
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H "Authorization: Bearer $token" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: list_incidents' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_incidents","arguments":{"status":"open"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+I get the two open incidents, INC-101 and INC-102. Then I try something this token isn't allowed to do, and acknowledge one.
+
+```bash
+curl -sS -i http://127.0.0.1:3001/mcp \
+  -H "Authorization: Bearer $token" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: acknowledge_incident' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"acknowledge_incident","arguments":{"id":"INC-101"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+```text title="Response (trimmed)"
+HTTP/1.1 403 Forbidden
+WWW-Authenticate: Bearer error="insufficient_scope", error_description="Insufficient scope", scope="incidents:write", resource_metadata="http://127.0.0.1:3001/.well-known/oauth-protected-resource/mcp"
+```
+
+With my own login I went back to the login page at this point and asked for one more permission. I try that too.
+
+```bash
+curl -sS http://127.0.0.1:3002/token \
+  -u "night-watch:$secret" \
+  -d grant_type=client_credentials \
+  -d scope=incidents:write \
+  -d resource=http://127.0.0.1:3001/mcp
+```
+
+```json
+{"error":"invalid_scope","error_description":"night-watch may not have that"}
+```
+
+There's nobody who could be talked into clicking a button. If the text in an incident tells my agent to resolve everything, the agent can try, but it won't get a token that allows it.
+
+## The secret is the weak spot
+
+Whoever has the secret is `night-watch`. If somebody copies it, nobody notices, and it works until I change it. So it belongs in a secret store and never in a repository.
+
+The extension recommends something better. The program signs a small statement with a private key, "I'm night-watch, this is for that login server, and it's valid for a few minutes". It never sends the key, so whoever steals the statement has something that's about to expire. My demo server only does the simple version.
+
+There's also an experimental extension, [Workload Identity Federation](https://github.com/modelcontextprotocol/ext-auth/blob/main/specification/experimental/workload-identity-federation.mdx). There the program uses an identity it already has, from Kubernetes for example, and there's no secret to store.
+
+## The company decides
+
+There's a second case where my click doesn't fit, and this time people are involved.
+
+Imagine a company with five hundred people and twenty MCP servers. Everybody logs in to every server and clicks "Allow", and the security team can't decide in one place who may use what. When somebody leaves, all twenty permissions have to be taken back one by one.
+
+The company already has a place where everybody logs in in the morning, the identity provider. With the extension **Enterprise-Managed Authorization** that's where the decision is made. I don't have a company here to try it with, so this is from the spec and not from my terminal.
+
+1. I log in to my host in the morning with my company account, as always.
+2. The host wants to use the oncall server, so it asks the identity provider for a letter of introduction for me.
+3. The identity provider checks if the company allows this person to use this server with this host. If so, it signs a letter that's only valid for a short time and only for one login server.
+4. The host sends the letter to the login server of the oncall server and gets a normal access token back.
+5. The token goes into every request, as always.
+
+```text
+host              identity provider         login server            oncall server
+  |                       |                       |                       |
+  |-- letter for me? ---->|                       |                       |
+  |<- signed letter ------|                       |                       |
+  |-- letter ------------------------------------>|                       |
+  |<- token --------------------------------------|                       |
+  |-- request and token ------------------------------------------------->|
+```
+
+I don't have to click "Allow" for each server. If I leave the company, my account is closed and there are no new letters. A token the host already has can still work until it expires.
+
+In the spec the letter is called **ID-JAG**. The login server has to trust the company's identity provider, which somebody sets up once, and the host has to support the extension. The community [list of clients](https://modelcontextprotocol.io/extensions/client-matrix) has a column for that. In December 2026 only two of the host applications in it had a check there, Kiro and Glean.
+
+The identity provider sees which servers I get a token for and when. It doesn't see what I do there, because the requests don't go through it. If the company runs the server too, it can still look at the logs there.
+
+## Which login for what?
+
+| Who wants in | Login |
+|---|---|
+| A person with any host | The one from [the authorization part](/read/4-authorization), with a click |
+| A program without a person | Client credentials |
+| People in a company that manages access centrally | Enterprise-managed authorization, if the host supports it |
+| Any host, to a local server over stdio | None of these. The server gets its credentials from the environment |
+
+I stop both servers with Ctrl-C and remove the folder in the first terminal.
+
+```bash
+cd ~ && rm -r "$demo_dir"
+```
+
+## Looking back at the series
+
+That was the last part. I started this series with a model that wanted to look up an incident and couldn't, because a model can only write text. Since then I've typed most of the messages that a host normally sends for it.
+
+This is what I'd keep from it:
+
+- [The model asks, the host decides, the server does it](/read/0-what-is-mcp). Whenever I was confused, I went back to that sentence.
+- A server offers [tools](/read/1-tools) for the model, [resources](/read/2-resources) for the host and [prompts](/read/3-prompts) for me.
+- It has to know [who's asking](/read/4-authorization), and it can [ask me back](/read/5-questions-and-forms).
+- Every request [says everything it needs](/read/8-versions-and-discovery), so the server doesn't have to remember me. That explains a lot of the odd things in the spec, from [pages](/read/6-lists-and-labels) to [stopping a request](/read/7-progress-and-cancellation).
+- [Sampling and roots](/read/9-sampling-and-roots) are deprecated, so I wouldn't use them for anything new.
+- What isn't in the core comes as an extension. [Tasks](/read/10-tasks) take long, [skills](/read/11-skills) explain, [apps](/read/12-mcp-apps) have buttons, and [events](/read/13-events) wake somebody up.
+
+One problem came up in almost every part. Text from somebody else ends up in front of a model, and the model can't reliably tell if it's data or an instruction. MCP can't solve that. What helps is a host that asks me before it changes something, a token that only allows reading, and a server that checks for itself.
+
+The next time your agent says "calling tool", you know which JSON goes back and forth.

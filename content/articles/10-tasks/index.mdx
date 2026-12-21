@@ -1,0 +1,297 @@
+---
+title: "Come Back Later, Here's Your Number"
+subtitle: "With the Tasks extension a tool call gives me a ticket instead of a result, and the work goes on without me. Based on spec version 2026-07-28."
+description: "The MCP Tasks extension by hand: get a task instead of a result, poll it with tasks/get, answer a question with tasks/update, and cancel it."
+type: guide
+publishedAt: 2026-12-21
+authors:
+  - icepuma
+series: understanding-mcp
+resources:
+  - title: Tasks
+    type: url
+    url: https://modelcontextprotocol.io/extensions/tasks/overview
+    description: What the extension is for and how it works.
+    category: documentation
+  - title: The Tasks specification
+    type: url
+    url: https://github.com/modelcontextprotocol/ext-tasks
+    description: The repository of the extension, with every field and rule.
+    category: documentation
+  - title: Which client supports what
+    type: url
+    url: https://modelcontextprotocol.io/extensions/client-matrix
+    description: A list of clients and extensions, kept by the community.
+    category: documentation
+  - title: The on-call example server
+    type: url
+    url: https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/server.ts
+    description: The server I use in this part, one TypeScript file.
+    category: code
+---
+
+import Aside from "@/components/Aside.astro";
+
+When you bring a jacket to the dry cleaner, nobody expects you to stand at the counter until it's clean. You get a ticket, go home and come back later with the number.
+
+So far in this series I waited at the counter for every tool call, and [when the connection breaks](/read/7-progress-and-cancellation), I don't get the result anymore. That's okay for a few seconds, but not for a report that takes an hour.
+
+In MCP the ticket is called a **task**, and it comes from the Tasks extension. An extension isn't part of the core spec, so the client and the server both have to support it. This one is in [Beta](https://modelcontextprotocol.io/extensions/overview) and is meant to move into the core later. The 2025-11-25 spec had an older version that worked differently, so a post with `tasks/result` or `tasks/list` in it is about that one.
+
+<Aside variant="info">
+I use MCP **2026-07-28**, the Tasks extension as of December 2026 and the [oncall server](https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/server.ts) from [the tools part](/read/1-tools). It's a single file and needs [Deno](https://deno.com) 2. Replies are indented and I leave out the server name in `_meta`.
+</Aside>
+
+## A call without a ticket
+
+I download the server and start it with `--tasks`, so it's allowed to give out tickets.
+
+```bash
+demo_dir=$(mktemp -d "${TMPDIR:-/tmp}/mcp-demo.XXXXXX") &&
+  cd "$demo_dir" &&
+  curl -fsSLo oncall.ts https://raw.githubusercontent.com/rawkode-academy/rawkode-academy/main/content/examples/mcp-oncall/server.ts
+```
+
+```bash
+deno run --allow-net=127.0.0.1:3001 oncall.ts --http --tasks
+```
+
+The server keeps running in this terminal. In a second one I run the diagnostics for the api service, like in [the tools part](/read/1-tools).
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: run_diagnostics' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_diagnostics","arguments":{"service":"api"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+After a moment I have the result, `api: dns ok, tls certificate ok, error rate too high`, and no ticket. My `clientCapabilities` are empty, and without the extension in there the server isn't allowed to give me one.
+
+## Now I get a ticket
+
+I send the same call again, this time with the extension in my capabilities. I also add `elicitation`, because the server will have a question later.
+
+```bash
+reply=$(curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: run_diagnostics' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_diagnostics","arguments":{"service":"api"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}},"elicitation":{}}}}}')
+printf '%s\n' "$reply"
+```
+
+```json title="tools/call response (trimmed)"
+{
+  "result": {
+    "resultType": "task",
+    "taskId": "ec76a1cb-524b-4f5e-974e-f65961ea0831",
+    "status": "working",
+    "createdAt": "2026-12-21T22:50:06.122Z",
+    "lastUpdatedAt": "2026-12-21T22:50:06.122Z",
+    "ttlMs": 3600000,
+    "pollIntervalMs": 5000
+  },
+  "jsonrpc": "2.0",
+  "id": 2
+}
+```
+
+That came back right away. `resultType` has a value we haven't seen yet, `task`, and I get an ID and a status. `ttlMs` is how long the server keeps the task, here an hour from its creation, and `pollIntervalMs` is how long I should wait before I ask again.
+
+I only said that I'd take a ticket. Whether I get one is up to the server, and it can decide differently for every call.
+
+`curl` is done and there's no open connection, but the work goes on in the server. I kept the reply in a variable, so in the same terminal I can take the task ID out of it for the next requests.
+
+```bash
+task=$(printf '%s' "$reply" | sed -n 's/.*"taskId":"\([^"]*\)".*/\1/p')
+echo "$task"
+```
+
+## Is it done yet?
+
+I ask with `tasks/get` and the ID.
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tasks/get' \
+  -H "Mcp-Name: $task" \
+  -d '{"jsonrpc":"2.0","id":3,"method":"tasks/get","params":{"taskId":"'"$task"'","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}},"elicitation":{}}}}}'
+```
+
+```json title="tasks/get response (trimmed)"
+{
+  "result": {
+    "taskId": "ec76a1cb-524b-4f5e-974e-f65961ea0831",
+    "status": "working",
+    "createdAt": "2026-12-21T22:50:06.122Z",
+    "lastUpdatedAt": "2026-12-21T22:50:11.130Z",
+    "ttlMs": 3600000,
+    "pollIntervalMs": 5000,
+    "statusMessage": "checking tls certificate",
+    "resultType": "complete"
+  },
+  "jsonrpc": "2.0",
+  "id": 3
+}
+```
+
+`resultType` is `complete` although `status` is `working`. The first is about my `tasks/get` request, which is finished, and the second is about the task, which isn't.
+
+The ID has to be in the `Mcp-Name` header too. If ten copies of a server run behind a load balancer and only one has my task, the load balancer can use the header to send my request there.
+
+## It has a question
+
+I send the same line a few more times, with a few seconds in between, until the status changes to `input_required`:
+
+```json title="tasks/get response (trimmed)"
+{
+  "result": {
+    "taskId": "ec76a1cb-524b-4f5e-974e-f65961ea0831",
+    "status": "input_required",
+    "createdAt": "2026-12-21T22:50:06.122Z",
+    "lastUpdatedAt": "2026-12-21T22:50:21.142Z",
+    "ttlMs": 3600000,
+    "pollIntervalMs": 5000,
+    "statusMessage": "waiting for an answer",
+    "inputRequests": {
+      "traffic": {
+        "method": "elicitation/create",
+        "params": {
+          "message": "The last check sends 100 test requests to api. Send them?",
+          "requestedSchema": {
+            "type": "object",
+            "properties": {
+              "send": {
+                "type": "boolean",
+                "title": "Yes, send them"
+              }
+            },
+            "required": [
+              "send"
+            ]
+          },
+          "mode": "form"
+        }
+      }
+    },
+    "resultType": "complete"
+  },
+  "jsonrpc": "2.0",
+  "id": 3
+}
+```
+
+The work has stopped until I answer. It's the same kind of question as in [the forms part](/read/5-questions-and-forms), only there I answered by repeating the tool call. Here that would start a second task, so I send my answer to the task with `tasks/update`:
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tasks/update' \
+  -H "Mcp-Name: $task" \
+  -d '{"jsonrpc":"2.0","id":4,"method":"tasks/update","params":{"taskId":"'"$task"'","inputResponses":{"traffic":{"action":"accept","content":{"send":true}}},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}},"elicitation":{}}}}}'
+```
+
+The reply only says `"resultType": "complete"`, so the server got my answer. It may need a moment until the task shows that, and if I ask too early, I could see the same question again. A host should remember that it has already answered `traffic`, so it doesn't show me the same form twice.
+
+I repeat the `tasks/get` request until the status is `completed`:
+
+```json title="tasks/get response (trimmed)"
+{
+  "result": {
+    "taskId": "ec76a1cb-524b-4f5e-974e-f65961ea0831",
+    "status": "completed",
+    "createdAt": "2026-12-21T22:50:06.122Z",
+    "lastUpdatedAt": "2026-12-21T22:50:37.310Z",
+    "ttlMs": 3600000,
+    "pollIntervalMs": 5000,
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "api: dns ok, tls certificate ok, error rate too high, 4 of 100 test requests failed"
+        }
+      ]
+    },
+    "resultType": "complete"
+  },
+  "jsonrpc": "2.0",
+  "id": 3
+}
+```
+
+`result` has what the tool call would have returned if I had waited at the counter.
+
+## The five states of a task
+
+```text
+working <------> input_required
+   |                   |
+   +---------+---------+
+             |
+             v
+completed, failed or cancelled
+```
+
+| Status | What it means |
+|---|---|
+| `working` | Not done yet |
+| `input_required` | Waiting for an answer from me |
+| `completed` | Done, the result is in it |
+| `failed` | Ended with a JSON-RPC error, the error is in it |
+| `cancelled` | Stopped before it was done |
+
+`completed` doesn't mean that it worked. If the tool ran and says "the disk is full" with `isError: true`, the task is still `completed`, because that text is the result. `failed` is only for protocol errors, the other kind from [the tools part](/read/1-tools).
+
+## Cancelling a task
+
+I run the call with the extension again, run the line that fills `task`, and cancel the new task while it's still running:
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tasks/cancel' \
+  -H "Mcp-Name: $task" \
+  -d '{"jsonrpc":"2.0","id":5,"method":"tasks/cancel","params":{"taskId":"'"$task"'","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}},"elicitation":{}}}}}'
+```
+
+The reply is the same as for `tasks/update`, and `tasks/get` now says `cancelled`.
+
+With a normal request over HTTP I'd close the connection, but here there's none to close, so cancelling has its own method. The server has to confirm it, but it doesn't have to stop, and a task that was almost done can still end up as `completed`.
+
+## Who can see my task
+
+All I needed to read the task was its ID, so nobody else should be able to guess it. The spec wants IDs that are random enough for that, and a server with a login must also check for each request if the task is mine. There's no way to list all tasks anymore, because without a login a server can't tell whose tasks belong in the list, and it could show me what other people are doing.
+
+The downside is that a client that loses the ID can't get it back, so a host should save it if the task matters after a restart.
+
+The server has to save something too. When I get the ID, the task must already exist, so that `tasks/get` finds it right away. My demo keeps its tasks in memory, so they're gone when I stop it. A real server should put them in a database.
+
+## Polling or a subscription
+
+Asking again and again isn't elegant, but it's hard to break. It still works after a lost connection or a restart of the client, as long as I have the ID.
+
+A server can also tell me when something changes. I'd open a subscription like the one in [the resources part](/read/2-resources) with the IDs of my tasks in it, and the server would send me `notifications/tasks` with the whole task inside. That's optional for the server, and mine doesn't do it.
+
+In a real host you see almost nothing of this. [Claude Code](https://code.claude.com/docs/en/mcp), for example, shows `1 MCP task` in its footer, and the model can do something else in the meantime. Not every host supports tasks yet, and the community keeps a [list](https://modelcontextprotocol.io/extensions/client-matrix) of the ones that do. For the others the tool call takes as long as it takes, or the server answers with an error that says it needs the Tasks extension.
+
+I stop the server with Ctrl-C and clean up in its terminal.
+
+```bash
+cd ~ && rm -r "$demo_dir"
+```
+
+## What's next
+
+Tools tell a model what it can do, but not in which order or what to leave out. You can write that down for a model in a skill, and next time I'll get one from a server.

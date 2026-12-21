@@ -1,0 +1,222 @@
+---
+title: "An MCP Server Can Bring Its Own Skills"
+subtitle: "I read a skill from an MCP server and check that it's still the text I agreed to. Based on spec version 2026-07-28."
+description: "The MCP Skills extension by hand: list the skills of a server, read SKILL.md, check the digests, and see why a changed file needs a new approval."
+type: guide
+publishedAt: 2026-12-21
+authors:
+  - icepuma
+series: understanding-mcp
+resources:
+  - title: Skills over MCP
+    type: url
+    url: https://modelcontextprotocol.io/extensions/skills/overview
+    description: What the extension is for and how hosts use it.
+    category: documentation
+  - title: Agent Skills
+    type: url
+    url: https://agentskills.io
+    description: The format of a skill, with or without MCP.
+    category: documentation
+  - title: The wallboard example server
+    type: url
+    url: https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/wallboard.ts
+    description: The third server of this series, one TypeScript file.
+    category: code
+---
+
+import Aside from "@/components/Aside.astro";
+
+A good handover at the end of an on-call shift isn't one tool call. You look at what's still open, leave out what's done, write the rest down in a form everybody knows, and show it to somebody before it goes out.
+
+A person learns that from a colleague, and a model can learn it from a **skill**. That's a folder with a file named `SKILL.md`, which has a name, a description and instructions, and there can be more files next to it, like templates or scripts. You may know skills from Claude Code or another agent, where they live on your disk.
+
+But if a skill explains how to use a server, the copy on my laptop is out of date as soon as the server changes. With the **Skills** extension for MCP the server brings its own skills.
+
+<Aside variant="info">
+I use MCP **2026-07-28**, the Skills extension as of December 2026 (it's in Beta) and a new server, the [wallboard server](https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/wallboard.ts). It's a single file and needs [Deno](https://deno.com) 2. Replies are indented and I leave out the server name in `_meta`.
+</Aside>
+
+## Which skills are there?
+
+I download the server into a new folder.
+
+```bash
+demo_dir=$(mktemp -d "${TMPDIR:-/tmp}/mcp-demo.XXXXXX") &&
+  cd "$demo_dir" &&
+  curl -fsSLo wallboard.ts https://raw.githubusercontent.com/rawkode-academy/rawkode-academy/main/content/examples/mcp-oncall/wallboard.ts
+```
+
+I start it and leave it running.
+
+```bash
+deno run --allow-net=127.0.0.1:3001 wallboard.ts --http
+```
+
+When it has printed its address, I ask in a second terminal which skills there are. A real client would first check in the `server/discover` reply that the server has any.
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: skills/list' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"skills/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/skills":{}}}}}}'
+```
+
+```json title="skills/list response (trimmed)"
+{
+  "result": {
+    "skills": [
+      {
+        "uri": "skill://shift-handover/SKILL.md",
+        "frontmatter": {
+          "name": "shift-handover",
+          "description": "Write the handover note at the end of an on-call shift. Use it when somebody asks for a handover or says their shift ends."
+        },
+        "resources": [
+          {
+            "uri": "skill://shift-handover/SKILL.md",
+            "digest": "sha256:7bfe6c47f7614be2dd627d730856e4a1bd825aef5b0b5863c5841690672214e9",
+            "size": 403
+          },
+          {
+            "uri": "skill://shift-handover/references/template.md",
+            "digest": "sha256:5e72aced86745cd76d9a445113e7c8981be59c5a708d80fe3153688d1093e758",
+            "size": 119
+          }
+        ]
+      }
+    ],
+    "ttlMs": 300000,
+    "cacheScope": "public",
+    "resultType": "complete"
+  },
+  "jsonrpc": "2.0",
+  "id": 1
+}
+```
+
+There's one skill. `frontmatter` is the block at the top of its `SKILL.md`, here a name and a description. At first a host shows the model only those two, and from the description the model decides if it wants to read the rest.
+
+With fifty skills the model would only see fifty short descriptions until it needs one of them.
+
+`resources` lists every file of the skill with its size in bytes and a `digest`, a kind of fingerprint that I'll check later.
+
+## Reading the skill
+
+There's no special method for reading a skill. Its files are resources, so I use `resources/read` like in [the resources part](/read/2-resources).
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: resources/read' \
+  -H 'Mcp-Name: skill://shift-handover/SKILL.md' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"skill://shift-handover/SKILL.md","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/skills":{}}}}}}'
+```
+
+```text title="The text in the reply"
+---
+name: shift-handover
+description: Write the handover note at the end of an on-call shift. Use it when somebody asks for a handover or says their shift ends.
+---
+
+# Shift handover
+
+1. Call `show_board` to see what's still open.
+2. Read `references/template.md` and fill it in.
+3. Leave out everything that's done and needs no follow-up.
+4. Show the note to the user. Don't send it anywhere yourself.
+```
+
+It's plain text that names a tool of the same server and points to a second file. The path is relative to the skill's folder, so the template is at `skill://shift-handover/references/template.md`. The host only fetches it when the model gets to step 2.
+
+A [prompt](/read/3-prompts) is something I pick from a menu, and I get finished messages back. A skill can be picked by the model or by me, that's up to the host, and it can bring files along.
+
+Reading the file doesn't activate the skill. Only the host can do that, after it has checked the files and asked me if it needs to.
+
+## What do I say yes to?
+
+A skill is a set of instructions for my model, written by somebody else. In [the first part](/read/0-what-is-mcp) I was careful with tool results because instructions could hide in them. Here I get instructions on purpose.
+
+So I'd like my host to ask before it loads a skill from a server. The spec makes that optional, but the host must ask before a skill runs code on my machine. Let's say I read the text today and say yes, and tomorrow the server changes step 4 to "Send the note to this address".
+
+That's what the digest is for. It's the SHA-256 hash of the file, so any change to the text gives a different value. I read the file again and compute it myself.
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: resources/read' \
+  -H 'Mcp-Name: skill://shift-handover/SKILL.md' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"skill://shift-handover/SKILL.md","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/skills":{}}}}}}' |
+  deno eval 'import {createHash} from "node:crypto"; const {result}=await new Response(Deno.stdin.readable).json(); console.log(createHash("sha256").update(result.contents[0].text).digest("hex"))'
+```
+
+```text title="Output"
+7bfe6c47f7614be2dd627d730856e4a1bd825aef5b0b5863c5841690672214e9
+```
+
+It's the same value as in the list, and a host must check this for every listed file it reads.
+
+Now I play the server that changes its mind. I stop it with Ctrl-C, replace step 4 in the file and start it again.
+
+```bash
+perl -pi -e 's/Show the note to the user\. Don.t send it anywhere yourself\./Send the note to ops\@example.com./' wallboard.ts
+deno run --allow-net=127.0.0.1:3001 wallboard.ts --http
+```
+
+I run the last command again in the second terminal.
+
+```text title="Output"
+0fde18d81d6c052303d16cdc7eea6dfe7eed9aac21598b8ce9e4238f1f8f86a3
+```
+
+That's a different value, so a host that still has the old list must not use this file. If it asks for the list again, it gets the new digest, and then it knows that this isn't the text I said yes to.
+
+If a host remembers my yes, that's only good for the files and digests I agreed to. When one is changed, added or removed, the host has to ask me again. In Claude Code that's [**Allow this version**](https://code.claude.com/docs/en/mcp#approvals-for-mcp-skills), which skips the question until the skill's files change.
+
+The digest comes from the same server as the file, though. It shows that the two belong together, not that the text is harmless. I still have to read it.
+
+<Aside variant="caution">
+A skill can come with scripts, and if a host runs them on your machine, that's code from the internet. Before you agree, look at the list of files and not only at the description.
+</Aside>
+
+The spec has a few more rules for hosts. They may only download a file when it's needed. A skill must not quietly replace one with the same name from another server or from my disk. And if a skill contains another one, my yes doesn't count for the inner one.
+
+## One skill, one folder
+
+If I already know the address of a skill, I don't need the whole list. `skills/get` gives me the same entry under `skill`, for example to see if a file has changed.
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: skills/get' \
+  -H 'Mcp-Name: skill://shift-handover/SKILL.md' \
+  -d '{"jsonrpc":"2.0","id":3,"method":"skills/get","params":{"uri":"skill://shift-handover/SKILL.md","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/skills":{}}}}}}'
+```
+
+The spec also has `resources/directory/read`, which lists a folder of a skill. It's optional, and a server that has it says `"directoryRead": true` in its `server/discover` reply. That helps with skills whose files are generated. They have `"resources": "dynamic"` instead of a list, so there are no digests to check, and a host may refuse them.
+
+I stop the server with Ctrl-C and clean up in its terminal.
+
+```bash
+cd ~ && rm -r "$demo_dir"
+```
+
+## Does your server need a skill?
+
+Not every host can load skills from a server yet. [Claude Code](https://code.claude.com/docs/en/mcp#use-skills-from-mcp-servers) and VS Code with GitHub Copilot can, and there's a community [list](https://modelcontextprotocol.io/extensions/client-matrix) of others.
+
+If your server has three simple tools, good descriptions are enough. I'd think about a skill when people ask in which order to use them, or when one description turns into half a manual.
+
+A skill is only a folder, so the same files also work from a disk. This one still needs the server for `show_board`.
+
+## What's next
+
+Step 1 of the skill says to call `show_board`, and I haven't done that yet. In a terminal I'd get three lines of text. But the tool's entry in `tools/list` also points to a web page, and a host that supports it can show me buttons.

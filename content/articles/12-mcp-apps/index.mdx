@@ -1,0 +1,250 @@
+---
+title: "An MCP Tool That Brings Its Own Buttons"
+subtitle: "I open an MCP App in a very small host and read the messages the two of them exchange. Based on spec version 2026-07-28."
+description: "MCP Apps by hand: a tool points to a ui:// page, the host shows it in a sandbox, and the page can call tools and leave the model a note about what I clicked."
+type: guide
+publishedAt: 2026-12-21
+authors:
+  - icepuma
+series: understanding-mcp
+resources:
+  - title: MCP Apps
+    type: url
+    url: https://modelcontextprotocol.io/extensions/apps/overview
+    description: What the extension is for, with examples.
+    category: documentation
+  - title: Build an MCP App
+    type: url
+    url: https://modelcontextprotocol.io/extensions/apps/build
+    description: A guide that uses the official library.
+    category: documentation
+  - title: The MCP Apps repository
+    type: url
+    url: https://github.com/modelcontextprotocol/ext-apps
+    description: The specification, the library and many example apps.
+    category: documentation
+  - title: The wallboard example server
+    type: url
+    url: https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/wallboard.ts
+    description: The third server of this series, one TypeScript file.
+    category: code
+---
+
+import Aside from "@/components/Aside.astro";
+
+When an MCP server answers, I usually get text. The model reads some JSON and writes me a sentence. But some things I'd rather see or click on, like a chart, a map or a list where I pick three entries instead of typing which three I mean.
+
+With **MCP Apps** a server can send a small web page along, and the host, the application I chat in, shows it in the middle of the conversation. A server I barely know puts a web page into my agent? I want to know what that page can see and do, so I'll read the messages between the page and the host.
+
+<Aside variant="info">
+I use MCP **2026-07-28**, version 2026-01-26 of the MCP Apps extension, which is marked Stable, and the [wallboard server](https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/wallboard.ts) from [the skills part](/read/11-skills). It's a single file and needs [Deno](https://deno.com) 2. Replies are indented and I leave out the server name in `_meta`.
+</Aside>
+
+## Where's the page?
+
+I download the server and start it.
+
+```bash
+demo_dir=$(mktemp -d "${TMPDIR:-/tmp}/mcp-demo.XXXXXX") &&
+  cd "$demo_dir" &&
+  curl -fsSLo wallboard.ts https://raw.githubusercontent.com/rawkode-academy/rawkode-academy/main/content/examples/mcp-oncall/wallboard.ts
+```
+
+```bash
+deno run --allow-net=127.0.0.1:3001 wallboard.ts --http
+```
+
+It prints its address and waits. In a second terminal I ask for the tools and say which kind of page I can show.
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/list' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}}}}'
+```
+
+```json title="The show_board tool (trimmed)"
+{
+  "name": "show_board",
+  "title": "Show the handover board",
+  "description": "Show what's still open for the next shift.",
+  "_meta": {
+    "ui": {
+      "resourceUri": "ui://wallboard/board.html"
+    }
+  }
+}
+```
+
+It's a normal tool, and the only new thing is an address in its `_meta`. The page behind it is a resource, so a host can fetch and check it before anybody calls the tool. My server sends that address to every client. The spec recommends checking first if the client can show apps.
+
+Next I read the page with `resources/read`.
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: resources/read' \
+  -H 'Mcp-Name: ui://wallboard/board.html' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"ui://wallboard/board.html","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}}}}'
+```
+
+What comes back is JSON with a whole HTML page in the `text` field, of the type `text/html;profile=mcp-app`. I wrote the page without a library. It's short and easier to read in the server file, where it's called `boardHtml`.
+
+## The tool still answers with text
+
+Now I call the tool like any other.
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: show_board' \
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"show_board","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}}}}'
+```
+
+```json title="tools/call response (trimmed)"
+{
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "api: watch the 5xx rate after the rollback\ncheckout: switch the queue fallback off again\nsearch: find out why the indexer got stuck"
+      }
+    ],
+    "structuredContent": {
+      "items": [
+        {
+          "id": "1",
+          "service": "api",
+          "text": "watch the 5xx rate after the rollback",
+          "taken": false
+        },
+        {
+          "id": "2",
+          "service": "checkout",
+          "text": "switch the queue fallback off again",
+          "taken": false
+        },
+        {
+          "id": "3",
+          "service": "search",
+          "text": "find out why the indexer got stuck",
+          "taken": false
+        }
+      ]
+    },
+    "resultType": "complete"
+  },
+  "jsonrpc": "2.0",
+  "id": 3
+}
+```
+
+There's no HTML in here. The page only knows how to draw the data, and it takes that from `structuredContent`. The text in `content` is for the model and for hosts that can't show a page, like one in a terminal. The spec doesn't let a tool leave it out.
+
+## A very small host
+
+My terminal can't show the page, so the server file also has a second page that plays the host. It isn't part of MCP. While the server is still running, I open `http://127.0.0.1:3001/host` in a browser and click on the first "I'll take it".
+
+![A very small host page with a handover board in a frame. The first of three items is marked as taken, the other two have a button. Below it is a list of the JSON messages between the app and the host.](./host.png)
+
+At the top is the app in its frame, and below is everything the app and the host said to each other. It's JSON-RPC again, but instead of HTTP it uses `postMessage`, which lets a page and a frame inside it talk to each other in a browser.
+
+## What the app and the host say
+
+The app goes first and sends `ui/initialize` with its name and the version it knows. The host answers with what it can do and how it looks. This is the part about the looks:
+
+```json title="From the host's answer"
+{
+  "theme": "light",
+  "displayMode": "inline",
+  "styles": {
+    "variables": {
+      "--color-background-primary": "#fff8e7"
+    }
+  }
+}
+```
+
+That's where the pale yellow background comes from. The spec has a fixed list of names for colors and fonts, so the same app can fit into different hosts.
+
+The app says it's ready. My host has already called `show_board` and now sends the app the arguments of that call and then the result. The app draws the list and says how much space it needs.
+
+Then I click on the button, and the app sends this:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"take_item","arguments":{"id":"1"}}}
+```
+
+The app calls a tool! It can't reach the server itself, so it asks the host, which can pass the call on, ask me first or refuse. Mine passes it on, the result goes back the same way, and the button says "taken".
+
+```text
+app                           host                         server
+  |                             |                             |
+  |-- call take_item ---------->|                             |
+  |                             |-- call take_item ---------->|
+  |                             |<- result -------------------|
+  |<- result -------------------|                             |
+  |-- note for the model ------>|                             |
+```
+
+No model was involved in any of that, so a model wouldn't know what I took. The app leaves a note for it:
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"ui/update-model-context","params":{"content":[{"type":"text","text":"The user took over: watch the 5xx rate after the rollback"}]}}
+```
+
+A real host gives that note to the model the next time I write something, so it can answer when I ask "what did I just take?". Mine has no model and only confirms the message. A new note replaces the last one, so my app always lists everything I've taken so far.
+
+## A tool the model can't see
+
+`take_item`, the tool behind the button, was in the tool list as well, with one more field:
+
+```json title="The _meta of take_item"
+{
+  "ui": {
+    "resourceUri": "ui://wallboard/board.html",
+    "visibility": [
+      "app"
+    ]
+  }
+}
+```
+
+`visibility` says who may call the tool. This one is only for the app, so a host has to hide it from the model. Otherwise the model would see one more tool for every button.
+
+For the server it's a tool like any other, and I could call it with `curl`, so it needs the same checks as the rest.
+
+## What the page can't do
+
+The app runs in a sandbox, a frame the browser cuts off from the page around it, so it can't read the chat or the host's cookies. It also can't load anything from the network, unless the server lists the addresses it needs. The host can warn me about them or refuse. The camera, the microphone, my location and writing to the clipboard work the same way.
+
+For everything else the app has to send the host a message, also when it wants to open a link or write something into the chat. The host can log these messages, like mine does, and say no.
+
+That helps, but it doesn't make every app harmless. A page can still pretend to be something else, like a login form, so I wouldn't type a password into one.
+
+<Aside variant="caution">
+Don't copy my small host. A host that is a web page has to put another page from a different origin between itself and the app, and the [specification](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx) describes how.
+</Aside>
+
+I stop the server with Ctrl-C in its terminal and clean up there.
+
+```bash
+cd ~ && rm -r "$demo_dir"
+```
+
+## Do I need this?
+
+Not for three lines of text like on my board. I'd build an app when people have to do something with the result, like picking entries, comparing them or moving around a map. When reading is enough, I'd stay with text, because it works in every host.
+
+Claude, Claude Desktop and VS Code with GitHub Copilot can show apps, and the [overview](https://modelcontextprotocol.io/extensions/apps/overview) lists more hosts. If you build one, use the [official library](https://github.com/modelcontextprotocol/ext-apps) and not my small page.
+
+## What's next
+
+Even with an app, nothing happens until I ask or click. But an incident doesn't wait for that. In the next part a server tells me when a new one is opened.

@@ -1,0 +1,317 @@
+---
+title: "The MCP Fields I Cut Out So Far"
+subtitle: "Pages, caching hints, icons, annotations and headers. What I trimmed from the replies so far, sent and read by hand. Based on spec version 2026-07-28."
+description: "MCP pagination, caching with ttlMs and cacheScope, annotations, icons, custom HTTP headers and error codes, tried by hand on a small server."
+type: guide
+publishedAt: 2026-12-21
+authors:
+  - icepuma
+series: understanding-mcp
+resources:
+  - title: Pagination
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/pagination
+    description: How a long list is split into pages.
+    category: documentation
+  - title: Caching
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching
+    description: What ttlMs and cacheScope allow a client to do.
+    category: documentation
+  - title: Overview of the base protocol
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/basic/index
+    description: Error codes, the _meta field, JSON Schema rules and icons.
+    category: documentation
+  - title: Streamable HTTP
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http
+    description: Headers and how the server checks them.
+    category: documentation
+  - title: The handover example server
+    type: url
+    url: https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/handover.ts
+    description: The second server of this series, one TypeScript file.
+    category: code
+---
+
+import Aside from "@/components/Aside.astro";
+
+Many replies in this series have a small "(trimmed)" above them, because I cut out whatever I didn't want to explain yet. What was all that, and does anybody read it?
+
+In this part I go through the fields I cut. Most of them answer a question the client would otherwise have to guess at, like whether a list is complete, how long it may keep a copy, or who the data is for.
+
+<Aside variant="info">
+I use MCP **2026-07-28** and the [handover server](https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/handover.ts) from [the last part](/read/5-questions-and-forms). It's a single file and needs [Deno](https://deno.com) 2. The shell commands are for bash or zsh. I start over stdio, where the server reads my requests from the terminal, and switch to HTTP near the end. I indent the replies.
+</Aside>
+
+I download the server into a new folder and start it.
+
+```bash
+demo_dir=$(mktemp -d "${TMPDIR:-/tmp}/mcp-demo.XXXXXX") &&
+  cd "$demo_dir" &&
+  curl -fsSLo handover.ts https://raw.githubusercontent.com/rawkode-academy/rawkode-academy/main/content/examples/mcp-oncall/handover.ts
+```
+
+```bash
+deno run handover.ts
+```
+
+It prints `Handover example server running on stdio` and waits. I paste each request into this terminal as one line and press Enter.
+
+## Is that the whole list?
+
+The server offers each past shift as a resource, so I ask for the list.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"resources/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+```json title="resources/list response (two of five resources)"
+{
+  "result": {
+    "resources": [
+      {
+        "uri": "shift://2026-07-06",
+        "name": "2026-07-06",
+        "title": "Week of 2026-07-06, dana",
+        "mimeType": "application/json",
+        "annotations": {
+          "audience": [
+            "user"
+          ],
+          "priority": 0.2,
+          "lastModified": "2026-07-06T09:00:00Z"
+        }
+      },
+      {
+        "uri": "shift://2026-07-13",
+        "name": "2026-07-13",
+        "title": "Week of 2026-07-13, kim",
+        "mimeType": "application/json",
+        "annotations": {
+          "audience": [
+            "user"
+          ],
+          "priority": 0.9,
+          "lastModified": "2026-07-13T09:00:00Z"
+        }
+      }
+    ],
+    "nextCursor": "MjAyNi0wOC0xMA==",
+    "resultType": "complete",
+    "ttlMs": 60000,
+    "cacheScope": "public",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "handover-example",
+        "version": "1.0.0",
+        "title": "Shift handover"
+      }
+    }
+  },
+  "jsonrpc": "2.0",
+  "id": 1
+}
+```
+
+Okay, I cut something again. The other three resources look like these two.
+
+The server has twelve shifts and gave me five. `nextCursor` marks where the next page starts, and I get that page by sending the cursor back.
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"resources/list","params":{"cursor":"MjAyNi0wOC0xMA==","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+I get five more and a new cursor. I paste the request again with that cursor in it and get the last two shifts. This time there's no `nextCursor`, which means I'm done.
+
+The server decides on the page size, so I can't ask for ten. What's in the cursor is up to the server too. This one is a date in base64, and another server might use a database key, so a client must not look inside or build its own. If I make one up, I get an error:
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"resources/list","params":{"cursor":"5","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+```json title="The answer"
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "error": {
+    "code": -32602,
+    "message": "Unknown cursor"
+  }
+}
+```
+
+The lists of tools, prompts, resources and resource templates can all have pages. A client that ignores `nextCursor` still works, but it never finds out about the rest. I'd guess you only notice that bug when a tool is missing.
+
+## Do I have to ask again?
+
+Two fields in the first reply are about caching, `ttlMs` and `cacheScope`. They already came up in the tools and resources parts, and here are the details.
+
+`ttlMs` says how long the answer counts as fresh, in milliseconds. This list is good for a minute, and until then the client can use its copy. When the minute is over it shouldn't fetch a new one right away, only when it needs the list again. With `0` the answer is stale from the start.
+
+`cacheScope` says who may share that copy. `public` means the answer is the same for everybody, so a gateway, a proxy that sits between many clients and the server, could keep one copy for a whole company. `private` means a copy may only be reused for the same login.
+
+Be careful with `public` if you build a server. If the list has things in it that only admins should see, you've just allowed a gateway to hand it to everyone. The oncall server from the first parts marks its tool list as `public` without a login and as `private` with one.
+
+Both fields are in the answers to `server/discover`, the four lists and `resources/read`, but not in the result of a tool call. My guess is that's because a tool can change something, and a stored answer can't stand in for that.
+
+If the server also sends change notifications, a client that gets one treats its copy as stale, even if there's time left. Every page of a list is cached on its own, so if the list changes while I'm between two pages, I might see an entry twice or miss one.
+
+## Who is this for?
+
+Each shift has `annotations`. Tools have a field with the same name, which I looked at in [the tools part](/read/1-tools), but these describe data:
+
+- `audience` is who it's meant for, `user`, `assistant` or both. The past shifts are for me and not for the model.
+- `priority` goes from 0 to 1, where 1 is the most important. The pager went off five times in the week of July 13, so that shift is at `0.9`.
+- `lastModified` is the time of the last change.
+
+A host can use them to sort a list, or to decide what goes into the model's context when there isn't room for everything. Blocks in a tool result or a prompt can have them too. They're only hints though, and nothing stops a server from giving everything a priority of 1.
+
+## Icons and schemas
+
+Next I ask for the tools and look at the first one.
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+```json title="The hand_over tool (icon shortened)"
+{
+  "name": "hand_over",
+  "title": "Hand over a shift",
+  "description": "Hand the on-call shift of a service to somebody else. Asks the user who, when and what to pass on.",
+  "inputSchema": {
+    "type": "object",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "service": {
+        "type": "string",
+        "enum": [
+          "api",
+          "checkout",
+          "search"
+        ]
+      }
+    },
+    "required": [
+      "service"
+    ]
+  },
+  "icons": [
+    {
+      "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA...",
+      "mimeType": "image/png",
+      "sizes": [
+        "16x16"
+      ]
+    }
+  ]
+}
+```
+
+With `icons` a host has something to show in a menu. Mine is an orange square, I'm not a designer. Tools, resources, prompts and the server itself can have icons, in several sizes and for light or dark backgrounds.
+
+The picture is inside the message as a `data:` URI. It could also be an `https` link, but then whoever runs that web server sees that you opened the menu. So the spec tells hosts to fetch icons without cookies or tokens and to check that they come from the same origin as the server. SVG files need extra care, because they can contain scripts.
+
+The tool also has a `title` next to its `name`. I need `hand_over` to call it, and people see "Hand over a shift".
+
+The `inputSchema` is JSON Schema, by default in the 2020-12 version. The top level has to be an object, and a server can use everything else too, like `oneOf` or references. If a reference points to a URL, a client must not fetch it by default. Otherwise a schema could make it call any address.
+
+I stop the server with Ctrl-D on a blank line, because the rest is about HTTP.
+
+## Headers that repeat the body
+
+In the other parts every HTTP request had an `Mcp-Method` header, and the ones that name a tool, a prompt or a resource had `Mcp-Name` too. Both repeat what's in the body, like a label on a parcel. A gateway can read them to count tool calls or block one, and it doesn't have to parse the JSON for that.
+
+A server can ask for more of these headers. I start it again in the same terminal, now with `--http`.
+
+```bash
+deno run --allow-net=127.0.0.1:3001 handover.ts --http
+```
+
+It prints `Handover example server listening on http://127.0.0.1:3001/mcp`. You can ignore the note about aborted requests that Deno prints later.
+
+The tool `search_log` finds lines in the shift log. One of its arguments has an extra field in the schema:
+
+```json title="From the inputSchema of search_log"
+{
+  "service": {
+    "type": "string",
+    "enum": [
+      "api",
+      "checkout",
+      "search"
+    ],
+    "x-mcp-header": "Service"
+  }
+}
+```
+
+With `x-mcp-header` the server asks for this argument in a header as well, and over HTTP a client must send it. In a second terminal I call the tool and pretend I didn't read that.
+
+```bash
+curl -sS -i http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: search_log' \
+  -d '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search_log","arguments":{"service":"api","text":"5xx"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+```text title="Response (trimmed)"
+HTTP/1.1 400 Bad Request
+
+{"jsonrpc":"2.0","error":{"code":-32020,"message":"Bad Request: the request headers and body disagree: the body carries service=\"api\" but the Mcp-Param-Service header is absent"},"id":5}
+```
+
+So I add the header. Its name is `Mcp-Param-` plus the name from the schema.
+
+```bash
+curl -sS -i http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: search_log' \
+  -H 'Mcp-Param-Service: api' \
+  -d '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"search_log","arguments":{"service":"api","text":"5xx"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+Now I get the two lines about the 5xx rate. If I write `search` in the header and leave `api` in the body, the server refuses again. Otherwise a gateway would check one service and the server would read the log of another.
+
+A header value has to be plain ASCII. Anything else goes in as base64 between two markers, like `=?base64?TcO8bmNoZW4=?=` for `München`, and the server decodes it before it compares.
+
+Everything between client and server can read these headers, so a server shouldn't ask for one when the argument is private, like a password. Over stdio a client can ignore `x-mcp-header`.
+
+One label is in the body, in `_meta`. A client can put a `traceparent` there, with the trace ID that tools like OpenTelemetry use to follow one request through many systems. If your server passes it on, you can follow a request from the host to your database.
+
+## When something is wrong
+
+Here are the error codes in one place, including a few I haven't run into.
+
+| Code | What it means | Where it comes up |
+|---|---|---|
+| `-32601` | No such method | A method the server doesn't have |
+| `-32602` | Something in the parameters is wrong | A missing prompt argument, an unknown resource, a made-up cursor |
+| `-32603` | Something broke inside the server | Not in this series |
+| `-32020` | A header is missing or doesn't match the body | The `Mcp-Param-Service` header, just now |
+| `-32021` | The client lacks a capability this needs | [The question in the tools part](/read/1-tools) |
+| `-32022` | The server doesn't speak this version | [The part about versions](/read/8-versions-and-discovery) |
+
+The first three come from JSON-RPC. MCP reserves `-32020` to `-32099` for itself, and servers must not invent new codes in there. In older code you'll find `-32002` for a missing resource, which is `-32602` now.
+
+When a tool runs and fails, there's no error code. If the disk is full or a service is down, the tool returns a normal result with `isError: true`, so that the model can read what went wrong.
+
+I stop the server with Ctrl-C in its terminal and clean up there.
+
+```bash
+cd ~ && rm -r "$demo_dir"
+```
+
+## What's next
+
+So yes, somebody reads all that. It's mostly the client and the gateways on the way, and a user never sees most of it.
+
+Almost every request so far was done before I could think about it. But what if one takes long and I change my mind? Next time I'll start something slow and then try to stop it.

@@ -1,0 +1,425 @@
+---
+title: "The MCP Server Has a Few Questions"
+subtitle: "An MCP server asks me for more, first with a form and then with a link, and I answer both with curl. Based on spec version 2026-07-28."
+description: "MCP elicitation by hand: form fields, accept, decline and cancel, a second question with requestState, and URL mode for things the client must not see."
+type: guide
+publishedAt: 2026-12-21
+authors:
+  - icepuma
+series: understanding-mcp
+resources:
+  - title: Elicitation
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation
+    description: The specification page for forms and links, with the field types.
+    category: documentation
+  - title: Multi Round-Trip Requests
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr
+    description: How a server asks inside its answer, and the rules for requestState.
+    category: documentation
+  - title: Security Best Practices
+    type: url
+    url: https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices
+    description: Attacks on links, tokens and state, and what helps against them.
+    category: documentation
+  - title: The handover example server
+    type: url
+    url: https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/handover.ts
+    description: The second MCP server of this series, one TypeScript file.
+    category: code
+---
+
+import Aside from "@/components/Aside.astro";
+
+In [the tools part](/read/1-tools) I tried to resolve a sev1 incident, and the server answered with a question, a single checkbox. I sent the same request again with my answer in it, and it was done.
+
+MCP calls this **elicitation**, and it can do more than a checkbox. A server can ask for a date, let me pick from a list, or ask again when my first answer raises another question. But it doesn't remember me between two requests, so how does it know what we were talking about? And what about things I shouldn't type into a chat window at all, like the key for my pager?
+
+For this part I'm Sam. My shift is over, and I want to hand the on-call duty for api to somebody else.
+
+<Aside variant="info">
+I use MCP **2026-07-28** and a new server for this part, the [handover server](https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/handover.ts). It's a single file and needs [Deno](https://deno.com) 2. I send everything over HTTP with `curl`, because one of the questions needs a browser. The commands are for bash or zsh. Replies arrive as one long line. I indent them and leave out `_meta` and `$schema`.
+</Aside>
+
+## Who takes over?
+
+I download the server into a new folder and start it.
+
+```bash
+demo_dir=$(mktemp -d "${TMPDIR:-/tmp}/mcp-demo.XXXXXX") &&
+  cd "$demo_dir" &&
+  curl -fsSLo handover.ts https://raw.githubusercontent.com/rawkode-academy/rawkode-academy/main/content/examples/mcp-oncall/handover.ts
+```
+
+```bash
+deno run --allow-net=127.0.0.1:3001 handover.ts --http
+```
+
+It prints `Handover example server listening on http://127.0.0.1:3001/mcp` and keeps running. You can ignore the warning about aborted requests that Deno prints there later.
+
+All the `curl` commands go into a second terminal. I call the tool `hand_over`, and the `elicitation` part near the end says that I can answer questions, both as a form and as a link.
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: hand_over' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hand_over","arguments":{"service":"api"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{},"url":{}}}}}}'
+```
+
+```json title="tools/call response (trimmed)"
+{
+  "result": {
+    "resultType": "input_required",
+    "inputRequests": {
+      "form": {
+        "method": "elicitation/create",
+        "params": {
+          "message": "sam is on call for api. Who takes over?",
+          "requestedSchema": {
+            "type": "object",
+            "properties": {
+              "to": {
+                "type": "string",
+                "title": "Who takes over?",
+                "enum": [
+                  "dana",
+                  "kim",
+                  "sam"
+                ]
+              },
+              "from": {
+                "type": "string",
+                "title": "First day",
+                "format": "date"
+              },
+              "days": {
+                "type": "integer",
+                "title": "For how many days?",
+                "minimum": 1,
+                "maximum": 14,
+                "default": 7
+              },
+              "topics": {
+                "type": "array",
+                "title": "What should the note cover?",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "incidents",
+                    "deployments",
+                    "follow-ups"
+                  ]
+                }
+              },
+              "note": {
+                "type": "string",
+                "title": "Anything else they should know?",
+                "maxLength": 200
+              }
+            },
+            "required": [
+              "to",
+              "from",
+              "topics"
+            ]
+          },
+          "mode": "form"
+        }
+      }
+    }
+  },
+  "jsonrpc": "2.0",
+  "id": 1
+}
+```
+
+`resultType` says `input_required`, so the call isn't finished yet. In `inputRequests` there's one question, and the server named it `form`. I need that name for my answer.
+
+The part under `requestedSchema` is a JSON Schema, like the one for the input of a tool, and a host can build a form out of it. Here that could be a dropdown with three names, a date field, a number that starts at 7, three checkboxes and a text field.
+
+That's already most of what a form can have. The spec allows text, numbers, yes or no, and lists to pick from, and text can have one of the formats `email`, `uri`, `date` and `date-time`. Nested objects aren't allowed, and neither are lists you can add your own entries to. I think that's a good limit, because it keeps the forms simple for every host.
+
+## Three ways to answer
+
+The spec has three answers.
+
+- `accept` means I filled in the form and sent it.
+- `decline` means I said no.
+- `cancel` means I closed the form without deciding.
+
+I try `cancel` first. I send the same request again, with a new ID and my answer in `inputResponses`.
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: hand_over' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hand_over","arguments":{"service":"api"},"inputResponses":{"form":{"action":"cancel"}},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{},"url":{}}}}}}'
+```
+
+```text title="The text in the result"
+The user closed the form without an answer. Nothing changed. Ask them before you try again.
+```
+
+If I send `decline` instead, the text is `The user said no. sam stays on call.` The model reads this text. After a no I'd want it to stop, but after a closed form it can ask me what I'd like to do.
+
+I could also never answer at all. The server wouldn't find out, and it doesn't have to, because it isn't waiting for me.
+
+## The answer raises a question
+
+Now I fill in the form and pick Kim.
+
+```bash
+reply=$(curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: hand_over' \
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hand_over","arguments":{"service":"api"},"inputResponses":{"form":{"action":"accept","content":{"to":"kim","from":"2026-12-28","days":7,"topics":["incidents","follow-ups"]}}},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{},"url":{}}}}}}')
+printf '%s\n' "$reply"
+```
+
+```json title="tools/call response (trimmed, requestState shortened)"
+{
+  "result": {
+    "resultType": "input_required",
+    "inputRequests": {
+      "sure": {
+        "method": "elicitation/create",
+        "params": {
+          "message": "kim is already on call for search. Hand over api as well?",
+          "requestedSchema": {
+            "type": "object",
+            "properties": {
+              "sure": {
+                "type": "boolean",
+                "title": "Yes, do it"
+              }
+            },
+            "required": [
+              "sure"
+            ]
+          },
+          "mode": "form"
+        }
+      }
+    },
+    "requestState": "v1.eyJwIjp7InNlcnZpY2UiOiJhcGkiLCJmb3Jt..."
+  },
+  "jsonrpc": "2.0",
+  "id": 3
+}
+```
+
+The server has another question, and only because I picked Kim.
+
+At the end there's also something new, `requestState`. My next request only answers `sure`, without the form, and the server doesn't keep the form either. It packs what it needs into this string, and I have to send it back exactly as it is.
+
+The spec calls this pattern **multi round-trip requests**, and this is mine:
+
+```text
+me                                           handover server
+  |                                                 |
+  |-- hand over api ------------------------------->|
+  |<- form: who takes over? ------------------------|
+  |-- hand over api, form: kim -------------------->|
+  |<- sure? and requestState -----------------------|
+  |-- hand over api, sure: yes, requestState ------>|
+  |<- kim is on call for api -----------------------|
+```
+
+Every request brings along everything the server needs, so the next one could go to a different copy of the server. A server can ask back like this on `tools/call`, `resources/read` and `prompts/get`, and on nothing else.
+
+My last command kept the reply in a variable, so I can take the state out of it. It expires after ten minutes. If you get `Invalid or expired requestState` too early, send the form again and run this line again.
+
+```bash
+state=$(printf '%s' "$reply" | sed -n 's/.*"requestState":"\([^"]*\)".*/\1/p')
+```
+
+## What's in requestState
+
+The spec doesn't let a client look into this string or make any guesses about it. I'm playing the client here, so I shouldn't, but I'll do it once to see what's in there. In this server's format the part between the two dots is base64.
+
+```bash
+deno eval 'console.log(atob(Deno.args[0].split(".")[1].replaceAll("-","+").replaceAll("_","/")))' "$state"
+```
+
+```json title="The middle part, indented"
+{
+  "p": {
+    "service": "api",
+    "form": {
+      "to": "kim",
+      "from": "2026-12-28",
+      "days": 7,
+      "topics": ["incidents", "follow-ups"]
+    }
+  },
+  "exp": 1797894746,
+  "b": "5kqmOlB2TLxh2S6Ut9c5mg"
+}
+```
+
+There's my form, `exp` is the time it expires, and `b` ties it to the method, here `tools/call`. It's only encoded and not encrypted, so a server shouldn't put a secret in there like this.
+
+I can read it, but can I also change it? The part after the second dot is a signature, made with a key that only the server has. I add one letter to the end of it and send my yes along.
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: hand_over' \
+  -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hand_over","arguments":{"service":"api"},"inputResponses":{"sure":{"action":"accept","content":{"sure":true}}},"requestState":"'"$state"'x","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{},"url":{}}}}}}'
+```
+
+```json title="The answer"
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "error": {
+    "code": -32602,
+    "message": "Invalid or expired requestState",
+    "data": {
+      "reason": "invalid_request_state"
+    }
+  }
+}
+```
+
+If you write a server, you have to treat whatever comes back in `requestState` as input from an attacker. When it decides anything that matters, you need something like a signature, and you must refuse a state that was changed. It should also expire soon and say which request and, with a login, which user it belongs to. Then nobody can use a state that was made for somebody else.
+
+A signature doesn't stop me from sending the same valid state twice. If that would do damage, the server has to remember which ones it has already used.
+
+Now I send it without the extra letter.
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: hand_over' \
+  -d '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"hand_over","arguments":{"service":"api"},"inputResponses":{"sure":{"action":"accept","content":{"sure":true}}},"requestState":"'"$state"'","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{},"url":{}}}}}}'
+```
+
+```text title="The text in the result"
+kim is on call for api from 2026-12-28 for 7 days. The note covers incidents, follow-ups.
+```
+
+My last request had only the service and a yes in it. Kim, the date and the topics came out of `requestState`.
+
+## Not in the chat, please
+
+The server can also connect my pager, and for that it wants a key. With a text field in a form the key would go through the host, where it could end up in a log or even in front of the model.
+
+That's why the spec forbids asking for passwords or API keys in a form. A server has to send me to a web page for those, and that's the second kind of elicitation, **URL mode**.
+
+```bash
+reply=$(curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: connect_pager' \
+  -d '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"connect_pager","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{},"url":{}}}}}}')
+printf '%s\n' "$reply"
+```
+
+```json title="tools/call response (trimmed, requestState shortened)"
+{
+  "result": {
+    "resultType": "input_required",
+    "inputRequests": {
+      "pager": {
+        "method": "elicitation/create",
+        "params": {
+          "message": "Enter your pager key on this page.",
+          "url": "http://127.0.0.1:3001/pager?link=574c451b-34b8-4163-8881-c7ad5dca5457",
+          "mode": "url"
+        }
+      }
+    },
+    "requestState": "v1.eyJwIjp7InBhZ2VyIjoiNTc0YzQ1MWIt..."
+  },
+  "jsonrpc": "2.0",
+  "id": 6
+}
+```
+
+`mode` is `url`, and there's a link where the schema was. What I type on that page goes from my browser straight to the server. This time the server does keep something, the link and later the key, and `requestState` only says which link is mine.
+
+I take the new state out of the reply.
+
+```bash
+state=$(printf '%s' "$reply" | sed -n 's/.*"requestState":"\([^"]*\)".*/\1/p')
+```
+
+I don't open the page yet and send `accept` anyway. It has no content here and only says that I agreed to open the link, not that I'm done.
+
+```bash
+curl -sS http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: connect_pager' \
+  -d '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"connect_pager","arguments":{},"inputResponses":{"pager":{"action":"accept"}},"requestState":"'"$state"'","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{},"url":{}}}}}}'
+```
+
+I get the same question again, with the same link, because no key has arrived yet. Nobody tells the client when I'm done on the page. It only finds out by sending the request again, so a host should give me something like a "Continue" button.
+
+Now I open the link in a browser, type something into the field and click "Connect". Please don't use a real key, it's a demo. When the page says "Done.", I send the last request once more, with `"id":8`.
+
+```text title="The text in the result"
+The pager is connected.
+```
+
+The key isn't in any of the messages in my terminal. A server can do the same when it needs access to your GitHub account or wants you to pay for something.
+
+This isn't how you log in to the MCP server itself, though. That's in [the authorization part](/read/4-authorization).
+
+## Whose link is it?
+
+A link has a problem a form doesn't have, because I can send it to somebody else.
+
+Imagine a server that connects to a calendar this way, and we both use it. I call the tool, get my link and send it to you. You know the server and the page looks right, so you log in to your calendar. If the server only looks at the link, it now thinks your calendar is mine.
+
+So the server has to check that the person who opens the page is the one who made the request, for example because they're logged in on that page with the same account. My demo has no users, so it can't check that, but a real server must.
+
+The spec has rules for the client too.
+
+- It must show me the whole address and ask before it opens the link.
+- It must not fetch the page on its own, not even for a preview.
+- It must open the page where neither the client nor the model can read along. My normal browser is fine, but a web view the app can look into isn't.
+
+<Aside variant="tip">
+Look at the domain before you agree. A server can send you to any page it likes, and a fake login page can look exactly like the real one.
+</Aside>
+
+## A client that can't be asked
+
+All my requests said `"elicitation":{"form":{},"url":{}}`, so the server was allowed to use both kinds. A client that sends only `"elicitation":{}` gets forms and no links, to stay compatible with older clients. Without `elicitation` the server must not ask at all, and in [the tools part](/read/1-tools) I got an error for that.
+
+If your tool can't ask, an error is fine. Often it's nicer to tell the model what's missing and let it ask me in the chat, but never for a key or a password.
+
+I stop the server with Ctrl-C in its terminal and clean up there.
+
+```bash
+cd ~ && rm -r "$demo_dir"
+```
+
+## What's next
+
+I skipped that `inputRequests` can have several questions in it, and they don't all have to be for me. A server can also ask the client for a list of folders, or to run a prompt through its model. Both are deprecated, and they get [their own part](/read/9-sampling-and-roots) later.
+
+In this series I keep cutting things out of the replies or putting them off, like pages, caching hints and icons. Next time I'll look at all of that.

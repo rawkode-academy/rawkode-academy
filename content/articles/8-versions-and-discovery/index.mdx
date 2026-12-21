@@ -1,0 +1,290 @@
+---
+title: "What If Your MCP Server Is Older Than Your Client?"
+subtitle: "I ask a server for a version that doesn't exist, speak last year's MCP to it, and look at what's on its way out. Based on spec version 2026-07-28."
+description: "How MCP clients and servers of different ages find a common version: server/discover, error -32022, the 2025 handshake, extensions, and what is deprecated."
+type: guide
+publishedAt: 2026-12-21
+authors:
+  - icepuma
+series: understanding-mcp
+resources:
+  - title: Versioning and Compatibility
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning
+    description: How both sides agree on a version, with a table of all combinations.
+    category: documentation
+  - title: Discovery
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/server/discover
+    description: The request every server on this version has to answer.
+    category: documentation
+  - title: Deprecated features
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/deprecated
+    description: What is on its way out, and what to use instead.
+    category: documentation
+  - title: Key changes
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/changelog
+    description: Everything that changed since 2025-11-25.
+    category: documentation
+  - title: The on-call example server
+    type: url
+    url: https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/server.ts
+    description: The server I use in this part, one TypeScript file.
+    category: code
+---
+
+import Aside from "@/components/Aside.astro";
+
+Every request in this series has the same date in it, `2026-07-28`. It's the version of MCP I'm speaking, and sooner or later the other side speaks a different one. Your editor got an update this morning, the server on your machine is from last winter, and somehow they still have to talk. I want to know how they do that.
+
+<Aside variant="info">
+I use MCP **2026-07-28** and the [oncall server](https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/server.ts) from [the tools part](/read/1-tools), over stdio. It's a single file and needs [Deno](https://deno.com) 2. The shell commands are for bash or zsh. I paste each request as one line into the terminal where the server is waiting, and I indent the replies.
+</Aside>
+
+I download the server into a new folder and start it.
+
+```bash
+demo_dir=$(mktemp -d "${TMPDIR:-/tmp}/mcp-demo.XXXXXX") &&
+  cd "$demo_dir" &&
+  curl -fsSLo oncall.ts https://raw.githubusercontent.com/rawkode-academy/rawkode-academy/main/content/examples/mcp-oncall/server.ts
+```
+
+```bash
+deno run oncall.ts
+```
+
+The server prints `On-call example server running on stdio` and waits.
+
+## A date from the future
+
+My first request is `server/discover`, which asks a server what it can do. I say I speak a version that doesn't exist:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2027-01-01","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+```json title="The answer"
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "error": {
+    "code": -32022,
+    "message": "Unsupported protocol version: 2027-01-01",
+    "data": {
+      "supported": [
+        "2026-07-28"
+      ],
+      "requested": "2027-01-01"
+    }
+  }
+}
+```
+
+The server refuses and says what would work. A client should pick a version from `supported` that it knows too and send the request again. If there's none, it should tell the user.
+
+There's no separate step for agreeing on a version. Every request brings its version along and is accepted or refused on its own, so a tool call with that date would have got the same error. Over HTTP the version is also in the `MCP-Protocol-Version` header, and the two have to match.
+
+I can also ask with a version the server knows:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+The answer lists the `supportedVersions` and what the server offers. The whole reply is in [the tools part](/read/1-tools). A client doesn't have to call this, but it's a quick way to show a user what a server can do. A server can also add `instructions`, a text that tells the model how to use it. Its name is in there as well, but nobody checks that, so a client shouldn't base any decision on it.
+
+## Speaking 2025
+
+Before this version there was a handshake. The client opened with `initialize`, the server answered, the client confirmed, and only then did the work start. Servers and clients written for the older versions still do it that way.
+
+The oncall server knows the old way too, even though its error only named `2026-07-28`. Over stdio it sticks with the way I opened the connection, so I end it with Ctrl-D on a blank line and start it again with the same command. Now I speak like a client from last year:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"elicitation":{}},"clientInfo":{"name":"by-hand","version":"0.1.0"}}}
+```
+
+```json title="initialize response"
+{
+  "result": {
+    "protocolVersion": "2025-11-25",
+    "capabilities": {
+      "resources": {
+        "subscribe": true,
+        "listChanged": true
+      },
+      "tools": {
+        "listChanged": true
+      },
+      "completions": {},
+      "prompts": {
+        "listChanged": true
+      }
+    },
+    "serverInfo": {
+      "name": "oncall-example",
+      "version": "1.0.0"
+    }
+  },
+  "jsonrpc": "2.0",
+  "id": 1
+}
+```
+
+It's mostly the same information as in discovery, in different places. I confirm with a notification, which gets no answer:
+
+```json
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+```
+
+From here on the server remembers who I am and what I support, so my requests don't need `_meta`. I resolve a sev1 incident, and the server asks before it does that:
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"resolve_incident","arguments":{"id":"INC-102","note":"rolled back api"}}}
+```
+
+```json title="What comes back (trimmed)"
+{
+  "method": "elicitation/create",
+  "params": {
+    "message": "INC-102 is a sev1 (api: 5xx rate at 4%). Resolving it stops the paging. Resolve it?",
+    "requestedSchema": {
+      "type": "object",
+      "properties": {
+        "confirm": {
+          "type": "boolean",
+          "title": "Yes, resolve it"
+        }
+      },
+      "required": [
+        "confirm"
+      ]
+    },
+    "mode": "form"
+  },
+  "jsonrpc": "2.0",
+  "id": 0
+}
+```
+
+This isn't the answer to my request 3. It's a request from the server to me, with a `method` and its own `id`, 0, and my call is still open. I send back a result with that `id`:
+
+```json
+{"jsonrpc":"2.0","id":0,"result":{"action":"accept","content":{"confirm":true}}}
+```
+
+Now the answer to request 3 arrives, with the text `INC-102 resolved`.
+
+Here's the whole conversation, and below it the same thing in the new version:
+
+```text title="2025"
+client                               server
+  |                                     |
+  |-- initialize ---------------------->|
+  |<- version, capabilities ------------|
+  |-- notifications/initialized ------->|
+  |-- tools/call ---------------------->|
+  |<- elicitation/create ---------------|
+  |-- yes ----------------------------->|
+  |<- result of the call ---------------|
+```
+
+```text title="2026-07-28"
+client                               server
+  |                                     |
+  |-- tools/call ---------------------->|
+  |<- input_required -------------------|
+  |-- tools/call, and yes ------------->|
+  |<- result of the call ---------------|
+```
+
+In the new version the question comes as a result with `input_required`, and I [send my call again](/read/1-tools) with the answer. In the old one the call stays open while the server waits for me. That's fine on my own machine, but in the cloud there are often several copies of a server, and my answer has to reach the one that asked. That's why servers no longer send requests to the client. The handshake went for a similar reason, because every copy would have to know about it.
+
+## How a client notices an old server
+
+The spec calls versions with the handshake **legacy** and versions with `_meta` in every request **modern**. A client or a server can support both. Such a client tries the modern way first, and how it notices an old server depends on the transport.
+
+- Over stdio it sends `server/discover` before anything else. If it gets a normal answer or an error that only modern servers send, like the `-32022` from above, the server is modern. Any other error, or no answer at all, means legacy, and the client sends `initialize`.
+- Over HTTP it simply sends its first request. If a `400` comes back without such an error in the body, it tries the handshake.
+
+| | Modern server | Server that knows both | Legacy server |
+|---|---|---|---|
+| **Modern client** | works | works | doesn't work |
+| **Client that knows both** | works | works | works |
+| **Legacy client** | doesn't work | works | works |
+
+It only fails when one side is modern, the other is legacy and neither knows both. An old client can't know about versions that came after it, so the spec asks a modern server to name its versions in the error it sends back to `initialize`. That message may be all the user gets to see.
+
+If you write a server, the SDK may do this for you. The TypeScript SDK I use answers old clients unless its `legacy` option says `reject`.
+
+## Extensions
+
+The dates are versions of the core. Something optional on top of it is an **extension**, with its own document and a name with a prefix, like `io.modelcontextprotocol/tasks`. For your own extension you use a domain you own in reverse, like `com.example/my-thing`.
+
+Both sides say which extensions they support, the client in the capabilities of each request and the server in its discovery answer:
+
+```json title="In the capabilities, on either side"
+{
+  "extensions": {
+    "io.modelcontextprotocol/tasks": {}
+  }
+}
+```
+
+The empty braces are for settings. If only one side supports the extension, that side goes on without it or refuses the request with an error. SDKs keep extensions off until the developer turns them on.
+
+An official extension has one of three stages, Experimental, Beta or Stable. Before Stable it can still break, and after that only with a new version of the core. The last five parts of this series are about extensions.
+
+## What's deprecated
+
+Features also leave the spec, and there's now [a rule](https://modelcontextprotocol.io/community/feature-lifecycle) for that. They're marked as deprecated first and keep working for at least twelve months before a new version may drop them. Only a security problem can shorten that. This is [the official list](https://modelcontextprotocol.io/specification/2026-07-28/deprecated):
+
+| Deprecated | What to use instead |
+|---|---|
+| Roots | A tool argument, a resource address or the server's own configuration |
+| Sampling | The server calls a model provider itself |
+| Log messages over MCP | `stderr` over stdio, or OpenTelemetry |
+| Dynamic Client Registration | A client ID that's a URL, see [the authorization part](/read/4-authorization) |
+| The old transport with two endpoints, HTTP+SSE | Streamable HTTP |
+| `includeContext` with `thisServer` or `allServers`, a part of sampling | Leave it out |
+
+The first four were deprecated with this version, so they normally stay until July 2027 at least. The old transport was deprecated earlier and can go with the next version.
+
+Some things are already gone. In older posts you'll still read about the handshake, session IDs, `ping` and resuming a broken stream, and a server that supports both ways can still offer them to old clients.
+
+## Before the first request
+
+All of this needs the server's address, and often that's a URL somebody pasted into a configuration file. **[Server Cards](https://modelcontextprotocol.io/seps/2127-mcp-server-cards)**, an extension in Beta, let a client find it. A server puts a small JSON file next to its address:
+
+```json title="https://oncall.example.com/mcp/server-card"
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+  "name": "com.example/oncall",
+  "version": "1.0.0",
+  "title": "On-call",
+  "description": "Incidents, runbooks and who is on call.",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://oncall.example.com/mcp",
+      "supportedProtocolVersions": [
+        "2026-07-28"
+      ]
+    }
+  ]
+}
+```
+
+A client can read this with a plain HTTP GET, before it speaks any MCP. A website can list its cards in a catalog at `/.well-known/ai-catalog.json`, so `example.com` is all a client has to know.
+
+The card doesn't list the tools. A client gets those from the running server with `tools/list`, and if the card and the server disagree, the client should believe the server. The oncall server has no card, because it only runs on my laptop.
+
+I press Ctrl-D and clean up.
+
+```bash
+cd ~ && rm -r "$demo_dir"
+```
+
+## What's next
+
+In [the next part](/read/9-sampling-and-roots) I try two features from the deprecated list, sampling and roots. You shouldn't use them for something new, but I want to see a server borrow my host's model once before that's gone.
