@@ -14,7 +14,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import academy.rawkode.dern.DernApplication
-import academy.rawkode.dern.DernClipboard
 import academy.rawkode.dern.client
 import academy.rawkode.dern.core.AutofillTarget
 import academy.rawkode.dern.core.DernClient
@@ -376,7 +375,7 @@ class ProcessTextActivity : FragmentActivity() {
                     !readOnly -> returnValue(
                         client.autofillFillField(entry.vault, entry.name, choice.id, callerTarget(), confirmation),
                     )
-                    app.rustOwnsSession -> {
+                    else -> {
                         val status = client.autofillCopyField(
                             entry.vault,
                             entry.name,
@@ -386,11 +385,6 @@ class ProcessTextActivity : FragmentActivity() {
                         )
                         copied(status.expiresInSecs?.toLong())
                     }
-                    else -> legacyCopy(
-                        entry.name,
-                        choice,
-                        client.autofillFillField(entry.vault, entry.name, choice.id, callerTarget(), confirmation),
-                    )
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -422,25 +416,5 @@ class ProcessTextActivity : FragmentActivity() {
         ).show()
         setResult(Activity.RESULT_CANCELED)
         finish()
-    }
-
-    /**
-     * The Flutter app's copy, until it is deleted: its legacy client has no
-     * clipboard sink, so Kotlin's clipboard keeps the policy it shipped with.
-     */
-    private fun legacyCopy(itemName: String, choice: FillFieldChoice, value: String) {
-        DernClipboard.copy(
-            context = this,
-            value = value,
-            sensitive = choice.sensitive,
-            label = "$itemName · ${choice.label}",
-            showPreTiramisuToast = true,
-        )
-        copied(if (choice.sensitive) LEGACY_CLEAR_SECS else null)
-    }
-
-    private companion object {
-        /** DernClipboard.copy's own TTL, which only the Flutter app's copy still uses. */
-        const val LEGACY_CLEAR_SECS = 60L
     }
 }

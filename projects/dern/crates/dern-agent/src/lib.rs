@@ -40,8 +40,8 @@ pub use clipboard::{
 };
 pub use error::{AgentError, AgentErrorCode, Result};
 pub use ipc::{
-    AGENT_SOCKET_ENV, IpcListener, IpcStream, MAX_IPC_FRAME_BYTES, PeerIdentity, PeerPolicy,
-    connect_ipc, default_socket_path, socket_path_for_home,
+    AGENT_SOCKET_ENV, DERN_HOME_ENV, IpcListener, IpcStream, MAX_IPC_FRAME_BYTES, PeerIdentity,
+    PeerPolicy, connect_ipc, default_home, default_socket_path, socket_path_for_home,
 };
 pub use nmh::{
     ExtensionAllowlist, MAX_NMH_FRAME_BYTES, NmhChannel, NmhClientSession, NmhServerSession,

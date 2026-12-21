@@ -4,6 +4,6 @@
   "path": "/usr/local/bin/dern-nmh",
   "type": "stdio",
   "allowed_origins": [
-    "chrome-extension://REPLACE_WITH_CHROME_EXTENSION_ID/"
+    "chrome-extension://lknjbncofofgcgdcdkaenhcpljimjhoa/"
   ]
 }

@@ -22,7 +22,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import academy.rawkode.dern.DernApplication
-import academy.rawkode.dern.DernClipboard
 import academy.rawkode.dern.platform.R
 import academy.rawkode.dern.client
 import academy.rawkode.dern.core.AutofillTarget
@@ -389,32 +388,20 @@ class AutofillActivity : FragmentActivity() {
         }
         val dataset = Suggestions(this, form, keyboard).filled(fill.name, username, values)
         if (form.otpIds.isEmpty() && code != null) {
-            copyCodeAndFinish(fill.name, code, dataset, epoch)
+            copyCodeAndFinish(code, dataset, epoch)
         } else {
             finishWithDataset(dataset)
         }
     }
 
     /**
-     * Copies the one-time [code] of [name], which this screen has no field
-     * for, and fills [dataset]. The native app copies through Rust
-     * (`copy_secret`), which sets the TTL and wipes the clip on lock; the
-     * Flutter app's legacy client has no clipboard sink and keeps its
-     * Kotlin copy until it is deleted. A lock since [epoch] stops both the
-     * copy and the fill, and wipes a code that reached the clipboard.
+     * Copies the one-time [code], which this screen has no field for, and
+     * fills [dataset]. The copy goes through Rust (`copy_secret`), which
+     * sets the TTL and wipes the clip on lock. A lock since [epoch] stops
+     * both the copy and the fill, and wipes a code that reached the
+     * clipboard.
      */
-    private fun copyCodeAndFinish(name: String, code: String, dataset: Dataset, epoch: Long) {
-        if (!app.rustOwnsSession) {
-            DernClipboard.copy(
-                context = this,
-                value = code,
-                sensitive = true,
-                label = "$name one-time code",
-                showPreTiramisuToast = true,
-            )
-            finishWithDataset(dataset)
-            return
-        }
+    private fun copyCodeAndFinish(code: String, dataset: Dataset, epoch: Long) {
         lifecycleScope.launch {
             if (app.lockEpoch.value != epoch) return@launch
             val copied = try {

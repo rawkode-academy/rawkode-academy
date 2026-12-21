@@ -6,8 +6,9 @@ use anyhow::{Result, bail};
 use rivetkit::SqliteTransaction;
 use rivetkit::prelude::*;
 use tartan_identity_api::{
-    Authenticate, Authenticated, CLI_SESSION_PREFIX, CreateSession, Credential, CredentialKind,
-    EndSession, ListSessions, MAX_DEVICE_CHARS, NewSession, SessionInfo, SessionKind, TokenScope,
+    Authenticate, Authenticated, CLI_SESSION_PREFIX, CreateMcpSession, CreateSession, Credential,
+    CredentialKind, EndSession, ListSessions, MAX_DEVICE_CHARS, MCP_SESSION_PREFIX, NewSession,
+    SessionInfo, SessionKind, TokenScope,
 };
 
 use super::accounts::credential_facts;
@@ -22,6 +23,9 @@ use crate::sql::{
 pub(super) const SESSION_LIFETIME_MS: i64 = 30 * DAY_MS;
 /// A session ends after this long without use.
 pub(super) const SESSION_IDLE_MS: i64 = 7 * DAY_MS;
+/// An MCP session ends this long after it was last used: each use, recorded at most once an
+/// hour, moves its expiry this far ahead, so a connector in use stays connected.
+const MCP_SESSION_LIFETIME_MS: i64 = 30 * DAY_MS;
 /// `last_used_at` is written at most this often per credential.
 const LAST_USED_EVERY_MS: i64 = HOUR_MS;
 /// The longest browser user agent kept.
@@ -33,6 +37,7 @@ fn kind_from_str(kind: &str) -> Option<SessionKind> {
     match kind {
         "browser" => Some(SessionKind::Browser),
         "cli" => Some(SessionKind::Cli),
+        "mcp" => Some(SessionKind::Mcp),
         _ => None,
     }
 }
@@ -44,7 +49,7 @@ fn device_text(kind: SessionKind, device: Option<String>) -> Result<Option<Strin
         return Ok(None);
     };
     match kind {
-        SessionKind::Cli => {
+        SessionKind::Cli | SessionKind::Mcp => {
             if !is_display_text(&device, MAX_DEVICE_CHARS) {
                 bail!("a device name is 1 to {MAX_DEVICE_CHARS} printable characters");
             }
@@ -71,9 +76,14 @@ pub(super) async fn insert_session(
     let secret = match kind {
         SessionKind::Browser => random_secret()?,
         SessionKind::Cli => format!("{CLI_SESSION_PREFIX}{}", random_secret()?),
+        SessionKind::Mcp => format!("{MCP_SESSION_PREFIX}{}", random_secret()?),
     };
     let id = ulid::Ulid::new().to_string();
-    let expires_at = now + SESSION_LIFETIME_MS;
+    let expires_at = now
+        + match kind {
+            SessionKind::Mcp => MCP_SESSION_LIFETIME_MS,
+            SessionKind::Browser | SessionKind::Cli => SESSION_LIFETIME_MS,
+        };
     tx.execute(
         "INSERT INTO sessions
          (id, secret_sha256, account, kind, device, created_at, expires_at, last_used_at)
@@ -98,7 +108,7 @@ pub(super) async fn insert_session(
     })
 }
 
-/// The live session `id`, as `(account, kind)`.
+/// The live browser or CLI session `id`, as `(account, kind)`. An MCP session never counts.
 pub(super) async fn live_session(
     tx: &SqliteTransaction,
     id: &str,
@@ -106,7 +116,8 @@ pub(super) async fn live_session(
 ) -> Result<Option<(String, SessionKind)>> {
     let result = tx
         .execute(
-            "SELECT account, kind FROM sessions WHERE id = ? AND expires_at > ? AND last_used_at > ?",
+            "SELECT account, kind FROM sessions
+             WHERE id = ? AND kind != 'mcp' AND expires_at > ? AND last_used_at > ?",
             Some(vec![
                 param_text(id),
                 param_integer(now),
@@ -136,6 +147,35 @@ impl Handler<CreateSession> for Identity {
     }
 }
 
+impl Handler<CreateMcpSession> for Identity {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: CreateMcpSession,
+    ) -> Result<NewSession> {
+        crate::actors::trace_actor_rpc("identity", CreateMcpSession::NAME, async move {
+            require_account(&action.account)?;
+            let device = device_text(SessionKind::Mcp, action.device)?;
+            let now = now_ms();
+            crate::sql::run_tx(ctx.sql(), "create_mcp_session", move |tx| async move {
+                let session =
+                    insert_session(&tx, &action.account, SessionKind::Mcp, device, now).await?;
+                tx.execute(
+                    "UPDATE sessions SET mcp_write = ? WHERE id = ?",
+                    Some(vec![
+                        param_integer(i64::from(action.write)),
+                        param_text(session.id.as_str()),
+                    ]),
+                )
+                .await?;
+                Ok(session)
+            })
+            .await
+        })
+        .await
+    }
+}
+
 impl Handler<Authenticate> for Identity {
     async fn handle(
         self: Arc<Self>,
@@ -146,6 +186,7 @@ impl Handler<Authenticate> for Identity {
             let kind = match action.kind {
                 CredentialKind::BrowserSession => "browser_session",
                 CredentialKind::CliSession => "cli_session",
+                CredentialKind::McpSession => "mcp_session",
                 CredentialKind::Token => "token",
             };
             let Some(digest) = digest_from_hex(&action.secret_sha256) else {
@@ -160,6 +201,9 @@ impl Handler<Authenticate> for Identity {
                     }
                     CredentialKind::CliSession => {
                         authenticate_session(&tx, digest, SessionKind::Cli, now).await
+                    }
+                    CredentialKind::McpSession => {
+                        authenticate_session(&tx, digest, SessionKind::Mcp, now).await
                     }
                     CredentialKind::Token => authenticate_token(&tx, digest, now).await,
                 }
@@ -185,7 +229,8 @@ async fn authenticate_session(
 ) -> Result<Option<Authenticated>> {
     let result = tx
         .execute(
-            "SELECT id, account, kind, expires_at, last_used_at FROM sessions WHERE secret_sha256 = ?",
+            "SELECT id, account, kind, expires_at, last_used_at, mcp_write FROM sessions
+             WHERE secret_sha256 = ?",
             Some(vec![param_blob(digest)]),
         )
         .await?;
@@ -195,17 +240,35 @@ async fn authenticate_session(
     let (id, account) = (text(row, 0)?, text(row, 1)?);
     let kind = kind_from_str(&text(row, 2)?);
     let (expires_at, last_used_at) = (integer(row, 3)?, integer(row, 4)?);
-    // A cookie value presented as a bearer secret, or the reverse, is refused.
-    if kind != Some(expected) || expires_at <= now || last_used_at <= now - SESSION_IDLE_MS {
+    let mcp = expected == SessionKind::Mcp;
+    // A cookie value presented as a bearer secret, or the reverse, is refused. An MCP session
+    // has no idle limit: its expiry slides instead.
+    if kind != Some(expected)
+        || expires_at <= now
+        || (!mcp && last_used_at <= now - SESSION_IDLE_MS)
+    {
         return Ok(None);
     }
     if now - last_used_at >= LAST_USED_EVERY_MS {
-        tx.execute(
-            "UPDATE sessions SET last_used_at = ? WHERE id = ?",
-            Some(vec![param_integer(now), param_text(id.as_str())]),
-        )
-        .await?;
+        if mcp {
+            tx.execute(
+                "UPDATE sessions SET last_used_at = ?, expires_at = ? WHERE id = ?",
+                Some(vec![
+                    param_integer(now),
+                    param_integer(now + MCP_SESSION_LIFETIME_MS),
+                    param_text(id.as_str()),
+                ]),
+            )
+            .await?;
+        } else {
+            tx.execute(
+                "UPDATE sessions SET last_used_at = ? WHERE id = ?",
+                Some(vec![param_integer(now), param_text(id.as_str())]),
+            )
+            .await?;
+        }
     }
+    let mcp_write = mcp && integer(row, 5)? != 0;
     let Some(facts) = credential_facts(tx, &account).await? else {
         return Ok(None);
     };
@@ -214,7 +277,11 @@ async fn authenticate_session(
         name: facts.name,
         did: facts.did,
         references: facts.references,
-        credential: Credential::Session { id, kind: expected },
+        credential: Credential::Session {
+            id,
+            kind: expected,
+            mcp_write,
+        },
     }))
 }
 
@@ -281,7 +348,7 @@ impl Handler<ListSessions> for Identity {
                 .sql()
                 .query(
                     "SELECT id, kind, device, created_at, last_used_at, expires_at FROM sessions
-                     WHERE account = ? AND expires_at > ? AND last_used_at > ?
+                     WHERE account = ? AND expires_at > ? AND (kind = 'mcp' OR last_used_at > ?)
                      ORDER BY created_at DESC, id DESC LIMIT ?",
                     Some(vec![
                         param_text(action.account.as_str()),

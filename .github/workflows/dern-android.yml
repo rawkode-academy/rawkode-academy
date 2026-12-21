@@ -56,7 +56,6 @@ on:
     - projects/dern/apps/android/platform/src/uniffi/**
     - projects/dern/apps/android/settings.gradle.kts
     - projects/dern/apps/android/settings.gradle.kts/**
-    - projects/dern/apps/flutter/android/**
     - projects/dern/crates/**
     - projects/dern/docs/android-conformance.md
     - projects/dern/docs/android-conformance.md/**
@@ -76,8 +75,6 @@ on:
     - projects/dern/scripts/android-secret-release.test.mjs/**
     - projects/dern/scripts/android-signer.test.mjs
     - projects/dern/scripts/android-signer.test.mjs/**
-    - projects/dern/scripts/android-single-copy.test.mjs
-    - projects/dern/scripts/android-single-copy.test.mjs/**
     - projects/dern/scripts/android-verify-bundle.sh
     - projects/dern/scripts/android-verify-bundle.sh/**
     - projects/dern/scripts/android-verify-bundle.test.mjs
@@ -144,7 +141,6 @@ on:
     - projects/dern/apps/android/platform/src/uniffi/**
     - projects/dern/apps/android/settings.gradle.kts
     - projects/dern/apps/android/settings.gradle.kts/**
-    - projects/dern/apps/flutter/android/**
     - projects/dern/crates/**
     - projects/dern/docs/android-conformance.md
     - projects/dern/docs/android-conformance.md/**
@@ -164,8 +160,6 @@ on:
     - projects/dern/scripts/android-secret-release.test.mjs/**
     - projects/dern/scripts/android-signer.test.mjs
     - projects/dern/scripts/android-signer.test.mjs/**
-    - projects/dern/scripts/android-single-copy.test.mjs
-    - projects/dern/scripts/android-single-copy.test.mjs/**
     - projects/dern/scripts/android-verify-bundle.sh
     - projects/dern/scripts/android-verify-bundle.sh/**
     - projects/dern/scripts/android-verify-bundle.test.mjs

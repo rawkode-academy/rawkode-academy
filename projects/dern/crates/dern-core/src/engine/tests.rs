@@ -3728,6 +3728,103 @@ async fn rich_items_search_index_archive_and_trash_lifecycle() {
     );
 }
 
+/// Alice and Bob both write v2 of `api` on top of v1, as two writers that
+/// were offline would. Returns the item id and both v2 records' passwords.
+async fn forked_team_item(alice: &TestEngine, bob: &TestEngine, team: &VaultRef) -> String {
+    let v1 = alice
+        .put_item(team, login("api", "secret-1"))
+        .await
+        .unwrap();
+    let alice_view = alice.open_vault(team).await.unwrap();
+    let bob_view = bob.open_vault(team).await.unwrap();
+    for (who, view, password) in [(alice, &alice_view, "alice-v2"), (bob, &bob_view, "bob-v2")] {
+        let mut pt = ItemPlaintext::new("api", ItemType::parse("#Login").unwrap());
+        pt.fields = BTreeMap::from([("password".into(), password.into())]);
+        forge_item(who, view, &v1.item_id, 2, Some(v1.digest()), &pt).await;
+    }
+    v1.item_id
+}
+
+#[tokio::test]
+async fn an_ordinary_edit_cannot_bury_a_concurrent_branch() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let item_id = forked_team_item(&alice, &bob, &team).await;
+    assert_eq!(alice.list_conflicts(&team).await.unwrap().len(), 1);
+
+    // Every ordinary write on either side is refused while the branches stand.
+    for who in [&alice, &bob] {
+        let err = who
+            .put_item(&team, login("api", "overwrite"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::UnresolvedConflict { item_id: id, branches: 1 } if *id == item_id),
+            "{err:?}"
+        );
+        let err = who.set_item_favorite(&team, "api", true).await.unwrap_err();
+        assert!(matches!(err, Error::UnresolvedConflict { .. }), "{err:?}");
+        let err = who.trash_item(&team, "api").await.unwrap_err();
+        assert!(matches!(err, Error::UnresolvedConflict { .. }), "{err:?}");
+    }
+    // Nothing was written: both branches are still there.
+    let conflicts = alice.list_conflicts(&team).await.unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].winner.record.version, 2);
+
+    // Choosing the losing branch settles it, and edits work again on top.
+    let losing = conflicts[0].branches[0].clone();
+    let resolved = bob
+        .resolve_conflict_with_branch(&team, &item_id, losing.record.digest())
+        .await
+        .unwrap();
+    assert_eq!(resolved.version, 3);
+    assert!(alice.list_conflicts(&team).await.unwrap().is_empty());
+    let edited = alice
+        .put_item(&team, login("api", "secret-4"))
+        .await
+        .unwrap();
+    assert_eq!(edited.version, 4);
+
+    // Both v2 branches stay in the history.
+    let mut passwords: Vec<_> = alice
+        .item_history(&team, "api")
+        .await
+        .unwrap()
+        .iter()
+        .map(|v| v.plaintext.fields["password"].clone())
+        .collect();
+    passwords.sort();
+    let mut expected = vec![
+        "alice-v2".to_owned(),
+        "bob-v2".to_owned(),
+        losing.plaintext.fields["password"].clone(),
+        "secret-1".to_owned(),
+        "secret-4".to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(passwords, expected);
+}
+
+#[tokio::test]
+async fn resolving_with_new_content_supersedes_every_branch() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let item_id = forked_team_item(&alice, &bob, &team).await;
+    let mut chosen = RichItemInput::from(login("api", "merged"));
+    chosen.name = "api".into();
+    let rec = alice
+        .resolve_conflict(&team, &item_id, chosen)
+        .await
+        .unwrap();
+    assert_eq!(rec.version, 3);
+    assert!(bob.list_conflicts(&team).await.unwrap().is_empty());
+    assert_eq!(
+        bob.get_item(&team, "api").await.unwrap().plaintext.fields["password"],
+        "merged"
+    );
+}
+
 #[tokio::test]
 async fn item_history_restore_and_multiwriter_conflict_resolution() {
     let net = MemoryNetwork::new();
@@ -6313,4 +6410,148 @@ async fn revoked_vouched_device_cannot_resurrect_after_root_rotation_for_unpinne
     let verified = VerifiedAccount::verify("did:plc:alice", &recs, None, &BTreeSet::new()).unwrap();
     assert!(!verified.devices.contains_key(&revoked_id));
     assert!(verified.devices.contains_key(&active_vouched.device.id()));
+}
+
+/// Runs a short-code introduction between two engines by hand, as the
+/// driver would, with each person confirming only when the codes match.
+/// Returns the code each side showed, if it got that far.
+async fn introduce_with_code(
+    host: &TestEngine,
+    guest: &TestEngine,
+) -> (Option<String>, Option<String>) {
+    use crate::introduction::{Guest, Host, IntroductionEffect as E, IntroductionEvent as Ev};
+    let send = |effects: &[E]| {
+        effects.iter().find_map(|e| match e {
+            E::Send(p) => Some(p.clone()),
+            _ => None,
+        })
+    };
+    let code = |effects: &[E]| {
+        effects.iter().find_map(|e| match e {
+            E::ShowCode(c) => Some(c.clone()),
+            _ => None,
+        })
+    };
+    let host_did = host.me.did.clone();
+    let guest_did = guest.me.did.clone();
+    let h = Host::new(host.introduction_peers(&guest_did).await.unwrap()).unwrap();
+    let g = Guest::new(guest.introduction_peers(&host_did).await.unwrap()).unwrap();
+    let (h, e) = h.handle(Ev::Begin).unwrap();
+    let (g, e) = g.handle(Ev::Received(send(&e).unwrap())).unwrap();
+    let (h, he) = h.handle(Ev::Received(send(&e).unwrap())).unwrap();
+    let (g, ge) = g.handle(Ev::Received(send(&he).unwrap())).unwrap();
+    let (hc, gc) = (code(&he), code(&ge));
+    let matched = hc.is_some() && hc == gc;
+    if hc.is_some() {
+        let (_, effects) = h.handle(Ev::Decided(matched)).unwrap();
+        for e in effects {
+            if let E::Pin(anchor) = e {
+                host.confirm_account(&anchor).await.unwrap();
+            }
+        }
+    }
+    if gc.is_some() {
+        let (_, effects) = g.handle(Ev::Decided(matched)).unwrap();
+        for e in effects {
+            if let E::Pin(anchor) = e {
+                guest.confirm_account(&anchor).await.unwrap();
+            }
+        }
+    }
+    (hc, gc)
+}
+
+#[tokio::test]
+async fn teammates_confirm_each_other_with_a_short_code_then_share() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    let team = alice
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+
+    let (hc, gc) = introduce_with_code(&alice, &bob).await;
+    assert!(hc.is_some());
+    assert_eq!(hc, gc);
+    assert!(alice.is_confirmed("did:plc:bob").await.unwrap());
+    assert!(bob.is_confirmed("did:plc:alice").await.unwrap());
+
+    // The code did the job of the fingerprint: sharing and joining need
+    // nothing more.
+    alice
+        .share(&team, "did:plc:bob", Role::Writer, None)
+        .await
+        .unwrap();
+    bob.join_vault(&team, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_pds_serving_a_fake_root_cannot_get_a_teammate_pinned() {
+    use crate::introduction::{Guest, Host, IntroductionEffect as E, IntroductionEvent as Ev};
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    let alice_peers = alice.introduction_peers("did:plc:bob").await.unwrap();
+
+    // A well-formed account for Alice's DID under keys the attacker holds.
+    let elsewhere = MemoryNetwork::new();
+    let _ = account(&elsewhere, "did:plc:alice").await;
+    let fake = elsewhere
+        .client("did:plc:mallory", "mallory.test")
+        .account_records("did:plc:alice")
+        .await
+        .unwrap();
+    net.tamper_account("did:plc:alice", |records| *records = fake);
+    let bob_peers = bob.introduction_peers("did:plc:alice").await.unwrap();
+    assert_ne!(
+        bob_peers.other_fingerprint, alice_peers.my_fingerprint,
+        "Bob was served the fake root"
+    );
+
+    let send = |effects: &[E]| {
+        effects
+            .iter()
+            .find_map(|e| match e {
+                E::Send(p) => Some(p.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (h, e) = Host::new(alice_peers).unwrap().handle(Ev::Begin).unwrap();
+    let (g, e) = Guest::new(bob_peers)
+        .unwrap()
+        .handle(Ev::Received(send(&e)))
+        .unwrap();
+    let (_, he) = h.handle(Ev::Received(send(&e))).unwrap();
+    let (g, ge) = g.handle(Ev::Received(send(&he))).unwrap();
+    // The real reveal cannot open a commitment for the fake root, so Bob is
+    // never shown a code to confirm.
+    assert!(!ge.iter().any(|e| matches!(e, E::ShowCode(_))));
+    assert!(g.is_terminal());
+    assert!(!bob.is_confirmed("did:plc:alice").await.unwrap());
+}
+
+#[tokio::test]
+async fn an_offline_edit_waits_in_the_outbox_while_branches_stand() {
+    use crate::ports::OfflineWriteOp;
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let item_id = forked_team_item(&alice, &bob, &team).await;
+
+    let mut edit = ItemPlaintext::new("api", ItemType::parse("#Login").unwrap());
+    edit.fields = BTreeMap::from([("password".into(), "offline-edit".into())]);
+    let queued = alice
+        .queue_offline_write(&team, Some(&item_id), OfflineWriteOp::Upsert(edit))
+        .await
+        .unwrap();
+
+    let report = alice.flush_outbox(Some(&team)).await.unwrap();
+    assert_eq!(report.synced, Vec::<String>::new());
+    assert_eq!(report.conflicts.len(), 1);
+    assert_eq!(report.conflicts[0].write_id, queued.id);
+    // Nothing was written: both branches are still there to choose from.
+    let conflicts = alice.list_conflicts(&team).await.unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].winner.record.version, 2);
 }

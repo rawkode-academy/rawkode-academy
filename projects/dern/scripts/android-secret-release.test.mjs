@@ -16,7 +16,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
-const directories = ['apps/android', 'apps/flutter/android']
+const directories = ['apps/android']
 const packages = ['autofill', 'credential']
 const skipped = new Set(['build', 'generated', '.gradle'])
 

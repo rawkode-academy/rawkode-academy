@@ -20,6 +20,7 @@ use dern_core::pairing::{PairingMessage, PairingPost, PairingRole};
 use dern_core::ports::memory::MemoryTrust;
 use dern_core::ports::{Directory as _, PairingMailbox as _, SpacePolicy, SystemClock};
 use dern_core::vault::VaultRef;
+use dern_pairing::{IntroductionHooks, IntroductionTiming, drive_introduction};
 
 type DevEngine = Engine<AtprotoNetwork, MemoryTrust, SystemClock>;
 
@@ -154,10 +155,47 @@ async fn full_flow_against_real_pdses() {
     assert!(bob.open_vault(&team).await.is_err(), "bob must lose access");
     eprintln!("rotation ok");
 
+    verify_introduction(&alice, &bob).await;
+
     verify_purge_and_reinit(
         &devnet, &alice, &bob, &alice_did, &bob_did, &personal, &team,
     )
     .await;
+}
+
+/// Runs a short-code introduction between two accounts on different PDSes:
+/// the host's member space, the guest writing into it and both reading the
+/// other's repo there with space credentials.
+async fn verify_introduction(alice: &DevEngine, bob: &DevEngine) {
+    struct Yes;
+    #[async_trait::async_trait]
+    impl IntroductionHooks for Yes {
+        async fn approve(&self, _: &str) -> bool {
+            true
+        }
+    }
+    let alice_did = alice.identity().did.clone();
+    let bob_did = bob.identity().did.clone();
+    let a_peers = alice
+        .introduction_peers(&bob_did)
+        .await
+        .expect("alice peers");
+    let b_peers = bob.introduction_peers(&alice_did).await.expect("bob peers");
+    let timing = IntroductionTiming {
+        poll: std::time::Duration::from_millis(200),
+        timeout: std::time::Duration::from_secs(60),
+    };
+    let (a, b) = tokio::join!(
+        drive_introduction(alice.network(), a_peers, &Yes, timing),
+        drive_introduction(bob.network(), b_peers, &Yes, timing),
+    );
+    let a = a.expect("alice's side");
+    let b = b.expect("bob's side");
+    assert_eq!(a.did, bob_did);
+    assert_eq!(b.did, alice_did);
+    assert_eq!(a, bob.trust_anchor().await.unwrap());
+    assert_eq!(b, alice.trust_anchor().await.unwrap());
+    eprintln!("introduction ok");
 }
 
 async fn verify_purge_and_reinit(

@@ -24,10 +24,10 @@ import org.robolectric.annotation.Config
  * screenshots keeps `FLAG_SECURE`, and only MainActivity drops it.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(application = DernApplication::class, sdk = [35])
+@Config(application = SessionTestApplication::class, sdk = [35])
 class ScreenCaptureWiringTest {
-    private val app: DernApplication
-        get() = RuntimeEnvironment.getApplication() as DernApplication
+    private val app: SessionTestApplication
+        get() = RuntimeEnvironment.getApplication() as SessionTestApplication
 
     @After fun resetOptIn() {
         app.allowScreenCapture(false)
@@ -81,7 +81,10 @@ class ScreenCaptureWiringTest {
         assertFalse(isSecure(main))
         assertTrue(isSecure(sheet))
 
+        // lockNow only asks Rust to lock; the window rule runs when Rust's
+        // lock listener calls back.
         app.lockNow()
+        app.fake.rustLocked()
         idleMainLooper()
         assertTrue(isSecure(main))
         assertTrue(isSecure(sheet))

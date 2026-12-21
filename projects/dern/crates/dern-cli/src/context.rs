@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use dern_atproto::oauth::{self, GrantSink, Loopback, OAuthGrant};
+use dern_atproto::oauth::{self, GrantSink, Loopback, OAuthGrant, SharedGrant};
 use dern_atproto::{
     AtprotoNetwork, DidResolver as _, PlcResolver, Session, Xrpc, is_loopback_http,
     resolve_dns_anchor_at, resolve_identity,
@@ -245,14 +245,71 @@ impl Ctx {
                 .with_insecure_local(insecure_xrpc),
         );
         let s = if let Some(o) = &session.oauth {
-            Session::oauth(xrpc, to_grant(o), Some(self.grant_sink()?))
-                .context("resuming the OAuth session; run `dern login` to sign in again")?
+            Session::oauth_shared(
+                xrpc,
+                to_grant(o),
+                Some(self.grant_sink()?),
+                Some(self.shared_grant(&o.did)?),
+            )
+            .context("resuming the OAuth session; run `dern login` to sign in again")?
         } else {
             Session::login(xrpc, &session.pds, &session.identifier, &session.password)
                 .await
                 .with_context(|| format!("signing in to {}", sanitize_terminal(&session.pds)))?
         };
         Ok(AtprotoNetwork::new(s, resolver))
+    }
+
+    /// Serialises OAuth refreshes across `dern` processes using this home.
+    ///
+    /// Without it, two commands run at once could each spend the stored
+    /// single-use refresh token, and the server would end the grant of the
+    /// one that lost. The lock is an exclusive OS file lock on
+    /// `oauth-refresh.lock`, released when the guard drops or the process
+    /// exits; the loader reads the grant the keyring now holds for `did`.
+    fn shared_grant(&self, did: &str) -> Result<SharedGrant> {
+        let lock_path = self.home.join("oauth-refresh.lock");
+        let path = self.keyring_path();
+        let passphrase = self.passphrase()?;
+        let did = did.to_owned();
+        Ok(SharedGrant {
+            lock: Arc::new(move || {
+                let lock_path = lock_path.clone();
+                Box::pin(async move {
+                    let file = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                        let file = open_lock_file(&lock_path)?;
+                        file.lock()?;
+                        Ok(file)
+                    })
+                    .await
+                    .map_err(|e| dern_core::Error::port("oauth lock", e))?
+                    .map_err(|e| dern_core::Error::port("oauth lock", e))?;
+                    let guard: Box<dyn Send> = Box::new(file);
+                    Ok(guard)
+                })
+            }),
+            load: Arc::new(move || {
+                let path = path.clone();
+                let mut passphrase = passphrase.clone();
+                let did = did.clone();
+                Box::pin(async move {
+                    tokio::task::spawn_blocking(move || -> dern_core::Result<Option<OAuthGrant>> {
+                        let protector = PassphraseProtector::new(std::mem::take(&mut *passphrase))?;
+                        let contents = Keyring::new(&path, protector).load()?;
+                        let stored = contents
+                            .profiles
+                            .get(&did)
+                            .and_then(|p| p.session.as_ref())
+                            .and_then(|s| s.oauth.as_ref())
+                            .or_else(|| contents.session.as_ref().and_then(|s| s.oauth.as_ref()))
+                            .filter(|o| o.did == did);
+                        Ok(stored.map(to_grant))
+                    })
+                    .await
+                    .map_err(|e| dern_core::Error::port("keyring", e))?
+                })
+            }),
+        })
     }
 
     /// Saves rotated refresh tokens into the keyring's stored session
@@ -975,6 +1032,18 @@ pub fn parse_duration(s: &str) -> Result<u64> {
     n.checked_mul(mult)
         .filter(|v| *v > 0)
         .with_context(|| format!("bad duration {s:?}"))
+}
+
+/// Opens (creating if needed) the OAuth refresh lock file, owner-only.
+fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 #[cfg(test)]

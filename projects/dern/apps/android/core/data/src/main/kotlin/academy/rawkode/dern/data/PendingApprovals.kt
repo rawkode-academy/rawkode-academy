@@ -14,14 +14,19 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
-/** What the user is asked to approve: a pairing code to compare, and who asks. */
+/**
+ * What the user is asked to approve: a pairing code to compare, and who
+ * asks, or a code to compare with another account's owner.
+ */
 data class ApprovalPrompt(
-    /** The short authentication string both devices show. */
+    /** The short authentication string both sides show. */
     val code: String,
     /** The new device's name, when a sponsor approves one. */
     val peerName: String? = null,
     /** The new device's kind (`full` or `machine`), when a sponsor approves one. */
     val peerKind: String? = null,
+    /** The account (a DID) whose owner shows the same code, when confirming a teammate. */
+    val account: String? = null,
 )
 
 /**

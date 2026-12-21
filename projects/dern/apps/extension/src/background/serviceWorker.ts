@@ -3,6 +3,7 @@ import { getBrowserApi } from "../shared/browserApi.js";
 import { NonSecretPrefsStore } from "../shared/prefs.js";
 import { AgentProtocolError, type BgRequest } from "../shared/protocol.js";
 import { ExtensionBackgroundRouter, type TrustedSenderContext } from "./router.js";
+import { browserSiteAccess, injectOnDemand, syncSiteAccess } from "./siteAccess.js";
 
 const SYNC_ALARM_NAME = "dern.agentSync";
 const FILL_CONFIRMATION_PAGE = "fillConfirm.html";
@@ -10,6 +11,13 @@ const FILL_CONFIRMATION_PAGE = "fillConfirm.html";
 const api = getBrowserApi();
 const nmhClient = new NmhClient();
 const prefsStore = new NonSecretPrefsStore(api.storage?.local ?? null);
+
+// Raw browser namespace, for the APIs `getBrowserApi` does not wrap.
+const rawChrome = (globalThis as unknown as { chrome?: typeof chrome; browser?: typeof chrome }).browser ??
+  (globalThis as unknown as { chrome?: typeof chrome }).chrome;
+const siteAccess = browserSiteAccess(
+  (rawChrome ?? {}) as unknown as Parameters<typeof browserSiteAccess>[0]
+);
 
 const router = new ExtensionBackgroundRouter({
   client: nmhClient,
@@ -19,6 +27,7 @@ const router = new ExtensionBackgroundRouter({
     const tabs = await api.tabs.query({ active: true, currentWindow: true });
     return tabs[0] ?? null;
   },
+  prepareTab: (tabId) => injectOnDemand(siteAccess, tabId),
   activeTabSender: async (tabId, message) => {
     if (!api.tabs) throw new Error("tabs API unavailable");
     return api.tabs.sendMessage(tabId, message, { frameId: 0 });
@@ -90,8 +99,7 @@ if (api.alarms) {
 }
 
 // Clear any pending in-memory credential captures when a tab navigates or closes.
-const rawChrome = (globalThis as unknown as { chrome?: typeof chrome; browser?: typeof chrome }).browser ??
-  (globalThis as unknown as { chrome?: typeof chrome }).chrome;
+// Without the `tabs` permission `changeInfo.url` is absent, so a new load counts.
 if (rawChrome?.tabs?.onRemoved) {
   rawChrome.tabs.onRemoved.addListener((tabId) => {
     router.clearTabSaves(tabId);
@@ -99,15 +107,25 @@ if (rawChrome?.tabs?.onRemoved) {
 }
 if (rawChrome?.tabs?.onUpdated) {
   rawChrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-    if (changeInfo.url) {
+    if (changeInfo.url || changeInfo.status === "loading") {
       router.clearTabSaves(tabId);
     }
   });
 }
 
+// Inline autofill and passkeys run on every page only while the user has
+// granted the optional all-sites permission.
+function refreshSiteAccess(): void {
+  void syncSiteAccess(siteAccess).catch(() => undefined);
+}
+rawChrome?.permissions?.onAdded?.addListener(refreshSiteAccess);
+rawChrome?.permissions?.onRemoved?.addListener(refreshSiteAccess);
+
 api.runtime.onInstalled?.addListener(() => {
+  refreshSiteAccess();
   void nmhClient.syncStatus().catch(() => undefined);
 });
 api.runtime.onStartup?.addListener(() => {
+  refreshSiteAccess();
   void nmhClient.syncStatus().catch(() => undefined);
 });

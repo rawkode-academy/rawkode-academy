@@ -9,14 +9,15 @@ use async_trait::async_trait;
 
 use super::{
     Directory, GENERATOR_HISTORY_TTL_SECS, GeneratorHistoryEntry, GeneratorHistoryStore,
-    IndexedItemMeta, ItemIndexFilter, ItemMark, OutboxStore, PairingMailbox, PendingWrite,
-    PinStore, Publisher, RecordPrecondition, RepoDelta, RepoSnapshot, RollbackStore, RotationStore,
-    SpacePolicy, SyncCursor, TravelStore, UploadedBlob, VaultCacheStore, VaultSnapshot,
-    VaultTransport,
+    IndexedItemMeta, IntroductionMailbox, ItemIndexFilter, ItemMark, OutboxStore, PairingMailbox,
+    PendingWrite, PinStore, Publisher, RecordPrecondition, RepoDelta, RepoSnapshot, RollbackStore,
+    RotationStore, SpacePolicy, SyncCursor, TravelStore, UploadedBlob, VaultCacheStore,
+    VaultSnapshot, VaultTransport,
 };
 use crate::cert::AccountRecords;
 use crate::crypto::VerifyingKey;
 use crate::encoding::{hex, sha256};
+use crate::introduction::{IntroductionPost, IntroductionRole};
 use crate::membership::Role;
 use crate::nsid;
 use crate::pairing::PairingPost;
@@ -27,6 +28,10 @@ use crate::vault::VaultRef;
 use crate::{Error, Result};
 
 const MAX_MEMORY_BLOB_BYTES: usize = 64 * 1024 * 1024;
+
+/// An introduction mailbox: the guest let in, and each post with the
+/// account that wrote it.
+type IntroductionBox = (String, Vec<(String, IntroductionPost)>);
 
 type RepoChangelog = Vec<(u64, String, String, Option<serde_json::Value>)>;
 
@@ -83,6 +88,9 @@ struct World {
     unreachable: bool,
     /// Pairing mailboxes by (account, session).
     pairing: BTreeMap<(String, String), Vec<PairingPost>>,
+    /// Introduction mailboxes by (host, session): the guest let in, and each
+    /// post with the account that wrote it.
+    introductions: BTreeMap<(String, String), IntroductionBox>,
     /// Accounts whose own host answers every request for their repos and
     /// records with an error.
     failing: BTreeSet<String>,
@@ -256,6 +264,31 @@ impl MemoryNetwork {
             .contains_key(&(did.to_owned(), session.to_owned()))
     }
 
+    /// Mutates an introduction mailbox in place, as a malicious PDS might:
+    /// each post sits with the account that wrote it.
+    pub fn tamper_introduction(
+        &self,
+        host: &str,
+        session: &str,
+        f: impl FnOnce(&mut Vec<(String, IntroductionPost)>),
+    ) {
+        let mut w = self.world.lock().expect("lock");
+        if let Some((_, posts)) = w
+            .introductions
+            .get_mut(&(host.to_owned(), session.to_owned()))
+        {
+            f(posts);
+        }
+    }
+
+    /// Whether an introduction mailbox still exists.
+    #[must_use]
+    pub fn has_introduction(&self, host: &str, session: &str) -> bool {
+        let w = self.world.lock().expect("lock");
+        w.introductions
+            .contains_key(&(host.to_owned(), session.to_owned()))
+    }
+
     /// Mutates an account's published records, as a malicious PDS might.
     pub fn tamper_account(&self, did: &str, f: impl FnOnce(&mut AccountRecords)) {
         let mut w = self.world.lock().expect("lock");
@@ -315,6 +348,72 @@ impl PairingMailbox for MemoryClient {
 
     async fn close_session(&self, session: &str) -> Result<()> {
         self.with(|w| w.pairing.remove(&(self.did.clone(), session.to_owned())));
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl IntroductionMailbox for MemoryClient {
+    async fn open_introduction(&self, guest: &str, session: &str) -> Result<()> {
+        self.with(|w| {
+            w.introductions
+                .entry((self.did.clone(), session.to_owned()))
+                .or_insert_with(|| (guest.to_owned(), Vec::new()));
+        });
+        Ok(())
+    }
+
+    async fn post_introduction(
+        &self,
+        host: &str,
+        session: &str,
+        post: &IntroductionPost,
+    ) -> Result<()> {
+        self.with(|w| {
+            let (guest, posts) = w
+                .introductions
+                .get_mut(&(host.to_owned(), session.to_owned()))
+                .ok_or_else(|| Error::NotFound(format!("introduction {session}")))?;
+            if self.did != host && self.did != *guest {
+                return Err(Error::NotAuthorized(format!("introduction {session}")));
+            }
+            posts.retain(|(did, p)| !(*did == self.did && p.rkey() == post.rkey()));
+            posts.push((self.did.clone(), post.clone()));
+            Ok(())
+        })
+    }
+
+    async fn introduction_posts(
+        &self,
+        host: &str,
+        _guest: &str,
+        session: &str,
+    ) -> Result<Vec<IntroductionPost>> {
+        self.with(|w| {
+            let (guest, posts) = w
+                .introductions
+                .get(&(host.to_owned(), session.to_owned()))
+                .ok_or_else(|| Error::NotFound(format!("introduction {session}")))?;
+            Ok(posts
+                .iter()
+                .filter(|(did, p)| match p.from {
+                    IntroductionRole::Host => did == host,
+                    IntroductionRole::Guest => did == guest,
+                })
+                .map(|(_, p)| p.clone())
+                .collect())
+        })
+    }
+
+    async fn close_introduction(&self, host: &str, session: &str) -> Result<()> {
+        self.with(|w| {
+            let key = (host.to_owned(), session.to_owned());
+            if self.did == host {
+                w.introductions.remove(&key);
+            } else if let Some((_, posts)) = w.introductions.get_mut(&key) {
+                posts.retain(|(did, _)| *did != self.did);
+            }
+        });
         Ok(())
     }
 }

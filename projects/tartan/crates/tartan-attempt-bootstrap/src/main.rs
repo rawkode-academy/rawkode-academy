@@ -1,7 +1,7 @@
 //! CLI entrypoint for `tartan-attempt-bootstrap`.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use clap::Parser;
+use serde::{Deserialize, Serialize};
 use tartan_attempt_bootstrap::{
     BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, BootstrapOptions,
     DEFAULT_EXECUTION_TIMEOUT_SECS, DEFAULT_GIT_TIMEOUT_SECS, PushOutcome, REGISTRY_GRANT_ENV_VAR,
@@ -268,10 +269,35 @@ fn run_standby(max_secs: u64) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            tokio::select! {
-                _ = sigterm.recv() => ExitCode::SUCCESS,
-                _ = sigint.recv() => ExitCode::SUCCESS,
-                () = tokio::time::sleep(max_duration) => ExitCode::SUCCESS,
+            let give_up = tokio::time::sleep(max_duration);
+            tokio::pin!(give_up);
+            let mut poll = tokio::time::interval(HANDOFF_POLL);
+            let mut attempt: Option<std::process::Child> = None;
+            loop {
+                tokio::select! {
+                    _ = sigterm.recv() => return ExitCode::SUCCESS,
+                    _ = sigint.recv() => return ExitCode::SUCCESS,
+                    () = &mut give_up => return ExitCode::SUCCESS,
+                    _ = poll.tick() => {
+                        // As PID 1, reap the attempt (and anything orphaned onto us).
+                        if let Some(child) = attempt.as_mut()
+                            && !matches!(child.try_wait(), Ok(None))
+                        {
+                            attempt = None;
+                        }
+                        reap_orphans();
+                        if attempt.is_none()
+                            && let Some(handoff) = Handoff::take(Path::new(HANDOFF))
+                        {
+                            match handoff.spawn() {
+                                Ok(child) => attempt = Some(child),
+                                Err(error) => eprintln!(
+                                    "tartan-attempt-bootstrap: could not start the attempt: {error}"
+                                ),
+                            }
+                        }
+                    }
+                }
             }
         }
         #[cfg(not(unix))]
@@ -329,37 +355,23 @@ fn detach() -> ExitCode {
             return ExitCode::from(2);
         }
     }
-    let mut args: Vec<std::ffi::OsString> = std::env::args_os()
+    let mut args: Vec<String> = std::env::args()
         .skip(1)
         .filter(|arg| arg != "--detach")
         .collect();
-    args.push("--detached-child".into());
-    // The attempt's own log, which the forge reads with `--print-log` if it never reports.
-    let log = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(ATTEMPT_LOG)
-        .and_then(|file| Ok((file.try_clone()?, file)));
-    let (stdout, stderr) = match log {
-        Ok((out, err)) => (
-            std::process::Stdio::from(out),
-            std::process::Stdio::from(err),
-        ),
-        Err(_) => (std::process::Stdio::null(), std::process::Stdio::null()),
-    };
-    let spawned = std::env::current_exe().and_then(|exe| {
-        std::process::Command::new(exe)
-            .args(args)
-            .env(
-                "RUST_LOG",
-                std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_owned()),
-            )
-            .stdin(std::process::Stdio::null())
-            .stdout(stdout)
-            .stderr(stderr)
-            .spawn()
-    });
-    match spawned {
+    args.push("--detached-child".to_owned());
+    let env: Vec<(String, String)> = [RESULT_TOKEN_ENV_VAR, REGISTRY_GRANT_ENV_VAR, "RUST_LOG"]
+        .into_iter()
+        .filter_map(|name| Some((name.to_owned(), std::env::var(name).ok()?)))
+        .collect();
+    let handoff = Handoff { args, env };
+    // The container's PID 1 (`--standby`) starts the attempt, so it outlives this command:
+    // the command service may end every process the command started once it returns.
+    if handoff.offer(Path::new(HANDOFF)) {
+        println!("started");
+        return ExitCode::SUCCESS;
+    }
+    match handoff.spawn() {
         Ok(_) => {
             println!("started");
             ExitCode::SUCCESS
@@ -368,6 +380,103 @@ fn detach() -> ExitCode {
             eprintln!("tartan-attempt-bootstrap: could not start the attempt: {error}");
             ExitCode::from(2)
         }
+    }
+}
+
+/// Reaps exited processes orphaned onto this process when it is the container's PID 1.
+fn reap_orphans() {
+    use rustix::process::{WaitOptions, getpid, wait};
+    if !getpid().is_init() {
+        return;
+    }
+    while let Ok(Some(_)) = wait(WaitOptions::NOHANG) {}
+}
+
+/// Where `--detach` leaves an attempt for the standby PID 1 to start.
+const HANDOFF: &str = "/tmp/tartan-attempt.handoff";
+
+/// How long `--detach` waits for the standby PID 1 to take the attempt before starting it
+/// itself.
+const HANDOFF_WAIT: Duration = Duration::from_secs(10);
+
+/// How often the standby PID 1 looks for an attempt to start.
+const HANDOFF_POLL: Duration = Duration::from_millis(250);
+
+/// An attempt `--detach` hands to the standby PID 1: the arguments and environment of the
+/// process that runs it.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+struct Handoff {
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+impl Handoff {
+    /// Leaves the attempt at `path` (readable by its owner only) and waits for a standby
+    /// process to take it. `false`, with the file removed, when none took it in time.
+    fn offer(&self, path: &Path) -> bool {
+        self.offer_within(path, HANDOFF_WAIT)
+    }
+
+    fn offer_within(&self, path: &Path, wait: Duration) -> bool {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let Ok(json) = serde_json::to_vec(self) else {
+            return false;
+        };
+        let staging = path.with_extension("staging");
+        let _ = fs::remove_file(&staging);
+        let written = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staging)
+            .and_then(|mut file| file.write_all(&json))
+            .and_then(|()| fs::rename(&staging, path));
+        if written.is_err() {
+            let _ = fs::remove_file(&staging);
+            return false;
+        }
+        let give_up_at = std::time::Instant::now() + wait;
+        while std::time::Instant::now() < give_up_at {
+            if !path.exists() {
+                return true;
+            }
+            std::thread::sleep(HANDOFF_POLL);
+        }
+        // Nobody took it; take it back, unless a standby took it just now.
+        fs::remove_file(path).is_err()
+    }
+
+    /// Takes the attempt left at `path`, if there is one.
+    fn take(path: &Path) -> Option<Self> {
+        let bytes = fs::read(path).ok()?;
+        fs::remove_file(path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Starts the attempt's process, writing its output to the attempt log.
+    fn spawn(&self) -> std::io::Result<std::process::Child> {
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(ATTEMPT_LOG)
+            .and_then(|file| Ok((file.try_clone()?, file)));
+        let (stdout, stderr) = match log {
+            Ok((out, err)) => (
+                std::process::Stdio::from(out),
+                std::process::Stdio::from(err),
+            ),
+            Err(_) => (std::process::Stdio::null(), std::process::Stdio::null()),
+        };
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
+            .args(&self.args)
+            .env("RUST_LOG", "info")
+            .envs(self.env.iter().map(|(name, value)| (name, value)))
+            .stdin(std::process::Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr);
+        command.spawn()
     }
 }
 
@@ -382,6 +491,14 @@ fn main() -> ExitCode {
     if cli.detach {
         if cli.result_url.is_none() {
             eprintln!("tartan-attempt-bootstrap: --detach needs --result-url");
+            return ExitCode::from(2);
+        }
+        // Without its token the attempt could never report: fail the start, so the forge ends
+        // the attempt now instead of at its deadline.
+        if !std::env::var(RESULT_TOKEN_ENV_VAR).is_ok_and(|token| !token.trim().is_empty()) {
+            eprintln!(
+                "tartan-attempt-bootstrap: --detach needs {RESULT_TOKEN_ENV_VAR} in the environment"
+            );
             return ExitCode::from(2);
         }
         return detach();
@@ -455,5 +572,65 @@ fn main() -> ExitCode {
     } else {
         let code = u8::try_from(envelope.exit_code).unwrap_or(1).max(1);
         ExitCode::from(code)
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    fn handoff() -> Handoff {
+        Handoff {
+            args: vec!["--spec-b64".to_owned(), "e30=".to_owned()],
+            env: vec![(RESULT_TOKEN_ENV_VAR.to_owned(), "secret".to_owned())],
+        }
+    }
+
+    #[test]
+    fn a_standby_takes_the_attempt_it_is_offered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("handoff");
+        let taker = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                loop {
+                    if let Some(taken) = Handoff::take(&path) {
+                        return taken;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+        };
+        assert!(handoff().offer_within(&path, Duration::from_secs(5)));
+        assert_eq!(taker.join().expect("taker"), handoff());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_offer_nobody_takes_is_withdrawn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("handoff");
+        assert!(!handoff().offer_within(&path, Duration::from_millis(300)));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_offer_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("handoff");
+        let offer = {
+            let path = path.clone();
+            std::thread::spawn(move || handoff().offer_within(&path, Duration::from_secs(2)))
+        };
+        while !path.exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::metadata(&path).expect("metadata").permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(Handoff::take(&path).is_some());
+        assert!(offer.join().expect("offer"));
     }
 }

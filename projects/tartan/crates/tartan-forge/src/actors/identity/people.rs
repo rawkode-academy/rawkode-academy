@@ -438,7 +438,8 @@ pub(super) async fn delete_expired(ctx: &Ctx<Identity>) -> Result<u64> {
     run_tx(ctx.sql(), "delete_expired", move |tx| async move {
         let mut deleted = tx
             .execute(
-                "DELETE FROM sessions WHERE expires_at <= ? OR last_used_at <= ?",
+                // An MCP session slides its expiry on use instead of idling out.
+                "DELETE FROM sessions WHERE expires_at <= ? OR (kind != 'mcp' AND last_used_at <= ?)",
                 Some(vec![param_integer(now), param_integer(idle_before)]),
             )
             .await?

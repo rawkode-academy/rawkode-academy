@@ -27,8 +27,8 @@ import java.io.File
 internal const val MAIN_ACTIVITY_CLASS = "academy.rawkode.dern.MainActivity"
 
 /**
- * The process's native client and the work around it. The session calls
- * are no-ops on a legacy client, whose deadline [DernApplication] keeps.
+ * The process's native client and the work around it. Rust owns the
+ * session: its deadlines, its locks and the secret clip.
  */
 interface DernNativeRuntime {
     fun scheduleSync() {}
@@ -50,10 +50,10 @@ interface DernNativeRuntime {
      */
     fun lockClient() {}
 
-    /** Locks a session client for an account reset; a legacy client was locked by the reset itself. */
+    /** Locks the client for an account reset. */
     fun lockClientForAccountReset() {}
 
-    /** The screen turned off: a session client locks. */
+    /** The screen turned off: the client locks. */
     fun osLocked() {}
 
     /** The main app went to the background. */
@@ -63,21 +63,19 @@ interface DernNativeRuntime {
     fun appForegrounded() {}
 
     /**
-     * Has a session client check its deadline (Rust locks when it passed),
-     * then hands [onChecked] the `elapsedRealtime` millisecond of the next
-     * wake-up, or `null` when nothing needs one. A legacy client answers
-     * `null` at once.
+     * Has the client check its deadline (Rust locks when it passed), then
+     * hands [onChecked] the `elapsedRealtime` millisecond of the next
+     * wake-up, or `null` when nothing needs one.
      */
     fun checkSession(onChecked: (Long?) -> Unit) {
         onChecked(null)
     }
 
     /**
-     * Has a session client wipe its secret clip when its deadline passed
-     * (Rust's `expireClipboard`, which asks the clipboard sink who owns the
-     * clip and clears through it), then runs [onDone], on any thread. The
-     * clipboard alarm and the sink's own timer call it. A legacy client
-     * runs [onDone] at once: [DernClipboard] keeps its own deadline.
+     * Has the client wipe its secret clip when its deadline passed (Rust's
+     * `expireClipboard`, which asks the clipboard sink who owns the clip and
+     * clears through it), then runs [onDone], on any thread. The clipboard
+     * alarm and the sink's own timer call it.
      */
     fun expireClipboard(onDone: () -> Unit) {
         onDone()
@@ -87,7 +85,7 @@ interface DernNativeRuntime {
      * Returns once every session event reported so far reached Rust, so a
      * status read after it sees them: the main activity coming to the
      * foreground after a sheet unlock locks before the root reads the
-     * status. Returns at once on a legacy client.
+     * status.
      */
     suspend fun awaitSessionEvents() {}
 }
@@ -105,7 +103,7 @@ interface ForeignActivityLaunches {
     fun stopExpectingForeignActivity()
 }
 
-/** Told by a session client's lock listener about every lock, on any thread. */
+/** Told by the client's lock listener about every lock, on any thread. */
 fun interface SessionLockSink {
     /** The client locked, whatever the cause. */
     fun onLocked()
@@ -116,37 +114,24 @@ fun interface SessionLockSink {
  * the main activity, the Android Autofill service, and the Android 14+
  * Credential Provider service, and runs the lock fan-out.
  *
- * Two modes, picked by [rustOwnsSession]:
- * - **Rust owns the session** (the native app): the client is made with
- *   `withSession`, Rust keeps the idle and background deadlines, and every
- *   lock, whatever its cause, reaches Kotlin through the client's lock
- *   listener ([SessionLockSink]). Kotlin reports lifecycle events, locks on
- *   screen-off through `osLocked`, wakes the process for Rust's deadline
- *   with an alarm, and [lockNow] only asks Rust to lock.
- * - **Legacy** (the Flutter app, until it is deleted): the client is made
- *   with `new`, Kotlin keeps the five-minute background deadline and runs
- *   the fan-out before locking the client itself.
- *
- * Either way the fan-out bumps [lockEpoch] first and then runs [lockHooks].
+ * Rust owns the session: the client is made with `withSession`, Rust
+ * keeps the idle and background deadlines, and every lock, whatever its
+ * cause, reaches Kotlin through the client's lock listener
+ * ([SessionLockSink]). Kotlin reports lifecycle events, locks on screen-off
+ * through `osLocked`, wakes the process for Rust's deadline with an alarm,
+ * and [lockNow] only asks Rust to lock. The fan-out bumps [lockEpoch] first
+ * and then runs [lockHooks].
  */
 open class DernApplication : Application(), ForeignActivityLaunches {
-    /**
-     * Whether Rust owns the session. The native app's application turns it
-     * on; the Flutter app keeps the legacy client.
-     */
-    open val rustOwnsSession: Boolean
-        get() = false
-
     val runtime: DernNativeRuntime by lazy {
-        val sink = if (rustOwnsSession) SessionLockSink { onSessionLocked() } else null
-        createRuntime(File(filesDir, "dern"), sink)
+        createRuntime(File(filesDir, "dern"), SessionLockSink { onSessionLocked() })
     }
 
     /**
-     * Builds the runtime; a session client calls [sink] on every lock and
+     * Builds the runtime; the client calls [sink] on every lock and
      * registers [DernClipboard] as Rust's clipboard sink. Tests replace it.
      */
-    protected open fun createRuntime(dataDir: File, sink: SessionLockSink?): DernNativeRuntime =
+    protected open fun createRuntime(dataDir: File, sink: SessionLockSink): DernNativeRuntime =
         createNativeRuntime(this, dataDir, sink)
 
     private val _lockEpoch = MutableStateFlow(0L)
@@ -158,9 +143,6 @@ open class DernApplication : Application(), ForeignActivityLaunches {
     val lockHooks = LockHooks()
 
     @Volatile
-    private var lockDeadlineMs: Long = 0L
-
-    @Volatile
     private var mainForegroundCount: Int = 0
 
     /** When the app last said it is starting a foreign activity (`elapsedRealtime`), or 0. */
@@ -170,7 +152,7 @@ open class DernApplication : Application(), ForeignActivityLaunches {
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                if (rustOwnsSession) runtime.osLocked() else lockNow()
+                runtime.osLocked()
             }
         }
     }
@@ -202,74 +184,42 @@ open class DernApplication : Application(), ForeignActivityLaunches {
     }
 
     private fun registerBuiltInLockHooks() {
-        if (rustOwnsSession) {
-            // Rust cancelled the pending sign-in; nothing is left to keep alive.
-            // A legacy client keeps a sign-in across a screen-off lock, so the
-            // Flutter app keeps its keep-alive too.
-            lockHooks.register(LockStage.SignIn, "sign-in keep-alive") { OAuthKeepAliveService.stop(this) }
-        }
+        // Rust cancelled the pending sign-in; nothing is left to keep alive.
+        lockHooks.register(LockStage.SignIn, "sign-in keep-alive") { OAuthKeepAliveService.stop(this) }
         lockHooks.register(LockStage.Caches, "runtime caches") { runtime.onLock(this) }
         lockHooks.register(LockStage.Window, "screen capture and alarm") {
             allowScreenCapture(false)
-            cancelAutoLock()
+            armWakeAlarm(null)
         }
     }
 
     /**
-     * Marks Dern unlocked and schedules a sync. With Rust owning the
-     * session, the wake-up alarm is re-armed from Rust's deadline (an
-     * extension unlock arms the background deadline in Rust). Otherwise, if
-     * the main app is in the background (e.g. unlocked inside autofill or
-     * credential provider), arms the bounded auto-lock deadline.
+     * Marks Dern unlocked and schedules a sync. The wake-up alarm is
+     * re-armed from Rust's deadline (an extension unlock arms the background
+     * deadline in Rust).
      */
     fun onUnlocked() {
         runtime.scheduleSync()
-        if (rustOwnsSession) {
-            checkSessionDeadline()
-            return
-        }
-        if (mainForegroundCount == 0) {
-            scheduleAutoLock()
-        } else {
-            cancelAutoLock()
-        }
+        checkSessionDeadline()
     }
 
     /**
-     * Locks now. With Rust owning the session this only asks Rust to lock:
-     * Rust runs its fan-out and then the lock listener runs Kotlin's. The
-     * request joins the session-event queue, so it returns before Rust
-     * locks; until Rust runs it, Rust's generation guard is what refuses a
-     * secret result, and [lockEpoch] moves when the listener runs.
-     * [awaitSessionEvents] returns once it has. A
-     * legacy lock bumps [lockEpoch] first, so every collector and the
-     * repository's lock-epoch guard see the lock before anything else
-     * happens, runs [lockHooks], and then locks the native client.
+     * Locks now. This only asks Rust to lock: Rust runs its fan-out and then
+     * the lock listener runs Kotlin's. The request joins the session-event
+     * queue, so it returns before Rust locks; until Rust runs it, Rust's
+     * generation guard is what refuses a secret result, and [lockEpoch]
+     * moves when the listener runs. [awaitSessionEvents] returns once it has.
      */
     fun lockNow() {
-        if (rustOwnsSession) {
-            runtime.lockClient()
-            return
-        }
-        runLockFanOut()
         runtime.lockClient()
     }
 
     /**
-     * The local account was reset (e.g. PDS purge). With Rust owning the
-     * session, Rust locks for the reset and the listener runs the fan-out.
-     * Otherwise this bumps [lockEpoch] first, then synchronously clears
-     * cached autofill, pending save and clipboard state.
+     * The local account was reset (e.g. PDS purge). Rust locks for the
+     * reset and the listener runs the fan-out.
      */
     fun onAccountReset() {
-        if (rustOwnsSession) {
-            runtime.lockClientForAccountReset()
-            return
-        }
-        _lockEpoch.update { it + 1 }
-        allowScreenCapture(false)
-        cancelAutoLock()
-        runtime.onAccountReset(this)
+        runtime.lockClientForAccountReset()
     }
 
     /**
@@ -281,12 +231,10 @@ open class DernApplication : Application(), ForeignActivityLaunches {
 
     /**
      * Has Rust wipe the secret clip if its deadline passed, then runs
-     * [onDone]. With Rust owning the session, Rust's record decides (it
-     * survives process death); a legacy client's clip is [DernClipboard]'s
-     * own, which [onDone] callers clear themselves.
+     * [onDone]. Rust's record decides; it survives process death.
      */
     fun expireClipboard(onDone: () -> Unit = {}) {
-        if (rustOwnsSession) runtime.expireClipboard(onDone) else onDone()
+        runtime.expireClipboard(onDone)
     }
 
     /**
@@ -302,11 +250,9 @@ open class DernApplication : Application(), ForeignActivityLaunches {
      * started itself; Rust's idle deadline keeps running (nothing records
      * activity in the other app's window) and still locks; screen-off
      * still locks at once; and the next main-activity start or any lock
-     * ends it. Only with Rust owning the session; the legacy client keeps
-     * its own five-minute deadline.
+     * ends it.
      */
     override fun expectForeignActivity() {
-        if (!rustOwnsSession) return
         foreignActivityExpectedAtMs = SystemClock.elapsedRealtime()
     }
 
@@ -338,29 +284,19 @@ open class DernApplication : Application(), ForeignActivityLaunches {
     }
 
     /**
-     * Checks whether the background auto-lock deadline has elapsed. A
-     * legacy client locks immediately if so and returns `true`. With Rust
-     * owning the session, Rust checks its own deadline (and locks through
-     * the listener) off this thread, and this returns `false`: the lock
-     * arrives through [lockEpoch].
+     * Has Rust check its own deadline (and lock through the listener) off
+     * this thread. Always returns `false`: the lock arrives through
+     * [lockEpoch].
      */
     fun checkAutoLockDeadline(): Boolean {
-        if (rustOwnsSession) {
-            checkSessionDeadline()
-            return false
-        }
-        val deadline = lockDeadlineMs
-        if (deadline > 0L && SystemClock.elapsedRealtime() >= deadline) {
-            lockNow()
-            return true
-        }
+        checkSessionDeadline()
         return false
     }
 
     /**
      * Has Rust check its deadline (`sessionState`, which locks when it
      * passed), re-arms the wake-up alarm for the next one, then runs
-     * [onDone]. Only for a client Rust owns the session of.
+     * [onDone].
      */
     fun checkSessionDeadline(onDone: () -> Unit = {}) {
         runtime.checkSession { nextWakeMs ->
@@ -384,19 +320,6 @@ open class DernApplication : Application(), ForeignActivityLaunches {
         } else {
             am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, elapsedRealtimeMs, autoLockAlarmIntent())
         }
-    }
-
-    private fun scheduleAutoLock() {
-        val deadline = SystemClock.elapsedRealtime() + AUTO_LOCK_MS
-        lockDeadlineMs = deadline
-        val am = getSystemService(AlarmManager::class.java) ?: return
-        am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, deadline, autoLockAlarmIntent())
-    }
-
-    private fun cancelAutoLock() {
-        lockDeadlineMs = 0L
-        val am = getSystemService(AlarmManager::class.java) ?: return
-        am.cancel(autoLockAlarmIntent())
     }
 
     private fun autoLockAlarmIntent(): PendingIntent {
@@ -446,19 +369,7 @@ open class DernApplication : Application(), ForeignActivityLaunches {
         }
 
         override fun onActivityStarted(activity: Activity) {
-            if (rustOwnsSession) {
-                onSessionActivityStarted(activity)
-                return
-            }
-            checkAutoLockDeadline()
-            if (activity.javaClass.name == MAIN_ACTIVITY_CLASS) {
-                mainForegroundCount += 1
-                if (mainForegroundCount == 1) {
-                    cancelAutoLock()
-                }
-            }
-            // Autofill and Credential sheets never cancel or extend
-            // MainActivity's pending background auto-lock deadline.
+            onSessionActivityStarted(activity)
         }
 
         override fun onActivityResumed(activity: Activity) {
@@ -473,28 +384,7 @@ open class DernApplication : Application(), ForeignActivityLaunches {
         }
 
         override fun onActivityStopped(activity: Activity) {
-            if (rustOwnsSession) {
-                onSessionActivityStopped(activity)
-                return
-            }
-            if (activity.javaClass.name == MAIN_ACTIVITY_CLASS) {
-                mainForegroundCount = (mainForegroundCount - 1).coerceAtLeast(0)
-                if (mainForegroundCount == 0) {
-                    scheduleAutoLock()
-                }
-            }
-            val name = activity.javaClass.name
-            val isAutofillSheet = name == AUTOFILL_ACTIVITY_CLASS || name == AUTOFILL_SAVE_ACTIVITY_CLASS
-            // Guard API 34+ class names safely so CredentialCreateActivity / CredentialGetActivity
-            // are never loaded below Android 14 (API 34).
-            val isCredentialSheet = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-                (name == CREDENTIAL_CREATE_ACTIVITY_CLASS || name == CREDENTIAL_GET_ACTIVITY_CLASS)
-            if ((isAutofillSheet || isCredentialSheet) &&
-                mainForegroundCount == 0 &&
-                lockDeadlineMs == 0L
-            ) {
-                scheduleAutoLock()
-            }
+            onSessionActivityStopped(activity)
         }
 
         override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
@@ -535,14 +425,8 @@ open class DernApplication : Application(), ForeignActivityLaunches {
     }
 
     private companion object {
-        const val AUTO_LOCK_MS = 5 * 60 * 1000L
-
         /** How soon after [expectForeignActivity] the main activity's stop must come to be exempt. */
         const val FOREIGN_ACTIVITY_WINDOW_MS = 10_000L
         const val REQUEST_AUTO_LOCK = 9001
-        const val AUTOFILL_ACTIVITY_CLASS = "academy.rawkode.dern.autofill.AutofillActivity"
-        const val AUTOFILL_SAVE_ACTIVITY_CLASS = "academy.rawkode.dern.autofill.AutofillSaveActivity"
-        const val CREDENTIAL_CREATE_ACTIVITY_CLASS = "academy.rawkode.dern.credential.CredentialCreateActivity"
-        const val CREDENTIAL_GET_ACTIVITY_CLASS = "academy.rawkode.dern.credential.CredentialGetActivity"
     }
 }

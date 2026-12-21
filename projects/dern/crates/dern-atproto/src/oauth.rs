@@ -62,6 +62,33 @@ pub type GrantSinkFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 /// Called with every grant whose refresh token rotated, so it can be persisted.
 pub type GrantSink = Arc<dyn Fn(OAuthGrant) -> GrantSinkFuture + Send + Sync>;
 
+/// Future returned by the [`SharedGrant`] hooks.
+pub type SharedGrantFuture<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
+
+/// Lets processes that share one stored grant refresh it one at a time.
+///
+/// A refresh token is single-use. Two processes that loaded the same grant
+/// and refresh at once both spend it, and the server ends the grant of the
+/// one that loses, which then needs `dern login`. With a `SharedGrant`, a
+/// refresh first takes `lock`, held until the rotated grant has gone to the
+/// [`GrantSink`], and then reads the stored grant with `load`. If another
+/// process already rotated it, this one adopts the stored grant instead of
+/// spending its own stale refresh token.
+#[derive(Clone)]
+pub struct SharedGrant {
+    /// Takes a lock that every process using the stored grant shares.
+    /// Dropping the returned guard releases it.
+    pub lock: Arc<dyn Fn() -> SharedGrantFuture<Box<dyn Send>> + Send + Sync>,
+    /// Reads the stored grant, if there is one.
+    pub load: Arc<dyn Fn() -> SharedGrantFuture<Option<OAuthGrant>> + Send + Sync>,
+}
+
+impl std::fmt::Debug for SharedGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedGrant")
+    }
+}
+
 /// The OAuth scopes Dern asks for.
 #[must_use]
 pub fn scope() -> String {
@@ -71,7 +98,9 @@ pub fn scope() -> String {
          &collection={meta}&collection={passkey_recovery}&collection={blob}&collection={invite}\
          &collection={audit}&collection={recovery_share}\
          &manage=create&manage=update&manage=delete \
-         space:{pairing}?collection={pairing_message}&manage=create&manage=delete",
+         space:{pairing}?collection={pairing_message}&manage=create&manage=delete \
+         space:{introduction}?authority=*&collection={introduction_message}\
+         &manage=create&manage=update&manage=delete",
         root = nsid::ROOT,
         root_rotation = nsid::ROOT_ROTATION,
         device = nsid::DEVICE,
@@ -87,6 +116,8 @@ pub fn scope() -> String {
         recovery_share = nsid::RECOVERY_SHARE,
         pairing = nsid::PAIRING_SPACE,
         pairing_message = nsid::PAIRING_MESSAGE,
+        introduction = nsid::INTRODUCTION_SPACE,
+        introduction_message = nsid::INTRODUCTION_MESSAGE,
     )
 }
 
@@ -900,12 +931,14 @@ pub(crate) struct OAuthAuth {
     revocation_endpoint: Option<Url>,
     expected_scope: String,
     sink: Option<GrantSink>,
+    shared: Option<SharedGrant>,
 }
 
 impl OAuthAuth {
     pub(crate) fn new(
         grant: OAuthGrant,
         sink: Option<GrantSink>,
+        shared: Option<SharedGrant>,
         allow_insecure_local: bool,
     ) -> Result<Self> {
         validate_did(&grant.did, allow_insecure_local)?;
@@ -938,6 +971,7 @@ impl OAuthAuth {
             access: RwLock::new(initial_access),
             nonces: Nonces::default(),
             sink,
+            shared,
         })
     }
 
@@ -950,6 +984,35 @@ impl OAuthAuth {
         let mut guard = self.state.lock().await;
         if guard.epoch != seen_epoch {
             return Ok(());
+        }
+        // Held until the rotated grant is persisted, so no other process
+        // spends the same refresh token meanwhile.
+        let _shared_lock = match &self.shared {
+            Some(shared) => Some((shared.lock)().await?),
+            None => None,
+        };
+        if let Some(shared) = &self.shared
+            && let Some(stored) = (shared.load)().await?
+            && stored.did == guard.grant.did
+            && stored.client_id == guard.grant.client_id
+            && stored.refresh_token != guard.grant.refresh_token
+        {
+            // Another process rotated the grant first: take its tokens.
+            let access = AccessState {
+                token: Zeroizing::new(stored.access_token.clone().unwrap_or_default()),
+                expires_at: stored.expires_at,
+                epoch: guard.epoch + 1,
+            };
+            let usable = !access.needs_refresh();
+            guard.grant.refresh_token.zeroize();
+            guard.grant.refresh_token.clone_from(&stored.refresh_token);
+            guard.grant.access_token.clone_from(&stored.access_token);
+            guard.grant.expires_at = stored.expires_at;
+            guard.epoch += 1;
+            *self.access.write().await = access;
+            if usable {
+                return Ok(());
+            }
         }
         let res = dpop_form(
             xrpc,
@@ -1496,6 +1559,10 @@ mod tests {
             "space:academy.rawkode.dern.pairing?collection=academy.rawkode.dern.pairingMessage\
              &manage=create&manage=delete"
         ));
+        assert!(s.contains(
+            "space:academy.rawkode.dern.introduction?authority=*\
+             &collection=academy.rawkode.dern.introductionMessage"
+        ));
         assert!(!s.contains("transition:"), "no blanket grants");
     }
 
@@ -1570,6 +1637,7 @@ mod tests {
             "space:{}?manage=delete&manage=create&collection={} \
              repo:{} repo:{} repo:{} repo:{} \
              space:{}?manage=delete&manage=update&manage=create&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&authority=* \
+             space:{}?manage=update&manage=delete&manage=create&authority=*&collection={} \
              atproto",
             nsid::PAIRING_SPACE,
             nsid::PAIRING_MESSAGE,
@@ -1586,6 +1654,8 @@ mod tests {
             nsid::META,
             nsid::ITEM,
             nsid::ENVELOPE,
+            nsid::INTRODUCTION_SPACE,
+            nsid::INTRODUCTION_MESSAGE,
         ));
         assert!(accept_tokens(&reordered, DID_A, &req_scope).is_ok());
     }
@@ -1862,6 +1932,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn processes_sharing_a_stored_grant_spend_its_refresh_token_once() {
+        let req_scope = scope();
+        let (token_port, refresh_calls) = spawn_mock_token_server(req_scope.clone()).await;
+        let grant = OAuthGrant {
+            did: DID_A.into(),
+            pds: "http://localhost:9".into(),
+            issuer: format!("http://localhost:{token_port}"),
+            token_endpoint: format!("http://localhost:{token_port}/token"),
+            revocation_endpoint: None,
+            client_id: client_id("http://127.0.0.1:9999/callback", &req_scope),
+            dpop_key: DpopKey::generate().secret().to_string(),
+            refresh_token: "rt-0".into(),
+            access_token: Some("old-at".into()),
+            expires_at: Some(now() + 600),
+        };
+        // The keyring both processes load from, and the lock file they share.
+        let stored = Arc::new(std::sync::Mutex::new(Some(grant.clone())));
+        let file_lock = Arc::new(Mutex::new(()));
+        let process = |grant: OAuthGrant| {
+            let sink_store = Arc::clone(&stored);
+            let sink: GrantSink = Arc::new(move |g| {
+                *sink_store.lock().unwrap() = Some(g);
+                Box::pin(async { Ok(()) })
+            });
+            let lock = Arc::clone(&file_lock);
+            let load_store = Arc::clone(&stored);
+            let shared = SharedGrant {
+                lock: Arc::new(move || {
+                    let lock = Arc::clone(&lock);
+                    Box::pin(async move {
+                        let guard: Box<dyn Send> = Box::new(lock.lock_owned().await);
+                        Ok(guard)
+                    })
+                }),
+                load: Arc::new(move || {
+                    let g = load_store.lock().unwrap().clone();
+                    Box::pin(async move { Ok(g) })
+                }),
+            };
+            OAuthAuth::new(grant, Some(sink), Some(shared), true).unwrap()
+        };
+        // Both processes loaded the same grant before either refreshed.
+        let (a, b) = (process(grant.clone()), process(grant));
+        let xrpc = Xrpc::new().with_insecure_local(true);
+        let (ra, rb) = tokio::join!(a.refresh(&xrpc), b.refresh(&xrpc));
+        ra.unwrap();
+        rb.unwrap();
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+        let (ga, gb) = (a.grant().await, b.grant().await);
+        assert_eq!(ga.refresh_token, "fresh-rt-1");
+        assert_eq!(gb.refresh_token, "fresh-rt-1");
+        assert_eq!(gb.access_token.as_deref(), Some("fresh-at-1"));
+        assert_eq!(
+            stored.lock().unwrap().as_ref().unwrap().refresh_token,
+            "fresh-rt-1"
+        );
+    }
+
+    #[tokio::test]
     async fn singleflight_refresh_coalesces_concurrent_401s_and_ignores_permission_401() {
         let sink_calls = Arc::new(AtomicUsize::new(0));
         let req_scope = scope();
@@ -1889,7 +2018,7 @@ mod tests {
             })
         });
         let xrpc = Xrpc::new().with_insecure_local(true);
-        let auth = Arc::new(OAuthAuth::new(grant, Some(sink), true).unwrap());
+        let auth = Arc::new(OAuthAuth::new(grant, Some(sink), None, true).unwrap());
 
         // 1. Permission 401 does NOT refresh.
         let r = auth
@@ -1954,7 +2083,7 @@ mod tests {
             expires_at: Some(now() + 600),
         };
         let xrpc = Xrpc::new().with_insecure_local(true);
-        let auth = OAuthAuth::new(grant, None, true).unwrap();
+        let auth = OAuthAuth::new(grant, None, None, true).unwrap();
         auth.revoke(&xrpc).await.unwrap();
         let req = seen_body.lock().await.clone();
         assert!(req.contains("POST /oauth/revoke"), "{req}");

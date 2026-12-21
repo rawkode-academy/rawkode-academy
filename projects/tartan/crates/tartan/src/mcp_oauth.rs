@@ -1,5 +1,9 @@
 //! A single pre-registered public MCP client and optional repository restriction.
-//! Grants are ephemeral: restarting this gateway revokes all of them.
+//!
+//! Redeeming a consent's code creates an MCP session in the identity actor, whose secret is the
+//! client's refresh token: it survives restarts and deploys, slides its expiry on use and ends
+//! when its person ends it from their session list. Authorization codes and the access, API and
+//! Git tokens are short-lived and in memory: a restart revokes them, and the client refreshes.
 use crate::{
     Access, ApiError, GatewayState, Principal,
     access::PrincipalKind,
@@ -25,11 +29,14 @@ use std::{
     time::{Duration, Instant},
 };
 use tartan_forge::{NodeInfo, NodePath, identity_handle};
-use tartan_identity_api::{Authenticate, CredentialKind};
+use tartan_identity_api::{
+    Authenticate, Authenticated, CreateMcpSession, Credential, CredentialKind, MCP_SESSION_PREFIX,
+};
 use tracing::Instrument as _;
 
 const CLIENT: &str = "tartan-mcp";
 const EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+const REFRESH: &str = "refresh_token";
 const ACCESS: &str = "urn:ietf:params:oauth:token-type:access_token";
 const READ: &str = "repo:read";
 const WRITE: &str = "repo:write";
@@ -275,7 +282,8 @@ impl Access {
 
 #[derive(Clone)]
 pub(crate) struct User {
-    session: String, // only the SHA-256 of the authenticated browser session
+    session: String,            // only the SHA-256 of the credential's secret
+    credential: CredentialKind, // a browser session for a code, an MCP session afterwards
     pub(crate) restriction: Option<(NodePath, String)>,
     pub(crate) write: bool,
     until: i64,
@@ -458,7 +466,13 @@ impl Server {
         }))
     }
 
-    fn issue(&self, user: User, aud: Audience, now: i64) -> Result<Response, ApiError> {
+    fn issue(
+        &self,
+        user: User,
+        aud: Audience,
+        now: i64,
+        refresh: Option<String>,
+    ) -> Result<Response, ApiError> {
         let Some(grant) = self.mint_grant(user, aud, now)? else {
             return Ok(error("invalid_grant"));
         };
@@ -468,6 +482,9 @@ impl Server {
             "expires_in": grant.expires_in,
             "scope": grant.scope,
         });
+        if let Some(refresh) = refresh {
+            response["refresh_token"] = refresh.into();
+        }
         if aud == Audience::Api {
             response["issued_token_type"] = ACCESS.into();
         }
@@ -475,17 +492,30 @@ impl Server {
     }
 }
 
-async fn current(state: &GatewayState, session: &str) -> Result<Principal, ApiError> {
-    // Bypass the normal credential cache so ending the browser session also
+async fn authenticate(
+    state: &GatewayState,
+    session: &str,
+    kind: CredentialKind,
+) -> Result<Authenticated, ApiError> {
+    // Bypass the normal credential cache so ending the session also
     // invalidates every derived grant on the next use.
-    let found = identity_handle(&state.client)?
+    identity_handle(&state.client)?
         .send(Authenticate {
             secret_sha256: session.to_owned(),
-            kind: CredentialKind::BrowserSession,
+            kind,
         })
         .await?
-        .ok_or(ApiError::Unauthorized)?;
-    let principal = state.access.principal(found);
+        .ok_or(ApiError::Unauthorized)
+}
+
+async fn current(
+    state: &GatewayState,
+    session: &str,
+    kind: CredentialKind,
+) -> Result<Principal, ApiError> {
+    let principal = state
+        .access
+        .principal(authenticate(state, session, kind).await?);
     if !principal.rights.read {
         return Err(forbidden());
     }
@@ -517,7 +547,8 @@ pub(crate) async fn authenticate_mcp(
         return Err(ApiError::Unauthorized);
     }
     let user = server(state)?.access(secret, Audience::Mcp, now(state))?;
-    let principal = narrow_mcp_principal(current(state, &user.session).await?, &user);
+    let principal =
+        narrow_mcp_principal(current(state, &user.session, user.credential).await?, &user);
     Ok(McpSession { user, principal })
 }
 
@@ -592,7 +623,7 @@ async fn bound(
     user: &User,
     path: &NodePath,
 ) -> Result<(Principal, NodeInfo), ApiError> {
-    let mut principal = current(state, &user.session).await?;
+    let mut principal = current(state, &user.session, user.credential).await?;
     principal.rights.write &= user.write;
     if user
         .restriction
@@ -621,7 +652,7 @@ pub(crate) async fn git(
 ) -> Result<String, ApiError> {
     let auth = server(state)?;
     let user = auth.access(secret, Audience::Git, now(state))?;
-    let principal = current(state, &user.session).await?;
+    let principal = current(state, &user.session, user.credential).await?;
     if !matches!(&user.restriction, Some((allowed,id)) if allowed==path && id==repo_id)
         || (push && !(user.write && principal.rights.write))
     {
@@ -636,7 +667,7 @@ pub(crate) async fn git(
 /// renders and extension tool calls.
 pub(crate) async fn principal(state: &GatewayState, secret: &str) -> Result<Principal, ApiError> {
     let user = server(state)?.access(secret, Audience::Api, now(state))?;
-    let principal = current(state, &user.session).await?;
+    let principal = current(state, &user.session, user.credential).await?;
     Ok(narrow_mcp_principal(principal, &user))
 }
 
@@ -676,7 +707,7 @@ async fn metadata(State(state): State<GatewayState>) -> Result<Json<serde_json::
         "authorization_endpoint": format!("{issuer}/-/oauth/authorize"),
         "token_endpoint": format!("{issuer}/-/oauth/token"),
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code",EXCHANGE],
+        "grant_types_supported": ["authorization_code",REFRESH,EXCHANGE],
         "code_challenge_methods_supported": ["S256"],
         "scopes_supported": [READ,WRITE],
         "token_endpoint_auth_methods_supported": ["none"],
@@ -764,7 +795,7 @@ async fn register(
             "client_id":CLIENT,
             "redirect_uris":req.redirect_uris,
             "token_endpoint_auth_method":"none",
-            "grant_types":["authorization_code"],
+            "grant_types":["authorization_code",REFRESH],
             "response_types":["code"],
             "scope":"repo:read repo:write"
         })),
@@ -833,7 +864,13 @@ async fn consent(
         let Some(cookie) = state.access.session_secret(&headers) else {
             return sign_in();
         };
-        let principal = match current(&state, &sha256_hex(cookie)).await {
+        let principal = match current(
+            &state,
+            &sha256_hex(cookie),
+            CredentialKind::BrowserSession,
+        )
+        .await
+        {
             Err(ApiError::Unauthorized) => return sign_in(),
             result => result?,
         };
@@ -852,7 +889,7 @@ async fn consent(
             .replace('>', "&gt;");
         let page = format!(
             r#"<!doctype html><title>Connect Tartan</title><main><h1>Connect Tartan MCP</h1>
-    <p>As {account}, allow {CLIENT} to {rights} in <strong>{}</strong> for 30 minutes?</p>
+    <p>As {account}, allow {CLIENT} to {rights} in <strong>{}</strong>? It stays connected until you end its session in your settings.</p>
     <form method="post"><button name="decision" value="allow">Allow</button>
     <button name="decision" value="deny">Deny</button></form></main>"#,
             auth.repo.as_ref().map_or_else(
@@ -871,6 +908,26 @@ async fn consent(
     }
     .instrument(span)
     .await
+}
+
+/// The fixed-repository restriction of this installation, pinned to the repository's identity.
+async fn restriction(
+    state: &GatewayState,
+    auth: &Server,
+) -> Result<Option<(NodePath, String)>, ApiError> {
+    Ok(match &auth.repo {
+        Some(path) => Some((path.clone(), state.tree.repo(&state.client, path).await?.id)),
+        None => None,
+    })
+}
+
+/// How the session list names an MCP session: by the host of the client's callback.
+fn device(redirect: &str) -> String {
+    let host = reqwest::Url::parse(redirect)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown client".to_owned());
+    format!("MCP connector ({host})")
 }
 
 #[derive(Deserialize)]
@@ -930,21 +987,19 @@ async fn approve(
                 .session_secret(&headers)
                 .ok_or(ApiError::Unauthorized)?,
         );
-        let principal = current(&state, &session).await?;
+        let principal = current(&state, &session, CredentialKind::BrowserSession).await?;
         if write && !principal.rights.write {
             return Err(forbidden());
         }
-        let restriction = match &auth.repo {
-            Some(path) => Some((path.clone(), state.tree.repo(&state.client, path).await?.id)),
-            None => None,
-        };
+        let restriction = restriction(&state, auth).await?;
         let code = random()?;
         let at = now(&state);
         let user = User {
             session: session.clone(),
+            credential: CredentialKind::BrowserSession,
             restriction,
             write,
-            until: at + 1800000,
+            until: at + 60000,
         };
         auth.insert(
             &code,
@@ -970,13 +1025,15 @@ async fn approve(
 #[derive(Deserialize)]
 struct Token {
     grant_type: String,
-    resource: String,
+    resource: Option<String>,
     client_id: Option<String>,
     code: Option<String>,
     redirect_uri: Option<String>,
     code_verifier: Option<String>,
     subject_token_type: Option<String>,
     subject_token: Option<String>,
+    refresh_token: Option<String>,
+    scope: Option<String>,
 }
 async fn token(
     State(state): State<GatewayState>,
@@ -987,6 +1044,7 @@ async fn token(
     let started = Instant::now();
     let grant_label = match req.grant_type.as_str() {
         "authorization_code" => "authorization_code",
+        REFRESH => "refresh_token",
         EXCHANGE => "token_exchange",
         _ => "unsupported",
     };
@@ -1005,11 +1063,13 @@ async fn token(
             "too many OAuth token requests; retry later",
         )?;
         let at = now(&state);
-        let (user, aud) = match req.grant_type.as_str() {
+        let mcp_resource = format!("{}/mcp", origin(&state));
+        // `carried` is the code's callback, or the refresh token being redeemed.
+        let (user, aud, carried) = match req.grant_type.as_str() {
             "authorization_code" => {
                 if req.client_id.as_deref() != Some(CLIENT)
                     || !req.redirect_uri.as_deref().is_some_and(|r| auth.allows(r))
-                    || req.resource != format!("{}/mcp", origin(&state))
+                    || req.resource.as_deref() != Some(mcp_resource.as_str())
                 {
                     span_inner.record("outcome", "invalid_grant");
                     tartan_telemetry::metrics().record_mcp_request(
@@ -1048,10 +1108,59 @@ async fn token(
                     );
                     return Ok(error("invalid_grant"));
                 }
-                (user, Audience::Mcp)
+                (user, Audience::Mcp, Some(redirect))
+            }
+            REFRESH => {
+                let secret = req.refresh_token.unwrap_or_default();
+                // A refresh may narrow the scope to repo:read, never widen it.
+                let read_only = req.scope.as_deref().is_some_and(|scope| !scope.contains(WRITE));
+                if req.client_id.as_deref() != Some(CLIENT)
+                    || req
+                        .resource
+                        .as_deref()
+                        .is_some_and(|resource| resource != mcp_resource)
+                    || !is_valid_oauth_token(&secret, MCP_SESSION_PREFIX)
+                {
+                    span_inner.record("outcome", "invalid_grant");
+                    tartan_telemetry::metrics().record_mcp_request(
+                        "oauth/token",
+                        Some(grant_label),
+                        "denied",
+                        started.elapsed(),
+                    );
+                    return Ok(error("invalid_grant"));
+                }
+                let session = sha256_hex(&secret);
+                let mcp_write =
+                    match authenticate(&state, &session, CredentialKind::McpSession).await {
+                        Ok(Authenticated {
+                            credential: Credential::Session { mcp_write, .. },
+                            ..
+                        }) => mcp_write,
+                        Ok(_) | Err(ApiError::Unauthorized) => {
+                            span_inner.record("outcome", "invalid_grant");
+                            tartan_telemetry::metrics().record_mcp_request(
+                                "oauth/token",
+                                Some(grant_label),
+                                "denied",
+                                started.elapsed(),
+                            );
+                            return Ok(error("invalid_grant"));
+                        }
+                        Err(e) => return Err(e),
+                    };
+                let user = User {
+                    session,
+                    credential: CredentialKind::McpSession,
+                    restriction: restriction(&state, auth).await?,
+                    write: mcp_write && !read_only,
+                    until: i64::MAX,
+                };
+                (user, Audience::Mcp, Some(secret))
             }
             EXCHANGE => {
-                if req.resource != format!("{}/-/oauth/api", origin(&state))
+                if req.resource.as_deref()
+                    != Some(format!("{}/-/oauth/api", origin(&state)).as_str())
                     || req.subject_token_type.as_deref() != Some(ACCESS)
                 {
                     span_inner.record("outcome", "invalid_target");
@@ -1075,7 +1184,7 @@ async fn token(
                     );
                     return Ok(error("invalid_grant"));
                 };
-                (user, Audience::Api)
+                (user, Audience::Api, None)
             }
             _ => {
                 span_inner.record("outcome", "unsupported_grant_type");
@@ -1088,8 +1197,8 @@ async fn token(
                 return Ok(error("unsupported_grant_type"));
             }
         };
-        match current(&state, &user.session).await {
-            Ok(_) => {}
+        let principal = match current(&state, &user.session, user.credential).await {
+            Ok(principal) => principal,
             Err(ApiError::Unauthorized | ApiError::Forbidden(_) | ApiError::NotFound(_)) => {
                 span_inner.record("outcome", "invalid_grant");
                 tartan_telemetry::metrics().record_mcp_request(
@@ -1111,8 +1220,30 @@ async fn token(
                 );
                 return Err(e);
             }
-        }
-        let issued = auth.issue(user, aud, now(&state));
+        };
+        // Redeeming a code turns the consent into an MCP session whose secret is the refresh
+        // token. A refresh hands the same refresh token back.
+        let (user, refresh) = match (user.credential, carried) {
+            (CredentialKind::BrowserSession, Some(redirect)) => {
+                let created = identity_handle(&state.client)?
+                    .send(CreateMcpSession {
+                        account: principal.account.clone(),
+                        device: Some(device(&redirect)),
+                        write: user.write,
+                    })
+                    .await?;
+                let user = User {
+                    session: sha256_hex(&created.secret),
+                    credential: CredentialKind::McpSession,
+                    restriction: user.restriction,
+                    write: user.write,
+                    until: i64::MAX,
+                };
+                (user, Some(created.secret))
+            }
+            (_, refresh) => (user, refresh),
+        };
+        let issued = auth.issue(user, aud, now(&state), refresh);
         let outcome = match &issued {
             Ok(resp) if resp.status().is_success() => "ok",
             Ok(_) => "denied",
@@ -1205,6 +1336,7 @@ mod tests {
     fn sample_user(session: &str) -> User {
         User {
             session: session.to_owned(),
+            credential: CredentialKind::McpSession,
             restriction: None,
             write: true,
             until: 100_000,

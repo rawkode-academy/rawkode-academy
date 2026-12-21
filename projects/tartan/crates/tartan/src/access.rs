@@ -272,7 +272,7 @@ impl Access {
         let account_rights = self.rights_of(&authenticated.references);
         let owner = self.is_owner(&authenticated.references);
         let (kind, rights) = match authenticated.credential {
-            Credential::Session { id, kind } => {
+            Credential::Session { id, kind, .. } => {
                 (PrincipalKind::Session { id, kind }, account_rights)
             }
             Credential::Token {
@@ -941,32 +941,55 @@ pub async fn authenticate(
     response
 }
 
-/// Adds defensive browser headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy`,
-/// `X-Frame-Options: DENY`, and a sandboxing `Content-Security-Policy` unless the handler already
-/// set one) to a response (design D4, *Registry responses on the forge origin*).
+/// Adds defensive browser headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+/// and, unless the handler already set them, `Referrer-Policy: no-referrer` and a sandboxing
+/// `Content-Security-Policy`) to a response (design D4, *Registry responses on the forge origin*).
 pub async fn security_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
-    let headers = response.headers_mut();
+    apply_security_headers(response.headers_mut());
+    response
+}
+
+/// The headers [`security_headers`] adds. A page that posts a form back to the forge, such as the
+/// MCP OAuth consent page, sets its own `Referrer-Policy`: under `no-referrer` a browser sends
+/// `Origin: null` with a form submission, which [`Access::check_origin`] refuses.
+fn apply_security_headers(headers: &mut HeaderMap) {
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers
         .entry(header::CONTENT_SECURITY_POLICY)
         .or_insert_with(|| {
             HeaderValue::from_static("sandbox; default-src 'none'; frame-ancestors 'none'")
         });
-    response
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn security_headers_keep_a_handlers_referrer_policy() {
+        let mut defaults = HeaderMap::new();
+        apply_security_headers(&mut defaults);
+        assert_eq!(defaults[header::REFERRER_POLICY], "no-referrer");
+
+        // The MCP OAuth consent form posts back to the forge; `no-referrer` would make the
+        // browser send `Origin: null` and the CSRF check would refuse the sign-in.
+        let mut consent = HeaderMap::new();
+        consent.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("same-origin"),
+        );
+        apply_security_headers(&mut consent);
+        assert_eq!(consent[header::REFERRER_POLICY], "same-origin");
+        assert_eq!(consent[header::X_FRAME_OPTIONS], "DENY");
+    }
 
     #[test]
     fn route_classes() {

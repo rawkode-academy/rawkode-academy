@@ -678,6 +678,22 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(TrustAnchor::for_root(did, account.root.as_slice()))
     }
 
+    /// The two accounts in a short-code introduction with `other`
+    /// ([`crate::introduction`]): this account's pinned fingerprint and the
+    /// one `other` publishes now. Pins nothing.
+    pub async fn introduction_peers(&self, other: &str) -> Result<crate::introduction::Peers> {
+        let mine = self.trust_anchor().await?;
+        let theirs = self.published_anchor(other).await?;
+        let peers = crate::introduction::Peers {
+            me: mine.did,
+            my_fingerprint: mine.fingerprint,
+            other: theirs.did,
+            other_fingerprint: theirs.fingerprint,
+        };
+        peers.role()?;
+        Ok(peers)
+    }
+
     /// Pins an account once the user has confirmed its fingerprint, and syncs
     /// the confirmed contact into the account's encrypted `dern.contacts` record
     /// in the Personal vault. Fails, and pins nothing, if the published root

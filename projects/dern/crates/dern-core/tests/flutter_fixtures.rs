@@ -1,5 +1,5 @@
-//! Values the Flutter app wrote in Dart, captured once before the Dart code
-//! is deleted, so the Rust that replaces it keeps reading what users hold:
+//! Values the Flutter app wrote in Dart, captured before the Dart code was
+//! deleted, so the Rust that replaced it keeps reading what users hold:
 //!
 //! - `fixtures/flutter-shamir.json`: shares split by `ShamirSharing` in
 //!   `apps/flutter/lib/security/shamir.dart`;
@@ -7,8 +7,8 @@
 //!   `ssh-mldsa44-ed25519` generator in `apps/flutter/lib/security/generator.dart`.
 //!
 //! `fixtures/rust-shamir.json` goes the other way: shares split by
-//! `dern_core::shamir::split_secret`, which `apps/flutter/test/rust_shamir_fixture_test.dart`
-//! combines in Dart, and which this file pins.
+//! `dern_core::shamir::split_secret`, which the Flutter app's Dart tests
+//! combined, and which this file pins.
 
 use dern_core::generate::{SshKeypairCheck, check_ssh_keypair};
 use dern_core::shamir::{ShamirShare, combine_shares};

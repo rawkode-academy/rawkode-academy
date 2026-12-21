@@ -1,6 +1,4 @@
-# Exact versions for every Android module. The Flutter Android build
-# (apps/flutter/android) imports this catalog too, so the shared :platform
-# module builds with the same versions in both builds.
+# Exact versions for every Android module.
 # flake.nix pins the matching SDK platform: keep compileSdk in step with it.
 
 [versions]

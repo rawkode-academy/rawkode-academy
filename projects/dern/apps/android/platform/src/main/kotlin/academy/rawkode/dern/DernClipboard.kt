@@ -12,26 +12,21 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
 import android.os.SystemClock
-import android.widget.Toast
 import java.security.MessageDigest
 
 /**
- * Copies secrets to the clipboard and ensures they are cleared after their TTL
- * or immediately on lock, including on Android 10–15 where background apps
- * cannot read [ClipboardManager.getPrimaryClip].
+ * Rust's clipboard sink ([writeForSink], [ownership], [clearForSink]),
+ * clearing secrets after their TTL or immediately on lock, including on
+ * Android 10–15 where background apps cannot read
+ * [ClipboardManager.getPrimaryClip].
  *
- * Two callers:
- * - the native app registers it as Rust's clipboard sink ([writeForSink],
- *   [ownership], [clearForSink]): Rust owns the policy, the TTL and the
- *   record, and this object only writes, answers who owns the clip and
- *   clears. Its own digest still decides ownership while the process
- *   lives, and its timer and process-death alarm ask Rust to expire the
- *   clip ([onSinkClipDue]), as defence in depth;
- * - the Flutter app and the autofill sheets copy with [copy], which keeps
- *   its own 60 second deadline, until they move to the sink.
+ * Rust owns the policy, the TTL and the record, and this object only
+ * writes, answers who owns the clip and clears. Its own digest still
+ * decides ownership while the process lives, and its timer and
+ * process-death alarm ask Rust to expire the clip ([onSinkClipDue]), as
+ * defence in depth.
  */
 object DernClipboard {
-    private const val DEFAULT_CLEAR_MS = 60_000L
     private const val SINK_LABEL = "Dern"
 
     /** A sink token holding the system's stamp of the clip. */
@@ -57,8 +52,7 @@ object DernClipboard {
 
     /**
      * What the sink's timer and alarm run when a clip Rust asked to expire
-     * is due: the runtime asks Rust to expire it. Null for [copy], whose
-     * own deadline clears.
+     * is due: the runtime asks Rust to expire it.
      */
     @Volatile
     private var onSinkClipDue: (() -> Unit)? = null
@@ -70,42 +64,6 @@ object DernClipboard {
     /** The wall time (ms) of the live secret clip as the system stamped it, or 0. */
     @Volatile
     private var sinkToken: Long = 0L
-
-    fun copy(
-        context: Context,
-        value: String,
-        sensitive: Boolean,
-        label: String = "Dern",
-        ttlMs: Long = DEFAULT_CLEAR_MS,
-        showPreTiramisuToast: Boolean = false,
-    ) {
-        val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
-        val clip = ClipData.newPlainText(label, value)
-        if (sensitive) clip.description.extras = sensitiveExtras()
-        clipboard.setPrimaryClip(clip)
-        if (sensitive) {
-            val effectiveTtlMs = ttlMs.coerceAtLeast(5_000L)
-            val appCtx = context.applicationContext
-            val digest = sha256(value)
-            val nowWall = System.currentTimeMillis()
-            val deadline = SystemClock.elapsedRealtime() + effectiveTtlMs
-            synchronized(lock) {
-                sensitiveDigest = digest
-                copiedWallTimeMs = nowWall
-                clearDeadlineMs = deadline
-                writtenForSink = false
-                sinkToken = 0L
-                clearRunnable?.let { handler.removeCallbacks(it) }
-                val r = Runnable { clearIfExpired(appCtx) }
-                clearRunnable = r
-                handler.postDelayed(r, effectiveTtlMs)
-            }
-            scheduleAlarm(appCtx, deadline, nowWall)
-        }
-        if (showPreTiramisuToast && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
-        }
-    }
 
     /**
      * Rust's sink `write`: puts [value] on the clipboard, marked sensitive
@@ -232,28 +190,8 @@ object DernClipboard {
         if (deadline > 0L && SystemClock.elapsedRealtime() >= deadline) {
             val onDue = onSinkClipDue
             // Rust owns a sink clip's expiry: ask it, and it clears through
-            // the sink; a copy() clip clears here.
+            // the sink; anything else clears here.
             if (writtenForSink && onDue != null) onDue() else clearIfSensitive(context)
-        }
-    }
-
-    /**
-     * Handles the wipe alarm. The alarm outlives the process, so when Android
-     * killed Dern after the copy, the in-memory state is gone. The alarm then
-     * carries the copy time, and the clipboard is cleared if it still holds a
-     * clip from that copy or earlier, or if its description is unreadable.
-     */
-    fun clearFromAlarm(context: Context, intent: Intent) {
-        if (clearDeadlineMs > 0L) {
-            clearIfExpired(context)
-            return
-        }
-        val copiedAtWall = intent.getLongExtra(EXTRA_COPIED_WALL_TIME_MS, 0L)
-        if (copiedAtWall <= 0L) return
-        val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
-        val clipTimestamp = runCatching { clipboard.primaryClipDescription?.timestamp }.getOrNull()
-        if (clipIsFromCopy(clipTimestamp, copiedAtWall)) {
-            runCatching { clipboard.clearPrimaryClip() }
         }
     }
 

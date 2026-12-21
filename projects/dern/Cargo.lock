@@ -1248,6 +1248,7 @@ dependencies = [
  "base64 0.22.1",
  "bs58",
  "dern-core",
+ "dern-pairing",
  "futures-util",
  "p256",
  "rand 0.8.8",
