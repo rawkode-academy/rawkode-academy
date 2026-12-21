@@ -1,6 +1,7 @@
 //! High-level `Engine` helpers to execute resolved imports and collect/restore
 //! `.dern-backup` archives including encrypted file attachments and passkeys.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use dern_core::engine::{BatchAttachment, BatchItem, Engine};
@@ -13,6 +14,7 @@ use dern_core::view::VaultView;
 
 use crate::backup::{BackupHeader, BackupOptions, export_backup, import_backup};
 use crate::error::{ImportError, Result};
+use crate::fallback::{as_note, falls_back_to_notes};
 use crate::model::{
     ImportBatch, ImportSource, ImportWarning, ImportedAttachment, ImportedItem, ImportedVault,
     WarningCode, import_source_ids, stored_passkey_ids,
@@ -84,6 +86,9 @@ pub struct ImportPlan {
     pub resolved: ResolvedBatch,
     /// Items the destination vaults' CUE types would reject, one warning each.
     pub rejected: Vec<ImportWarning>,
+    /// Items those types would refuse as they are, which are imported as
+    /// notes with every value kept, one warning each.
+    pub converted: Vec<ImportWarning>,
     /// Existing vaults that will receive items, by source vault name.
     pub destinations: Vec<(String, VaultRef)>,
 }
@@ -239,6 +244,77 @@ fn add_target<N: Network, T: TrustStore, C: Clock>(
     );
 }
 
+fn item_data(plaintext: &ItemPlaintext) -> ItemData {
+    ItemData {
+        kind: plaintext.kind.clone(),
+        fields: plaintext.fields.clone(),
+    }
+}
+
+/// Turns the items that a destination vault's types refuse into notes.
+///
+/// This happens before duplicates are resolved, so that a re-run compares
+/// the same notes with the ones an earlier run wrote. Names are not settled
+/// until then either, so items are checked under placeholder names.
+fn convert_refused_items<'a, N: Network, T: TrustStore, C: Clock>(
+    engine: &Engine<N, T, C>,
+    batch: &'a ImportBatch,
+    targets: &Destinations,
+) -> Result<(Cow<'a, ImportBatch>, Vec<ImportWarning>)> {
+    let mut batch = Cow::Borrowed(batch);
+    let mut converted = Vec::new();
+    if !falls_back_to_notes(batch.source) {
+        return Ok((batch, converted));
+    }
+    for index in 0..batch.vaults.len() {
+        let vault = &batch.vaults[index];
+        let Some(target) = targets.vaults.get(&vault.name.to_ascii_lowercase()) else {
+            continue;
+        };
+        let placeholder = |i: usize| format!("dern-import-candidate-{i}");
+        let candidates = vault
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (placeholder(i), item_data(&item.plaintext)))
+            .collect();
+        let refused = engine.import_rejections(Some(&target.view), None, &candidates)?;
+        if refused.is_empty() {
+            continue;
+        }
+        let notes: BTreeMap<usize, ItemPlaintext> = vault
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| refused.contains(&placeholder(*i)))
+            .filter_map(|(i, item)| Some((i, as_note(&item.plaintext)?)))
+            .collect();
+        // A vault without a note type keeps refusing them as what they are.
+        let candidates = notes
+            .iter()
+            .map(|(i, note)| (placeholder(*i), item_data(note)))
+            .collect();
+        let refused = engine.import_rejections(Some(&target.view), None, &candidates)?;
+        for (i, note) in notes {
+            if refused.contains(&placeholder(i)) {
+                continue;
+            }
+            let item = &mut batch.to_mut().vaults[index].items[i];
+            converted.push(ImportWarning::new(
+                Some(&item.vault_name),
+                Some(&note.name),
+                WarningCode::FallbackType,
+                format!(
+                    "does not fit the vault's {} type; imported as a note with every value kept",
+                    item.plaintext.kind
+                ),
+            ));
+            item.plaintext = note;
+        }
+    }
+    Ok((batch, converted))
+}
+
 /// Resolves `batch` against its destinations and checks every item to write
 /// against the destination vaults' CUE types, without writing anything.
 async fn plan<N: Network, T: TrustStore, C: Clock>(
@@ -247,8 +323,9 @@ async fn plan<N: Network, T: TrustStore, C: Clock>(
     options: &ApplyOptions,
 ) -> Result<(Destinations, ImportPlan)> {
     let targets = preflight(engine, batch, options).await?;
+    let (batch, converted) = convert_refused_items(engine, batch, &targets)?;
     let mut resolved = resolve_import_batch(
-        batch,
+        &batch,
         &targets.items,
         options.duplicate_policy,
         &options.per_item_overrides,
@@ -259,13 +336,7 @@ async fn plan<N: Network, T: TrustStore, C: Clock>(
         let target = targets.vaults.get(&vault.name.to_ascii_lowercase());
         let mut candidates = BTreeMap::new();
         for item in &vault.items {
-            candidates.insert(
-                item.plaintext.name.clone(),
-                ItemData {
-                    kind: item.plaintext.kind.clone(),
-                    fields: item.plaintext.fields.clone(),
-                },
-            );
+            candidates.insert(item.plaintext.name.clone(), item_data(&item.plaintext));
         }
         let bad = engine.import_rejections(
             target.map(|t| &t.view),
@@ -313,13 +384,15 @@ async fn plan<N: Network, T: TrustStore, C: Clock>(
         ImportPlan {
             resolved,
             rejected,
+            converted,
             destinations,
         },
     ))
 }
 
 /// Computes what [`apply_import`] would do: the resolved items, the items the
-/// destination vaults' CUE types would reject, and the existing destinations.
+/// destination vaults' CUE types would reject or turn into notes, and the
+/// existing destinations.
 /// Writes nothing.
 pub async fn plan_import<N: Network, T: TrustStore, C: Clock>(
     engine: &Engine<N, T, C>,
@@ -333,7 +406,9 @@ pub async fn plan_import<N: Network, T: TrustStore, C: Clock>(
 /// writing rich items, attaching passkeys, and uploading encrypted attachments.
 ///
 /// Every item is checked against the destination vaults' CUE types before the
-/// first write; rejections abort with [`ImportError::SchemaRejected`] unless
+/// first write. An item from another password manager that its type refuses is
+/// imported as a note with every value kept; any other rejection aborts with
+/// [`ImportError::SchemaRejected`] unless
 /// [`ApplyOptions::continue_on_item_error`] is set. Re-running an interrupted
 /// import converges: items recorded with the same source identity are not
 /// written again, and vaults created by the earlier run are reused.
@@ -362,6 +437,7 @@ async fn apply_import_with<N: Network, T: TrustStore, C: Clock>(
         warnings: batch.warnings.clone(),
         ..ApplyReport::default()
     };
+    report.warnings.extend(plan.converted.iter().cloned());
     report.warnings.extend(plan.rejected.iter().cloned());
     for (_, _, action) in &plan.resolved.actions {
         match action {

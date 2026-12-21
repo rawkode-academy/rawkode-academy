@@ -149,6 +149,8 @@ async fn full_flow_against_real_pdses() {
     );
     eprintln!("cross-PDS read/write ok; warnings: {:?}", view.warnings);
 
+    verify_attachments(&alice, &bob, &team).await;
+
     // Removal rotates the key and cuts bob off.
     assert_eq!(alice.unshare(&team, &bob_did).await.expect("unshare"), 2);
     let view = alice.open_vault(&team).await.expect("alice after rotation");
@@ -163,6 +165,27 @@ async fn full_flow_against_real_pdses() {
         &devnet, &alice, &bob, &alice_did, &bob_did, &personal, &team,
     )
     .await;
+}
+
+/// Attachments written by each member are read back by both, so by the
+/// author's own session and by a space credential on another PDS.
+async fn verify_attachments(alice: &DevEngine, bob: &DevEngine, team: &VaultRef) {
+    for (author, reader, item) in [(alice, bob, "aws"), (bob, alice, "gcp")] {
+        // More than one encrypted chunk.
+        let data: Vec<u8> = (0..200_000u32).map(|i| i.to_le_bytes()[0]).collect();
+        let rec = author
+            .upload_attachment(team, item, "key.bin", "application/octet-stream", &data)
+            .await
+            .expect("upload attachment");
+        for engine in [author, reader] {
+            let (_, read) = engine
+                .download_attachment(team, item, &rec.blob_id)
+                .await
+                .expect("download attachment");
+            assert!(read.as_slice() == data.as_slice(), "attachment differs");
+        }
+    }
+    eprintln!("attachments ok");
 }
 
 /// Runs a short-code introduction between two accounts on different PDSes:

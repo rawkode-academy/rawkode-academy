@@ -19,7 +19,6 @@ use dern_core::records::RawRecord;
 use dern_core::shamir::RecoveryShareRecord;
 use dern_core::vault::VaultRef;
 use dern_core::{Error, Result};
-use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Semaphore};
@@ -520,6 +519,49 @@ impl AtprotoNetwork {
             }
         }
         Err(Error::NotAuthorized("space credential rejected".into()))
+    }
+
+    /// Downloads a blob from another member's repo in `vault`, authorized by a
+    /// space credential, which is renewed once if their server refuses it.
+    async fn space_blob_with_credential(
+        &self,
+        vault: &VaultRef,
+        repo: &str,
+        params: &[(&str, &str)],
+    ) -> Result<Vec<u8>> {
+        let pds = self.resolver.pds_endpoint(repo).await?;
+        let mut renewed = false;
+        loop {
+            let cred = self
+                .credentials
+                .credential(&self.session, self.resolver.as_ref(), vault)
+                .await?;
+            let headers = self.credentials.headers(&cred, repo)?;
+            let res = self
+                .session
+                .xrpc()
+                .get_bytes(
+                    &pds,
+                    "com.atproto.space.getBlob",
+                    params,
+                    headers,
+                    MAX_BLOB_BYTES,
+                )
+                .await;
+            match res {
+                Err(
+                    Error::NotAuthorized(_)
+                    | Error::Port {
+                        port: "session-expired",
+                        ..
+                    },
+                ) if !renewed => {
+                    renewed = true;
+                    self.credentials.invalidate(vault).await;
+                }
+                other => return other,
+            }
+        }
     }
 
     /// Lists a repo's records in a space, authenticated either by the
@@ -1153,45 +1195,17 @@ impl VaultTransport for AtprotoNetwork {
         {
             return Err(Error::malformed("blob cid", "invalid CID"));
         }
-        let params = [("did", repo_did), ("cid", cid)];
+        // Blobs written into a space are served only by the space endpoint:
+        // `com.atproto.sync.getBlob` knows public repos and answers
+        // `BlobNotFound` for them.
+        let params = [("space", vault.as_str()), ("repo", repo_did), ("cid", cid)];
         let bytes = if repo_did == self.session.did() {
             self.session
-                .get_bytes("com.atproto.sync.getBlob", &params, MAX_BLOB_BYTES)
+                .get_bytes("com.atproto.space.getBlob", &params, MAX_BLOB_BYTES)
                 .await?
         } else {
-            let pds = self.resolver.pds_endpoint(repo_did).await?;
-            match self
-                .session
-                .xrpc()
-                .get_bytes(
-                    &pds,
-                    "com.atproto.sync.getBlob",
-                    &params,
-                    HeaderMap::new(),
-                    MAX_BLOB_BYTES,
-                )
-                .await
-            {
-                Ok(b) => b,
-                Err(Error::NotAuthorized(_)) => {
-                    let cred = self
-                        .credentials
-                        .credential(&self.session, self.resolver.as_ref(), vault)
-                        .await?;
-                    let headers = self.credentials.headers(&cred, repo_did)?;
-                    self.session
-                        .xrpc()
-                        .get_bytes(
-                            &pds,
-                            "com.atproto.sync.getBlob",
-                            &params,
-                            headers,
-                            MAX_BLOB_BYTES,
-                        )
-                        .await?
-                }
-                Err(e) => return Err(e),
-            }
+            self.space_blob_with_credential(vault, repo_did, &params)
+                .await?
         };
         if bytes.len() > MAX_BLOB_BYTES {
             return Err(Error::Protocol(format!(
@@ -2377,6 +2391,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn another_members_blob_is_read_with_a_renewed_space_credential() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let writers = Arc::new(AtomicUsize::new(0));
+        let (syncs_srv, writers_srv) = (Arc::clone(&syncs), Arc::clone(&writers));
+        let (net, _) = mock_session(move |req| {
+            if !req.contains("com.atproto.space.getBlob") {
+                return mock_space_response(&req, &syncs_srv, &writers_srv);
+            }
+            let lower = req.to_ascii_lowercase();
+            if lower.contains("bearer at")
+                || !lower.contains("repo=did%3aplc%3abbbb")
+                || !lower.contains(&format!("atproto-space-audience: {DID_B}"))
+            {
+                return (400, json!({ "error": "RepoNotFound" }).to_string());
+            }
+            // The first credential is stale; only its replacement works.
+            if req.contains(".sig-2") {
+                (200, "sealed bytes".into())
+            } else {
+                (401, json!({ "error": "NotAuthorized" }).to_string())
+            }
+        })
+        .await;
+        let shared = VaultRef::parse(&format!(
+            "at:space/{DID_A}/{}/team-shared",
+            nsid::VAULT_SPACE
+        ))
+        .unwrap();
+        let expected = sha256(b"sealed bytes");
+        let blob = net
+            .get_blob(&shared, DID_B, "bafkreitestcid123", Some(expected))
+            .await
+            .unwrap();
+        assert_eq!(blob, b"sealed bytes");
+        assert_eq!(syncs.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn blob_upload_download_sha256_and_cas_conflict_mapping() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -2458,7 +2512,12 @@ mod tests {
                             resp_body
                         );
                         let _ = s.write_all(resp.as_bytes()).await;
-                    } else if head.contains("com.atproto.sync.getBlob") {
+                    } else if head.contains("com.atproto.space.getBlob") {
+                        let request = head.lines().next().unwrap_or_default();
+                        assert!(request.contains("space=at"), "{request}");
+                        assert!(request.contains("personal"), "{request}");
+                        assert!(request.contains("repo=did"), "{request}");
+                        assert!(request.contains("cid=bafkreitestcid123"), "{request}");
                         let mut bytes = stored.lock().await.clone();
                         if tamper.load(std::sync::atomic::Ordering::SeqCst) && !bytes.is_empty() {
                             bytes[0] ^= 0xFF;

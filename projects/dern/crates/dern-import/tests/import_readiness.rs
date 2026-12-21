@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::Arc;
 
@@ -21,8 +22,8 @@ use dern_core::vault::VaultRef;
 use dern_cue::CueEvaluator;
 use dern_cue::core_types;
 use dern_import::{
-    ApplyOptions, DuplicatePolicy, ImportBatch, ImportError, ImportedItem, WarningCode,
-    apply_import, import_1password_csv, import_1pux,
+    ApplyOptions, DotEnvMode, DuplicatePolicy, ImportBatch, ImportError, ImportedItem, WarningCode,
+    apply_import, import_1password_csv, import_1pux, import_dotenv, plan_import,
 };
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -461,21 +462,212 @@ async fn merge_is_cumulative_and_overwrite_never_replaces_an_unrelated_item() {
     assert_eq!(second.plaintext.fields["password"], "second-pw");
 }
 
+async fn strict_personal_vault(engine: &TestEngine) -> VaultRef {
+    let personal = personal_vault_ref("did:plc:alice");
+    let cfg = core_types::module_with(&core_types::names()).unwrap();
+    engine.put_config(&personal, cfg, None).await.unwrap();
+    personal
+}
+
+/// Every custom field value on `pt`, by label.
+fn kept_values(pt: &ItemPlaintext) -> BTreeMap<String, (String, CustomFieldKind)> {
+    pt.sections
+        .iter()
+        .flat_map(|s| s.fields.iter())
+        .map(|f| (f.label.clone(), (f.value.clone(), f.kind)))
+        .collect()
+}
+
+#[test]
+fn onepux_password_items_keep_their_password() {
+    let archive = onepux(&[
+        serde_json::json!({
+            "uuid": "pw", "categoryUuid": "005",
+            "overview": { "title": "Wi-Fi guest" },
+            "details": { "password": "guest-secret", "loginFields": [] }
+        }),
+        serde_json::json!({
+            "uuid": "pw-url", "categoryUuid": "005",
+            "overview": { "title": "Router", "url": "https://router.example" },
+            "details": { "password": "router-secret" }
+        }),
+        serde_json::json!({
+            "uuid": "both", "categoryUuid": "001",
+            "overview": { "title": "Both" },
+            "details": {
+                "password": "item-secret",
+                "loginFields": [
+                    { "designation": "password", "value": "form-secret" }
+                ]
+            }
+        }),
+        serde_json::json!({
+            "uuid": "future", "categoryUuid": "003",
+            "overview": { "title": "Future" },
+            "details": {
+                "notesPlain": "n",
+                "recoveryPhrase": "never seen before",
+                "emptyThing": null
+            }
+        }),
+    ]);
+    let batch = import_1pux(&archive).unwrap();
+
+    let plain = &item(&batch, "Wi-Fi guest").plaintext;
+    assert_eq!(plain.kind.as_str(), "#Secret");
+    assert_eq!(plain.fields["value"], "guest-secret");
+
+    let router = &item(&batch, "Router").plaintext;
+    assert_eq!(router.kind.as_str(), "#Login");
+    assert_eq!(router.fields["password"], "router-secret");
+
+    let both = &item(&batch, "Both").plaintext;
+    assert_eq!(both.fields["password"], "form-secret");
+    assert_eq!(
+        custom(both, "password"),
+        ("item-secret", CustomFieldKind::Concealed)
+    );
+
+    // Details this importer has never heard of are kept, concealed.
+    let future = &item(&batch, "Future").plaintext;
+    assert_eq!(
+        custom(future, "recoveryPhrase"),
+        ("never seen before", CustomFieldKind::Concealed)
+    );
+    assert!(!kept_values(future).contains_key("emptyThing"));
+}
+
+#[tokio::test]
+async fn items_a_strict_vault_refuses_become_notes_and_a_rerun_adds_nothing() {
+    let net = MemoryNetwork::new();
+    let engine = make_engine(&net, "did:plc:alice").await;
+    let personal = strict_personal_vault(&engine).await;
+
+    let archive = onepux(&[
+        serde_json::json!({
+            "uuid": "good", "categoryUuid": "001",
+            "overview": { "title": "Good" },
+            "details": { "loginFields": [
+                { "designation": "username", "value": "alice" },
+                { "designation": "password", "value": "pw" }
+            ] }
+        }),
+        serde_json::json!({
+            "uuid": "nopass", "categoryUuid": "001",
+            "overview": { "title": "Sign in with Google", "url": "https://sso.example",
+                "tags": ["work"] },
+            "details": {
+                "notesPlain": "use the work account",
+                "loginFields": [{ "designation": "username", "value": "alice@example.com" }],
+                "sections": [{ "title": "Extra", "fields": [
+                    { "title": "code", "value": { "totp": "JBSWY3DPEHPK3PXP" } }
+                ] }],
+                "passwordHistory": [{ "value": "old-pw", "time": 5 }]
+            }
+        }),
+        serde_json::json!({
+            "uuid": "card", "categoryUuid": "002",
+            "overview": { "title": "Old card" },
+            "details": { "sections": [{ "fields": [
+                { "id": "ccnum", "title": "number",
+                  "value": { "creditCardNumber": "4242424242424242" } }
+            ] }] }
+        }),
+    ]);
+    let batch = import_1pux(&archive).unwrap();
+    let report = apply_import(&engine, &batch, &ApplyOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.written_items, 3);
+    let converted: Vec<_> = report
+        .warnings
+        .iter()
+        .filter(|w| w.code == WarningCode::FallbackType)
+        .map(|w| w.item_name.as_deref().unwrap())
+        .collect();
+    assert_eq!(converted, ["Sign in with Google", "Old card"]);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .all(|w| !w.message.contains("4242") && !w.message.contains("alice@"))
+    );
+
+    let good = engine.get_item(&personal, "Good").await.unwrap();
+    assert_eq!(good.plaintext.kind.as_str(), "#Login");
+
+    let sso = engine
+        .get_item(&personal, "Sign in with Google")
+        .await
+        .unwrap()
+        .plaintext;
+    assert_eq!(sso.kind.as_str(), "#Note");
+    assert_eq!(sso.fields["text"], "use the work account");
+    assert_eq!(sso.tags, ["work"]);
+    assert_eq!(sso.urls[0].url, "https://sso.example");
+    assert_eq!(sso.past_passwords[0].value, "old-pw");
+    let kept = kept_values(&sso);
+    assert_eq!(kept["username"].0, "alice@example.com");
+    assert_eq!(kept["totp"].1, CustomFieldKind::Totp);
+
+    let card = engine
+        .get_item(&personal, "Old card")
+        .await
+        .unwrap()
+        .plaintext;
+    assert_eq!(
+        custom(&card, "number"),
+        ("4242424242424242", CustomFieldKind::Concealed)
+    );
+
+    let again = apply_import(&engine, &batch, &ApplyOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(again.written_items, 0);
+    assert_eq!(again.unchanged_items, 3);
+}
+
+#[tokio::test]
+async fn many_refused_items_do_not_take_good_ones_with_them() {
+    let net = MemoryNetwork::new();
+    let engine = make_engine(&net, "did:plc:alice").await;
+    strict_personal_vault(&engine).await;
+
+    let mut csv = String::from("Title,Url,Username,Password,Vault,Type\n");
+    for i in 0..300 {
+        let password = if i % 10 == 0 { "" } else { "pw" };
+        writeln!(csv, "Site {i:03},,user,{password},Personal,Login").unwrap();
+    }
+    let batch = import_1password_csv(&csv).unwrap();
+    let plan = plan_import(&engine, &batch, &ApplyOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(plan.rejected, []);
+    assert_eq!(plan.converted.len(), 30);
+    let items = &plan.resolved.vaults[0].items;
+    assert_eq!(items.len(), 300);
+    let logins = items
+        .iter()
+        .filter(|i| i.plaintext.kind.as_str() == "#Login")
+        .count();
+    assert_eq!(logins, 270);
+}
+
 #[tokio::test]
 async fn cue_rejections_are_reported_before_anything_is_written() {
     let net = MemoryNetwork::new();
     let engine = make_engine(&net, "did:plc:alice").await;
     let personal = personal_vault_ref("did:plc:alice");
-    let cfg = core_types::module_with(&core_types::names()).unwrap();
+    // Developer secrets keep their type or are refused; this vault has no
+    // `#Env` type.
+    let cfg = core_types::module_with(&["Secret"]).unwrap();
     engine.put_config(&personal, cfg, None).await.unwrap();
 
-    // `#Login` requires a password; the second and fourth rows lack one.
-    let batch = import_1password_csv(
-        "Title,Url,Username,Password,Vault,Type\n\
-         Good One,https://one.example,a,pw-1,Personal,Login\n\
-         No Password,https://two.example,b,,Personal,Login\n\
-         Good Two,https://three.example,c,pw-3,Personal,Login\n\
-         Also Empty,https://four.example,d,,Personal,Login\n",
+    let batch = import_dotenv(
+        "TOKEN=pw-1\n",
+        "Personal",
+        "service",
+        DotEnvMode::SingleEnvItem,
     )
     .unwrap();
     let err = apply_import(&engine, &batch, &ApplyOptions::default())
@@ -484,12 +676,8 @@ async fn cue_rejections_are_reported_before_anything_is_written() {
     let ImportError::SchemaRejected(rejected) = &err else {
         panic!("expected SchemaRejected, got {err}");
     };
-    let names: Vec<_> = rejected
-        .iter()
-        .map(|w| w.item_name.as_deref().unwrap())
-        .collect();
-    assert_eq!(names, vec!["No Password", "Also Empty"]);
-    assert!(err.to_string().contains("Personal/No Password"));
+    assert_eq!(rejected.len(), 1);
+    assert!(err.to_string().contains("Personal/service"));
     assert!(!err.to_string().contains("pw-1"));
     assert!(
         engine
@@ -510,13 +698,13 @@ async fn cue_rejections_are_reported_before_anything_is_written() {
     )
     .await
     .unwrap();
-    assert_eq!(report.written_items, 2);
+    assert_eq!(report.written_items, 0);
     assert_eq!(
         report
             .warnings
             .iter()
             .filter(|w| w.code == WarningCode::MalformedField)
             .count(),
-        2
+        1
     );
 }

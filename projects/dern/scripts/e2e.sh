@@ -89,6 +89,11 @@ init_as() {
   shift 3
   as "$home" "$who" init --credentials 1 "$@" 2>&1 | tee "$out"
 }
+download() { # download <home> <account> <vault> <item> <out>: the item's only attachment
+  local blob
+  blob=$(as "$1" "$2" item blob list "$3" "$4" --json | jq -r '.[0].blobId')
+  as "$1" "$2" item download "$3" "$4" "$blob" --out "$5"
+}
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 fail() {
   echo "FAIL: $*"
@@ -180,9 +185,59 @@ as bob-laptop bob item get "$TEAM" stripe --field value
 as bob-laptop bob item set "$TEAM" sentry -f value=dsn-from-bob
 as alice-laptop alice item list api-prod
 
-step "alice: share one item with carol for 15 seconds"
+step "alice attaches a file; she and bob, on another PDS, both open it"
+head -c 200000 /dev/urandom > "$WORK/scan.bin"
+as alice-laptop alice item attach api-prod stripe "$WORK/scan.bin"
+download alice-laptop alice api-prod stripe "$WORK/scan-alice.bin"
+download bob-laptop bob "$TEAM" stripe "$WORK/scan-bob.bin"
+cmp "$WORK/scan.bin" "$WORK/scan-alice.bin" || fail "alice's attachment differs"
+cmp "$WORK/scan.bin" "$WORK/scan-bob.bin" || fail "bob's attachment differs"
+
+step "bob: import a 1Password export into his Personal vault, twice"
+python3 - "$WORK/export.1pux" "$WORK/scan.bin" <<'PY'
+import json, sys, zipfile
+
+out, scan = sys.argv[1:]
+items = [
+    {"uuid": "i1", "categoryUuid": "001", "overview": {"title": "Shop"},
+     "details": {"loginFields": [
+         {"designation": "username", "value": "bob"},
+         {"designation": "password", "value": "shop-pw"}]}},
+    {"uuid": "i2", "categoryUuid": "005", "overview": {"title": "Gate code"},
+     "details": {"password": "gate-pw"}},
+    {"uuid": "i3", "categoryUuid": "001", "overview": {"title": "Sign in with Google"},
+     "details": {"loginFields": [{"designation": "username", "value": "bob@example.com"}]}},
+    {"uuid": "i4", "categoryUuid": "006", "overview": {"title": "Lease"},
+     "details": {"documentAttributes": {"fileName": "lease.bin", "documentId": "doc1"}}},
+]
+data = {"accounts": [{"attrs": {"uuid": "A"}, "vaults": [
+    {"attrs": {"uuid": "V", "name": "Personal"}, "items": items}]}]}
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("export.data", json.dumps(data))
+    z.write(scan, "files/doc1__lease.bin")
+PY
+as bob-laptop bob import "$WORK/export.1pux" --dry-run
+as bob-laptop bob import "$WORK/export.1pux"
+[ "$(as bob-laptop bob item get Personal 'Gate code' --field value)" = gate-pw ] ||
+  fail "a Password item lost its password"
+as bob-laptop bob item list Personal | grep 'Sign in with Google' | grep -q '#Note' ||
+  fail "a login without a password was not kept"
+download bob-laptop bob Personal Lease "$WORK/lease.bin"
+cmp "$WORK/scan.bin" "$WORK/lease.bin" || fail "the imported document differs"
+as bob-laptop bob import "$WORK/export.1pux" | tee "$WORK/again.txt"
+grep -q ' 0 item(s) written' "$WORK/again.txt" || fail "importing again wrote items"
+
+step "bob backs up his Personal vault, attachment included; carol restores it"
+BOB_PERSONAL="at:space/$(acct bob did)/academy.rawkode.dern.vault/personal"
 init_as carol-laptop carol "$WORK/carol-init.txt" --device-name laptop --dir "$WORK/carol-config" \
-  --core-types none >/dev/null
+  >/dev/null
+DERN_BACKUP_PASSWORD=backup-pw as bob-laptop bob export --vault "$BOB_PERSONAL" -o "$WORK/bob.dern-backup"
+DERN_IMPORT_PASSWORD=backup-pw as carol-laptop carol import "$WORK/bob.dern-backup"
+as carol-laptop carol item get Personal Shop --field password
+download carol-laptop carol Personal Lease "$WORK/lease-carol.bin"
+cmp "$WORK/scan.bin" "$WORK/lease-carol.bin" || fail "the restored document differs"
+
+step "alice: share one item with carol for 15 seconds"
 as carol-laptop carol anchor --for "$(acct alice did)" >/dev/null
 SHARED=$(as alice-laptop alice item share Personal github "$(acct carol did)" --ttl 15s --yes | tail -1 | tr -d ' ')
 as carol-laptop carol vault join "$SHARED" --trust "$ALICE_ANCHOR"

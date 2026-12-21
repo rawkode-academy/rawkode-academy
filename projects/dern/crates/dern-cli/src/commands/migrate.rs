@@ -15,8 +15,8 @@ use dern_core::vault::VaultRef;
 use dern_import::{
     ApplyOptions, BackupOptions, ConflictReason, DotEnvMode, DuplicatePolicy, ExistingItemSummary,
     ImportBatch, ImportLimits, ImportPreview, ImportSource, ImportWarning, ImportedVault,
-    KdbxCredentials, PLAINTEXT_EXPORT_WARNING, PlaintextCsvMode, apply_import, build_preview,
-    collect_engine_batch, export_backup, export_plaintext_csv_authorized,
+    KdbxCredentials, MAX_BACKUP_BYTES, PLAINTEXT_EXPORT_WARNING, PlaintextCsvMode, apply_import,
+    build_preview, collect_engine_batch, export_backup, export_plaintext_csv_authorized,
     export_plaintext_json_authorized, import_1password_csv, import_1pux_with_limits,
     import_apple_passwords_csv, import_backup_with_limits, import_bitwarden_csv,
     import_bitwarden_json, import_browser_csv, import_chrome_csv, import_cxf_batch, import_dotenv,
@@ -29,6 +29,7 @@ use crate::context::{
     Ctx, confirm, is_passphrase_scheme, print_json, sanitize_terminal, write_private_atomic,
 };
 
+/// Largest file read from another password manager.
 const MAX_IMPORT_READ_BYTES: usize = 64 * 1024 * 1024;
 
 /// Supported import formats for `dern import`.
@@ -189,16 +190,20 @@ pub struct ExportArgs {
     pub exact: bool,
 }
 
-fn read_file_bytes_bounded(path: &Path, what: &str) -> Result<Zeroizing<Vec<u8>>> {
+fn read_file_bytes_bounded(
+    path: &Path,
+    what: &str,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
     if path == Path::new("-") {
         let mut buf = Zeroizing::new(Vec::new());
-        let limit = u64::try_from(MAX_IMPORT_READ_BYTES + 1).expect("fits u64");
+        let limit = u64::try_from(max_bytes + 1).expect("fits u64");
         std::io::stdin()
             .take(limit)
             .read_to_end(&mut buf)
             .with_context(|| format!("reading {what} from stdin"))?;
-        if buf.len() > MAX_IMPORT_READ_BYTES {
-            bail!("{what} input exceeds {MAX_IMPORT_READ_BYTES} bytes");
+        if buf.len() > max_bytes {
+            bail!("{what} input exceeds {max_bytes} bytes");
         }
         return Ok(buf);
     }
@@ -210,11 +215,8 @@ fn read_file_bytes_bounded(path: &Path, what: &str) -> Result<Zeroizing<Vec<u8>>
     if !meta.is_file() {
         bail!("{what} path {} is not a regular file", path.display());
     }
-    if meta.len() > u64::try_from(MAX_IMPORT_READ_BYTES).expect("fits u64") {
-        bail!(
-            "{what} file {} exceeds {MAX_IMPORT_READ_BYTES} bytes",
-            path.display()
-        );
+    if meta.len() > u64::try_from(max_bytes).expect("fits u64") {
+        bail!("{what} file {} exceeds {max_bytes} bytes", path.display());
     }
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     Ok(Zeroizing::new(bytes))
@@ -586,18 +588,31 @@ fn describe_warning(w: &ImportWarning) -> String {
     format!("{place}{}", sanitize_terminal(&w.message))
 }
 
-/// Runs `dern import`.
-pub async fn run_import(ctx: &Ctx, args: &ImportArgs) -> Result<i32> {
-    let bytes = read_file_bytes_bounded(&args.file, "import")?;
-    let detected_format = match args.format {
+/// Reads the file to import and works out its format. Only Dern's own backups
+/// may be larger than [`MAX_IMPORT_READ_BYTES`].
+fn read_import_file(args: &ImportArgs) -> Result<(Zeroizing<Vec<u8>>, ImportFormatArg)> {
+    let bytes = read_file_bytes_bounded(&args.file, "import", MAX_BACKUP_BYTES)?;
+    let format = match args.format {
         ImportFormatArg::Auto => detect_import_format(&args.file, &bytes),
         explicit => explicit,
     };
+    if bytes.len() > MAX_IMPORT_READ_BYTES && !matches!(format, ImportFormatArg::DernBackup) {
+        bail!(
+            "import file {} exceeds {MAX_IMPORT_READ_BYTES} bytes",
+            args.file.display()
+        );
+    }
+    Ok((bytes, format))
+}
+
+/// Runs `dern import`.
+pub async fn run_import(ctx: &Ctx, args: &ImportArgs) -> Result<i32> {
+    let (bytes, detected_format) = read_import_file(args)?;
 
     let keyfile = args
         .keyfile
         .as_deref()
-        .map(|p| read_file_bytes_bounded(p, "keyfile"))
+        .map(|p| read_file_bytes_bounded(p, "keyfile", MAX_IMPORT_READ_BYTES))
         .transpose()?;
 
     let password = match detected_format {
@@ -644,9 +659,12 @@ pub async fn run_import(ctx: &Ctx, args: &ImportArgs) -> Result<i32> {
         };
         let mut preview = build_preview(&batch, &existing);
         // Report every item the destination vaults' CUE types would reject
+        // or turn into a note
         // (and anything that would stop the import) before anything is written.
         match plan_import(&engine, &batch, &options).await {
-            Ok(plan) => preview.warnings.extend(plan.rejected.iter().cloned()),
+            Ok(plan) => preview
+                .warnings
+                .extend(plan.converted.into_iter().chain(plan.rejected)),
             Err(e) => preview.warnings.push(ImportWarning::new(
                 None::<String>,
                 None::<String>,
@@ -1106,11 +1124,41 @@ mod tests {
     use dern_store::{AccountProfile, Keyring, PassphraseProtector};
 
     use super::{
-        ConflictPolicyArg, ImportArgs, ImportFormatArg, authorize_sensitive_export,
-        collect_existing_summaries, describe_warning, detect_import_format, parse_destination_spec,
-        parse_import_batch, rename_batch_vault,
+        ConflictPolicyArg, ImportArgs, ImportFormatArg, MAX_IMPORT_READ_BYTES,
+        authorize_sensitive_export, collect_existing_summaries, describe_warning,
+        detect_import_format, parse_destination_spec, parse_import_batch, read_import_file,
+        rename_batch_vault,
     };
     use crate::context::Ctx;
+
+    #[test]
+    fn only_dern_backups_may_be_larger_than_other_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |name: &str, magic: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, magic).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(MAX_IMPORT_READ_BYTES as u64 + 1).unwrap();
+            read_import_file(&ImportArgs {
+                file: path,
+                format: ImportFormatArg::Auto,
+                vault: None,
+                item_name: None,
+                keyfile: None,
+                destination: Vec::new(),
+                allow_shared: false,
+                on_conflict: ConflictPolicyArg::Skip,
+                dry_run: true,
+                single_env_item: false,
+                personal: true,
+                continue_on_error: false,
+            })
+        };
+        let (_, format) = read("big.dern-backup", b"DERNBKP1").unwrap();
+        assert!(matches!(format, ImportFormatArg::DernBackup));
+        let err = read("big.1pux", b"PK\x03\x04").unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+    }
 
     #[test]
     fn warnings_name_their_vault_and_item() {

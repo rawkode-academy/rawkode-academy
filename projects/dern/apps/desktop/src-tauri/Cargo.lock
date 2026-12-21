@@ -1498,6 +1498,7 @@ dependencies = [
  "chacha20poly1305",
  "csv",
  "dern-core",
+ "dern-session",
  "flate2",
  "hkdf",
  "hmac 0.12.1",

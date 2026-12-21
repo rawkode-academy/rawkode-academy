@@ -21,12 +21,15 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::error::{ImportError, Result};
 use crate::model::{
     ImportBatch, ImportLimits, ImportSource, ImportedAttachment, ImportedItem, ImportedVault,
+    MAX_BACKUP_BYTES,
 };
 
 const BACKUP_MAGIC: &[u8; 8] = b"DERNBKP1";
 const BACKUP_FORMAT: &str = "dern-backup";
 const BACKUP_VERSION: u16 = 1;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Length of the `XChaCha20-Poly1305` authentication tag.
+const AEAD_TAG_BYTES: usize = 16;
 
 /// Security warning attached to every unencrypted CSV or JSON export.
 pub const PLAINTEXT_EXPORT_WARNING: &str = "WARNING: This export contains unencrypted secrets, \
@@ -184,6 +187,9 @@ impl Zeroize for BackupAttachment {
 
 /// Seals `batch` into an encrypted `.dern-backup` byte archive using `Argon2id`
 /// + `HKDF-SHA256` + `XChaCha20-Poly1305` with authenticated versioned header AAD.
+///
+/// Refuses to write an archive over [`MAX_BACKUP_BYTES`], which could not be
+/// restored.
 pub fn export_backup(
     batch: &ImportBatch,
     backup_password: &str,
@@ -262,6 +268,7 @@ pub fn export_backup(
         serde_json::to_vec(&payload).map_err(|e| ImportError::malformed("backup payload", e))?,
     );
     drop(payload);
+    check_backup_size(aad.len() + json_bytes.len() + AEAD_TAG_BYTES)?;
 
     let ct = XChaCha20Poly1305::new(key.as_ref().into())
         .encrypt(
@@ -277,6 +284,20 @@ pub fn export_backup(
     out.extend_from_slice(&aad);
     out.extend_from_slice(&ct);
     Ok(out)
+}
+
+/// Refuses an archive that would be too large to restore.
+fn check_backup_size(bytes: usize) -> Result<()> {
+    if bytes > MAX_BACKUP_BYTES {
+        return Err(ImportError::security(
+            "dern-backup",
+            format!(
+                "this backup would be {bytes} bytes, and backups over {MAX_BACKUP_BYTES} bytes \
+                 cannot be restored; back up one vault at a time"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Inspects the unencrypted authenticated header of a `.dern-backup` file without
@@ -303,15 +324,18 @@ pub fn import_backup_with_limits(
             "backup password must not be empty",
         ));
     }
-    let (header, header_bytes, ciphertext_offset) = split_backup_envelope(bytes)?;
-    let max_total = usize::try_from(limits.max_total_decompressed_bytes).unwrap_or(usize::MAX);
-    let ct = &bytes[ciphertext_offset..];
-    if ct.len() > max_total {
+    if bytes.len() > limits.max_backup_bytes {
         return Err(ImportError::security(
             "dern-backup",
-            "backup payload exceeds maximum allowed size",
+            format!(
+                "backup of {} bytes exceeds the limit of {} bytes",
+                bytes.len(),
+                limits.max_backup_bytes
+            ),
         ));
     }
+    let (header, header_bytes, ciphertext_offset) = split_backup_envelope(bytes)?;
+    let ct = &bytes[ciphertext_offset..];
 
     let params = Argon2Params {
         m_cost: header.m_cost,
@@ -853,6 +877,26 @@ mod tests {
     use dern_core::item::{ItemPlaintext, ItemType};
 
     use super::*;
+
+    #[test]
+    fn backups_that_could_not_be_restored_are_not_written() {
+        assert!(check_backup_size(MAX_BACKUP_BYTES).is_ok());
+        let err = check_backup_size(MAX_BACKUP_BYTES + 1).unwrap_err();
+        assert!(err.to_string().contains("one vault at a time"), "{err}");
+        assert_eq!(ImportLimits::default().max_backup_bytes, MAX_BACKUP_BYTES);
+    }
+
+    #[test]
+    fn a_backup_over_the_reader_limit_is_refused_before_key_derivation() {
+        let bytes = export_backup(&sample_batch(), "pw", &BackupOptions::default()).unwrap();
+        let limit = |max_backup_bytes| ImportLimits {
+            max_backup_bytes,
+            ..ImportLimits::default()
+        };
+        assert!(import_backup_with_limits(&bytes, "pw", &limit(bytes.len())).is_ok());
+        let err = import_backup_with_limits(&bytes, "pw", &limit(bytes.len() - 1)).unwrap_err();
+        assert!(err.to_string().contains("exceeds the limit"), "{err}");
+    }
 
     fn sample_batch() -> ImportBatch {
         let mut batch = ImportBatch::new(ImportSource::BitwardenJson);
