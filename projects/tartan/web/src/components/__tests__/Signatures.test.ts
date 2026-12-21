@@ -43,6 +43,20 @@ test("a violation lists disallowed signers first and counts the rest", async () 
 	expect(wrapper.find("[data-config-waiting]").text()).toContain("waits for its signature check");
 });
 
+test("a listed branch with more violations than it carries counts them all", async () => {
+	const state = sampleState();
+	const repo = state.orgs.get("acme")!.repos.get("api")!;
+	const release = repo.branches[1]!;
+	release.violations = ["1", "2", "3", "4", "5"].map((c) => ({ oid: c.repeat(40), problem: "is unsupported_format", did: null, allowed: false }));
+	release.violations_count = 867;
+	gateway(state);
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api");
+	await settleUntil(() => wrapper.find("[data-violation-more]").exists());
+	expect(wrapper.findAll("[data-violation] li")).toHaveLength(5);
+	expect(wrapper.find("[data-violation-more]").text()).toBe("and 862 more");
+});
+
 test("a pending head shows its check, naming the signer it waits for", async () => {
 	const state = sampleState();
 	const repo = state.orgs.get("acme")!.repos.get("api")!;

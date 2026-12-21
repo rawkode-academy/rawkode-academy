@@ -429,6 +429,8 @@ export type RefSignature = CommitSignature & {
 	/** Summary problem string when non-compliant. */
 	problem?: string | null;
 	violations: SigningViolation[];
+	/** In the branch listing, how many violations there are; `violations` lists only the first few. */
+	violations_count?: number;
 };
 
 /** The head checked and the commit that produced the last completed cuenv map. */
