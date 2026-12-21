@@ -1,6 +1,11 @@
 # Rawkode Cloud
 
-A three-node Talos Kubernetes cluster on Hetzner Cloud, declared in [infrastructure.cue](infrastructure.cue) and run with `cuenv infrastructure`.
+Two separate Talos Kubernetes clusters, run with `cuenv infrastructure`:
+
+- `production`: three nodes on Hetzner Cloud, declared in [infrastructure.cue](infrastructure.cue)
+- `scaleway`: one node on Scaleway Elastic Metal, declared in [scaleway.cue](scaleway.cue). See [Scaleway](#scaleway).
+
+They share versions, Cilium, the Flux bundle and Academy roles. The rest of this page is about `production` unless it says otherwise.
 
 | What | How people reach it | Who checks the sign-in |
 |---|---|---|
@@ -66,6 +71,31 @@ _operatorCIDRs: ["203.0.113.7/32"]
 Delete the file and apply again to close it.
 
 The NetBird setup key works once, for a day. To rebuild the NetBird server, replace `netbird_key` as well. Restart the new server once its private network is attached: Ubuntu only sets that network up at boot, and until then nothing behind the server answers.
+
+## Scaleway
+
+`kubectl` uses `https://kubernetes.scaleway.rawkode.cloud:6443`. A role for **Rawkode Cloud** in Academy applies to both clusters. The admin credentials are `SCALEWAY_TALOSCONFIG_YAML` and `SCALEWAY_KUBECONFIG_YAML` in Infisical.
+
+To install a server ordered in the Scaleway console:
+
+1. Add it to `_scaleway.controlPlanes` in `scaleway.cue`.
+2. Create `operator.cue` with your public address, as in [If NetBird is down](#if-netbird-is-down). The node joins NetBird only after its first configuration.
+3. Install Talos. **This erases both disks.** Without `--erase` it only shows what it would do.
+
+   ```sh
+   export SCW_SECRET_KEY="$(op read op://rawkode.cloud/scaleway/password)"
+   scripts/scaleway-install.sh <server-id> --erase <server-name>
+   ```
+
+4. As soon as port 50000 answers, apply. Until then anyone who finds the node can configure it, because Elastic Metal has no firewall in front of it.
+
+   ```sh
+   cuenv -e scaleway i apply
+   ```
+
+5. Check your computer is in the NetBird group **Rawkode Cloud operators**, then delete `operator.cue` and apply again. From then on the Talos API is reached over NetBird.
+
+The cluster has one node, so it is down whenever that node is. Talos uses the first disk without RAID, and the second disk is unused. Before adding more nodes, encrypt the traffic between them, for example with KubeSpan: they only share the public network.
 
 ## Upgrades
 
