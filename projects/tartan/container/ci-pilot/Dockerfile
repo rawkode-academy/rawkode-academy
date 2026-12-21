@@ -123,6 +123,9 @@ RUN apt-get update \
 	&& useradd --uid 1000 --gid 1000 --home-dir /workspace/runtime/home --shell /bin/bash runner \
 	&& echo 'runner:100000:65536' > /etc/subuid \
 	&& echo 'runner:100000:65536' > /etc/subgid \
+	&& find / -xdev -perm /6000 -type f ! -path /usr/bin/newuidmap ! -path /usr/bin/newgidmap \
+		-exec chmod ug-s {} + \
+	&& test -u /usr/bin/newuidmap && test -u /usr/bin/newgidmap \
 	&& mkdir -p /workspace /run/tartan-control /opt/tartan-cache \
 	&& chown root:root /run/tartan-control \
 	&& chmod 0755 /workspace /run/tartan-control /opt/tartan-cache

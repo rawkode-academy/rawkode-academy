@@ -1386,8 +1386,13 @@ fn resolve_drop_privs(opts: &BootstrapOptions) -> Result<Option<(u32, u32)>> {
 }
 
 /// Transfers ownership of `work_dir` and `runtime_dir` to the unprivileged runner and permanently
-/// drops process privileges (groups, GID, UID, and `PR_SET_NO_NEW_PRIVS`) BEFORE running `git`,
-/// restoring `cue.mod/gen`, or spawning `cuenv ci`.
+/// drops process privileges (groups, GID and UID) BEFORE running `git`, restoring `cue.mod/gen`,
+/// or spawning `cuenv ci`.
+///
+/// After a drop to the runner UID, `PR_SET_NO_NEW_PRIVS` is left off: rootless BuildKit maps its
+/// user namespace with the setuid `newuidmap`/`newgidmap`, which no-new-privs disarms ("write to
+/// uid_map failed: Operation not permitted"). The runner image strips the setuid bit from every
+/// other binary, so those two, confined to the runner's `/etc/subuid` range, are all it gains.
 ///
 /// Returns `Some((uid, gid))` only on non-Linux Unix targets where per-child `Command::uid/gid`
 /// fallback is needed; on Linux privileges are already dropped in-process so returns `None`.
@@ -1419,8 +1424,6 @@ fn drop_privileges_before_untrusted_work(
             {
                 bail!("privilege drop verification failed after setresuid/setresgid");
             }
-            rustix::thread::set_no_new_privs(true)
-                .map_err(|err| anyhow!("enable PR_SET_NO_NEW_PRIVS: {err}"))?;
             return Ok(None);
         }
 

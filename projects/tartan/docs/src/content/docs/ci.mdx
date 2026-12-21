@@ -211,6 +211,7 @@ The pilot Linux `amd64` runner image is defined in `projects/tartan/container/ci
 - Builds `tartan-attempt-bootstrap` (zero `unsafe`, passes `--report-fd >= 3` via inherited pipe so no writable report file exists on disk).
 - Installs a SHA-256-verified pinned `cuenv` binary (`root:root`, mode `0755`).
 - Creates an unprivileged `runner` user (UID `1000`, GID `1000`) to which `tartan-attempt-bootstrap` drops privileges after preparing the pristine checkout and writing root-owned `0444` `/run/tartan-control/context.json`.
+- Strips the setuid bit from every binary except `newuidmap` and `newgidmap`, which rootless BuildKit needs to map the runner's `/etc/subuid` range. The bootstrap leaves `PR_SET_NO_NEW_PRIVS` off for the same reason.
 - Pre-bakes read-only caches strictly separate from `/workspace/src` (never shared writable cache volumes across instances):
   - Nix store closure for `projects/tartan/flake.nix`.
   - Offline npm cache for `projects/tartan/docs` at `/opt/tartan-cache/npm` (`npm_config_cache` + `npm_config_offline=true`).
