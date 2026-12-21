@@ -1375,6 +1375,7 @@ dependencies = [
  "csv",
  "dern-core",
  "dern-cue",
+ "dern-session",
  "flate2",
  "hkdf",
  "hmac 0.12.1",

@@ -644,9 +644,12 @@ pub async fn run_import(ctx: &Ctx, args: &ImportArgs) -> Result<i32> {
         };
         let mut preview = build_preview(&batch, &existing);
         // Report every item the destination vaults' CUE types would reject
+        // or turn into a note
         // (and anything that would stop the import) before anything is written.
         match plan_import(&engine, &batch, &options).await {
-            Ok(plan) => preview.warnings.extend(plan.rejected.iter().cloned()),
+            Ok(plan) => preview
+                .warnings
+                .extend(plan.converted.into_iter().chain(plan.rejected)),
             Err(e) => preview.warnings.push(ImportWarning::new(
                 None::<String>,
                 None::<String>,

@@ -18,6 +18,7 @@ pub mod csv_browsers;
 pub mod cxf;
 pub mod dotenv;
 pub mod error;
+mod fallback;
 pub mod kdbx;
 pub mod model;
 mod normalize;
