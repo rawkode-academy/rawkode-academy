@@ -292,6 +292,8 @@ impl Drop for PuxPasskeyValue {
 struct AttachmentStore {
     by_rel_path: HashMap<String, Zeroizing<Vec<u8>>>,
     by_doc_id: HashMap<String, (String, Zeroizing<Vec<u8>>)>,
+    /// Paths under `files/` whose contents were over the size limit.
+    oversized: BTreeSet<String>,
 }
 
 impl AttachmentStore {
@@ -318,6 +320,17 @@ impl AttachmentStore {
             return Some((resolved, bytes));
         }
         None
+    }
+
+    /// Whether the archive holds this file but it was too large to read.
+    fn is_oversized(&self, doc_id: &str, filename: &str) -> bool {
+        self.oversized.iter().any(|path| {
+            path == filename
+                || (!doc_id.is_empty()
+                    && path
+                        .strip_prefix(doc_id)
+                        .is_some_and(|r| r.is_empty() || r.starts_with("__") || r.starts_with('/')))
+        })
     }
 }
 
@@ -346,68 +359,7 @@ pub fn import_1pux(bytes: &[u8]) -> Result<ImportBatch> {
 
 /// Imports a 1Password `.1pux` ZIP archive enforcing `limits` against zip-slip and zip bombs.
 pub fn import_1pux_with_limits(bytes: &[u8], limits: &ImportLimits) -> Result<ImportBatch> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))
-        .map_err(|e| ImportError::malformed("1pux archive", e))?;
-    if archive.len() > limits.max_archive_entries {
-        return Err(ImportError::security(
-            "1pux archive",
-            format!(
-                "archive contains {} entries, exceeding limit {}",
-                archive.len(),
-                limits.max_archive_entries
-            ),
-        ));
-    }
-
-    let mut export_data: Option<Zeroizing<Vec<u8>>> = None;
-    let mut attachments = AttachmentStore {
-        by_rel_path: HashMap::new(),
-        by_doc_id: HashMap::new(),
-    };
-    let mut total_decompressed = 0u64;
-
-    for idx in 0..archive.len() {
-        let mut entry = archive
-            .by_index(idx)
-            .map_err(|e| ImportError::malformed("1pux entry", e))?;
-        let raw_name = entry
-            .name()
-            .map_err(|e| ImportError::malformed("1pux entry name", e))?
-            .into_owned();
-        validate_zip_entry_safety(&raw_name, &entry)?;
-        if entry.is_dir() {
-            continue;
-        }
-        let is_meta = matches!(raw_name.as_str(), "export.data" | "export.attributes");
-        let entry_cap = if is_meta {
-            limits.max_metadata_bytes
-        } else {
-            limits.max_attachment_bytes
-        };
-        let compressed_size = entry.compressed_size();
-        let data = read_bounded_zip_entry(
-            &raw_name,
-            &mut entry,
-            entry_cap,
-            compressed_size,
-            &mut total_decompressed,
-            limits,
-        )?;
-        if raw_name == "export.data" {
-            export_data = Some(data);
-        } else if let Some(rel) = raw_name.strip_prefix("files/") {
-            if let Some((doc_id, file_part)) = rel.split_once("__").or_else(|| rel.split_once('/'))
-            {
-                attachments
-                    .by_doc_id
-                    .insert(doc_id.to_owned(), (file_part.to_owned(), data.clone()));
-            }
-            attachments.by_rel_path.insert(rel.to_owned(), data);
-        }
-    }
-
-    let raw_json =
-        export_data.ok_or_else(|| ImportError::malformed("1pux archive", "missing export.data"))?;
+    let (raw_json, mut attachments) = read_pux_archive(bytes, limits)?;
     let parsed: PuxExportData = serde_json::from_slice(&raw_json)
         .map_err(|e| ImportError::malformed("1pux export.data", e))?;
 
@@ -449,6 +401,91 @@ pub fn import_1pux_with_limits(bytes: &[u8], limits: &ImportLimits) -> Result<Im
         }
     }
     Ok(batch)
+}
+
+/// Reads the export's `export.data` and files, within `limits`.
+fn read_pux_archive(
+    bytes: &[u8],
+    limits: &ImportLimits,
+) -> Result<(Zeroizing<Vec<u8>>, AttachmentStore)> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| ImportError::malformed("1pux archive", e))?;
+    if archive.len() > limits.max_archive_entries {
+        return Err(ImportError::security(
+            "1pux archive",
+            format!(
+                "archive contains {} entries, exceeding limit {}",
+                archive.len(),
+                limits.max_archive_entries
+            ),
+        ));
+    }
+
+    let mut export_data: Option<Zeroizing<Vec<u8>>> = None;
+    let mut attachments = AttachmentStore {
+        by_rel_path: HashMap::new(),
+        by_doc_id: HashMap::new(),
+        oversized: BTreeSet::new(),
+    };
+    let mut total_decompressed = 0u64;
+
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| ImportError::malformed("1pux entry", e))?;
+        let raw_name = entry
+            .name()
+            .map_err(|e| ImportError::malformed("1pux entry name", e))?
+            .into_owned();
+        validate_zip_entry_safety(&raw_name, &entry)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let is_meta = matches!(raw_name.as_str(), "export.data" | "export.attributes");
+        let entry_cap = if is_meta {
+            limits.max_metadata_bytes
+        } else {
+            limits.max_attachment_bytes
+        };
+        let compressed_size = entry.compressed_size();
+        let data = read_bounded_zip_entry(
+            &raw_name,
+            &mut entry,
+            entry_cap,
+            compressed_size,
+            &mut total_decompressed,
+            limits,
+        )?;
+        let Some(data) = data else {
+            if is_meta {
+                return Err(ImportError::security(
+                    "zip entry size limit",
+                    format!("entry {raw_name:?} exceeds {entry_cap} bytes"),
+                ));
+            }
+            // One file too large for a vault must not keep everything else
+            // out: the item that names it says it was left behind.
+            if let Some(rel) = raw_name.strip_prefix("files/") {
+                attachments.oversized.insert(rel.to_owned());
+            }
+            continue;
+        };
+        if raw_name == "export.data" {
+            export_data = Some(data);
+        } else if let Some(rel) = raw_name.strip_prefix("files/") {
+            if let Some((doc_id, file_part)) = rel.split_once("__").or_else(|| rel.split_once('/'))
+            {
+                attachments
+                    .by_doc_id
+                    .insert(doc_id.to_owned(), (file_part.to_owned(), data.clone()));
+            }
+            attachments.by_rel_path.insert(rel.to_owned(), data);
+        }
+    }
+
+    let raw_json =
+        export_data.ok_or_else(|| ImportError::malformed("1pux archive", "missing export.data"))?;
+    Ok((raw_json, attachments))
 }
 
 /// Converts one vault's items, recording each one's stable source identity
@@ -553,6 +590,8 @@ fn validate_zip_entry_safety<R: Read>(name: &str, entry: &zip::read::ZipFile<'_,
     Ok(())
 }
 
+/// Reads one entry, or returns `None` as soon as it exceeds `entry_cap`. What
+/// was read counts towards the archive's total either way.
 fn read_bounded_zip_entry<R: Read>(
     name: &str,
     entry: &mut R,
@@ -560,7 +599,7 @@ fn read_bounded_zip_entry<R: Read>(
     compressed_size: u64,
     total_decompressed: &mut u64,
     limits: &ImportLimits,
-) -> Result<Zeroizing<Vec<u8>>> {
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let mut out = Zeroizing::new(Vec::new());
     let limit = (entry_cap as u64).saturating_add(1);
     let mut chunk = Zeroizing::new([0u8; 8192]);
@@ -569,12 +608,6 @@ fn read_bounded_zip_entry<R: Read>(
         let n = limited.read(&mut *chunk)?;
         if n == 0 {
             break;
-        }
-        if out.len().saturating_add(n) > entry_cap {
-            return Err(ImportError::security(
-                "zip entry size limit",
-                format!("entry {name:?} exceeds {entry_cap} bytes"),
-            ));
         }
         *total_decompressed = total_decompressed
             .checked_add(n as u64)
@@ -588,6 +621,9 @@ fn read_bounded_zip_entry<R: Read>(
                     ),
                 )
             })?;
+        if out.len().saturating_add(n) > entry_cap {
+            return Ok(None);
+        }
         out.extend_from_slice(&chunk[..n]);
         if out.len() as u64 > limits.ratio_threshold_bytes {
             let ratio_exceeded = compressed_size == 0
@@ -600,7 +636,7 @@ fn read_bounded_zip_entry<R: Read>(
             }
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 #[derive(Default)]
@@ -1086,6 +1122,14 @@ fn attach_pux_file(
                 format!("{display_name} (not imported: too large)")
             }
         }
+    } else if store.is_oversized(&fref.document_id, &fref.file_name) {
+        warnings.push(ImportWarning::new(
+            Some(vault_name),
+            Some(item_name),
+            WarningCode::OversizedEntrySkipped,
+            format!("skipped attachment {display_name:?}: over the size limit for one file"),
+        ));
+        format!("{display_name} (not imported: too large)")
     } else {
         warnings.push(ImportWarning::new(
             Some(vault_name),

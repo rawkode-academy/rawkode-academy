@@ -22,8 +22,9 @@ use dern_core::vault::VaultRef;
 use dern_cue::CueEvaluator;
 use dern_cue::core_types;
 use dern_import::{
-    ApplyOptions, DotEnvMode, DuplicatePolicy, ImportBatch, ImportError, ImportedItem, WarningCode,
-    apply_import, import_1password_csv, import_1pux, import_dotenv, plan_import,
+    ApplyOptions, DotEnvMode, DuplicatePolicy, ImportBatch, ImportError, ImportLimits,
+    ImportedItem, WarningCode, apply_import, import_1password_csv, import_1pux,
+    import_1pux_with_limits, import_dotenv, plan_import,
 };
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -51,6 +52,10 @@ fn personal_vault_ref(did: &str) -> VaultRef {
 }
 
 fn onepux(items: &[serde_json::Value]) -> Vec<u8> {
+    onepux_with_files(items, &[])
+}
+
+fn onepux_with_files(items: &[serde_json::Value], files: &[(&str, &[u8])]) -> Vec<u8> {
     let export = serde_json::json!({
         "accounts": [{
             "attrs": { "uuid": "ACCOUNT1", "name": "Alice" },
@@ -64,6 +69,10 @@ fn onepux(items: &[serde_json::Value]) -> Vec<u8> {
         w.start_file("export.data", opts).unwrap();
         w.write_all(serde_json::to_string(&export).unwrap().as_bytes())
             .unwrap();
+        for (path, contents) in files {
+            w.start_file(format!("files/{path}"), opts).unwrap();
+            w.write_all(contents).unwrap();
+        }
         w.finish().unwrap();
     }
     buf
@@ -706,5 +715,107 @@ async fn cue_rejections_are_reported_before_anything_is_written() {
             .filter(|w| w.code == WarningCode::MalformedField)
             .count(),
         1
+    );
+}
+
+fn document(uuid: &str, title: &str, file: &str) -> serde_json::Value {
+    serde_json::json!({
+        "uuid": uuid,
+        "categoryUuid": "006",
+        "overview": { "title": title },
+        "details": { "documentAttributes": { "documentId": uuid, "fileName": file } }
+    })
+}
+
+/// A file over the limit is left behind, and said to be, while everything
+/// else in the archive is imported. Limits on the whole archive still hold.
+#[test]
+fn an_oversized_file_does_not_stop_the_rest_of_the_import() {
+    let big = vec![7u8; 4096];
+    let archive = onepux_with_files(
+        &[
+            document("video", "Holiday", "holiday.mp4"),
+            document("lease", "Lease", "lease.pdf"),
+        ],
+        &[
+            ("video__holiday.mp4", &big),
+            ("lease__lease.pdf", b"signed"),
+        ],
+    );
+    let limits = ImportLimits {
+        max_attachment_bytes: 1024,
+        ..ImportLimits::default()
+    };
+    let batch = import_1pux_with_limits(&archive, &limits).unwrap();
+    assert_eq!(item(&batch, "Lease").attachments.len(), 1);
+    assert_eq!(item(&batch, "Holiday").attachments.len(), 0);
+    assert_eq!(
+        custom(&item(&batch, "Holiday").plaintext, "Document").0,
+        "holiday.mp4 (not imported: too large)"
+    );
+    let skipped: Vec<_> = batch
+        .warnings
+        .iter()
+        .filter(|w| w.code == WarningCode::OversizedEntrySkipped)
+        .collect();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].item_name.as_deref(), Some("Holiday"));
+
+    // The item data itself is never skipped.
+    let tiny_metadata = ImportLimits {
+        max_metadata_bytes: 16,
+        ..ImportLimits::default()
+    };
+    assert!(matches!(
+        import_1pux_with_limits(&archive, &tiny_metadata),
+        Err(ImportError::Security { .. })
+    ));
+    // Skipped files still count towards the archive's total.
+    let tiny_total = ImportLimits {
+        max_total_decompressed_bytes: 1200,
+        ..limits
+    };
+    assert!(matches!(
+        import_1pux_with_limits(&archive, &tiny_total),
+        Err(ImportError::Security { .. })
+    ));
+}
+
+/// An import names no destination, and a vault someone once shared is gone.
+#[tokio::test]
+async fn a_deleted_shared_vault_does_not_stop_an_import() {
+    let batch = import_1pux(&onepux(&[document("note", "Lease", "lease.pdf")])).unwrap();
+    let net = MemoryNetwork::new();
+    let engine = make_engine(&net, "did:plc:alice").await;
+    let gone = personal_vault_ref("did:plc:bob");
+    engine.trust().remember_vault(&gone).await.unwrap();
+    assert!(engine.open_vault(&gone).await.is_err());
+
+    let report = apply_import(&engine, &batch, &ApplyOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.written_items, 1);
+
+    // Naming the unreadable vault as the destination is still refused.
+    let options = ApplyOptions {
+        destination: Some(gone),
+        allow_shared: true,
+        ..ApplyOptions::default()
+    };
+    assert!(apply_import(&engine, &batch, &options).await.is_err());
+
+    // So is an import while a vault of the account's own cannot be read:
+    // it might be the one the items belong in.
+    let engine = make_engine(&net, "did:plc:carol").await;
+    let own = VaultRef::parse(&format!(
+        "at:space/did:plc:carol/{}/team",
+        nsid::VAULT_SPACE
+    ))
+    .unwrap();
+    engine.trust().remember_vault(&own).await.unwrap();
+    assert!(
+        apply_import(&engine, &batch, &ApplyOptions::default())
+            .await
+            .is_err()
     );
 }
