@@ -1,0 +1,20 @@
+## 1. Forge
+
+- [x] 1.1 `git` in the WIT world, `permissions.git`, the host functions and their checks
+- [x] 1.2 Queue, retries and `git.updated` in the extension actor
+- [x] 1.3 `GitBranchUpdater`: fast-forward, rebase and squash with leases
+- [x] 1.4 SDK: `git` module and `ui::diff_range`
+
+## 2. Extension and web
+
+- [x] 2.1 Pull requests: model, storage, events, tools, actions and pages
+- [x] 2.2 `diff` with a `base` shows the range
+- [x] 2.3 Documentation
+
+## 3. Replace core's drafts
+
+- [ ] 3.1 Extensions are asked before a push is forwarded, and a `main` that only pull requests move
+- [ ] 3.2 Move the drafts, with their numbers
+- [ ] 3.3 The hosted MCP opens pull requests through the extension
+- [ ] 3.4 Delete core's draft routes, actor code and views
+- [ ] 3.5 Install it on the Academy repository

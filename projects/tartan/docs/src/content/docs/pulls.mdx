@@ -1,0 +1,56 @@
+---
+title: Pull requests
+description: Propose a branch, follow its pushes and land it on main by rebase, squash or fast-forward.
+sidebar:
+  order: 9.4
+---
+
+Pull requests (`pulls.tartan.rawkode.academy`) lets people and [agents](/agents/) propose a branch and land it. It adds a **Pull requests** tab, a page for each pull request and a panel on each change. The forge moves the branches; everything else is this extension.
+
+## Install it
+
+Add it to the repository's `tartan.cue`. The operator must publish the module and list it in the forge's `modules`. Install it on the repository and not on a [project](/projects/), because a branch belongs to the whole repository.
+
+```cue
+package tartan
+
+extensions: "pulls.tartan.rawkode.academy": {
+	version: "0.1.0"
+	settings: strategies: ["rebase", "squash"]
+}
+```
+
+| Setting | Default | Does |
+| --- | --- | --- |
+| `base` | `main` | the branch a new pull request targets |
+| `strategies` | `rebase`, `squash` | the ways people may land one, the first being the usual one; `fast_forward` is the third |
+| `delete_branch` | `true` | deletes the branch once it has landed |
+
+## Open one
+
+1. Push a branch.
+2. In **Pull requests**, select **New pull request**. Choose the branch, give it a title and describe it in Markdown. Tick **Draft** if it is not ready to land.
+
+A push to the branch updates the pull request. Deleting the branch closes it. If somebody pushes the branch's commits to the base themselves, the pull request shows as merged.
+
+## Land one
+
+Open the pull request, read its commits and changes, then choose how it lands:
+
+- **Rebase** replays each commit on the base, keeping its author. A branch that is already ahead of the base lands with its commits unchanged.
+- **Squash** makes one commit, with the pull request's title and description as its message.
+- **Fast-forward** moves the base to the branch and refuses if the branch is behind.
+
+A replayed commit is a new commit, so it loses its signature. Allow only `fast_forward` where the base branch [requires signatures](/signing/).
+
+Landing takes a moment. The page updates when it finishes. If either branch moved, the changes conflict or a rebase finds merge commits, nothing moves and the page says why. Pull requests that target the landed branch then target the branch it landed on.
+
+Anyone who can read the repository can read its pull requests. Opening, editing and landing them needs the `write` right.
+
+## From an agent
+
+The tools are `list`, `get`, `open`, `edit`, `ready`, `draft`, `close`, `reopen` and `merge`. `merge` answers before the branch has moved: call `get` until the state is `merged`, or `open` with a `problem`. Pass `expected_head`, the commit you reviewed, so that a later push does not land with it.
+
+## Events
+
+Other extensions can subscribe to `x.pulls.tartan.rawkode.academy.pull.created` and `.pull.updated`. Each carries the whole pull request, the `action` that changed it and who did it.

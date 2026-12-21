@@ -315,6 +315,7 @@ async fn sign_in_sign_push_and_protect_main() {
         identity_limits: IdentityLimits::default(),
         objects: store,
         state_dir: dir.join("state"),
+        branch_updater: Arc::new(tartan_forge::NoBranchUpdates),
         ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
         ci_config: None,
     })

@@ -11,8 +11,10 @@
 //! - the installation's configuration, a clock, randomness and ULIDs;
 //! - a [`ToolCaller`] for calls to other installations' tools, which the caller checks against
 //!   the manifest's `permissions.calls`;
-//! - an effects buffer: events the call emits and timers it sets are returned with its result,
-//!   so the caller applies them only when the call succeeds.
+//! - a [`GitAccess`] for reading and moving the repository's branches, as the manifest's
+//!   `permissions.git` allows;
+//! - an effects buffer: events the call emits, timers it sets and branch updates it requests are
+//!   returned with its result, so the caller applies them only when the call succeeds.
 //!
 //! [`contributions`] holds the host's slot catalogue and checks the pages, slot contributions,
 //! actions and commands a manifest's `contributes` declares.
@@ -25,6 +27,7 @@ mod package;
 mod runtime;
 mod sql;
 
+pub use crate::bindings::git::{Strategy as GitStrategy, UpdateRequest as GitUpdate};
 pub use crate::bindings::types::{
     Actor, ActorKind, EntityRef, Error as ExtensionError, Event, GateDecision, InstallMode,
     SlotContext, Verdict,
@@ -33,14 +36,15 @@ pub use crate::contributions::{Contributes, Right, SLOT_CATALOGUE};
 pub use crate::host_state::{CallKind, Effect};
 pub use crate::migrations::apply_migrations;
 pub use crate::package::{
-    COMPONENT_FILE, ExtensionPackage, Manifest, ManifestLimits, PackageError, Permissions, Storage,
-    StorageScope, Subscription,
+    COMPONENT_FILE, ExtensionPackage, GitPermission, Manifest, ManifestLimits, PackageError,
+    Permissions, Storage, StorageScope, Subscription,
 };
 pub use crate::runtime::{
     CallEntry, CallEnvironment, CallLimits, CallOutcome, ExtensionComponent, ExtensionRuntime,
 };
 pub use crate::sql::{
-    SqlBackend, SqlRows, SqlValue, ToolCaller, check_statement, validate_migration_script,
+    GitAccess, SqlBackend, SqlRows, SqlValue, ToolCaller, check_statement,
+    validate_migration_script,
 };
 
 /// The extension API this host implements.

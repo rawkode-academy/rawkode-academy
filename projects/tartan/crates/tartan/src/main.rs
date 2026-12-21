@@ -40,6 +40,7 @@ use object_store::aws::AmazonS3Builder;
 use object_store::prefix::PrefixStore;
 use rivetkit::client::{Client, ClientConfig};
 use rivetkit::{Registry, ServeConfig};
+use tartan::branch_updates::GitBranchUpdater;
 use tartan::oidc::OidcProviders;
 use tartan::settings::{self, Settings};
 use tartan::{Access, AccessConfig, GatewayState, RegistryStore, SyncTargets, router};
@@ -194,6 +195,7 @@ async fn main() -> Result<()> {
         identity_limits: tartan_forge::IdentityLimits::default(),
         objects: store,
         state_dir: settings.state_dir.clone(),
+        branch_updater: Arc::new(GitBranchUpdater::new(&settings.state_dir)),
         ci_runner: ci_runtime.runner.clone(),
         ci_config: deployment.ci.clone(),
     })?;

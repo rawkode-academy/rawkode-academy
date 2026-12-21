@@ -47,7 +47,7 @@ if runs checks; then
 	cargo clippy --all-targets "${features[@]}" -- -D warnings
 
 	# The extensions' own checks and tests.
-	for extension in issues kanban openspec adr reviews delivery cuenv-build; do
+	for extension in issues kanban openspec adr reviews delivery cuenv-build pulls; do
 		(cd "$root/extensions/$extension" && cargo fmt --check && cargo clippy --quiet --all-targets -- -D warnings && cargo test --quiet)
 	done
 
@@ -139,6 +139,8 @@ TARTAN_REVIEWS_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/r
 export TARTAN_REVIEWS_PACKAGE
 TARTAN_DELIVERY_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/delivery" "$root/.dev/packages/delivery")"
 export TARTAN_DELIVERY_PACKAGE
+TARTAN_PULLS_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/pulls" "$root/.dev/packages/pulls")"
+export TARTAN_PULLS_PACKAGE
 TARTAN_FIXTURE_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/fixture" "$root/.dev/packages/fixture")"
 export TARTAN_FIXTURE_PACKAGE
 

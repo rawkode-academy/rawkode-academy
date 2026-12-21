@@ -263,6 +263,7 @@ async fn m1_ci_ledger_end_to_end() {
         identity_limits: tartan_forge::IdentityLimits::default(),
         objects: store.clone(),
         state_dir: std::env::temp_dir().join(format!("tartan-ci-test-{nanos}")),
+        branch_updater: Arc::new(tartan_forge::NoBranchUpdates),
         ci_runner: fake.clone(),
         ci_config: Some(ci_config),
     })

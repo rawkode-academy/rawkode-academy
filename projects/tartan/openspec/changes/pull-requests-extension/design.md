@@ -1,0 +1,29 @@
+## Context
+
+An extension runs in WebAssembly with a 10 second limit and no network. Rebasing needs Git objects, a push and the forge's credential.
+
+## Decisions
+
+### D1: The forge moves branches, the extension decides
+
+The import is one operation, not a Git library. The extension never holds a credential or an object. Alternative: give extensions raw object reads and writes, and let them build commits. That puts merge logic in every extension and makes an unsafe push possible.
+
+### D2: Updates are queued effects
+
+`update` joins the call's other effects. It is written to a table of the installation's actor in the call's transaction, so a failed call asks for nothing. The outcome is delivered to `on-event` and the row deleted in one transaction, so the extension sees it exactly once. A failed attempt is retried with a growing delay up to 5 times, then answered as a refusal. Disabling the installation drops what is queued.
+
+### D3: Nothing moves unless both branches are where the extension saw them
+
+The push is atomic and carries a lease for the target, and for the source when it is deleted. New commits are deterministic (their time is the time of the request), so a retry after a lost answer finds its own commit already there instead of landing twice.
+
+### D4: Replayed commits keep their author and change id, not their signature
+
+A signature covers the commit's parents, so a replayed commit cannot keep it and the forge holds no signing key. Repositories that require signatures use fast-forward. Commits with Jujutsu conflicts are refused.
+
+### D5: Who may ask
+
+Only a write tool or an action, by somebody who holds `write` on the repository, from an installation on the repository. The push is recorded as made by that person. Events and timers may read but not update, because nobody is asking.
+
+### D6: `merge-tree`, not a work tree
+
+The forge runs `git merge-tree --write-tree` in a bare copy, so there is no checkout and no hook runs.

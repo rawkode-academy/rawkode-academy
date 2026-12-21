@@ -2,7 +2,7 @@
 //! `git` CLI.
 //!
 //! Needs `WALGIT_BIN`, `RIVET_ENGINE_BINARY_PATH`, the first-party modules
-//! (`TARTAN_EXTENSION_MODULES`, `TARTAN_MODULE_SOURCE`, `CUE_REGISTRY`), and `rustfs`, `rclone`
+//! (`TARTAN_EXTENSION_MODULES`, `TARTAN_MODULE_SOURCE`, `CUE_REGISTRY`), `TARTAN_PULLS_PACKAGE`, and `rustfs`, `rclone`
 //! and `git` on `PATH`; `scripts/e2e.sh` provides them.
 
 mod common;
@@ -10,6 +10,8 @@ mod common;
 mod imports;
 #[path = "git/mirrors.rs"]
 mod mirrors;
+#[path = "git/pulls.rs"]
+mod pulls;
 
 use std::net::TcpListener as StdListener;
 use std::path::{Path, PathBuf};
@@ -332,6 +334,9 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         identity_limits: tartan_forge::IdentityLimits::default(),
         objects: store,
         state_dir: dir.join("state"),
+        branch_updater: Arc::new(tartan::branch_updates::GitBranchUpdater::new(
+            &dir.join("state"),
+        )),
         ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
         ci_config: None,
     })
@@ -1214,6 +1219,10 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         "the new repository has none of the old history"
     );
 
+    pulls::pulls(&http, &base, dir, async |modules| {
+        common::sync(&modules.deployment(), &registry, &client, &extensions).await
+    })
+    .await;
     imports::refresh(&http, &base, dir).await;
     mirrors::mirrors(&http, &base, dir).await;
     actors.shutdown().await;

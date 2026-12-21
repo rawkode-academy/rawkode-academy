@@ -77,6 +77,19 @@ pub trait ToolCaller: Send + Sync {
     ) -> Result<Result<String, crate::ExtensionError>>;
 }
 
+/// Reads and moves the installation repository's refs for the `git` import.
+#[async_trait]
+pub trait GitAccess: Send + Sync {
+    /// The commit `ref_name` (a full branch or tag ref) points to now, or `None`.
+    async fn resolve(&self, ref_name: &str) -> Result<Option<String>>;
+
+    /// Whether `ancestor` is `commit` or in its history.
+    async fn is_ancestor(&self, ancestor: &str, commit: &str) -> Result<bool>;
+
+    /// Why this call may not move a branch, or `None` when it may.
+    fn update_refusal(&self) -> Option<String>;
+}
+
 /// The prefix of every table the host keeps in an installation's database.
 pub(crate) const HOST_TABLE_PREFIX: &str = "_tartan_";
 

@@ -14,6 +14,7 @@
 //! [`GitHost`], walgit in production.
 
 mod actors;
+mod branch_updates;
 pub mod ci;
 mod clients;
 mod clock;
@@ -43,7 +44,7 @@ pub use crate::actors::ci::{
 };
 pub use crate::actors::extension::{
     Act, Badges, CallReply, CallTool, Caller, CallerKind, DeliverEvents, Disable, Extension,
-    InstallationSpec, Render, ViewContext, ViewEntity,
+    InstallationSpec, Render, RunBranchUpdates, ViewContext, ViewEntity,
 };
 pub use crate::actors::forge::{
     Forge, ListPackages, ListRecipients, ListSubscribers, Migrate, MigrationPending,
@@ -78,6 +79,9 @@ pub use crate::actors::signing::{
     RecheckSignature, RefSignatures, SignatureQuery, SignatureView, Verify, VerifySchedules,
 };
 pub use crate::actors::subscriber::{Received, ReceivedEvent, Subscriber};
+pub use crate::branch_updates::{
+    BranchOutcome, BranchStrategy, BranchUpdate, BranchUpdater, NoBranchUpdates, RefusalCode,
+};
 pub use crate::clients::{
     ci_control_handle, ci_ledger_handle, extension_handle, forge_handle, group_handle,
     identity_handle, inbox_handle, repo_handle, subscriber_handle,

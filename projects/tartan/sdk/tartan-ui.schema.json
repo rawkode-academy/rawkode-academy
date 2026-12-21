@@ -1286,7 +1286,7 @@
 					}
 				}
 			},
-			"description": "The web renders the change's diff from Git itself, with the annotations beside their lines."
+			"description": "The web renders the change's diff from Git itself, with the annotations beside their lines. With a `base` that is not the first parent of `ref`, it shows the commits `ref` adds to `base` and one diff of their files."
 		},
 		"query": {
 			"type": "object",

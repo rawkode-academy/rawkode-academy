@@ -1,6 +1,8 @@
 //! The extension actor: one per installation. Its SQLite database is the installation's own;
 //! the host keeps its tables there under the `_tartan_` prefix, which the extension cannot reach.
 
+mod branch_updates;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,12 +28,16 @@ use tokio::sync::RwLock;
 
 use crate::Envelope;
 use crate::actors::{Destroy, apply_schema, key_id};
+use crate::branch_updates::BranchUpdate;
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent};
 use crate::extensions::Loaded;
 use crate::outbox::{Flush, Outbox, SubscriberSource};
 use crate::rollup::{self, ChildCount, PushOpenIssues, ROLLUP_SCHEMA};
 use crate::services::services;
 use crate::sql::{param_integer, param_text, text};
+
+pub use branch_updates::RunBranchUpdates;
+use branch_updates::{BRANCH_UPDATES_SCHEMA, GitGrant};
 
 /// Maximum nested extension-to-extension tool call depth.
 const MAX_CALL_DEPTH: usize = 8;
@@ -62,6 +68,8 @@ pub struct Extension {
     // Tracks whether a read-only statement ever failed to reset connection-scoped
     // `PRAGMA query_only = OFF`, so the next DB operation clears it before proceeding.
     query_only_dirty: Arc<AtomicBool>,
+    // Held while the branch update queue runs, so each update runs once at a time.
+    updating: tokio::sync::Mutex<()>,
 }
 
 // `org_id` holds the parent group's id: a migrated org's id is its group's, so the column keeps
@@ -412,6 +420,7 @@ impl Actor for Extension {
         Badges,
         DeliverEvents,
         Timer,
+        RunBranchUpdates,
         ReadEvents,
         ReadRecentEvents,
         Flush,
@@ -426,6 +435,7 @@ impl Actor for Extension {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         crate::actors::add_column(ctx.sql(), "_tartan_installation", "project", "TEXT").await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
+        apply_schema(ctx.sql(), BRANCH_UPDATES_SCHEMA).await?;
         apply_schema(ctx.sql(), ROLLUP_SCHEMA).await?;
         let id = key_id(ctx.key())?;
         let outbox = Outbox::new(format!("extension:{id}"));
@@ -445,12 +455,16 @@ impl Actor for Extension {
             id,
             calls: RwLock::new(()),
             query_only_dirty: Arc::new(AtomicBool::new(false)),
+            updating: tokio::sync::Mutex::new(()),
         })
     }
 
     async fn on_start(self: Arc<Self>, ctx: Ctx<Self>) -> Result<()> {
         self.outbox.flush_later(&ctx, SubscriberSource::Forge);
         push_open_issues_later(&ctx, &self.id);
+        if branch_updates::waiting(&ctx).await? {
+            self.run_branch_updates_later(&ctx);
+        }
         Ok(())
     }
 }
@@ -459,6 +473,7 @@ impl Actor for Extension {
 struct PreparedEffects {
     emitted: Vec<(String, Value)>,
     timers: BTreeMap<String, i64>,
+    branch_updates: Vec<BranchUpdate>,
 }
 
 /// Post-commit follow-up flags computed while appending events inside the call transaction.
@@ -466,6 +481,7 @@ struct CommitEffectsOutcome {
     has_emitted: bool,
     push_open_issues: bool,
     timers: BTreeMap<String, i64>,
+    has_branch_updates: bool,
 }
 
 impl Extension {
@@ -555,6 +571,7 @@ impl Extension {
             limits: loaded.package.manifest.limits_for(entry),
             label: format!("{}@{}", spec.extension_id, self.id),
             caller: None,
+            git: None,
         }
     }
 
@@ -616,6 +633,7 @@ impl Extension {
         let now_ms = crate::sql::now_ms();
         let mut emitted = Vec::new();
         let mut timers = BTreeMap::new();
+        let mut updates = Vec::new();
         for effect in effects {
             match effect {
                 Effect::Emit {
@@ -651,9 +669,16 @@ impl Extension {
                     // Last write for the same key wins within one call.
                     timers.insert(key, at_ms);
                 }
+                Effect::GitUpdate(update) => {
+                    updates.push(branch_updates::requested(update, viewer)?);
+                }
             }
         }
-        Ok(PreparedEffects { emitted, timers })
+        Ok(PreparedEffects {
+            emitted,
+            timers,
+            branch_updates: updates,
+        })
     }
 
     /// Appends prepared events and checks timer capacity inside `tx`, before commit.
@@ -680,6 +705,7 @@ impl Extension {
             }
         }
 
+        branch_updates::store(tx, &prepared.branch_updates).await?;
         let has_emitted = !prepared.emitted.is_empty();
         let mut push_open_issues = false;
         if has_emitted {
@@ -710,6 +736,7 @@ impl Extension {
             has_emitted,
             push_open_issues,
             timers: prepared.timers,
+            has_branch_updates: !prepared.branch_updates.is_empty(),
         })
     }
 
@@ -725,6 +752,9 @@ impl Extension {
         }
         if outcome.has_emitted {
             self.outbox.flush_later(ctx, SubscriberSource::Forge);
+        }
+        if outcome.has_branch_updates {
+            branch_updates::schedule(ctx, 0).await;
         }
         if outcome.push_open_issues {
             push_open_issues_later(ctx, &self.id);
@@ -908,6 +938,7 @@ impl Extension {
                 action.rights.clone(),
                 call_stack,
             );
+            env.git = self.git(&ctx, &spec, &loaded, None);
             let outcome = loaded
                 .component
                 .call_read_tool(env, &action.tool, &action.args.to_string(), &context)
@@ -931,6 +962,11 @@ impl Extension {
             action.rights.clone(),
             call_stack,
         );
+        let git_grant = GitGrant {
+            viewer: &action.viewer,
+            rights: &action.rights,
+        };
+        env.git = self.git(&ctx, &spec, &loaded, Some(&git_grant));
         let outcome = match loaded
             .component
             .call_tool(env, &action.tool, &action.args.to_string(), &context)
@@ -1097,6 +1133,7 @@ impl Handler<Disable> for Extension {
             ctx.sql()
                 .execute("UPDATE _tartan_installation SET disabled = 1", None)
                 .await?;
+            branch_updates::forget_all(&ctx).await?;
             // A removed installation's issues no longer count toward its repository.
             if !rollup::counted(ctx.sql()).await?
                 && let Some(spec) = self.spec(&ctx).await?
@@ -1394,6 +1431,7 @@ impl Handler<Render> for Extension {
                 read_rights(),
                 Vec::new(),
             );
+            env.git = self.git(&ctx, &spec, &loaded, None);
             let outcome = loaded
                 .component
                 .render(env, &target.renderer, &context, &action.props.to_string())
@@ -1470,6 +1508,11 @@ impl Handler<Act> for Extension {
                 action.rights.clone(),
                 Vec::new(),
             );
+            let git_grant = GitGrant {
+                viewer: &action.viewer,
+                rights: &action.rights,
+            };
+            env.git = self.git(&ctx, &spec, &loaded, Some(&git_grant));
             let outcome = match loaded
                 .component
                 .on_action(env, &action.action, &action.payload.to_string(), &context)
@@ -1608,12 +1651,13 @@ impl Handler<DeliverEvents> for Extension {
                     async {
                         let limits = loaded.package.manifest.limits_for(CallEntry::Event);
                         let tx = self.begin_call_tx(&ctx, "ext_event", limits).await?;
-                        let env = self.environment(
+                        let mut env = self.environment(
                             &spec,
                             &loaded,
                             CallEntry::Event,
                             self.tx_sql(&ctx, tx.clone()),
                         );
+                        env.git = self.git(&ctx, &spec, &loaded, None);
                         let outcome = match loaded.component.on_event(env, &event).await {
                             Ok(CallOutcome {
                                 result: Ok(()),
@@ -1747,12 +1791,13 @@ impl Handler<Timer> for Extension {
                     Some(vec![param_text(action.key.as_str())]),
                 )
                 .await;
-            let env = self.environment(
+            let mut env = self.environment(
                 &spec,
                 &loaded,
                 CallEntry::Timer,
                 self.tx_sql(&ctx, tx.clone()),
             );
+            env.git = self.git(&ctx, &spec, &loaded, None);
             let outcome = match loaded.component.on_timer(env, &action.key).await {
                 Ok(outcome) => outcome,
                 Err(error) => {

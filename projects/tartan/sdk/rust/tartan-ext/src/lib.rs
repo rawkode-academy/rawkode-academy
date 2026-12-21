@@ -44,6 +44,7 @@ pub mod context;
 pub mod did;
 pub mod effects;
 pub mod gate;
+pub mod git;
 pub mod host;
 pub mod sql;
 pub mod ui;

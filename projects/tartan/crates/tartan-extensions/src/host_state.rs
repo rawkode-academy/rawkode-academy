@@ -4,9 +4,8 @@ use std::sync::Arc;
 
 use wasmtime::StoreLimits;
 
-use crate::ToolCaller;
-use crate::bindings::{calls, effects, host, kv, sql, types};
-use crate::{SqlBackend, SqlRows, SqlValue, check_statement};
+use crate::bindings::{calls, effects, git, host, kv, sql, types};
+use crate::{GitAccess, SqlBackend, SqlRows, SqlValue, ToolCaller, check_statement};
 
 /// Whether a call may change the installation's data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +39,8 @@ pub enum Effect {
         /// When.
         at_ms: u64,
     },
+    /// Move a branch of the installation's repository, then deliver `git.updated`.
+    GitUpdate(git::UpdateRequest),
 }
 
 /// The largest buffer `host.random` returns.
@@ -66,6 +67,10 @@ pub(crate) const EFFECTS_MAX_COUNT: usize = 256;
 pub(crate) const EFFECT_DATA_MAX_BYTES: usize = 256 * 1024;
 /// Maximum total buffered effect bytes in a single extension call.
 pub(crate) const EFFECTS_TOTAL_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum length in bytes of a branch update's job name and of a ref name.
+const GIT_NAME_MAX_BYTES: usize = 512;
+/// Maximum length in bytes of a squash commit's message.
+const GIT_MESSAGE_MAX_BYTES: usize = 64 * 1024;
 /// Maximum timer key length in bytes.
 pub(crate) const TIMER_KEY_MAX_BYTES: usize = 256;
 
@@ -81,6 +86,8 @@ pub(crate) struct HostState {
     pub(crate) label: String,
     /// Calls other installations' tools; `None` where calls are not offered.
     pub(crate) caller: Option<Arc<dyn ToolCaller>>,
+    /// Reads and moves the repository's refs; `None` where that is not offered.
+    pub(crate) git: Option<Arc<dyn GitAccess>>,
     kv_ready: bool,
 }
 
@@ -92,6 +99,7 @@ impl HostState {
         limits: StoreLimits,
         label: String,
         caller: Option<Arc<dyn ToolCaller>>,
+        git: Option<Arc<dyn GitAccess>>,
     ) -> Self {
         Self {
             sql,
@@ -102,6 +110,7 @@ impl HostState {
             limits,
             label,
             caller,
+            git,
             kv_ready: false,
         }
     }
@@ -518,6 +527,136 @@ impl calls::Host for HostState {
     }
 }
 
+/// Whether `name` is a full ref under `prefix` that Git accepts, in the conservative subset the
+/// forge's own routes take.
+fn valid_ref(name: &str, prefix: &str) -> bool {
+    name.len() <= GIT_NAME_MAX_BYTES
+        && !name.contains("..")
+        && name.strip_prefix(prefix).is_some_and(|short| {
+            short.split('/').all(|part| {
+                !part.is_empty()
+                    && !part.starts_with(['.', '-'])
+                    && !part.ends_with('.')
+                    && !part.ends_with(".lock")
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.+@=,#".contains(&b))
+            })
+        })
+}
+
+fn valid_commit(sha: &str) -> bool {
+    sha.len() == 40
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && sha.bytes().any(|b| b != b'0')
+}
+
+/// What is wrong with a branch update, before anything runs.
+fn check_update(request: &git::UpdateRequest) -> Result<(), String> {
+    if request.job.is_empty() || request.job.len() > GIT_NAME_MAX_BYTES {
+        return Err(format!("job must be 1..={GIT_NAME_MAX_BYTES} bytes"));
+    }
+    for name in [&request.target, &request.source] {
+        if !valid_ref(name, "refs/heads/") {
+            return Err(format!("{name:?} is not a full branch ref"));
+        }
+    }
+    if request.target == request.source {
+        return Err("target and source are the same branch".to_owned());
+    }
+    for sha in [&request.expected_target, &request.expected_source] {
+        if !valid_commit(sha) {
+            return Err(format!("{sha:?} is not a full commit id"));
+        }
+    }
+    let message = request.message.as_deref().unwrap_or_default();
+    if message.len() > GIT_MESSAGE_MAX_BYTES || message.contains('\0') {
+        return Err(format!(
+            "message must be at most {GIT_MESSAGE_MAX_BYTES} bytes without NUL"
+        ));
+    }
+    if request.strategy == git::Strategy::Squash && message.trim().is_empty() {
+        return Err("a squash needs a message".to_owned());
+    }
+    Ok(())
+}
+
+impl git::Host for HostState {
+    async fn resolve(
+        &mut self,
+        ref_name: String,
+    ) -> wasmtime::Result<Result<Option<String>, types::Error>> {
+        if !valid_ref(&ref_name, "refs/heads/") && !valid_ref(&ref_name, "refs/tags/") {
+            return Ok(Err(types::Error::Invalid(format!(
+                "{ref_name:?} is not a full branch or tag ref"
+            ))));
+        }
+        let Some(git) = self.git.clone() else {
+            return Ok(Err(types::Error::Denied("grant".to_owned())));
+        };
+        Ok(git
+            .resolve(&ref_name)
+            .await
+            .map_err(|error| types::Error::Unavailable(format!("{error:#}"))))
+    }
+
+    async fn is_ancestor(
+        &mut self,
+        ancestor: String,
+        commit: String,
+    ) -> wasmtime::Result<Result<bool, types::Error>> {
+        for sha in [&ancestor, &commit] {
+            if !valid_commit(sha) {
+                return Ok(Err(types::Error::Invalid(format!(
+                    "{sha:?} is not a full commit id"
+                ))));
+            }
+        }
+        let Some(git) = self.git.clone() else {
+            return Ok(Err(types::Error::Denied("grant".to_owned())));
+        };
+        Ok(git
+            .is_ancestor(&ancestor, &commit)
+            .await
+            .map_err(|error| types::Error::Unavailable(format!("{error:#}"))))
+    }
+
+    async fn update(
+        &mut self,
+        request: git::UpdateRequest,
+    ) -> wasmtime::Result<Result<(), types::Error>> {
+        if self.read_only() {
+            return Ok(Err(types::Error::Denied("read-only".to_owned())));
+        }
+        let refusal = match &self.git {
+            Some(git) => git.update_refusal(),
+            None => Some("grant".to_owned()),
+        };
+        if let Some(reason) = refusal {
+            return Ok(Err(types::Error::Denied(reason)));
+        }
+        if let Err(problem) = check_update(&request) {
+            return Ok(Err(types::Error::Invalid(problem)));
+        }
+        if self.effects.len() >= EFFECTS_MAX_COUNT {
+            return Ok(Err(types::Error::Invalid(format!(
+                "call exceeded maximum of {EFFECTS_MAX_COUNT} effects"
+            ))));
+        }
+        let size = request.message.as_ref().map_or(0, String::len) + 4 * GIT_NAME_MAX_BYTES;
+        if self.effects_bytes.saturating_add(size) > EFFECTS_TOTAL_MAX_BYTES {
+            return Ok(Err(types::Error::Invalid(format!(
+                "buffered effects exceed {EFFECTS_TOTAL_MAX_BYTES} bytes"
+            ))));
+        }
+        self.effects_bytes += size;
+        self.effects.push(Effect::GitUpdate(request));
+        Ok(Ok(()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -532,9 +671,10 @@ mod tests {
         KV_VALUE_MAX_BYTES, SQL_MAX_ROWS, TIMER_KEY_MAX_BYTES,
     };
     use crate::bindings::{
-        effects::Host as _, host, host::Host as _, kv::Host as _, sql::Host as _, types,
+        effects::Host as _, git, git::Host as _, host, host::Host as _, kv::Host as _,
+        sql::Host as _, types,
     };
-    use crate::{SqlBackend, SqlRows, SqlValue};
+    use crate::{GitAccess, SqlBackend, SqlRows, SqlValue};
 
     /// An in-memory database whose read-only statements run with `query_only`, as the actor's do.
     struct Memory {
@@ -636,7 +776,100 @@ mod tests {
             StoreLimitsBuilder::new().build(),
             "test".to_owned(),
             None,
+            None,
         )
+    }
+
+    struct Refs(Option<String>);
+
+    #[async_trait]
+    impl GitAccess for Refs {
+        async fn resolve(&self, ref_name: &str) -> Result<Option<String>> {
+            Ok((ref_name == "refs/heads/main").then(|| "a".repeat(40)))
+        }
+
+        async fn is_ancestor(&self, ancestor: &str, commit: &str) -> Result<bool> {
+            Ok(ancestor == commit)
+        }
+
+        fn update_refusal(&self) -> Option<String> {
+            self.0.clone()
+        }
+    }
+
+    fn rebase() -> git::UpdateRequest {
+        git::UpdateRequest {
+            job: "1".to_owned(),
+            target: "refs/heads/main".to_owned(),
+            expected_target: "a".repeat(40),
+            source: "refs/heads/feature/a-1".to_owned(),
+            expected_source: "b".repeat(40),
+            strategy: git::Strategy::Rebase,
+            message: None,
+            delete_source: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_updates_are_buffered_only_when_allowed_and_well_formed() {
+        let memory = Memory::new(rusqlite::Connection::open_in_memory().expect("open SQLite"));
+        let mut host = state(&memory, CallKind::ReadWrite);
+        let refused = |answer: wasmtime::Result<Result<(), types::Error>>, reason: &str| {
+            assert!(
+                matches!(answer, Ok(Err(types::Error::Denied(ref why))) if why == reason),
+                "{answer:?}"
+            );
+        };
+        refused(host.update(rebase()).await, "grant");
+        host.git = Some(Arc::new(Refs(Some("write".to_owned()))));
+        refused(host.update(rebase()).await, "write");
+        let mut reader = state(&memory, CallKind::ReadTool);
+        reader.git = Some(Arc::new(Refs(None)));
+        refused(reader.update(rebase()).await, "read-only");
+
+        host.git = Some(Arc::new(Refs(None)));
+        let broken: [fn(&mut git::UpdateRequest); 7] = [
+            |r| r.job.clear(),
+            |r| r.target = "main".to_owned(),
+            |r| r.target = "refs/tags/v1".to_owned(),
+            |r| r.source = "refs/heads/--upload-pack".to_owned(),
+            |r| r.source.clone_from(&r.target),
+            |r| r.expected_target = "HEAD".to_owned(),
+            |r| r.strategy = git::Strategy::Squash,
+        ];
+        for (index, change) in broken.iter().enumerate() {
+            let mut request = rebase();
+            change(&mut request);
+            let answer = host.update(request).await.expect("no trap");
+            assert!(
+                matches!(answer, Err(types::Error::Invalid(_))),
+                "request {index} was {answer:?}"
+            );
+        }
+        assert!(host.effects.is_empty());
+        host.update(rebase())
+            .await
+            .expect("no trap")
+            .expect("allowed");
+        assert!(matches!(host.effects[..], [super::Effect::GitUpdate(_)]));
+    }
+
+    #[tokio::test]
+    async fn refs_resolve_by_full_name_only() {
+        let memory = Memory::new(rusqlite::Connection::open_in_memory().expect("open SQLite"));
+        let mut host = state(&memory, CallKind::ReadTool);
+        host.git = Some(Arc::new(Refs(None)));
+        for name in ["main", "refs/heads/../x", "refs/notes/x", "refs/heads/"] {
+            let answer = host.resolve(name.to_owned()).await.expect("no trap");
+            assert!(matches!(answer, Err(types::Error::Invalid(_))), "{name}");
+        }
+        let main = host.resolve("refs/heads/main".to_owned()).await;
+        assert_eq!(
+            main.expect("no trap").expect("allowed"),
+            Some("a".repeat(40))
+        );
+        let gone = host.resolve("refs/heads/gone".to_owned()).await;
+        assert_eq!(gone.expect("no trap").expect("allowed"), None);
     }
 
     #[tokio::test]

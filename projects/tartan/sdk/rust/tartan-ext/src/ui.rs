@@ -702,6 +702,12 @@ pub fn diff(git_ref: &str, path: Option<&str>, annotations: &[(&str, u32, &str)]
 	)
 }
 
+/// What `head` adds to `base`: the commits only `head` has and one diff of
+/// every file they touch, from where the two histories meet.
+pub fn diff_range(base: &str, head: &str) -> Node {
+	node("diff", vec![("ref", json!(head)), ("base", json!(base))])
+}
+
 /// A query column: the row field `key`, its title and how it is shown
 /// (`text`, `number`, `date`, `person`, `link`, `badge`, `id`, `icon`,
 /// `chips`). The rest is optional (`..Default::default()`):
@@ -1162,6 +1168,7 @@ mod tests {
 				),
 				markdown_editor("body", "Hello", Some("Body"), Some(action("update", Some(json!({ "number": 1 })), None))),
 				diff("main", Some("src/lib.rs"), &[("src/lib.rs", 3, "here")]),
+				diff_range("main", "topic"),
 				query(
 					"list",
 					json!({ "state": "open" }),

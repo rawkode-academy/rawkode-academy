@@ -943,6 +943,7 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
         identity_limits: tartan_forge::IdentityLimits::default(),
         objects: store.clone(),
         state_dir: tmp.path().join("state"),
+        branch_updater: Arc::new(tartan_forge::NoBranchUpdates),
         ci_runner: ci_runtime.runner.clone(),
         ci_config: Some(ci_config.clone()),
     })

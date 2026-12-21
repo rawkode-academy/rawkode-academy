@@ -80,6 +80,24 @@ describe("each node type renders", () => {
 	});
 });
 
+test("a diff with a base shows what the ref adds to it", async () => {
+	const commit = (sha: string, parent: string) => ({ sha, parents: [parent], subject: `commit ${sha}` });
+	const files: Record<string, string> = { m0: "one\n", h2: "one\ntwo\n" };
+	const code = {
+		commit: async (_o: string, _r: string, sha: string) => ({ commit: commit(sha === "h1" ? "h1" : "h2", sha === "h1" ? "m0" : "h1"), stats: [{ path: "a.txt" }], patch: "" }),
+		commits: async (_o: string, _r: string, { ref }: { ref: string }) => ({
+			commits: ref === "h2" ? [commit("h2", "h1"), commit("h1", "m0"), commit("m0", "")] : [commit("b1", "m0"), commit("m0", "")],
+		}),
+		blob: async (_o: string, _r: string, sha: string) => ({ contents: files[sha] }),
+	};
+	const spies = Object.entries(code).map(([name, read]) => vi.spyOn(client.code, name as "commit").mockImplementation(read as never));
+	const w = renderDoc({ t: "diff", ref: "h2", base: "b1" });
+	await vi.dynamicImportSettled();
+	await vi.waitFor(() => expect(w.findAll("li").map((li) => li.text())).toEqual([expect.stringContaining("commit h2"), expect.stringContaining("commit h1")]));
+	expect(w.text()).not.toContain("No lines changed");
+	for (const spy of spies) spy.mockRestore();
+});
+
 describe("display", () => {
 	test("markdown goes through the sanitiser", () => {
 		// Under happy-dom DOMPurify removes elements but keeps attributes (event handlers and

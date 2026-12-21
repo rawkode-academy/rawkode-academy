@@ -1,0 +1,608 @@
+//! Moves branches on the Git host for extensions: fast-forward, rebase or squash, computed in a
+//! bare copy under the state directory and pushed with a lease on every ref it touches.
+//!
+//! New commits are a function of the request alone, so an update run twice makes the same
+//! commits and the second run sees that they landed.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use async_trait::async_trait;
+use tartan_forge::{
+    BranchOutcome, BranchStrategy, BranchUpdate, BranchUpdater, RefusalCode,
+    git_host_forwarding_token, git_host_url,
+};
+use tokio::io::AsyncWriteExt as _;
+
+use crate::import::git::{command, configure_protocol, git_bin, reason};
+
+/// Maximum time for a fetch from or a push to the Git host.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Maximum time for one local Git command.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+/// Conflicting files a refusal names.
+const CONFLICTS_NAMED: usize = 10;
+
+/// The [`BranchUpdater`] over the forge's Git host.
+#[derive(Debug)]
+pub struct GitBranchUpdater {
+    dir: PathBuf,
+    // One update per repository at a time: they share a copy.
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl GitBranchUpdater {
+    /// Keeps its copies of repositories under `state_dir`.
+    pub fn new(state_dir: &std::path::Path) -> Self {
+        Self {
+            dir: state_dir.join("branch-updates"),
+            locks: Mutex::default(),
+        }
+    }
+
+    fn lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key.to_owned())
+            .or_default()
+            .clone()
+    }
+}
+
+#[async_trait]
+impl BranchUpdater for GitBranchUpdater {
+    #[tracing::instrument(name = "branch_update.run", skip_all, fields(owner, name, target = %update.target))]
+    async fn run(&self, owner: &str, name: &str, update: &BranchUpdate) -> Result<BranchOutcome> {
+        for part in [owner, name] {
+            ensure!(
+                !part.is_empty() && !part.starts_with('.') && !part.contains(['/', '\\']),
+                "invalid Git host location"
+            );
+        }
+        let mut headers = Vec::new();
+        if let Some(token) = git_host_forwarding_token()? {
+            headers.push(format!("Authorization: Bearer {token}"));
+            headers.push(format!("X-Walgit-Principal: {}", update.principal));
+        }
+        ensure!(
+            !update.principal.contains(char::is_control),
+            "invalid principal"
+        );
+        let copy = Copy {
+            dir: self.dir.join(owner).join(format!("{name}.git")),
+            url: git_host_url(owner, name)?,
+            headers,
+        };
+        let lock = self.lock(&format!("{owner}/{name}"));
+        let _running = lock.lock().await;
+        copy.run(update).await
+    }
+}
+
+fn refused(code: RefusalCode, message: impl Into<String>) -> BranchOutcome {
+    BranchOutcome::Refused {
+        code,
+        message: message.into(),
+    }
+}
+
+fn short(ref_name: &str) -> &str {
+    ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name)
+}
+
+/// What a Git command answered.
+struct Answer {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl Answer {
+    fn line(&self) -> String {
+        String::from_utf8_lossy(&self.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    }
+}
+
+/// Where the two branches are on the Git host.
+#[derive(Default)]
+struct Tips {
+    target: Option<String>,
+    source: Option<String>,
+}
+
+/// A commit made or chosen to land, or why there is none.
+type Made = std::result::Result<String, BranchOutcome>;
+
+/// A bare copy of one repository and how to reach the original.
+struct Copy {
+    dir: PathBuf,
+    url: String,
+    headers: Vec<String>,
+}
+
+impl Copy {
+    async fn git(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<Answer> {
+        self.spawn(args, stdin, false).await
+    }
+
+    /// A command that talks to the Git host.
+    async fn remote(&self, args: &[&str]) -> Result<Answer> {
+        self.spawn(args, None, true).await
+    }
+
+    async fn spawn(&self, args: &[&str], stdin: Option<&[u8]>, remote: bool) -> Result<Answer> {
+        let mut git = command(&git_bin(), if remote { &self.headers } else { &[] });
+        if remote {
+            configure_protocol(&mut git, &self.url, true);
+        }
+        git.args(["-c", "core.quotePath=false"])
+            .args(args)
+            .env("GIT_DIR", &self.dir)
+            .env("LC_ALL", "C");
+        if stdin.is_some() {
+            git.stdin(Stdio::piped());
+        }
+        let limit = if remote {
+            TRANSFER_TIMEOUT
+        } else {
+            COMMAND_TIMEOUT
+        };
+        let what = args.first().copied().unwrap_or_default();
+        let mut child = git.spawn().with_context(|| format!("run git {what}"))?;
+        if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+            pipe.write_all(bytes).await?;
+        }
+        let output = tokio::time::timeout(limit, child.wait_with_output())
+            .await
+            .with_context(|| format!("git {what} took too long"))??;
+        Ok(Answer {
+            code: output.status.code(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        })
+    }
+
+    /// The first line of a local command that must succeed.
+    async fn line(&self, args: &[&str]) -> Result<String> {
+        let answer = self.git(args, None).await?;
+        let what = args.first().copied().unwrap_or_default();
+        ensure!(
+            answer.code == Some(0),
+            "git {what} failed: {}",
+            reason(&answer.stderr)
+        );
+        Ok(answer.line())
+    }
+
+    async fn open(&self) -> Result<()> {
+        if !self.dir.join("HEAD").exists() {
+            tokio::fs::create_dir_all(&self.dir).await?;
+            self.line(&["init", "--quiet", "--bare"]).await?;
+        }
+        Ok(())
+    }
+
+    async fn tips(&self, update: &BranchUpdate) -> Result<Tips> {
+        let listed = self
+            .remote(&[
+                "ls-remote",
+                "--refs",
+                "--",
+                &self.url,
+                &update.target,
+                &update.source,
+            ])
+            .await?;
+        ensure!(
+            listed.code == Some(0),
+            "could not read the branches: {}",
+            reason(&listed.stderr)
+        );
+        let mut tips = Tips::default();
+        for line in String::from_utf8_lossy(&listed.stdout).lines() {
+            let Some((sha, name)) = line.split_once('\t') else {
+                continue;
+            };
+            if name == update.target {
+                tips.target = Some(sha.to_owned());
+            } else if name == update.source {
+                tips.source = Some(sha.to_owned());
+            }
+        }
+        Ok(tips)
+    }
+
+    async fn has_commit(&self, sha: &str) -> Result<bool> {
+        let found = self
+            .git(&["cat-file", "-e", &format!("{sha}^{{commit}}")], None)
+            .await?;
+        Ok(found.code == Some(0))
+    }
+
+    async fn is_ancestor(&self, ancestor: &str, of: &str) -> Result<bool> {
+        let answer = self
+            .git(&["merge-base", "--is-ancestor", ancestor, of], None)
+            .await?;
+        match answer.code {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!("could not compare the branches: {}", reason(&answer.stderr)),
+        }
+    }
+
+    async fn run(&self, update: &BranchUpdate) -> Result<BranchOutcome> {
+        self.open().await?;
+        let tips = self.tips(update).await?;
+        let target_moved = || {
+            refused(
+                RefusalCode::TargetMoved,
+                format!("{} moved", short(&update.target)),
+            )
+        };
+        let source_moved = || {
+            refused(
+                RefusalCode::SourceMoved,
+                format!("{} moved or was deleted", short(&update.source)),
+            )
+        };
+        let Some(live_target) = tips.target.clone() else {
+            return Ok(target_moved());
+        };
+        let mut fetch = vec!["fetch", "--quiet", "--no-tags", "--", self.url.as_str()];
+        let target_spec = format!("+{0}:{0}", update.target);
+        let source_spec = format!("+{0}:{0}", update.source);
+        fetch.push(&target_spec);
+        if tips.source.is_some() {
+            fetch.push(&source_spec);
+        }
+        let fetched = self.remote(&fetch).await?;
+        ensure!(
+            fetched.code == Some(0),
+            "could not fetch the branches: {}",
+            reason(&fetched.stderr)
+        );
+        if !self.has_commit(&update.expected_target).await? {
+            return Ok(target_moved());
+        }
+        if !self.has_commit(&update.expected_source).await? {
+            return Ok(source_moved());
+        }
+
+        let to = match self.make(update).await? {
+            Ok(to) => to,
+            Err(refusal) => return Ok(refusal),
+        };
+        if self.is_ancestor(&to, &live_target).await? {
+            return Ok(self.landed(update, &to, tips.source.is_none()).await);
+        }
+        if live_target != update.expected_target {
+            return Ok(target_moved());
+        }
+        if tips.source.as_deref() != Some(&update.expected_source) {
+            return Ok(source_moved());
+        }
+
+        let target_lease = format!(
+            "--force-with-lease={}:{}",
+            update.target, update.expected_target
+        );
+        let source_lease = format!(
+            "--force-with-lease={}:{}",
+            update.source, update.expected_source
+        );
+        let land = format!("{to}:{}", update.target);
+        let delete = format!(":{}", update.source);
+        let mut push = vec![
+            "push",
+            "--porcelain",
+            "--atomic",
+            "--no-verify",
+            &target_lease,
+        ];
+        if update.delete_source {
+            push.push(&source_lease);
+        }
+        push.extend(["--", &self.url, &land]);
+        if update.delete_source {
+            push.push(&delete);
+        }
+        let pushed = self.remote(&push).await;
+        if let Ok(answer) = &pushed
+            && answer.code == Some(0)
+        {
+            return Ok(self.landed(update, &to, update.delete_source).await);
+        }
+        // The push may have landed even so, or lost a race: the refs say which.
+        let now = self.tips(update).await?;
+        if now.target.as_deref() == Some(&to) {
+            return Ok(self.landed(update, &to, now.source.is_none()).await);
+        }
+        if now.target.as_deref() != Some(&update.expected_target) {
+            return Ok(target_moved());
+        }
+        if update.delete_source && now.source.as_deref() != Some(&update.expected_source) {
+            return Ok(source_moved());
+        }
+        let answer = pushed?;
+        let said = String::from_utf8_lossy(&answer.stdout);
+        let rejected: Vec<&str> = said.lines().filter(|line| line.starts_with('!')).collect();
+        if rejected.is_empty() {
+            bail!("the push failed: {}", reason(&answer.stderr));
+        }
+        Ok(refused(
+            RefusalCode::Refused,
+            format!("the Git host refused the push: {}", rejected.join("; ")),
+        ))
+    }
+
+    /// The outcome of an update that landed. A deleted source's ref goes from the copy too.
+    async fn landed(&self, update: &BranchUpdate, to: &str, source_deleted: bool) -> BranchOutcome {
+        if source_deleted
+            && let Err(error) = self.git(&["update-ref", "-d", &update.source], None).await
+        {
+            tracing::debug!(%error, "could not drop a deleted branch from the copy");
+        }
+        BranchOutcome::Landed {
+            from: update.expected_target.clone(),
+            to: to.to_owned(),
+            source_deleted,
+        }
+    }
+
+    /// The commit the target should move to.
+    async fn make(&self, update: &BranchUpdate) -> Result<Made> {
+        let (target, source) = (&update.expected_target, &update.expected_source);
+        let empty = || {
+            Err(refused(
+                RefusalCode::Empty,
+                format!("{} already has these changes", short(&update.target)),
+            ))
+        };
+        if self.is_ancestor(source, target).await? {
+            return Ok(empty());
+        }
+        let forward = self.is_ancestor(target, source).await?;
+        let made = match update.strategy {
+            BranchStrategy::FastForward if !forward => Err(refused(
+                RefusalCode::NotFastForward,
+                format!(
+                    "{} has commits that {} does not",
+                    short(&update.target),
+                    short(&update.source)
+                ),
+            )),
+            // Untouched commits keep their signatures.
+            BranchStrategy::FastForward | BranchStrategy::Rebase if forward => Ok(source.clone()),
+            BranchStrategy::Squash => self.squash(update).await?,
+            BranchStrategy::FastForward | BranchStrategy::Rebase => self.rebase(update).await?,
+        };
+        if made.as_ref().is_ok_and(|to| to == target) {
+            return Ok(empty());
+        }
+        Ok(made)
+    }
+
+    async fn squash(&self, update: &BranchUpdate) -> Result<Made> {
+        let (target, source) = (&update.expected_target, &update.expected_source);
+        let base = self.git(&["merge-base", target, source], None).await?;
+        if base.code != Some(0) {
+            return Ok(Err(unrelated()));
+        }
+        let tree = match self.merge(&base.line(), target, source).await? {
+            Ok(tree) => tree,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if tree == self.tree(target).await? {
+            return Ok(Ok(target.clone()));
+        }
+        let raw = self.git(&["cat-file", "commit", source], None).await?;
+        ensure!(raw.code == Some(0), "could not read {source}");
+        let message = update.message.as_deref().unwrap_or_default();
+        let commit = squashed(&raw.stdout, &tree, target, update.at_ms, message)?;
+        Ok(Ok(self.write(&commit).await?))
+    }
+
+    async fn rebase(&self, update: &BranchUpdate) -> Result<Made> {
+        let (target, source) = (&update.expected_target, &update.expected_source);
+        if self.git(&["merge-base", target, source], None).await?.code != Some(0) {
+            return Ok(Err(unrelated()));
+        }
+        let range = format!("{target}..{source}");
+        let listed = self
+            .git(
+                &["rev-list", "--reverse", "--topo-order", "--parents", &range],
+                None,
+            )
+            .await?;
+        ensure!(
+            listed.code == Some(0),
+            "could not list the commits: {}",
+            reason(&listed.stderr)
+        );
+        let listed = String::from_utf8_lossy(&listed.stdout);
+        let commits: Option<Vec<(&str, &str)>> = listed
+            .lines()
+            .map(|line| match line.split(' ').collect::<Vec<_>>()[..] {
+                [commit, parent] => Some((commit, parent)),
+                _ => None,
+            })
+            .collect();
+        let Some(commits) = commits else {
+            return Ok(Err(refused(
+                RefusalCode::MergeCommits,
+                format!(
+                    "{} has merge commits: squash it, or rebase the branch first",
+                    short(&update.source)
+                ),
+            )));
+        };
+        let mut onto = target.clone();
+        let mut onto_tree = self.tree(target).await?;
+        for (commit, parent) in commits {
+            let tree = match self.merge(parent, &onto, commit).await? {
+                Ok(tree) => tree,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            // The target already has this change; a commit that was empty from the start stays.
+            if tree == onto_tree && self.tree(commit).await? != self.tree(parent).await? {
+                continue;
+            }
+            let raw = self.git(&["cat-file", "commit", commit], None).await?;
+            ensure!(raw.code == Some(0), "could not read {commit}");
+            let Some(replayed) = replayed(&raw.stdout, &tree, &onto, update.at_ms)? else {
+                return Ok(Err(refused(
+                    RefusalCode::Conflict,
+                    format!("commit {commit} has an unresolved Jujutsu conflict"),
+                )));
+            };
+            onto = self.write(&replayed).await?;
+            onto_tree = tree;
+        }
+        Ok(Ok(onto))
+    }
+
+    async fn tree(&self, commit: &str) -> Result<String> {
+        self.line(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")])
+            .await
+    }
+
+    /// The tree of merging `theirs` into `ours` from `base`.
+    async fn merge(&self, base: &str, ours: &str, theirs: &str) -> Result<Made> {
+        let merged = self
+            .git(
+                &[
+                    "merge-tree",
+                    "--write-tree",
+                    "--name-only",
+                    "--no-messages",
+                    &format!("--merge-base={base}"),
+                    ours,
+                    theirs,
+                ],
+                None,
+            )
+            .await?;
+        match merged.code {
+            Some(0) => Ok(Ok(merged.line())),
+            Some(1) => {
+                let said = String::from_utf8_lossy(&merged.stdout);
+                let files: Vec<&str> = said.lines().skip(1).filter(|l| !l.is_empty()).collect();
+                let mut message = format!(
+                    "conflicts in {}",
+                    files[..files.len().min(CONFLICTS_NAMED)].join(", ")
+                );
+                if files.len() > CONFLICTS_NAMED {
+                    message.push_str(&format!(" and {} more", files.len() - CONFLICTS_NAMED));
+                }
+                Ok(Err(refused(RefusalCode::Conflict, message)))
+            }
+            _ => bail!("git merge-tree failed: {}", reason(&merged.stderr)),
+        }
+    }
+
+    async fn write(&self, commit: &[u8]) -> Result<String> {
+        let written = self
+            .git(
+                &["hash-object", "-t", "commit", "-w", "--stdin"],
+                Some(commit),
+            )
+            .await?;
+        ensure!(
+            written.code == Some(0),
+            "could not write a commit: {}",
+            reason(&written.stderr)
+        );
+        Ok(written.line())
+    }
+}
+
+fn unrelated() -> BranchOutcome {
+    refused(
+        RefusalCode::Conflict,
+        "the branches have no history in common",
+    )
+}
+
+/// A raw commit's headers, each with its continuation lines, and its message.
+fn parts(raw: &[u8]) -> Result<(Vec<&[u8]>, &[u8])> {
+    let end = raw
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .context("a commit without a message")?;
+    let mut headers: Vec<&[u8]> = Vec::new();
+    let mut start = 0;
+    let head = &raw[..end];
+    for at in 0..=head.len() {
+        let ends = at == head.len() || (head[at] == b'\n' && head.get(at + 1) != Some(&b' '));
+        if ends {
+            headers.push(&head[start..at]);
+            start = at + 1;
+        }
+    }
+    Ok((headers, &raw[end + 2..]))
+}
+
+/// `committer`'s identity at `at_ms`. `<identity> <seconds> <zone>`.
+fn committed(committer: &[u8], at_ms: i64) -> Result<Vec<u8>> {
+    let identity = committer
+        .iter()
+        .rposition(|byte| *byte == b'>')
+        .map(|end| &committer[..=end])
+        .context("a commit without a committer")?;
+    let mut line = identity.to_vec();
+    line.extend_from_slice(format!(" {} +0000", at_ms.div_euclid(1000)).as_bytes());
+    Ok(line)
+}
+
+/// `raw` again with another tree and parent, committed at `at_ms`. Its author, message and other
+/// headers, such as Jujutsu's change id, stay; its signature no longer holds and goes. `None`
+/// for a commit that records a Jujutsu conflict, whose tree is not its content.
+fn replayed(raw: &[u8], tree: &str, parent: &str, at_ms: i64) -> Result<Option<Vec<u8>>> {
+    let (headers, message) = parts(raw)?;
+    let mut out = format!("tree {tree}\nparent {parent}\n").into_bytes();
+    for header in headers {
+        let key = header.split(|byte| *byte == b' ').next().unwrap_or(header);
+        match key {
+            b"tree" | b"parent" | b"gpgsig" | b"gpgsig-sha256" | b"mergetag" => continue,
+            b"jj:trees" => return Ok(None),
+            b"committer" => out.extend_from_slice(&committed(header, at_ms)?),
+            _ => out.extend_from_slice(header),
+        }
+        out.push(b'\n');
+    }
+    out.push(b'\n');
+    out.extend_from_slice(message);
+    Ok(Some(out))
+}
+
+/// One commit with `message` by the author of `raw`, the source's newest commit.
+fn squashed(raw: &[u8], tree: &str, parent: &str, at_ms: i64, message: &str) -> Result<Vec<u8>> {
+    let (headers, _) = parts(raw)?;
+    let find = |key: &[u8]| {
+        headers
+            .iter()
+            .find(|header| header.starts_with(key))
+            .copied()
+            .context("a commit without an author")
+    };
+    let mut out = format!("tree {tree}\nparent {parent}\n").into_bytes();
+    out.extend_from_slice(find(b"author ")?);
+    out.push(b'\n');
+    out.extend_from_slice(&committed(find(b"committer ")?, at_ms)?);
+    out.extend_from_slice(b"\n\n");
+    out.extend_from_slice(message.trim_end().as_bytes());
+    out.push(b'\n');
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests;

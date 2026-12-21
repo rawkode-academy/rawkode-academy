@@ -32,6 +32,9 @@ export const commitsBetween = (head: Commit[], base: Commit[]): PullCommits => {
 	return { commits, mergeBase: null };
 };
 
+/** Two commits, of which `head_sha` adds to `base_sha`. */
+export type Range = Pick<DraftPull, "base_sha" | "head_sha">;
+
 /** Where a pull stands now, from its branches' current tips. */
 export type PullState =
 	/** Its head commit is in the base branch's history. */
@@ -82,7 +85,7 @@ export const pullStatus = async (org: string, repo: string, pull: DraftPull, sig
 };
 
 /** Reads a pull's commits, as they were when it was opened. */
-export const pullCommits = async (org: string, repo: string, pull: DraftPull, signal?: AbortSignal): Promise<PullCommits> => {
+export const pullCommits = async (org: string, repo: string, pull: Range, signal?: AbortSignal): Promise<PullCommits> => {
 	const [head, base] = await Promise.all([
 		history(org, repo, pull.head_sha, signal),
 		history(org, repo, pull.base_sha, signal),
@@ -106,7 +109,7 @@ export interface PullDiff {
 export const pullDiff = async (
 	org: string,
 	repo: string,
-	pull: DraftPull,
+	pull: Range,
 	range: PullCommits,
 	signal?: AbortSignal,
 ): Promise<PullDiff> => {

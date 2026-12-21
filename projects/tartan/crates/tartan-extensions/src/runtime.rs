@@ -181,6 +181,8 @@ pub struct CallEnvironment {
     pub label: String,
     /// Serves the `calls` import; without one, calls are refused.
     pub caller: Option<Arc<dyn crate::ToolCaller>>,
+    /// Serves the `git` import; without one, it is refused.
+    pub git: Option<Arc<dyn crate::GitAccess>>,
 }
 
 impl ExtensionRuntime {
@@ -499,7 +501,9 @@ impl ExtensionComponent {
             .tables(16)
             .memories(4)
             .build();
-        let state = HostState::new(env.sql, env.config, kind, limits, env.label, env.caller);
+        let state = HostState::new(
+            env.sql, env.config, kind, limits, env.label, env.caller, env.git,
+        );
         let mut store = Store::new(self.pre.engine(), state);
         store.limiter(|state| &mut state.limits);
         store.set_fuel(clamped.fuel)?;

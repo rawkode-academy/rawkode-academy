@@ -174,6 +174,49 @@ interface calls {
   call: func(extension: string, repo: option<string>, tool: string, args: json) -> result<json, error>;
 }
 
+// Git in the installation's repository. `permissions.git` in the manifest names what it may do:
+// `read` for `resolve` and `is-ancestor`, `update` for `update`. Only a repository's own installation gets
+// `update`; a project's does not, because a branch belongs to the whole repository.
+interface git {
+  use types.{error};
+
+  // `fast-forward` moves the target to the source and refuses if it cannot. `rebase` replays
+  // the source's commits onto the target, one by one, unless the target already fast-forwards.
+  // `squash` makes one commit of them. All keep the target's history linear.
+  enum strategy { fast-forward, rebase, squash }
+
+  // `job` is the extension's own name for the update and comes back in `git.updated`; reusing
+  // one that is still pending fails the call. `target` and `source` are full branch refs.
+  // The update lands only if the target is still at `expected-target` and the source at
+  // `expected-source`. `message` is the squash commit's message. `delete-source` deletes the
+  // source branch in the same push.
+  record update-request {
+    job: string,
+    target: string,
+    expected-target: string,
+    source: string,
+    expected-source: string,
+    strategy: strategy,
+    message: option<string>,
+    delete-source: bool,
+  }
+
+  // The commit a full branch or tag ref points to now, or none.
+  resolve: func(ref-name: string) -> result<option<string>, error>;
+
+  // Whether `ancestor` is `commit` or in its history. Both are full commit ids.
+  is-ancestor: func(ancestor: string, commit: string) -> result<bool, error>;
+
+  // Buffered like an effect: it runs after the call succeeds, as the person the call acts for,
+  // who must have the `write` right (`denied("write")` otherwise, and in events and timers).
+  // The host then sends this installation `git.updated`, at least once per job:
+  // {job, target, source, ok: true, from, to, sourceDeleted} or
+  // {job, target, source, ok: false, code, message}, where `code` is `target_moved`,
+  // `source_moved`, `conflict`, `not_fast_forward`, `merge_commits`, `empty`, `refused` or
+  // `failed`.
+  update: func(request: update-request) -> result<_, error>;
+}
+
 world extension {
   use types.{slot-context, event, error, json, gate-decision};
 
@@ -182,6 +225,7 @@ world extension {
   import host;
   import effects;
   import calls;
+  import git;
 
   export init: func() -> result<_, error>;
   export on-event: func(e: event) -> result<_, error>;

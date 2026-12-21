@@ -120,6 +120,7 @@ fn env(sql: &Arc<MemorySql>, limits: CallLimits) -> CallEnvironment {
         limits,
         label: "issues.tartan.rawkode.academy@test".to_owned(),
         caller: None,
+        git: None,
     }
 }
 

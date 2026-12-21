@@ -1,0 +1,637 @@
+{
+	"schema": 1,
+	"id": "pulls.tartan.rawkode.academy",
+	"name": "Pull requests",
+	"description": "Propose a branch, follow its pushes and land it by rebase, squash or fast-forward.",
+	"version": "0.1.0",
+	"api": "tartan:ext@0.2.0",
+	"runtime": "wasm",
+	"requires": [],
+	"storage": {
+		"scope": "repo",
+		"migrations": [
+			"migrations/0001_pulls.sql"
+		]
+	},
+	"subscribe": [
+		{
+			"event": "ref.updated"
+		}
+	],
+	"permissions": {
+		"git": [
+			"read",
+			"update"
+		]
+	},
+	"contributes": {
+		"pages": [
+			{
+				"id": "pulls",
+				"route": "",
+				"title": "Pull requests",
+				"render": "pulls"
+			},
+			{
+				"id": "new",
+				"route": "new",
+				"title": "New pull request",
+				"render": "new"
+			},
+			{
+				"id": "pulls-by-state",
+				"route": "state/:state",
+				"title": "Pull requests",
+				"render": "pulls"
+			},
+			{
+				"id": "pull",
+				"route": ":number",
+				"title": "Pull request",
+				"render": "pull"
+			}
+		],
+		"slots": [
+			{
+				"slot": "repo.tab",
+				"id": "pulls-tab",
+				"page": "pulls",
+				"icon": "git-pull-request",
+				"badge": "open",
+				"right": "read"
+			},
+			{
+				"slot": "repo.page",
+				"id": "pull-page",
+				"page": "pull",
+				"right": "read"
+			},
+			{
+				"slot": "repo.page",
+				"id": "pulls-by-state-page",
+				"page": "pulls-by-state",
+				"right": "read"
+			},
+			{
+				"slot": "repo.page",
+				"id": "new-pull-page",
+				"page": "new",
+				"right": "write"
+			},
+			{
+				"slot": "change.panel",
+				"id": "change-pulls",
+				"render": "change",
+				"title": "Pull requests",
+				"icon": "git-pull-request",
+				"right": "read"
+			}
+		],
+		"actions": [
+			{
+				"id": "open",
+				"right": "write",
+				"description": "Open a pull request to land branch `head` on `base` (the repository's usual base when left out). Branch names are short, such as `fix/login`. A draft cannot land until it is ready.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"head": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 500
+						},
+						"base": {
+							"type": "string",
+							"maxLength": 500
+						},
+						"title": {
+							"type": "string",
+							"maxLength": 256
+						},
+						"body": {
+							"type": "string",
+							"maxLength": 65536
+						},
+						"draft": {
+							"type": "boolean"
+						}
+					},
+					"required": [
+						"head",
+						"title"
+					]
+				},
+				"invalidates": [
+					"pulls",
+					"pull",
+					"change-pulls"
+				]
+			},
+			{
+				"id": "edit",
+				"right": "write",
+				"description": "Change a pull request's title or description.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"title": {
+							"type": "string",
+							"maxLength": 256
+						},
+						"body": {
+							"type": "string",
+							"maxLength": 65536
+						}
+					},
+					"required": [
+						"number"
+					]
+				},
+				"invalidates": [
+					"pulls",
+					"pull",
+					"change-pulls"
+				]
+			},
+			{
+				"id": "ready",
+				"right": "write",
+				"description": "Mark a draft ready to land.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"number"
+					]
+				},
+				"invalidates": [
+					"pulls",
+					"pull",
+					"change-pulls"
+				]
+			},
+			{
+				"id": "draft",
+				"right": "write",
+				"description": "Make an open pull request a draft again.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"number"
+					]
+				},
+				"invalidates": [
+					"pulls",
+					"pull",
+					"change-pulls"
+				]
+			},
+			{
+				"id": "close",
+				"right": "write",
+				"description": "Close a pull request without landing it. Its branch stays.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"number"
+					]
+				},
+				"invalidates": [
+					"pulls",
+					"pull",
+					"change-pulls"
+				]
+			},
+			{
+				"id": "reopen",
+				"right": "write",
+				"description": "Reopen a closed pull request whose branch still exists.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"number"
+					]
+				},
+				"invalidates": [
+					"pulls",
+					"pull",
+					"change-pulls"
+				]
+			},
+			{
+				"id": "merge",
+				"right": "write",
+				"description": "Land a pull request. The forge does it in the background: call `get` until its state is `merged`, or `open` with a `problem` that says why it did not land. `expected_head` refuses if the branch has moved from the commit you looked at. `message` is a squash commit's message.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"strategy": {
+							"type": "string",
+							"enum": [
+								"rebase",
+								"squash",
+								"fast_forward"
+							]
+						},
+						"expected_head": {
+							"type": "string",
+							"pattern": "^[a-f0-9]{40}$"
+						},
+						"message": {
+							"type": "string",
+							"maxLength": 65536
+						},
+						"delete_branch": {
+							"type": "boolean"
+						}
+					},
+					"required": [
+						"number"
+					]
+				},
+				"invalidates": [
+					"pulls",
+					"pull",
+					"change-pulls"
+				]
+			}
+		],
+		"tools": [
+			{
+				"name": "list",
+				"access": "read",
+				"description": "List pull requests, newest first: `open` ones (drafts included) unless `state` says otherwise. Filter by short head branch or head commit.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"state": {
+							"type": "string",
+							"enum": [
+								"open",
+								"merged",
+								"closed",
+								"all"
+							]
+						},
+						"head": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 500
+						},
+						"sha": {
+							"type": "string",
+							"pattern": "^[a-f0-9]{40}$"
+						},
+						"before": {
+							"type": "integer",
+							"minimum": 1
+						}
+					}
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"pulls": {
+							"type": "array",
+							"items": {
+								"type": "object"
+							}
+						},
+						"before": {
+							"type": [
+								"integer",
+								"null"
+							]
+						}
+					},
+					"required": [
+						"pulls",
+						"before"
+					]
+				}
+			},
+			{
+				"name": "get",
+				"access": "read",
+				"description": "Get a pull request and its history, oldest first.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"number"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"pull": {
+							"type": "object"
+						},
+						"history": {
+							"type": "array",
+							"items": {
+								"type": "object"
+							}
+						}
+					},
+					"required": [
+						"pull",
+						"history"
+					]
+				}
+			},
+			{
+				"name": "open",
+				"access": "write",
+				"description": "Open a pull request to land branch `head` on `base` (the repository's usual base when left out). Branch names are short, such as `fix/login`. A draft cannot land until it is ready.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"head": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 500
+						},
+						"base": {
+							"type": "string",
+							"maxLength": 500
+						},
+						"title": {
+							"type": "string",
+							"maxLength": 256
+						},
+						"body": {
+							"type": "string",
+							"maxLength": 65536
+						},
+						"draft": {
+							"type": "boolean"
+						}
+					},
+					"required": [
+						"head",
+						"title"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"pull": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"pull"
+					]
+				}
+			},
+			{
+				"name": "edit",
+				"access": "write",
+				"description": "Change a pull request's title or description.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"title": {
+							"type": "string",
+							"maxLength": 256
+						},
+						"body": {
+							"type": "string",
+							"maxLength": 65536
+						}
+					},
+					"required": [
+						"number"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"pull": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"pull"
+					]
+				}
+			},
+			{
+				"name": "ready",
+				"access": "write",
+				"description": "Mark a draft ready to land.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"number"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"pull": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"pull"
+					]
+				}
+			},
+			{
+				"name": "draft",
+				"access": "write",
+				"description": "Make an open pull request a draft again.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"number"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"pull": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"pull"
+					]
+				}
+			},
+			{
+				"name": "close",
+				"access": "write",
+				"description": "Close a pull request without landing it. Its branch stays.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"number"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"pull": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"pull"
+					]
+				}
+			},
+			{
+				"name": "reopen",
+				"access": "write",
+				"description": "Reopen a closed pull request whose branch still exists.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"number"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"pull": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"pull"
+					]
+				}
+			},
+			{
+				"name": "merge",
+				"access": "write",
+				"description": "Land a pull request. The forge does it in the background: call `get` until its state is `merged`, or `open` with a `problem` that says why it did not land. `expected_head` refuses if the branch has moved from the commit you looked at. `message` is a squash commit's message.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"strategy": {
+							"type": "string",
+							"enum": [
+								"rebase",
+								"squash",
+								"fast_forward"
+							]
+						},
+						"expected_head": {
+							"type": "string",
+							"pattern": "^[a-f0-9]{40}$"
+						},
+						"message": {
+							"type": "string",
+							"maxLength": 65536
+						},
+						"delete_branch": {
+							"type": "boolean"
+						}
+					},
+					"required": [
+						"number"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"pull": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"pull"
+					]
+				}
+			}
+		]
+	}
+}

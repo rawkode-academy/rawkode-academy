@@ -52,6 +52,19 @@ pub struct Permissions {
     /// Other extensions' tools this extension may call: target extension id to tool names.
     #[serde(default)]
     pub calls: BTreeMap<String, Vec<String>>,
+    /// What the extension may do with the repository's Git refs.
+    #[serde(default)]
+    pub git: BTreeSet<GitPermission>,
+}
+
+/// One use of the `git` import a manifest's `permissions.git` allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitPermission {
+    /// Read where a branch or tag points.
+    Read,
+    /// Move a branch, as the person a call acts for.
+    Update,
 }
 
 impl Permissions {
@@ -374,6 +387,14 @@ impl Manifest {
                         ));
                     }
                 }
+                "tartan:ext/git@0.2.0" => {
+                    if self.permissions.git.is_empty() {
+                        return Err(PackageError::Manifest(
+                            "component imports tartan:ext/git@0.2.0 without declaring permissions.git"
+                                .to_owned(),
+                        ));
+                    }
+                }
                 other => {
                     return Err(PackageError::Manifest(format!(
                         "component imports interface {other:?} not permitted by manifest"
@@ -576,6 +597,10 @@ mod tests {
                 "delivery",
                 include_str!("../../../extensions/delivery/tartan.json"),
             ),
+            (
+                "pulls",
+                include_str!("../../../extensions/pulls/tartan.json"),
+            ),
         ] {
             let parsed = Manifest::parse(manifest.as_bytes())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -696,6 +721,14 @@ mod tests {
                 .check_imports(["tartan:ext/sql@0.2.0", "tartan:ext/calls@0.2.0"])
                 .is_ok()
         );
+        assert!(with_calls.check_imports(["tartan:ext/git@0.2.0"]).is_err());
+
+        let with_git = Manifest::parse(
+            br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.2.0",
+                "storage":{"scope":"repo"},"permissions":{"git":["read","update"]}}"#,
+        )
+        .expect("valid");
+        assert!(with_git.check_imports(["tartan:ext/git@0.2.0"]).is_ok());
     }
 
     #[test]

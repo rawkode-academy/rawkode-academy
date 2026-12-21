@@ -45,6 +45,7 @@ async fn decisions_tab_renders_the_repository_layout() -> Result<()> {
         limits: CallLimits::default(),
         label: package.manifest.id.clone(),
         caller: None,
+        git: None,
     };
     let mut context = SlotContext {
         slot: Some(tab.slot),

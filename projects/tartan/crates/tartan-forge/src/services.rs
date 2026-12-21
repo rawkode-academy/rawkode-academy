@@ -665,6 +665,8 @@ pub struct Services {
     pub objects: Arc<dyn object_store::ObjectStore>,
     /// `TARTAN_STATE_DIR`: local state that can be rebuilt, such as the Git object cache.
     pub state_dir: PathBuf,
+    /// Carries out the branch updates extensions ask for.
+    pub branch_updater: Arc<dyn crate::BranchUpdater>,
     /// Native CI runner backend (`DisabledRunnerBackend` when CI execution is disabled).
     pub ci_runner: Arc<dyn RunnerBackend>,
     /// Optional native CI deployment configuration from `TARTAN_CONFIG` (`ci:` block).

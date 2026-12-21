@@ -236,6 +236,7 @@ async fn forge_end_to_end() {
         identity_limits: tartan_forge::IdentityLimits::default(),
         objects: store.clone(),
         state_dir: std::env::temp_dir().join(format!("tartan-forge-test-{nanos}")),
+        branch_updater: Arc::new(tartan_forge::NoBranchUpdates),
         ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
         ci_config: None,
     })

@@ -1205,6 +1205,7 @@ impl Forge {
             identity_limits,
             objects: store.clone(),
             state_dir: std::env::temp_dir().join(format!("tartan-test-{name}-{nanos}")),
+            branch_updater: Arc::new(tartan_forge::NoBranchUpdates),
             ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
             ci_config: None,
         })
