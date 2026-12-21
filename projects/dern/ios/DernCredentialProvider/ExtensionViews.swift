@@ -38,42 +38,19 @@ struct ExtensionRootView: View {
     var body: some View {
         ZStack {
             NavigationStack {
-                Group {
-                    if case .configuration = flow {
-                        ExtensionConfigurationView(onDone: onCompleteConfiguration)
-                    } else if session.notSetUp {
-                        ContentUnavailableView(
-                            "Dern Is Not Set Up",
-                            systemImage: "key.slash",
-                            description: Text("Open the Dern app first to create or pair an account.")
-                        )
-                    } else if !session.unlocked {
-                        ExtensionUnlockView(
-                            unlockMethod: session.unlockMethod,
-                            passphrase: $session.passphrase,
-                            busy: session.busy,
-                            errorMessage: session.errorMessage,
-                            onUnlockBiometrics: { Task { await unlockBiometricAndProceed() } },
-                            onUnlockPassphrase: { Task { await unlockPassphraseAndProceed() } }
-                        )
-                    } else {
-                        unlockedFlowBody
-                    }
-                }
-                .navigationTitle(navigationTitle)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    if case .configuration = flow {
-                        EmptyView()
-                    } else {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Cancel") {
-                                coordinator.lockAndWipe(cover: true)
-                                onCancel()
+                mainContent
+                    .navigationTitle(navigationTitle)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        if !isConfiguration {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Cancel") {
+                                    coordinator.lockAndWipe(cover: true)
+                                    onCancel()
+                                }
                             }
                         }
                     }
-                }
             }
             .disabled(session.privacyCovered)
             .accessibilityHidden(session.privacyCovered)
@@ -101,6 +78,35 @@ struct ExtensionRootView: View {
         }
         .onDisappear {
             coordinator.lockAndWipe(cover: true)
+        }
+    }
+
+    private var isConfiguration: Bool {
+        if case .configuration = flow { return true }
+        return false
+    }
+
+    @ViewBuilder
+    private var mainContent: some View {
+        if case .configuration = flow {
+            ExtensionConfigurationView(onDone: onCompleteConfiguration)
+        } else if session.notSetUp {
+            ContentUnavailableView(
+                "Dern Is Not Set Up",
+                systemImage: "key.slash",
+                description: Text("Open the Dern app first to create or pair an account.")
+            )
+        } else if !session.unlocked {
+            ExtensionUnlockView(
+                unlockMethod: session.unlockMethod,
+                passphrase: $session.passphrase,
+                busy: session.busy,
+                errorMessage: session.errorMessage,
+                onUnlockBiometrics: { Task { await unlockBiometricAndProceed() } },
+                onUnlockPassphrase: { Task { await unlockPassphraseAndProceed() } }
+            )
+        } else {
+            unlockedFlowBody
         }
     }
 
@@ -276,7 +282,7 @@ struct ExtensionRootView: View {
                 }
             }
 
-            Section(showAllLogins ? "All Logins" : "Matching Logins") {
+            Section(session.showAllLogins ? "All Logins" : "Matching Logins") {
                 if displayed.isEmpty {
                     Text("No matching logins.")
                         .foregroundStyle(.secondary)

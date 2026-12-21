@@ -222,7 +222,7 @@ public final class SecureEnclaveVault: DeviceKeySealing, @unchecked Sendable {
             flags,
             &aclError
         ) else {
-            let status = (aclError?.takeRetainedValue() as NSError?)?.code ?? Int(errSecParam)
+            let status = aclError.map { $0.takeRetainedValue() as Error as NSError }?.code ?? Int(errSecParam)
             throw SecureEnclaveError.accessControlCreationFailed(OSStatus(status))
         }
 
@@ -322,7 +322,7 @@ public final class SecureEnclaveVault: DeviceKeySealing, @unchecked Sendable {
             envelope.sealedKey as CFData,
             &decError
         ) as Data? else {
-            let err = decError?.takeRetainedValue() as NSError?
+            let err = decError.map { $0.takeRetainedValue() as Error as NSError }
             if err?.code == Int(errSecAuthFailed) && envelope.biometryCurrentSetOnly {
                 throw SecureEnclaveError.biometryInvalidated
             }
@@ -426,10 +426,10 @@ public final class SecureEnclaveVault: DeviceKeySealing, @unchecked Sendable {
         if let simKey = SecKeyCreateRandomKey(simAttrs as CFDictionary, &simError) {
             return (simKey, false)
         }
-        let code = (simError?.takeRetainedValue() as NSError?)?.code ?? Int(errSecInternalError)
+        let code = simError.map { $0.takeRetainedValue() as Error as NSError }?.code ?? Int(errSecInternalError)
         throw SecureEnclaveError.keyGenerationFailed(OSStatus(code))
         #else
-        let code = (cfError?.takeRetainedValue() as NSError?)?.code ?? Int(errSecInternalError)
+        let code = cfError.map { $0.takeRetainedValue() as Error as NSError }?.code ?? Int(errSecInternalError)
         throw SecureEnclaveError.keyGenerationFailed(OSStatus(code))
         #endif
     }
@@ -472,7 +472,7 @@ public final class SecureEnclaveVault: DeviceKeySealing, @unchecked Sendable {
             [.privateKeyUsage, .userPresence],
             &aclError
         ) else {
-            let status = (aclError?.takeRetainedValue() as NSError?)?.code ?? Int(errSecParam)
+            let status = aclError.map { $0.takeRetainedValue() as Error as NSError }?.code ?? Int(errSecParam)
             throw SecureEnclaveError.accessControlCreationFailed(OSStatus(status))
         }
         let (created, _) = try createPrivateKey(tag: Self.uvKeyTag, accessControl: accessControl)

@@ -612,7 +612,7 @@ the resulting snapshot before saving its cursor.
 
 ```sh
 scripts/ios.sh                                  # macOS: XCFramework + Swift bindings + Simulator build
-scripts/ios.sh --test                           # macOS: also runs `swift test` and `xcodebuild test`
+scripts/ios.sh --test                           # macOS: also runs `xcodebuild test` on a simulator
 scripts/ios.sh --bindings-only                  # Linux/macOS: regenerate ios/Generated/* UniFFI Swift bindings
 ```
 

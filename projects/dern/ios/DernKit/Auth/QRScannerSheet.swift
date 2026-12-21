@@ -206,25 +206,65 @@ private struct CameraPreviewRepresentable: UIViewControllerRepresentable {
     }
 }
 
+/// Owns the capture session. Every call to it runs on its own serial
+/// queue, as AVFoundation asks, which is what makes it safe to share.
+private final class CaptureSession: @unchecked Sendable {
+    let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "academy.rawkode.dern.qrscanner")
+
+    func configure(delegate: QRScannerViewController) {
+        queue.async {
+            let session = self.session
+            guard session.inputs.isEmpty,
+                  let device = AVCaptureDevice.default(for: .video),
+                  let input = try? AVCaptureDeviceInput(device: device),
+                  session.canAddInput(input) else {
+                return
+            }
+            session.beginConfiguration()
+            session.addInput(input)
+            let output = AVCaptureMetadataOutput()
+            if session.canAddOutput(output) {
+                session.addOutput(output)
+                output.setMetadataObjectsDelegate(delegate, queue: .main)
+                if output.availableMetadataObjectTypes.contains(.qr) {
+                    output.metadataObjectTypes = [.qr]
+                }
+            }
+            session.commitConfiguration()
+            session.startRunning()
+        }
+    }
+
+    func start() {
+        queue.async {
+            if !self.session.isRunning { self.session.startRunning() }
+        }
+    }
+
+    func stop() {
+        queue.async {
+            if self.session.isRunning { self.session.stopRunning() }
+        }
+    }
+}
+
 private final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onDetected: ((String) -> Void)?
-    private let session = AVCaptureSession()
+    private let capture = CaptureSession()
     private var previewLayer: AVCaptureVideoPreviewLayer?
-    private let sessionQueue = DispatchQueue(label: "academy.rawkode.dern.qrscanner")
     private var lastDelivered: String?
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
 
-        let layer = AVCaptureVideoPreviewLayer(session: session)
+        let layer = AVCaptureVideoPreviewLayer(session: capture.session)
         layer.videoGravity = .resizeAspectFill
         view.layer.addSublayer(layer)
         previewLayer = layer
 
-        sessionQueue.async { [weak self] in
-            self?.configureSession()
-        }
+        capture.configure(delegate: self)
     }
 
     override func viewDidLayoutSubviews() {
@@ -234,40 +274,12 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        sessionQueue.async { [weak self] in
-            guard let self, !self.session.isRunning else { return }
-            self.session.startRunning()
-        }
+        capture.start()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        sessionQueue.async { [weak self] in
-            guard let self, self.session.isRunning else { return }
-            self.session.stopRunning()
-        }
-    }
-
-    private func configureSession() {
-        guard session.inputs.isEmpty,
-              let device = AVCaptureDevice.default(for: .video),
-              let input = try? AVCaptureDeviceInput(device: device),
-              session.canAddInput(input) else {
-            return
-        }
-        session.beginConfiguration()
-        session.addInput(input)
-
-        let output = AVCaptureMetadataOutput()
-        if session.canAddOutput(output) {
-            session.addOutput(output)
-            output.setMetadataObjectsDelegate(self, queue: .main)
-            if output.availableMetadataObjectTypes.contains(.qr) {
-                output.metadataObjectTypes = [.qr]
-            }
-        }
-        session.commitConfiguration()
-        session.startRunning()
+        capture.stop()
     }
 
     nonisolated func metadataOutput(
@@ -275,10 +287,10 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
+        // Only the decoded text crosses into the main actor.
+        let scanned = (metadataObjects.first as? AVMetadataMachineReadableCodeObject)?.stringValue
         MainActor.assumeIsolated {
-            guard let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-                  let value = readable.stringValue,
-                  value != lastDelivered else {
+            guard let value = scanned, value != lastDelivered else {
                 return
             }
             lastDelivered = value

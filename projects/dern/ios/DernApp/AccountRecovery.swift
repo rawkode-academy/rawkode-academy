@@ -59,6 +59,11 @@ final class AccountRecovery: RecoveryProvider, @unchecked Sendable {
     }
 }
 
+/// Carries a credential through the continuation. The credential is made and read on the main actor only.
+private struct CredentialBox: @unchecked Sendable {
+    let credential: ASAuthorizationCredential?
+}
+
 private final class RecoveryResult: @unchecked Sendable {
     let finished = DispatchSemaphore(value: 0)
     var value: RecoveryAssertion?
@@ -67,14 +72,14 @@ private final class RecoveryResult: @unchecked Sendable {
 @MainActor
 private final class RecoverySession: NSObject, ASAuthorizationControllerDelegate, ASAuthorizationControllerPresentationContextProviding {
     private let window: UIWindow
-    private var pending: CheckedContinuation<ASAuthorizationCredential?, Never>?
+    private var pending: CheckedContinuation<CredentialBox, Never>?
     private var controller: ASAuthorizationController?
 
     init(_ window: UIWindow) { self.window = window }
 
     func perform(_ request: ASAuthorizationRequest) async -> ASAuthorizationCredential? {
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { completion in
+        let box = await withTaskCancellationHandler {
+            await withCheckedContinuation { (completion: CheckedContinuation<CredentialBox, Never>) in
                 pending = completion
                 let ui = ASAuthorizationController(authorizationRequests: [request])
                 controller = ui
@@ -88,6 +93,7 @@ private final class RecoverySession: NSObject, ASAuthorizationControllerDelegate
                 self.finish(nil)
             }
         }
+        return box.credential
     }
 
     func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor { window }
@@ -104,7 +110,7 @@ private final class RecoverySession: NSObject, ASAuthorizationControllerDelegate
         controller = nil
         let completion = pending
         pending = nil
-        completion?.resume(returning: value)
+        completion?.resume(returning: CredentialBox(credential: value))
     }
 }
 #endif
