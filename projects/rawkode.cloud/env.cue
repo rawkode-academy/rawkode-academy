@@ -32,13 +32,6 @@ schema.#Project & {
 			value:    schema.#OnePasswordRef & {ref: "op://Employee/Cloudflare/api-tokens/all-access"}
 			policies: [{allowInfrastructure: _infraActions}]
 		}
-		HCLOUD_TOKEN: {
-			value: schema.#OnePasswordRef & {ref: "op://Employee/Hetzner/api-token"}
-			policies: [{
-				allowInfrastructure: _infraActions
-				allowTasks:          [tasks."talos-image".cuenvRef.name]
-			}]
-		}
 		// A NetBird personal access token, for the network and setup key.
 		NB_PAT: {
 			value:    schema.#OnePasswordRef & {ref: "op://Employee/netbird-access-token/password"}
@@ -55,13 +48,6 @@ schema.#Project & {
 	}
 
 	tasks: {
-		"talos-image": schema.#Task & {
-			description: "Upload the pinned Talos Hetzner snapshot if not already present"
-			hermetic:    false
-			command:     "bash"
-			args:        ["scripts/talos-image.sh"]
-			inputs:      ["scripts/talos-image.sh"]
-		}
 		cilium: schema.#Task & {
 			description: "Render the Cilium manifest that Talos applies at bootstrap"
 			hermetic:    false
