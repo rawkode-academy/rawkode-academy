@@ -857,8 +857,20 @@ where
             sections: item.sections.clone(),
             attachments: Vec::new(),
         };
-        // The payload carries no attachments, so keep the item's own.
-        let rec = engine.edit_rich_item(&vref, input).await?;
+        let rec = match &item.replaces {
+            Some(base) => {
+                engine
+                    .update_rich_item(&vref, &base.item_id, base.version, |current| {
+                        // The payload carries no attachments, so keep the item's own.
+                        Ok(RichItemInput {
+                            attachments: current.attachments.clone(),
+                            ..input
+                        })
+                    })
+                    .await?
+            }
+            None => engine.create_rich_item(&vref, input).await?,
+        };
         Ok((rec.vault, rec.item_id, rec.version))
     }
 

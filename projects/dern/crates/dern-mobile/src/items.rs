@@ -142,6 +142,23 @@ pub(crate) async fn restore_stored_passkey_keys(
     );
 }
 
+/// `input`, which the app built from an [`ItemDetail`], as the next version of
+/// `stored`: with the attachments and passkey private keys the app cannot
+/// send back.
+pub(crate) fn edited_item(
+    stored: &dern_core::item::ItemPlaintext,
+    mut input: CoreRichItemInput,
+) -> CoreRichItemInput {
+    restore_passkey_private_keys(
+        Some(stored),
+        &input.kind,
+        &mut input.fields,
+        &mut input.sections,
+    );
+    input.attachments.clone_from(&stored.attachments);
+    input
+}
+
 async fn stored_plaintext(
     engine: &MobileEngine,
     vault: &VaultRef,
@@ -436,24 +453,54 @@ impl DernClient {
         self.item(vault, name).await
     }
 
-    /// Creates or updates a full rich item (tags, multi-URLs, favourite,
-    /// archived, custom sections), preserving existing attachments.
+    /// Creates a full rich item (tags, multi-URLs, favourite, archived,
+    /// custom sections). A name already in use is refused.
     pub async fn put_rich_item(&self, vault: String, input: RichItemInput) -> Result<ItemDetail> {
+        let engine = self.engine().await?;
         let name = input.name.trim().to_owned();
-        self.save_rich_item(vault, &name, input).await
+        engine
+            .create_rich_item(&VaultRef::parse(&vault)?, to_core_rich(input)?)
+            .await?;
+        drop(engine);
+        self.item(vault, name).await
     }
 
-    /// Saves `input` as the new version of the item called `original_name`
-    /// under a new name, keeping its stored passkey private keys. The caller
-    /// deletes the item under its old name once this succeeds.
+    /// Saves `input` as the new version of the item called `original_name`,
+    /// which may give that item a new name. It stays the same item, so it keeps its
+    /// history, attachments and passkey private keys. A name already in use
+    /// is refused.
     pub async fn put_renamed_rich_item(
         &self,
         vault: String,
         original_name: String,
         input: RichItemInput,
     ) -> Result<ItemDetail> {
-        self.save_rich_item(vault, original_name.trim(), input)
-            .await
+        let engine = self.engine().await?;
+        let name = input.name.trim().to_owned();
+        let mut vref = VaultRef::parse(&vault)?;
+        let mut stored_name = original_name.trim().to_owned();
+        if let Some((target, target_name)) = engine.trusted_link_target(&vref, &stored_name).await?
+        {
+            // A shared item is renamed where it lives; its link then points
+            // at a name that is gone, so refuse instead.
+            if target_name != name {
+                return Err(DernError::new(
+                    "a shared item cannot be renamed; stop sharing it first",
+                ));
+            }
+            (vref, stored_name) = (target, target_name);
+        }
+        let view = engine.open_vault(&vref).await?;
+        let item = find_item_including_archived_trashed(&view, &stored_name)
+            .ok_or_else(|| DernError::new(format!("item {stored_name:?} not found")))?;
+        let input = to_core_rich(input)?;
+        engine
+            .update_rich_item(&vref, &item.record.item_id, item.record.version, |stored| {
+                Ok(edited_item(stored, input))
+            })
+            .await?;
+        drop(engine);
+        self.item(vault, name).await
     }
 
     /// Deletes an item immediately. Deleting a shared item's link deletes only
@@ -728,32 +775,6 @@ impl DernClient {
     #[must_use]
     pub fn generate_password(&self, length: u32, symbols: bool) -> String {
         generate_password(length, symbols)
-    }
-}
-
-impl DernClient {
-    /// Saves an app-edited rich item, restoring the passkey private keys of
-    /// the stored item called `stored_name` first.
-    async fn save_rich_item(
-        &self,
-        vault: String,
-        stored_name: &str,
-        input: RichItemInput,
-    ) -> Result<ItemDetail> {
-        let engine = self.engine().await?;
-        let vref = VaultRef::parse(&vault)?;
-        let name = input.name.trim().to_owned();
-        let mut input = to_core_rich(input)?;
-        restore_stored_passkey_keys(
-            &engine,
-            &vref,
-            EditedItem::NameFollowingLinks(stored_name),
-            &mut input,
-        )
-        .await;
-        engine.edit_rich_item(&vref, input).await?;
-        drop(engine);
-        self.item(vault, name).await
     }
 }
 

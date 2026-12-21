@@ -1574,15 +1574,16 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func putItem(vault: String, input: ItemInput) async throws  -> ItemDetail
     
     /**
-     * Saves `input` as the new version of the item called `original_name`
-     * under a new name, keeping its stored passkey private keys. The caller
-     * deletes the item under its old name once this succeeds.
+     * Saves `input` as the new version of the item called `original_name`,
+     * which may give that item a new name. It stays the same item, so it keeps its
+     * history, attachments and passkey private keys. A name already in use
+     * is refused.
      */
     func putRenamedRichItem(vault: String, originalName: String, input: RichItemInput) async throws  -> ItemDetail
     
     /**
-     * Creates or updates a full rich item (tags, multi-URLs, favourite,
-     * archived, custom sections), preserving existing attachments.
+     * Creates a full rich item (tags, multi-URLs, favourite, archived,
+     * custom sections). A name already in use is refused.
      */
     func putRichItem(vault: String, input: RichItemInput) async throws  -> ItemDetail
     
@@ -3835,9 +3836,10 @@ open func putItem(vault: String, input: ItemInput)async throws  -> ItemDetail  {
 }
     
     /**
-     * Saves `input` as the new version of the item called `original_name`
-     * under a new name, keeping its stored passkey private keys. The caller
-     * deletes the item under its old name once this succeeds.
+     * Saves `input` as the new version of the item called `original_name`,
+     * which may give that item a new name. It stays the same item, so it keeps its
+     * history, attachments and passkey private keys. A name already in use
+     * is refused.
      */
 open func putRenamedRichItem(vault: String, originalName: String, input: RichItemInput)async throws  -> ItemDetail  {
     return
@@ -3856,8 +3858,8 @@ open func putRenamedRichItem(vault: String, originalName: String, input: RichIte
 }
     
     /**
-     * Creates or updates a full rich item (tags, multi-URLs, favourite,
-     * archived, custom sections), preserving existing attachments.
+     * Creates a full rich item (tags, multi-URLs, favourite, archived,
+     * custom sections). A name already in use is refused.
      */
 open func putRichItem(vault: String, input: RichItemInput)async throws  -> ItemDetail  {
     return

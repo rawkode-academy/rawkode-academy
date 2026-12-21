@@ -15,6 +15,16 @@ export function deriveDefaultLoginItemName(origin: string, username: string): st
   return user ? `${host} (${user})` : host;
 }
 
+/** `name`, or the first of `name (2)`, `name (3)`... that is not taken. */
+export function unusedItemName(name: string, taken: Iterable<string>): string {
+  const names = new Set(taken);
+  let candidate = name;
+  for (let n = 2; names.has(candidate); n += 1) {
+    candidate = `${name} (${n})`;
+  }
+  return candidate;
+}
+
 /**
  * Finds an existing active `#Login` item matching `origin` and (when non-empty)
  * matching `username` so Save/Update banners never overwrite unrelated accounts.
@@ -132,6 +142,7 @@ export function buildPutPayloadForSave(opts: {
         : [];
 
   return {
+    replaces: { itemId: existing.itemId, version: existing.version },
     name: existing.name,
     kind: existing.kind,
     fields: nextFields,

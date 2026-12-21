@@ -15,10 +15,11 @@ import {
   type ItemSearchResult,
   type PasskeyOptionSummary,
   type PendingSavePreview,
+  type PutItemPayload,
   type SessionConnectionState,
   type VaultSummary
 } from "../shared/protocol.js";
-import { buildPutPayloadForSave, findMatchingExistingLogin } from "../shared/saveMerge.js";
+import { buildPutPayloadForSave, findMatchingExistingLogin, unusedItemName } from "../shared/saveMerge.js";
 import {
   summarizeTabWatchtowerRisks,
   type TabWatchtowerRiskSummary
@@ -365,6 +366,48 @@ export class ExtensionBackgroundRouter {
       }
       throw new AgentProtocolError(code, `Dern could not read the item to fill (${code})`);
     }
+  }
+
+  /** The readable logins saved for `pageUrl`. */
+  private async loginsForPage(pageUrl: string): Promise<ItemDetail[]> {
+    const logins: ItemDetail[] = [];
+    for (const hit of await this.searchActiveItems("")) {
+      if (
+        hit.kind !== "#Login" ||
+        !matchesItemForOrigin(pageUrl, { urls: hit.urls, archived: hit.archived, trashed: hit.trashed })
+      ) {
+        continue;
+      }
+      try {
+        logins.push(await this.getItemDetail(hit.vault, hit.itemId));
+      } catch {
+        // Ignore unreadable items
+      }
+    }
+    return logins;
+  }
+
+  /** Every item name in use in `vault`, archived items included. */
+  private async itemNames(vault: string): Promise<string[]> {
+    const resp = await this.client.call({
+      op: "searchItems",
+      vault,
+      query: "",
+      include_archived: true,
+      include_trashed: false
+    });
+    if (resp.status !== "searchResults") {
+      throw new AgentProtocolError("protocol", `unexpected response to searchItems: ${resp.status}`);
+    }
+    return resp.items.map((item) => item.name);
+  }
+
+  private async putItem(vault: string, item: PutItemPayload): Promise<AgentResponse> {
+    const resp = await this.client.call({ op: "putItem", vault, item });
+    if (resp.status !== "itemSaved") {
+      throw new AgentProtocolError("protocol", `unexpected putItem response: ${resp.status}`);
+    }
+    return resp;
   }
 
   private async listVaultsInternal(): Promise<VaultSummary[]> {
@@ -882,24 +925,7 @@ export class ExtensionBackgroundRouter {
         }
         const vaults = await this.listVaultsInternal();
         const writableVaults = vaults.filter((v) => v.role === "owner" || v.role === "writer");
-        const hits = await this.searchActiveItems("");
-        const candidates: ItemDetail[] = [];
-        for (const h of hits) {
-          if (
-            h.kind === "#Login" &&
-            matchesItemForOrigin(iso.page.hrefWithoutHash, {
-              urls: h.urls,
-              archived: h.archived,
-              trashed: h.trashed
-            })
-          ) {
-            try {
-              candidates.push(await this.getItemDetail(h.vault, h.itemId));
-            } catch {
-              // Ignore unreadable items
-            }
-          }
-        }
+        const candidates = await this.loginsForPage(iso.page.hrefWithoutHash);
         const existing = findMatchingExistingLogin(
           candidates,
           iso.page.origin,
@@ -939,61 +965,37 @@ export class ExtensionBackgroundRouter {
           throw new AgentProtocolError("notFound", "no pending save for this frame");
         }
 
+        const capture = {
+          origin: entry.origin,
+          url: entry.url,
+          username: entry.username,
+          password: entry.password
+        };
         try {
-          let existing: ItemDetail | null = null;
-          let vaultRef = await this.resolveWritableVault(msg.targetVault);
-
           if (msg.mode === "update") {
-            const hits = await this.searchActiveItems("");
-            const candidates: ItemDetail[] = [];
-            for (const h of hits) {
-              if (
-                h.kind === "#Login" &&
-                matchesItemForOrigin(iso.page.hrefWithoutHash, {
-                  urls: h.urls,
-                  archived: h.archived,
-                  trashed: h.trashed
-                })
-              ) {
-                try {
-                  candidates.push(await this.getItemDetail(h.vault, h.itemId));
-                } catch {
-                  // Skip
-                }
+            for (let attempt = 0; ; attempt += 1) {
+              const existing = findMatchingExistingLogin(
+                await this.loginsForPage(iso.page.hrefWithoutHash),
+                iso.page.origin,
+                entry.username,
+                entry.usernameFromUser
+              );
+              if (!existing) break;
+              try {
+                return await this.putItem(existing.vault, buildPutPayloadForSave({ existing, capture }));
+              } catch (err) {
+                // The agent's copy was older than the item. The refusal
+                // brought it up to date, so merge into the item as it is now.
+                if (attempt > 0 || !(err instanceof AgentProtocolError && err.code === "conflict")) throw err;
               }
             }
-            existing = findMatchingExistingLogin(
-              candidates,
-              iso.page.origin,
-              entry.username,
-              entry.usernameFromUser
-            );
-            if (existing) {
-              vaultRef = existing.vault;
-            }
           }
-
-          const payload = buildPutPayloadForSave({
-            existing,
-            capture: {
-              origin: entry.origin,
-              url: entry.url,
-              username: entry.username,
-              password: entry.password
-            },
-            customName: msg.customName
-          });
-
-          const resp = await this.client.call({
-            op: "putItem",
-            vault: vaultRef,
-            item: payload
-          });
-          if (resp.status !== "itemSaved") {
-            throw new AgentProtocolError("protocol", `unexpected putItem response: ${resp.status}`);
-          }
-          return resp;
+          const vaultRef = await this.resolveWritableVault(msg.targetVault);
+          const payload = buildPutPayloadForSave({ existing: null, capture, customName: msg.customName });
+          payload.name = unusedItemName(payload.name, await this.itemNames(vaultRef));
+          return await this.putItem(vaultRef, payload);
         } finally {
+          capture.password = "";
           entry.password = "";
           entry.username = "";
           this.pendingSaves.delete(key);

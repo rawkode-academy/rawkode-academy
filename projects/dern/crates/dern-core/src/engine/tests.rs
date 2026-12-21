@@ -6866,3 +6866,71 @@ async fn an_identity_change_leaves_another_devices_pending_record_alone() {
             .any(|r| r.rkey == raw.rkey)
     );
 }
+
+#[tokio::test]
+async fn edits_follow_the_item_and_never_replace_another() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let first = alice
+        .create_rich_item(&team, login("old", "first").into())
+        .await
+        .unwrap();
+    alice
+        .create_rich_item(&team, login("other", "other").into())
+        .await
+        .unwrap();
+    alice.set_item_archived(&team, "other", true).await.unwrap();
+    let taken = alice
+        .create_rich_item(&team, login("other", "lost").into())
+        .await;
+    assert!(matches!(taken, Err(Error::NameTaken(n)) if n == "other"));
+
+    let att = alice
+        .upload_attachment(&team, "old", "a.txt", "text/plain", b"file")
+        .await
+        .unwrap();
+    // An edit made from an older version is refused, and builds nothing.
+    let stale = alice
+        .update_rich_item(&team, &first.item_id, first.version, |_| {
+            panic!("a stale edit must not be built")
+        })
+        .await;
+    assert!(matches!(stale, Err(Error::ItemChanged(n)) if n == "old"));
+
+    let rename = |name: &'static str| {
+        move |cur: &ItemPlaintext| {
+            let mut input: RichItemInput = login(name, &cur.fields["password"]).into();
+            input.attachments.clone_from(&cur.attachments);
+            Ok(input)
+        }
+    };
+    let clash = alice
+        .update_rich_item(&team, &first.item_id, first.version + 1, rename("other"))
+        .await;
+    assert!(matches!(clash, Err(Error::NameTaken(_))));
+
+    // A rename keeps the item, so its file still opens and its history stays.
+    let renamed = alice
+        .update_rich_item(&team, &first.item_id, first.version + 1, rename("new"))
+        .await
+        .unwrap();
+    assert_eq!(renamed.item_id, first.item_id);
+    let (_, file) = bob
+        .download_attachment(&team, "new", &att.blob_id)
+        .await
+        .unwrap();
+    assert_eq!(file.as_slice(), b"file");
+    assert_eq!(bob.item_history(&team, "new").await.unwrap().len(), 3);
+    assert!(matches!(
+        bob.get_item(&team, "old").await,
+        Err(Error::NotFound(_))
+    ));
+
+    alice.trash_item(&team, "new").await.unwrap();
+    assert!(
+        alice
+            .update_rich_item(&team, &first.item_id, renamed.version + 1, rename("new"))
+            .await
+            .is_err()
+    );
+}

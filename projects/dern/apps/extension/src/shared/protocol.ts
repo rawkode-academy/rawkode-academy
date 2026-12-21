@@ -16,6 +16,7 @@ export type AgentErrorCode =
   | "unsupported"
   | "pairingRequired"
   | "actionDenied"
+  | "conflict"
   | "protocol"
   | "internal";
 
@@ -123,6 +124,8 @@ export interface ItemDetail {
 }
 
 export interface PutItemPayload {
+  /** The item to update and the version it was read at; absent for a new item. */
+  replaces?: { itemId: string; version: number } | null;
   name: string;
   kind: string;
   fields: Record<string, string>;

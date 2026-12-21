@@ -1355,7 +1355,14 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
 
     async putItem(input: PutItemInput) {
       requireUnlocked();
-      const existing = items.find((i) => i.vault === input.vault && i.name === input.name.trim());
+      const base = input.replaces;
+      const existing = base ? items.find((i) => i.vault === input.vault && i.itemId === base.itemId) : undefined;
+      if (base && existing?.version !== base.version) {
+        throw new Error(`"${input.name}" was changed since it was opened. Open it again, then edit it`);
+      }
+      if (items.some((i) => i !== existing && !i.trashed && i.vault === input.vault && i.name === input.name.trim())) {
+        throw new Error(`an item named "${input.name.trim()}" already exists in this vault`);
+      }
       const vObj = (vaultsByDid[activeDid] ?? []).find((v) => v.vault === input.vault);
       const nowSec = Math.floor(Date.now() / 1000);
       if (existing) {
@@ -1368,7 +1375,19 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
           }
         }
         existing.version += 1;
+        existing.name = input.name.trim();
         existing.fields = nextFields;
+        const shown = existing.sections;
+        existing.sections = input.sections.map((s) => ({
+          title: s.title,
+          fields: s.fields.map((f) => ({
+            label: f.label,
+            value: f.preservedFrom
+              ? (shown[f.preservedFrom.section]?.fields[f.preservedFrom.field]?.value ?? '')
+              : f.value,
+            kind: f.kind,
+          })),
+        }));
         existing.notes = input.notes;
         existing.tags = input.tags;
         existing.favorite = input.favorite;

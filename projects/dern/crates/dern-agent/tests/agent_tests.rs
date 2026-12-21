@@ -30,14 +30,14 @@ use dern_agent::server::{
     EngineBuilder, LockTrigger, ManualClockSource, NoopLockWatcher, parse_logind_line,
 };
 use dern_agent::{
-    ActionKind, AgentClient, AgentError, AgentRequest, AgentResponse, LockReason,
-    MAX_SSH_AGENT_FRAME_BYTES, NmhWireMessage, PairingCodeAction, PasskeyAssertionPayload,
-    PasskeyCreatePayload, PutItemPayload, SSH_AGENT_FAILURE, SSH_AGENTC_EXTENSION, SshAgentServer,
-    SshKeyAlgorithm, SshPrivateKey, SshSigHashAlgorithm, SshSignPayload, SshSignPolicy,
-    SshSignPolicyRequest, UnlockMethod, compute_totp_now, git_ssh_sign_config,
-    git_ssh_sign_config_snippet, read_ssh_agent_frame, sign_git_commit_payload,
-    ssh_agent_request_identities, ssh_agent_sign_request, ssh_socket_path_for_home,
-    write_ssh_agent_frame,
+    ActionKind, AgentClient, AgentError, AgentErrorCode, AgentRequest, AgentResponse, ItemRevision,
+    LockReason, MAX_SSH_AGENT_FRAME_BYTES, NmhWireMessage, PairingCodeAction,
+    PasskeyAssertionPayload, PasskeyCreatePayload, PutItemPayload, SSH_AGENT_FAILURE,
+    SSH_AGENTC_EXTENSION, SshAgentServer, SshKeyAlgorithm, SshPrivateKey, SshSigHashAlgorithm,
+    SshSignPayload, SshSignPolicy, SshSignPolicyRequest, UnlockMethod, compute_totp_now,
+    git_ssh_sign_config, git_ssh_sign_config_snippet, read_ssh_agent_frame,
+    sign_git_commit_payload, ssh_agent_request_identities, ssh_agent_sign_request,
+    ssh_socket_path_for_home, write_ssh_agent_frame,
 };
 use dern_core::crypto::{MlDsaKey, Signer as _};
 use dern_core::device::DeviceState;
@@ -616,6 +616,7 @@ async fn ipc_full_lifecycle_profiles_items_totp_and_env() {
         .put_item(
             &vault_ref,
             PutItemPayload {
+                replaces: None,
                 name: "app_login".into(),
                 kind: "#Login".into(),
                 fields,
@@ -651,6 +652,7 @@ async fn ipc_full_lifecycle_profiles_items_totp_and_env() {
         .put_item(
             &vault_ref,
             PutItemPayload {
+                replaces: None,
                 name: "dev_env".into(),
                 kind: "#Env".into(),
                 fields: BTreeMap::from([("API_SECRET".into(), "super-secret-pw".into())]),
@@ -762,6 +764,7 @@ async fn ipc_passkeys_attached_to_login() {
         .put_item(
             &vault_ref,
             PutItemPayload {
+                replaces: None,
                 name: "app_login".into(),
                 kind: "#Login".into(),
                 fields: BTreeMap::from([
@@ -2672,6 +2675,7 @@ async fn store_ssh_key(
         .put_item(
             vault,
             PutItemPayload {
+                replaces: None,
                 name: name.to_owned(),
                 kind: "#SshKey".to_owned(),
                 fields,
@@ -3879,6 +3883,7 @@ async fn agent_name_lookup_does_not_pass_over_a_vault_that_fails_to_open() {
 /// The agent's copy of a vault can be older than an edit from another device.
 /// Signing in with a passkey must not write that older copy back.
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn agent_writes_keep_newer_edits_and_attachments() {
     let did = "did:plc:alice000000000000000001";
     let net = MemoryNetwork::new();
@@ -3893,7 +3898,8 @@ async fn agent_writes_keep_newer_edits_and_attachments() {
     };
     let elsewhere = reopen_test_engine(&net, &account);
     let vault = agent.list_vaults().await.unwrap()[0].clone();
-    let login = |password: &str| PutItemPayload {
+    let login = |password: &str, replaces| PutItemPayload {
+        replaces,
         name: "app_login".into(),
         kind: "#Login".into(),
         fields: BTreeMap::from([
@@ -3908,8 +3914,8 @@ async fn agent_writes_keep_newer_edits_and_attachments() {
         sections: Vec::new(),
     };
     let backend = EngineBackend::new(KeyringContents::fresh(), agent);
-    backend
-        .put_item(vault.as_str(), login("first"))
+    let first = backend
+        .put_item(vault.as_str(), login("first", None))
         .await
         .unwrap();
     elsewhere
@@ -3923,9 +3929,32 @@ async fn agent_writes_keep_newer_edits_and_attachments() {
         .await
         .unwrap();
 
+    // A new login does not take over the item that has its name.
+    let taken = backend
+        .put_item(vault.as_str(), login("lost", None))
+        .await
+        .unwrap_err();
+    assert_eq!(taken.code(), AgentErrorCode::Conflict);
+
+    // An edit made from the agent's older copy is refused, which also brings
+    // that copy up to date.
+    let (_, item_id, version) = first;
+    let base = |version| {
+        Some(ItemRevision {
+            item_id: item_id.clone(),
+            version,
+        })
+    };
+    let stale = backend
+        .put_item(vault.as_str(), login("second", base(version)))
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code(), AgentErrorCode::Conflict);
+    let held = backend.get_item(vault.as_str(), "app_login").await.unwrap();
+
     // An edit through the agent carries no files, and must not drop them.
     backend
-        .put_item(vault.as_str(), login("second"))
+        .put_item(vault.as_str(), login("second", base(held.version)))
         .await
         .unwrap();
     let saved = elsewhere.get_item(&vault, "app_login").await.unwrap();

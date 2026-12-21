@@ -141,6 +141,12 @@ const SYMBOLS: &str = "!#$%&()*+,-./:;<=>?@[]^_{|}~";
 /// Largest file read from another password manager.
 const MAX_IMPORT_FILE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Stands for a masked field the editor left untouched.
+const PRESERVED_FIELD: &str = "__DERN_PRESERVE__";
+
+/// Builds an item's new content from its current one.
+pub type RichItemEdit = Box<dyn FnOnce(&ItemPlaintext) -> dern_core::Result<RichItemInput> + Send>;
+
 /// Object-safe engine boundary abstracting `Engine<N, T, C>` for both live
 /// PDS/Turso production runtime and deterministic in-memory cryptographic tests.
 #[async_trait]
@@ -171,8 +177,16 @@ pub trait EnginePort: Send + Sync {
     ) -> Result<Vec<IndexedItemMeta>>;
     /// Reads and evaluates an item.
     async fn read_item(&self, vault: &VaultRef, name: &str) -> Result<ResolvedItem>;
-    /// Writes a rich item version.
-    async fn put_rich_item(&self, vault: &VaultRef, input: RichItemInput) -> Result<ItemRecord>;
+    /// Creates an item, refusing a name already in use.
+    async fn create_rich_item(&self, vault: &VaultRef, input: RichItemInput) -> Result<ItemRecord>;
+    /// Edits an item in place, refusing if it changed since `version`.
+    async fn update_rich_item(
+        &self,
+        vault: &VaultRef,
+        item_id: &str,
+        version: u64,
+        edit: RichItemEdit,
+    ) -> Result<ItemRecord>;
     /// Soft-deletes an item into Trash.
     async fn trash_item(&self, vault: &VaultRef, name_or_id: &str) -> Result<ItemRecord>;
     /// Restores a trashed item.
@@ -397,8 +411,18 @@ where
         Ok(Engine::read_item(self, vault, name).await?)
     }
 
-    async fn put_rich_item(&self, vault: &VaultRef, input: RichItemInput) -> Result<ItemRecord> {
-        Ok(Engine::put_rich_item(self, vault, input).await?)
+    async fn create_rich_item(&self, vault: &VaultRef, input: RichItemInput) -> Result<ItemRecord> {
+        Ok(Engine::create_rich_item(self, vault, input).await?)
+    }
+
+    async fn update_rich_item(
+        &self,
+        vault: &VaultRef,
+        item_id: &str,
+        version: u64,
+        edit: RichItemEdit,
+    ) -> Result<ItemRecord> {
+        Ok(Engine::update_rich_item(self, vault, item_id, version, edit).await?)
     }
 
     async fn trash_item(&self, vault: &VaultRef, name_or_id: &str) -> Result<ItemRecord> {
@@ -1141,6 +1165,78 @@ async fn build_live_engine(
     let engine =
         Engine::new(net, trust, SystemClock, identity).with_evaluator(Arc::new(CueEvaluator));
     Ok(Arc::new(engine))
+}
+
+/// Builds the content to save from an editor's input. `current` is the item
+/// being edited, which holds the values the editor only showed masked.
+fn edited_item(
+    input: &PutItemInput,
+    current: Option<&ItemPlaintext>,
+) -> dern_core::Result<RichItemInput> {
+    let missing =
+        || dern_core::Error::Protocol("the edit keeps a value the item does not have".into());
+    let mut fields = BTreeMap::new();
+    for (key, value) in &input.fields {
+        let key = key.trim();
+        if key.is_empty() || value.is_empty() {
+            continue;
+        }
+        let value = if value == PRESERVED_FIELD {
+            current
+                .and_then(|item| item.fields.get(key))
+                .ok_or_else(missing)?
+        } else {
+            value
+        };
+        fields.insert(key.to_owned(), value.clone());
+    }
+
+    let (mut sections, shown): (Vec<CustomSection>, Vec<CustomSection>) = current
+        .map_or_else(Vec::new, |item| item.sections.clone())
+        .into_iter()
+        .partition(|section| section.title == dern_core::item::PASSKEY_SECTION_TITLE);
+    for section in &input.sections {
+        if section.title == dern_core::item::PASSKEY_SECTION_TITLE {
+            continue;
+        }
+        let mut fields = Vec::with_capacity(section.fields.len());
+        for field in &section.fields {
+            let value = match field.preserved_from {
+                Some(at) => shown
+                    .get(at.section)
+                    .and_then(|section| section.fields.get(at.field))
+                    .map(|field| &field.value)
+                    .ok_or_else(missing)?,
+                None => &field.value,
+            };
+            let label = field.label.trim();
+            if label.is_empty() && value.is_empty() {
+                continue;
+            }
+            fields.push(CustomField {
+                label: label.to_owned(),
+                value: value.clone(),
+                kind: field.kind,
+            });
+        }
+        sections.push(CustomSection {
+            title: section.title.trim().to_owned(),
+            fields,
+        });
+    }
+
+    Ok(RichItemInput {
+        name: input.name.trim().to_owned(),
+        kind: ItemType::parse(input.kind.trim())?,
+        fields,
+        notes: input.notes.clone().filter(|n| !n.trim().is_empty()),
+        tags: input.tags.clone(),
+        favorite: input.favorite,
+        archived: input.archived,
+        urls: input.urls.clone(),
+        sections,
+        attachments: current.map_or_else(Vec::new, |item| item.attachments.clone()),
+    })
 }
 
 fn protector_for_input(input: &UnlockInput) -> Result<Arc<AnyAgentProtector>> {
@@ -3585,100 +3681,26 @@ impl DesktopBackend {
         self.release(guard, code).await
     }
 
-    /// Creates or updates a rich item, preserving masked secret fields when
-    /// untouched (`__DERN_PRESERVE__` or empty on existing secret).
+    /// Creates an item, or updates the one the editor was opened on. An update
+    /// carries over what the editor never saw: masked values left untouched,
+    /// passkeys and attachments.
     pub async fn put_item(&self, input: PutItemInput) -> Result<ItemDetailDto> {
         let engine = self.active_engine().await?;
         let vref = resolve_vault_ref(engine.as_ref(), &input.vault).await?;
-        let view = engine.read_vault(&vref).await?;
-        let existing = view.items().get(input.name.trim()).copied();
-
-        let kind = ItemType::parse(input.kind.trim())?;
-        let mut fields = BTreeMap::new();
-        for (k, v) in &input.fields {
-            let trimmed_k = k.trim();
-            if trimmed_k.is_empty() {
-                continue;
+        let rec = match input.replaces.clone() {
+            Some(base) => {
+                let edit: RichItemEdit =
+                    Box::new(move |current| edited_item(&input, Some(current)));
+                engine
+                    .update_rich_item(&vref, &base.item_id, base.version, edit)
+                    .await?
             }
-            if v == "__DERN_PRESERVE__" {
-                if let Some(prev) = existing.and_then(|e| e.plaintext.fields.get(trimmed_k)) {
-                    fields.insert(trimmed_k.to_owned(), prev.clone());
-                }
-            } else if !v.is_empty() {
-                fields.insert(trimmed_k.to_owned(), v.clone());
+            None => {
+                engine
+                    .create_rich_item(&vref, edited_item(&input, None)?)
+                    .await?
             }
-        }
-
-        let mut sections: Vec<CustomSection> = Vec::new();
-        // Preserve attached passkey sections automatically when updating.
-        if let Some(prev) = existing {
-            for sec in &prev.plaintext.sections {
-                if sec.title == dern_core::item::PASSKEY_SECTION_TITLE {
-                    sections.push(sec.clone());
-                }
-            }
-        }
-        for sec_in in &input.sections {
-            if sec_in.title == dern_core::item::PASSKEY_SECTION_TITLE {
-                continue;
-            }
-            let prev_sec = existing.and_then(|e| {
-                e.plaintext
-                    .sections
-                    .iter()
-                    .find(|s| s.title == sec_in.title)
-            });
-            let mut cf_out = Vec::new();
-            for f in &sec_in.fields {
-                let value = if f.preserve_if_empty && f.value.is_empty() {
-                    prev_sec
-                        .and_then(|ps| ps.fields.iter().find(|pf| pf.label == f.label))
-                        .map_or_default(|pf| pf.value.clone())
-                } else {
-                    f.value.clone()
-                };
-                if !f.label.trim().is_empty() {
-                    cf_out.push(CustomField {
-                        label: f.label.trim().to_owned(),
-                        value,
-                        kind: f.kind,
-                    });
-                }
-            }
-            sections.push(CustomSection {
-                title: sec_in.title.trim().to_owned(),
-                fields: cf_out,
-            });
-        }
-
-        let attachments = if let Some(prev) = existing {
-            if input.keep_attachment_blob_ids.is_empty() {
-                prev.plaintext.attachments.clone()
-            } else {
-                prev.plaintext
-                    .attachments
-                    .iter()
-                    .filter(|a| input.keep_attachment_blob_ids.contains(&a.blob_id))
-                    .cloned()
-                    .collect()
-            }
-        } else {
-            Vec::new()
         };
-
-        let rich = RichItemInput {
-            name: input.name.trim().to_owned(),
-            kind,
-            fields,
-            notes: input.notes.clone().filter(|n| !n.trim().is_empty()),
-            tags: input.tags.clone(),
-            favorite: input.favorite,
-            archived: input.archived,
-            urls: input.urls.clone(),
-            sections,
-            attachments,
-        };
-        let rec = engine.put_rich_item(&vref, rich).await?;
         self.get_item(&rec.vault, &rec.item_id).await
     }
 

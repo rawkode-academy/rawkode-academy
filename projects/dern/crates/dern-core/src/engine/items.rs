@@ -721,6 +721,66 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         self.write_rich_item(vault, input, true).await
     }
 
+    /// Creates an item. Unlike [`Self::put_rich_item`], which replaces the
+    /// item that has the name, a name already in use by an active or archived
+    /// item is refused with [`Error::NameTaken`].
+    pub async fn create_rich_item(
+        &self,
+        vault: &VaultRef,
+        input: RichItemInput,
+    ) -> Result<ItemRecord> {
+        if input.name.starts_with('.') || input.kind.is_internal() {
+            return Err(Error::Protocol("reserved item name or type".into()));
+        }
+        let view = self.open_for_write(vault).await?;
+        if find_active_or_archived_by_name(&view, &input.name).is_some() {
+            return Err(Error::NameTaken(input.name));
+        }
+        self.put_item_in(&view, input, false).await
+    }
+
+    /// Edits the item `item_id` in place. The vault is synced first and `edit` builds the new content
+    /// from the item as it is then, so an editor that never saw some of it
+    /// (masked secrets, attachments, passkeys) can carry it over.
+    ///
+    /// `version` is the version the edit was made from; a newer one is not
+    /// overwritten but refused with [`Error::ItemChanged`]. The item keeps its
+    /// id, and so its history and attachments, when `edit` renames it; a new
+    /// name already in use is refused with [`Error::NameTaken`].
+    pub async fn update_rich_item<F>(
+        &self,
+        vault: &VaultRef,
+        item_id: &str,
+        version: u64,
+        edit: F,
+    ) -> Result<ItemRecord>
+    where
+        F: FnOnce(&ItemPlaintext) -> Result<RichItemInput> + Send,
+    {
+        let view = self.open_for_write(vault).await?;
+        let cur = view.item_by_id(item_id)?;
+        if cur.plaintext.kind.is_internal() {
+            return Err(Error::Protocol("reserved item name or type".into()));
+        }
+        if cur.plaintext.deleted || cur.plaintext.is_trashed() {
+            return Err(Error::Protocol("cannot update a trashed item".into()));
+        }
+        if cur.record.version != version {
+            return Err(Error::ItemChanged(cur.plaintext.name.clone()));
+        }
+        let input = edit(&cur.plaintext)?;
+        if input.name.starts_with('.') || input.kind.is_internal() {
+            return Err(Error::Protocol("reserved item name or type".into()));
+        }
+        if find_active_or_archived_by_name(&view, &input.name)
+            .is_some_and(|other| other.record.item_id != item_id)
+        {
+            return Err(Error::NameTaken(input.name));
+        }
+        let plaintext = self.prepare_version(&view, Some(cur), input, false, None)?;
+        self.write_version(&view, item_id, &plaintext).await
+    }
+
     async fn write_rich_item(
         &self,
         vault: &VaultRef,
@@ -979,7 +1039,24 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         source: Option<&ItemPlaintext>,
     ) -> Result<(String, ItemPlaintext)> {
         let existing = find_active_or_archived_by_name(view, &input.name);
+        let item_id = existing.map_or_else(item::new_item_id, |i| i.record.item_id.clone());
+        let plaintext = self.prepare_version(view, existing, input, preserve_meta, source)?;
+        Ok((item_id, plaintext))
+    }
+
+    /// Builds and validates the next content of `existing`, or of a new item.
+    fn prepare_version(
+        &self,
+        view: &VaultView,
+        existing: Option<&ViewItem>,
+        input: RichItemInput,
+        preserve_meta: bool,
+        source: Option<&ItemPlaintext>,
+    ) -> Result<ItemPlaintext> {
         let mut items = Self::item_data(view);
+        if let Some(renamed) = existing.filter(|e| e.plaintext.name != input.name) {
+            items.remove(&renamed.plaintext.name);
+        }
         if input.archived {
             let mut probe = BTreeMap::new();
             probe.insert(
@@ -1001,7 +1078,6 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             self.evaluate_view_isolated(view, &items, &[input.name.as_str()])?;
         }
         let now = self.clock.now();
-        let item_id = existing.map_or_else(item::new_item_id, |i| i.record.item_id.clone());
         let mut plaintext = ItemPlaintext::new(input.name, input.kind);
         plaintext.fields = input.fields;
         plaintext.notes = input.notes;
@@ -1029,12 +1105,14 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         });
         plaintext.updated_at = now;
         if preserve_meta && let Some(prev) = existing {
-            plaintext.tags = prev.plaintext.tags.clone();
+            plaintext.tags.clone_from(&prev.plaintext.tags);
             plaintext.favorite = prev.plaintext.favorite;
             plaintext.archived = prev.plaintext.archived;
-            plaintext.urls = prev.plaintext.urls.clone();
-            plaintext.sections = prev.plaintext.sections.clone();
-            plaintext.attachments = prev.plaintext.attachments.clone();
+            plaintext.urls.clone_from(&prev.plaintext.urls);
+            plaintext.sections.clone_from(&prev.plaintext.sections);
+            plaintext
+                .attachments
+                .clone_from(&prev.plaintext.attachments);
         } else {
             plaintext.tags = input.tags;
             plaintext.favorite = input.favorite;
@@ -1043,7 +1121,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             plaintext.sections = input.sections;
             plaintext.attachments = input.attachments;
         }
-        Ok((item_id, plaintext))
+        Ok(plaintext)
     }
 
     /// Reads an item, following a shared link, evaluated against its config.

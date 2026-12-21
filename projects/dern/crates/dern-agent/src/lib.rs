@@ -57,7 +57,7 @@ pub use protectors::{
 };
 pub use protocol::{
     ActionApproval, ActionKind, AgentRequest, AgentResponse, AgentStatus, EnvResult, ForwardedPeer,
-    ItemDetail, ItemSearchResult, LockReason, NmhWireMessage, PairingCodeAction,
+    ItemDetail, ItemRevision, ItemSearchResult, LockReason, NmhWireMessage, PairingCodeAction,
     PasskeyAssertionPayload, PasskeyAssertionResult, PasskeyCreatePayload, PasskeyCreatedResult,
     PendingPairing, ProfileInfo, PutItemPayload, SshSignPayload, SshSignResult, TotpResult,
     UnlockMethod, VaultSummary,

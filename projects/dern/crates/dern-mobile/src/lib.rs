@@ -3617,16 +3617,26 @@ mod tests {
                 .any(|f| f.label == "privateKey" && f.value == "section-private-key")
         );
 
-        // A rename finds the stored item by its original name.
-        let mut renamed =
-            items::to_core_rich(edited_input(&passkey, "Renamed passkey", "renamed")).unwrap();
-        items::restore_stored_passkey_keys(
-            &engine,
-            vref,
-            items::EditedItem::NameFollowingLinks("Example passkey"),
-            &mut renamed,
-        )
-        .await;
+        // A direct edit, here a rename, keeps what the app was never sent.
+        let mut stored = engine
+            .local_item(vref, "Example passkey")
+            .await
+            .unwrap()
+            .plaintext;
+        stored.attachments = vec![dern_core::item::AttachmentRef {
+            blob_id: "blob-1".into(),
+            filename: "codes.txt".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 5,
+            sha256_ciphertext: dern_core::encoding::Bytes(vec![1; 32]),
+            blob_key: dern_core::encoding::Bytes(vec![2; 32]),
+        }];
+        let renamed = items::edited_item(
+            &stored,
+            items::to_core_rich(edited_input(&passkey, "Renamed passkey", "renamed")).unwrap(),
+        );
+        assert_eq!(renamed.name, "Renamed passkey");
+        assert_eq!(renamed.attachments, stored.attachments);
         assert_eq!(renamed.fields["privateKey"], "item-private-key");
     }
 

@@ -28,6 +28,9 @@ pub enum AgentError {
     /// The user or approval policy denied the requested sensitive action.
     #[error("action denied: {0}")]
     ActionDenied(String),
+    /// The name is taken, or the item changed since it was read.
+    #[error("{0}")]
+    Conflict(String),
     /// IPC transport failure (socket, named pipe, peer credentials, framing).
     #[error("IPC error: {0}")]
     Ipc(String),
@@ -72,6 +75,8 @@ pub enum AgentErrorCode {
     PairingRequired,
     /// Action rejected by interactive approval policy.
     ActionDenied,
+    /// A write clashed with another item or a newer version.
+    Conflict,
     /// Protocol violation.
     Protocol,
     /// Internal or I/O error.
@@ -99,6 +104,10 @@ impl AgentError {
             Self::Unsupported(_) => AgentErrorCode::Unsupported,
             Self::PairingRequired(_) => AgentErrorCode::PairingRequired,
             Self::ActionDenied(_) => AgentErrorCode::ActionDenied,
+            Self::Conflict(_)
+            | Self::Core(dern_core::Error::NameTaken(_) | dern_core::Error::ItemChanged(_)) => {
+                AgentErrorCode::Conflict
+            }
             Self::Protocol(_) => AgentErrorCode::Protocol,
             Self::Ipc(_)
             | Self::Crypto(_)
@@ -121,6 +130,7 @@ impl AgentError {
             AgentErrorCode::Unsupported => Self::Unsupported(message),
             AgentErrorCode::PairingRequired => Self::PairingRequired(message),
             AgentErrorCode::ActionDenied => Self::ActionDenied(message),
+            AgentErrorCode::Conflict => Self::Conflict(message),
             AgentErrorCode::Protocol | AgentErrorCode::Internal => Self::Protocol(message),
         }
     }
