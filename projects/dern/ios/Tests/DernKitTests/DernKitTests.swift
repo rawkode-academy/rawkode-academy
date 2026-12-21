@@ -149,8 +149,12 @@ final class DernKitTests: XCTestCase {
         XCTAssertFalse(store.isAutoLockExpired(now: bgTime.addingTimeInterval(500)))
 
         let jsonURL = tmp.appendingPathComponent("session-state.json")
+        #if !targetEnvironment(simulator)
+        // The simulator has no Data Protection and reports no protection
+        // class, so this is checked on devices only.
         let attrs = try FileManager.default.attributesOfItem(atPath: jsonURL.path)
         XCTAssertEqual(attrs[.protectionKey] as? FileProtectionType, .completeUnlessOpen)
+        #endif
     }
 
     func testClipboardManagerEnforcesLocalOnlyExpirationAndClearsOnLock() {
