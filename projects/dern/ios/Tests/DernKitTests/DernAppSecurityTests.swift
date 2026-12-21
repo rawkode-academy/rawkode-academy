@@ -63,8 +63,14 @@ final class SceneShieldTests: XCTestCase {
 
     func testCoverWindowSitsAboveTheAppWindowAndItsSheets() throws {
         let (view, scene, window) = try attachProbe()
+        // Present from the topmost controller (the app may already show one)
+        // and wait for UIKit to finish putting the sheet in a window.
+        var presenter = try XCTUnwrap(window.rootViewController)
+        while let next = presenter.presentedViewController { presenter = next }
         let sheet = UIViewController()
-        window.rootViewController?.present(sheet, animated: false)
+        let presented = expectation(description: "sheet presented")
+        presenter.present(sheet, animated: false) { presented.fulfill() }
+        wait(for: [presented], timeout: 5)
         defer { sheet.dismiss(animated: false) }
 
         view.update(isUnlocked: true, covered: true, onCaptureChange: { _ in })
