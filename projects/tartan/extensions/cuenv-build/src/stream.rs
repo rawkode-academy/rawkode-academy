@@ -338,10 +338,15 @@ fn tasks(attempt_id: &str) -> Result<Vec<Task>, Error> {
 
 /// The last [`SHOWN_LINES`] output lines of `task`, oldest first, stderr marked.
 pub fn output(attempt_id: &str, task: &str) -> Result<Vec<(String, String)>, Error> {
+    tail(attempt_id, task, SHOWN_LINES)
+}
+
+/// The last `limit` output lines of `task` as `(stream, line)`, oldest first.
+pub fn tail(attempt_id: &str, task: &str, limit: i64) -> Result<Vec<(String, String)>, Error> {
     let mut lines: Vec<(String, String)> = sql::query(
         "SELECT stream, line FROM attempt_output WHERE attempt_id = ? AND task = ?
          ORDER BY n DESC LIMIT ?",
-        &params![attempt_id, task, SHOWN_LINES],
+        &params![attempt_id, task, limit],
     )?
     .iter()
     .map(|r| {

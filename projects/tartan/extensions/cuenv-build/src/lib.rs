@@ -613,6 +613,49 @@ fn change_doc(ctx: &SlotContext) -> Result<Value, Error> {
 
 const ID: &str = "cuenv-build.tartan.rawkode.academy";
 
+/// Output lines the `tasks` tool returns per task unless asked for more or fewer.
+const TOOL_LINES: i64 = 200;
+
+/// The `tasks` tool: the newest attempt's task graph with each task's state, and the tail of
+/// the output of the task asked for, or else of every failed task (the runner's own steps,
+/// such as `tartan:runner-log`, included).
+fn tasks_tool(input: &Value, project: Option<&str>) -> Result<Value, Error> {
+    let run_id = input["run_id"]
+        .as_str()
+        .ok_or_else(|| Error::invalid("run_id required"))?;
+    read(run_id, project)?;
+    let limit = input["lines"]
+        .as_i64()
+        .unwrap_or(TOOL_LINES)
+        .clamp(1, stream::SHOWN_LINES);
+    let Some(attempt) = stream::newest(run_id)? else {
+        return Ok(json!({ "attempt": Value::Null, "output": [] }));
+    };
+    let shown: Vec<&str> = match input["task"].as_str() {
+        Some(name) => {
+            if !attempt.tasks.iter().any(|t| t.name == name) {
+                return Err(Error::not_found(format!("task {name}")));
+            }
+            vec![name]
+        }
+        None => attempt
+            .tasks
+            .iter()
+            .filter(|t| t.state == "failed")
+            .map(|t| t.name.as_str())
+            .collect(),
+    };
+    let mut output = Vec::new();
+    for name in shown {
+        let lines: Vec<Value> = stream::tail(&attempt.attempt_id, name, limit)?
+            .into_iter()
+            .map(|(stream, line)| json!({ "stream": stream, "line": line }))
+            .collect();
+        output.push(json!({ "task": name, "lines": lines }));
+    }
+    Ok(json!({ "attempt": attempt, "output": output }))
+}
+
 impl Extension for CuenvBuild {
     fn on_event(event: Event) -> Result<(), Error> {
         match event.kind.as_str() {
@@ -643,6 +686,7 @@ impl Extension for CuenvBuild {
                     .ok_or_else(|| Error::invalid("run_id required"))?;
                 json!({ "build": read(run_id, project.as_deref())? })
             }
+            "tasks" => tasks_tool(&input, project.as_deref())?,
             other => return Err(Error::not_found(format!("tool {other}"))),
         };
         Ok(response.to_string())

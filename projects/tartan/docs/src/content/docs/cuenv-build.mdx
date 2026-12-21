@@ -23,7 +23,7 @@ A repository that is one project installs Cuenv Build on the repository. Its **B
 package tartan
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.4.0"
+	version: "0.5.0"
 	settings: {}
 }
 ```
@@ -38,7 +38,7 @@ package tartan
 let build = extensions."cuenv-build.tartan.rawkode.academy"
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.4.0"
+	version: "0.5.0"
 	settings: {}
 }
 
@@ -68,11 +68,12 @@ The pages refresh when a new `ci.run.updated` or `ci.attempt.events` arrives, so
 
 ## Tools
 
-Members' agents can use two tools through [MCP](/agents/). Neither changes anything, but both need the `write` right:
+Members' agents can use three tools through [MCP](/agents/). None changes anything, but all need the `write` right:
 
 | Tool | Input | Output |
 | --- | --- | --- |
 | `list` | optional `outcome` (`all`, `active`, `failed`, `passed`), `project`, `ref`, `sha`, `limit` (1 to 100), `before` | `builds`, newest first, and `nextBefore` for the next page |
 | `get` | `run_id` | `build`: the run and its attempts, newest first |
+| `tasks` | `run_id`, optional `task` and `lines` (1 to 2000, default 200) | `attempt`: the newest attempt's task graph, each task's state, cache result, time, exit code and error; `output`: the last `lines` of the named task's output, or of every failed task (the runner's own steps, such as `tartan:runner-log`, included) |
 
 Rerunning or cancelling a run still uses the [CI HTTP API](/ci/#http-api).
