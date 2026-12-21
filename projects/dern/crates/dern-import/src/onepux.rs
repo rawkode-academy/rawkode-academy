@@ -134,6 +134,19 @@ struct PuxDetails {
     password_history: Vec<PuxPasswordHistory>,
     #[serde(default)]
     document_attributes: Option<PuxFileRef>,
+    /// Where "Password" items keep their password.
+    #[serde(default)]
+    password: Option<String>,
+    /// Members this importer does not know, kept so that nothing in an
+    /// export is silently dropped.
+    #[serde(flatten)]
+    other: BTreeMap<String, serde_json::Value>,
+}
+
+impl Drop for PuxDetails {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -662,6 +675,8 @@ fn convert_pux_item(
         });
     }
 
+    extract_pux_item_password(&item.details, &mut extracted);
+
     if let Some(doc_ref) = &item.details.document_attributes {
         let mut doc_fields = Vec::new();
         attach_pux_file(
@@ -685,6 +700,8 @@ fn convert_pux_item(
     for sec in &item.details.sections {
         extract_pux_section(vault_name, &name, sec, store, &mut extracted, warnings);
     }
+
+    keep_unknown_pux_details(&item.details, &mut extracted);
 
     let kind = map_pux_category(
         &item.category_uuid,
@@ -742,6 +759,46 @@ fn convert_pux_item(
         }
     }
     imported
+}
+
+/// Takes the password stored on the item itself rather than in a login form
+/// field. When a form field already gave a different one, both are kept.
+fn extract_pux_item_password(details: &PuxDetails, out: &mut ExtractedPuxFields) {
+    let Some(password) = details.password.as_ref().filter(|p| !p.is_empty()) else {
+        return;
+    };
+    match &out.login_password {
+        None => out.login_password = Some(password.clone()),
+        Some(current) if current == password => {}
+        Some(_) => out.login_extra.push(CustomField {
+            label: "password".into(),
+            value: password.clone(),
+            kind: CustomFieldKind::Concealed,
+        }),
+    }
+}
+
+/// Keeps item details this importer does not know as concealed fields, since
+/// any of them could be a secret.
+fn keep_unknown_pux_details(details: &PuxDetails, out: &mut ExtractedPuxFields) {
+    let fields: Vec<CustomField> = details
+        .other
+        .iter()
+        .filter(|(_, value)| !json_is_empty(value))
+        .filter_map(|(key, value)| {
+            Some(CustomField {
+                label: key.clone(),
+                value: stringify_json(value)?,
+                kind: CustomFieldKind::Concealed,
+            })
+        })
+        .collect();
+    if !fields.is_empty() {
+        out.sections.push(CustomSection {
+            title: "Other 1Password Data".into(),
+            fields,
+        });
+    }
 }
 
 fn extract_pux_section(
