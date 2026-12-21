@@ -198,6 +198,10 @@ pub struct ContainerSpecPayload {
     pub volumes: Vec<String>,
     /// Explicitly empty environment (no Namespace/OIDC/Tartan tokens or secrets).
     pub env_vars: Vec<EnvVarPayload>,
+    /// `ContainerRequest.privileged`: lifts the container's seccomp profile so an unprivileged
+    /// task can create the user namespace rootless BuildKit needs. The VM runs this one attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub privileged: bool,
 }
 
 /// `namespace.cloud.compute.v1beta.EnvironmentVariable`: one variable of a container or

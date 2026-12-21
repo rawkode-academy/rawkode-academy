@@ -188,6 +188,18 @@ buildctl-daemonless.sh build \
   --output "type=image,name=$TARTAN_CI_IMAGE_PREFIX/worker:$TARTAN_CI_REVISION,push=true,annotation-manifest.org.opencontainers.image.revision=$TARTAN_CI_REVISION"
 ```
 
+`cuenv ci` clears every task's environment, so the image task passes the three variables through by name:
+
+```cue
+env: {
+	DOCKER_CONFIG: cuenvPassthrough:          true
+	TARTAN_CI_IMAGE_PREFIX: cuenvPassthrough: true
+	TARTAN_CI_REVISION: cuenvPassthrough:     true
+}
+```
+
+rootlesskit creates a user namespace, which a container's default seccomp profile refuses, so the Namespace backend starts the runner container privileged. The task still runs as UID `1000`, and the instance is thrown away after the attempt.
+
 `docker buildx build --annotation "manifest:org.opencontainers.image.revision=…" --push` does the same where a Docker daemon exists. The pilot VMs block outbound traffic, so a build that fetches base images or dependencies needs them allowed or pre-fetched.
 
 The grant reaches the runner VM inside the bootstrap's launch spec, so Namespace's command API sees it. It can only write a quarantine that dies with the attempt.
