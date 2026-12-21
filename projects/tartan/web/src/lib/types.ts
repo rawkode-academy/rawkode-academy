@@ -475,10 +475,21 @@ export interface MirrorStatus {
 	public_key: string;
 	force: boolean;
 	prune: boolean;
-	state: "pending" | "synced" | "diverged" | "failed" | "unconfigured";
+	state: "pending" | "synced" | "diverged" | "blocked" | "failed" | "unconfigured";
+	/** When the last run finished. */
 	at_ms?: number;
+	/** When every branch and tag was last the repository's. */
+	synced_ms?: number;
 	updated: number;
-	rejected?: { ref: string; reason: string }[];
+	rejected?: {
+		ref: string;
+		code: "fetch_first" | "non_fast_forward" | "stale_lease" | "declined" | "other";
+		/** When the mirror refused it. */
+		at_ms: number;
+		reason: string;
+	}[];
+	/** What the mirror said during the last run (Git's `remote:` lines). */
+	remote?: string[];
 	detail?: string;
 }
 

@@ -156,4 +156,43 @@ describe("repository Settings tab and direct navigation", () => {
 			wrapper.unmount();
 		}
 	});
+	test("shows when the mirror last tried and synced, each refusal's time, and what the mirror said", async () => {
+		const now = Date.now();
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () =>
+				Response.json([
+					mirror({
+						public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItestkey tartan mirror github",
+						state: "blocked",
+						at_ms: now - 60_000,
+						synced_ms: now - 3 * 3_600_000,
+						rejected: [
+							{
+								ref: "refs/heads/main",
+								code: "declined",
+								at_ms: now - 60_000,
+								reason: "push declined due to repository rule violations",
+							},
+						],
+						remote: ["error: GH013: Repository rule violations found for refs/heads/main.", "- Push cannot contain secrets"],
+					}),
+				]),
+			),
+		);
+		const wrapper = mount(RepoMirrors, { props: { org: "acme", repo: "api" }, attachTo: document.body });
+		try {
+			await settleUntil(() => wrapper.find("[data-testid=mirror]").exists());
+			const times = wrapper.get("[data-testid=mirror-times]").text();
+			expect(times).toContain("Last attempt");
+			expect(times).toContain("Last synced");
+			expect(wrapper.get("[data-testid=mirror]").text()).toContain("blocked");
+			const refused = wrapper.get("[data-testid=mirror-rejected]");
+			expect(refused.text()).toContain("refs/heads/main");
+			expect(refused.find("span[title]").exists()).toBe(true);
+			expect(wrapper.get("[data-testid=mirror-remote]").text()).toContain("Push cannot contain secrets");
+		} finally {
+			wrapper.unmount();
+		}
+	});
 });

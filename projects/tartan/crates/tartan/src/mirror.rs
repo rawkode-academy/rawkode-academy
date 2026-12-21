@@ -17,9 +17,15 @@
 //!   host key against GitHub's published keys and those the deployment adds
 //!   (`mirrors: known_hosts`); a host it does not know is never pushed to.
 //! - **Safety**: without `force`, a branch moves only forward, or from the commit the
-//!   repository had before the push that rewrote or deleted it (`--force-with-lease`), so
-//!   commits pushed to the mirror directly are reported, not lost. Leases live in memory: a
-//!   rewrite the gateway did not see is reported as diverged until the branch moves again.
+//!   mirror was last seen to hold (`--force-with-lease`), so commits pushed to the mirror
+//!   directly are reported, not lost. The lease is the commit the mirror last confirmed for the
+//!   ref, or, when the forge has not pushed it since it started, the commit the repository had
+//!   before the push that rewrote or deleted it. When that guess is wrong (the mirror was behind,
+//!   for example after the repository caught up with it), the refused update is pushed again
+//!   without a lease, which the mirror takes only as a fast-forward. What the mirror confirmed
+//!   lives in memory.
+//! - **Refusals**: each refused ref carries a [`RejectCode`]. A mirror whose own rules declined
+//!   a push (a GitHub ruleset or protected branch) is `blocked`, not `diverged`.
 //!
 //! What happened last is kept in memory per mirror and served with the public keys.
 
@@ -71,6 +77,11 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const PUSH_BATCH_REFS: usize = 200;
 /// Maximum combined argument bytes for one `git push` batch.
 const PUSH_BATCH_BYTES: usize = 64 * 1024;
+/// Most of the mirror's `remote:` lines kept per run, and the longest each may be.
+pub const REMOTE_LINES: usize = 40;
+const REMOTE_LINE_CHARS: usize = 400;
+/// Most refs pushed one at a time after a push the mirror declined as a whole.
+const SINGLE_PUSHES: usize = 100;
 
 /// The gateway's push mirrors.
 pub struct Mirrors {
@@ -104,6 +115,8 @@ struct RepoMirrors {
     target: Mutex<Option<GitLocation>>,
     work: Mutex<Work>,
     status: Mutex<BTreeMap<String, MirrorStatus>>,
+    /// Per mirror, per ref, the commit the mirror last confirmed it holds.
+    confirmed: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 impl RepoMirrors {
@@ -117,6 +130,10 @@ impl RepoMirrors {
 
     fn lock_status(&self) -> MutexGuard<'_, BTreeMap<String, MirrorStatus>> {
         self.status.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_confirmed(&self) -> MutexGuard<'_, BTreeMap<String, BTreeMap<String, String>>> {
+        self.confirmed.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -161,8 +178,12 @@ pub enum MirrorState {
     Pending,
     /// Every branch and tag is the repository's.
     Synced,
-    /// Some branches or tags were refused; the others are the repository's.
+    /// Some branches or tags were refused because the mirror has commits the repository lacks;
+    /// the others are the repository's.
     Diverged,
+    /// The mirror's own rules declined some branches or tags, such as a GitHub ruleset or a
+    /// protected branch; the others are the repository's.
+    Blocked,
     /// The push failed, for example because the deploy key is not added yet.
     Failed,
     /// The forge cannot push to this mirror as configured, such as to a host it has no host
@@ -190,9 +211,16 @@ pub struct MirrorStatus {
     pub at_ms: Option<u64>,
     /// Refs the last run changed on the mirror.
     pub updated: usize,
+    /// When every branch and tag was last the repository's, in milliseconds since the epoch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub synced_ms: Option<u64>,
     /// Refs the mirror refused, with Git's reason.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rejected: Vec<Rejected>,
+    /// What the mirror said about the last run (Git's `remote:` lines), such as which rule
+    /// declined a push. At most [`REMOTE_LINES`] lines.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remote: Vec<String>,
     /// Why it failed or is unconfigured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -204,8 +232,47 @@ pub struct Rejected {
     /// The ref's full name.
     #[serde(rename = "ref")]
     pub name: String,
+    /// What kind of refusal it was.
+    pub code: RejectCode,
+    /// When the mirror refused it, in milliseconds since the epoch.
+    pub at_ms: u64,
     /// Git's reason, such as `non-fast-forward` or `stale info`.
     pub reason: String,
+}
+
+/// Why a mirror refused a ref.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectCode {
+    /// The mirror has commits the repository lacks (`fetch first`).
+    FetchFirst,
+    /// The update is not a fast-forward of the mirror's commit.
+    NonFastForward,
+    /// The mirror does not hold the commit the push expected (`stale info`).
+    StaleLease,
+    /// The mirror's own rules declined it, such as a GitHub ruleset, a protected branch or a
+    /// pre-receive hook.
+    Declined,
+    /// Any other refusal; the reason says what.
+    Other,
+}
+
+impl RejectCode {
+    /// Classifies a `git push --porcelain` summary such as `[rejected] (fetch first)`.
+    fn of(summary: &str) -> Self {
+        if summary.contains("[remote rejected]") {
+            return Self::Declined;
+        }
+        if summary.contains("fetch first") {
+            Self::FetchFirst
+        } else if summary.contains("non-fast-forward") {
+            Self::NonFastForward
+        } else if summary.contains("stale info") {
+            Self::StaleLease
+        } else {
+            Self::Other
+        }
+    }
 }
 
 fn now_ms() -> u64 {
@@ -572,6 +639,8 @@ async fn sync(
     // Forget mirrors the configuration no longer lists.
     repo.lock_status()
         .retain(|name, _| mirrors.contains_key(name));
+    repo.lock_confirmed()
+        .retain(|name, _| mirrors.contains_key(name));
     if mirrors.is_empty() {
         return Ok(false);
     }
@@ -677,16 +746,26 @@ async fn sync(
         } else {
             None
         };
-        let plan = plan(mirror, &refs, leases, remote.as_ref());
-        match copy.push(&mirror.url, &ssh, &plan).await {
+        let confirmed = repo.lock_confirmed().get(name).cloned().unwrap_or_default();
+        let leases = lease_for(leases, &confirmed);
+        let plan = plan(mirror, &refs, &leases, remote.as_ref());
+        match push_falling_back(&copy, &mirror.url, &ssh, &plan).await {
             Ok(pushed) => {
                 reached = true;
-                let state = if pushed.rejected.is_empty() {
-                    MirrorState::Synced
-                } else {
-                    MirrorState::Diverged
-                };
-                record(repo, name, mirror, &key.public, state, pushed, None);
+                {
+                    let mut all = repo.lock_confirmed();
+                    let seen = all.entry(name.clone()).or_default();
+                    for to in &pushed.confirmed {
+                        if let Some(sha) = refs.get(to) {
+                            seen.insert(to.clone(), sha.clone());
+                        }
+                    }
+                    for to in &pushed.deleted {
+                        seen.remove(to);
+                    }
+                }
+                let (state, detail) = pushed.state();
+                record(repo, name, mirror, &key.public, state, pushed, detail);
             }
             Err(error) => record(
                 repo,
@@ -700,6 +779,116 @@ async fn sync(
         }
     }
     Ok(!reached)
+}
+
+/// The leases to push with: what the mirror last confirmed for a ref, or else the commit the
+/// repository had before the pushes not yet mirrored.
+fn lease_for(
+    pending: &BTreeMap<String, String>,
+    confirmed: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut leases = pending.clone();
+    for (name, sha) in confirmed {
+        if let Some(lease) = leases.get_mut(name) {
+            lease.clone_from(sha);
+        }
+    }
+    leases
+}
+
+/// Pushes `plan`, then pushes again without a lease every update refused only because the
+/// mirror did not hold the leased commit. The mirror takes those only as fast-forwards, so a
+/// mirror that was behind catches up and one with commits of its own is still reported.
+/// Deletions are never retried without their lease.
+///
+/// A mirror can decline a whole push for one ref (GitHub's rules do), so when more than one
+/// ref was declined, each is pushed again on its own, keeping its lease: the refs the mirror's
+/// rules accept go through and only the one that breaks them stays declined.
+async fn push_falling_back(copy: &Copy, url: &str, ssh: &Ssh, plan: &Plan) -> Result<Pushed> {
+    let mut pushed = copy.push(url, ssh, plan).await?;
+    let retry = stale_updates(plan, &pushed);
+    if !retry.refspecs.is_empty() {
+        pushed.rejected.retain(|r| !retry.covers(&r.name));
+        let again = copy.push(url, ssh, &retry).await?;
+        pushed.merge(again);
+    }
+    let singles = declined_singly(plan, &pushed);
+    if singles.is_empty() {
+        return Ok(pushed);
+    }
+    for single in singles {
+        let Some(name) = single.target() else {
+            continue;
+        };
+        let again = copy.push(url, ssh, &single).await?;
+        pushed.rejected.retain(|r| r.name != name);
+        // A stale lease on its own still falls back to a fast-forward.
+        let retry = stale_updates(&single, &again);
+        let mut again = again;
+        if !retry.refspecs.is_empty() {
+            again.rejected.retain(|r| !retry.covers(&r.name));
+            let last = copy.push(url, ssh, &retry).await?;
+            again.merge(last);
+        }
+        pushed.merge(again);
+    }
+    Ok(pushed)
+}
+
+/// When the mirror declined more than one ref of `plan`, one plan per declined ref (with its
+/// lease), at most [`SINGLE_PUSHES`].
+fn declined_singly(plan: &Plan, pushed: &Pushed) -> Vec<Plan> {
+    let declined: BTreeSet<&str> = pushed
+        .rejected
+        .iter()
+        .filter(|r| r.code == RejectCode::Declined)
+        .map(|r| r.name.as_str())
+        .collect();
+    if declined.len() < 2 || plan.options.iter().any(|opt| opt == "--prune") {
+        return Vec::new();
+    }
+    plan.refspecs
+        .iter()
+        .filter_map(|spec| {
+            let (_, to) = spec.split_once(':')?;
+            if !declined.contains(to) {
+                return None;
+            }
+            let lease = format!("--force-with-lease={to}:");
+            Some(Plan {
+                options: plan
+                    .options
+                    .iter()
+                    .filter(|opt| opt.starts_with(&lease))
+                    .cloned()
+                    .collect(),
+                refspecs: vec![spec.clone()],
+            })
+        })
+        .take(SINGLE_PUSHES)
+        .collect()
+}
+
+/// The updates in `plan` that `pushed` refused as stale, as a plan without leases.
+fn stale_updates(plan: &Plan, pushed: &Pushed) -> Plan {
+    let stale: BTreeSet<&str> = pushed
+        .rejected
+        .iter()
+        .filter(|r| r.code == RejectCode::StaleLease)
+        .map(|r| r.name.as_str())
+        .collect();
+    Plan {
+        options: Vec::new(),
+        refspecs: plan
+            .refspecs
+            .iter()
+            .filter(|spec| {
+                spec.split_once(':')
+                    .is_some_and(|(from, to)| !from.is_empty() && stale.contains(to))
+            })
+            .cloned()
+            .collect(),
+    }
 }
 
 /// A failed push's reason, with what to do when the deploy key is missing.
@@ -779,8 +968,10 @@ fn status_of(name: &str, mirror: &Mirror, public_key: &str, state: MirrorState) 
         prune: mirror.prune,
         state,
         at_ms: None,
+        synced_ms: None,
         updated: 0,
         rejected: Vec::new(),
+        remote: Vec::new(),
         detail: None,
     }
 }
@@ -794,7 +985,10 @@ fn record(
     pushed: Pushed,
     detail: Option<String>,
 ) {
-    if matches!(state, MirrorState::Failed | MirrorState::Diverged) {
+    if matches!(
+        state,
+        MirrorState::Failed | MirrorState::Diverged | MirrorState::Blocked
+    ) {
         tracing::warn!(
             mirror = name,
             ?state,
@@ -803,12 +997,24 @@ fn record(
             "mirror not in step"
         );
     }
+    let now = now_ms();
+    let mut all = repo.lock_status();
+    let synced_ms = if state == MirrorState::Synced {
+        Some(now)
+    } else {
+        all.get(name).and_then(|before| before.synced_ms)
+    };
     let mut status = status_of(name, mirror, public_key, state);
-    status.at_ms = Some(now_ms());
+    status.at_ms = Some(now);
+    status.synced_ms = synced_ms;
     status.updated = pushed.updated;
     status.rejected = pushed.rejected;
+    for rejected in &mut status.rejected {
+        rejected.at_ms = now;
+    }
+    status.remote = pushed.remote;
     status.detail = detail;
-    repo.lock_status().insert(name.to_owned(), status);
+    all.insert(name.to_owned(), status);
 }
 
 /// What to push to one mirror: `--force-with-lease` options and refspecs.
@@ -819,6 +1025,21 @@ struct Plan {
 }
 
 impl Plan {
+    /// The ref a one-refspec plan pushes to.
+    fn target(&self) -> Option<String> {
+        match self.refspecs.as_slice() {
+            [only] => only.split_once(':').map(|(_, to)| to.to_owned()),
+            _ => None,
+        }
+    }
+
+    /// Whether one of the refspecs pushes to `name`.
+    fn covers(&self, name: &str) -> bool {
+        self.refspecs
+            .iter()
+            .any(|spec| spec.split_once(':').is_some_and(|(_, to)| to == name))
+    }
+
     /// Splits a plan into bounded `git push` batches so large ref lists never hit `E2BIG`,
     /// preserving each ref's matching `--force-with-lease` option in its batch.
     fn batches(&self) -> Vec<Plan> {
@@ -937,6 +1158,43 @@ fn plan(
 struct Pushed {
     updated: usize,
     rejected: Vec<Rejected>,
+    /// Refs the mirror now holds as the repository has them, changed or already up to date.
+    confirmed: Vec<String>,
+    /// Refs deleted on the mirror.
+    deleted: Vec<String>,
+    /// The mirror's `remote:` lines.
+    remote: Vec<String>,
+}
+
+impl Pushed {
+    fn merge(&mut self, other: Pushed) {
+        self.updated += other.updated;
+        self.rejected.extend(other.rejected);
+        self.confirmed.extend(other.confirmed);
+        self.deleted.extend(other.deleted);
+        for line in other.remote {
+            if self.remote.len() < REMOTE_LINES && !self.remote.contains(&line) {
+                self.remote.push(line);
+            }
+        }
+    }
+
+    /// The mirror's state after this push, and what to do about it.
+    fn state(&self) -> (MirrorState, Option<String>) {
+        if self.rejected.is_empty() {
+            (MirrorState::Synced, None)
+        } else if self.rejected.iter().any(|r| r.code == RejectCode::Declined) {
+            (
+                MirrorState::Blocked,
+                Some(
+                    "The mirror's own rules declined the push, such as a GitHub ruleset or a protected branch. Let this deploy key bypass them, or relax them."
+                        .to_owned(),
+                ),
+            )
+        } else {
+            (MirrorState::Diverged, None)
+        }
+    }
 }
 
 /// Reads `git push --porcelain`'s report: `<flag>\t<from>:<to>\t<summary>` per ref.
@@ -950,13 +1208,22 @@ fn porcelain(stdout: &str) -> Pushed {
         let Some((_, to)) = refs.split_once(':') else {
             continue;
         };
+        let summary = summary.unwrap_or_default().trim();
         match flag {
-            " " | "+" | "-" | "*" => pushed.updated += 1,
+            " " | "+" | "*" => {
+                pushed.updated += 1;
+                pushed.confirmed.push(to.to_owned());
+            }
+            "=" => pushed.confirmed.push(to.to_owned()),
+            "-" => {
+                pushed.updated += 1;
+                pushed.deleted.push(to.to_owned());
+            }
             "!" => pushed.rejected.push(Rejected {
                 name: to.to_owned(),
+                code: RejectCode::of(summary),
+                at_ms: 0,
                 reason: summary
-                    .unwrap_or_default()
-                    .trim()
                     .trim_start_matches("[rejected]")
                     .trim_start_matches("[remote rejected]")
                     .trim()
@@ -968,6 +1235,53 @@ fn porcelain(stdout: &str) -> Pushed {
         }
     }
     pushed
+}
+
+/// What the mirror said during a push: Git's `remote:` lines, without colours or blank lines,
+/// at most [`REMOTE_LINES`] of at most [`REMOTE_LINE_CHARS`] characters each.
+fn remote_lines(stderr: &[u8]) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for line in String::from_utf8_lossy(stderr).lines() {
+        let Some(rest) = line.trim_start().strip_prefix("remote:") else {
+            continue;
+        };
+        let clean: String = strip_ansi(rest)
+            .trim()
+            .chars()
+            .take(REMOTE_LINE_CHARS)
+            .collect();
+        if clean.is_empty() || clean.chars().all(|c| c == '-' || c == '—') {
+            continue;
+        }
+        if lines.len() == REMOTE_LINES {
+            break;
+        }
+        lines.push(clean);
+    }
+    lines
+}
+
+/// `text` without ANSI escape sequences or other control characters.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if !c.is_control() || c == '\t' {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The gateway's bare copy of one repository.
@@ -1090,15 +1404,15 @@ impl Copy {
                 .await
                 .context("the push took too long")?
                 .context("run git to push to the mirror")?;
-            let pushed = porcelain(&String::from_utf8_lossy(&output.stdout));
+            let mut pushed = porcelain(&String::from_utf8_lossy(&output.stdout));
+            pushed.remote = remote_lines(&output.stderr);
             if !output.status.success() && pushed.rejected.is_empty() {
                 anyhow::bail!(
                     "git could not push to the mirror: {}",
                     reason(&output.stderr)
                 );
             }
-            total.updated += pushed.updated;
-            total.rejected.extend(pushed.rejected);
+            total.merge(pushed);
         }
         Ok(total)
     }
@@ -1281,22 +1595,138 @@ mod tests {
             "-\t:refs/heads/gone\t[deleted]\n",
             "!\trefs/heads/dev:refs/heads/dev\t[rejected] (non-fast-forward)\n",
             "!\trefs/heads/x:refs/heads/x\t[rejected] (stale info)\n",
+            "!\trefs/heads/y:refs/heads/y\t[rejected] (fetch first)\n",
+            "!\trefs/heads/z:refs/heads/z\t[remote rejected] (push declined due to repository rule violations)\n",
             "Done\n",
         ));
         assert_eq!(pushed.updated, 3);
+        assert_eq!(
+            pushed.confirmed,
+            ["refs/heads/main", "refs/heads/same", "refs/heads/new"]
+        );
+        assert_eq!(pushed.deleted, ["refs/heads/gone"]);
         assert_eq!(
             pushed.rejected,
             [
                 Rejected {
                     name: "refs/heads/dev".into(),
+                    code: RejectCode::NonFastForward,
+                    at_ms: 0,
                     reason: "non-fast-forward".into()
                 },
                 Rejected {
                     name: "refs/heads/x".into(),
+                    code: RejectCode::StaleLease,
+                    at_ms: 0,
                     reason: "stale info".into()
+                },
+                Rejected {
+                    name: "refs/heads/y".into(),
+                    code: RejectCode::FetchFirst,
+                    at_ms: 0,
+                    reason: "fetch first".into()
+                },
+                Rejected {
+                    name: "refs/heads/z".into(),
+                    code: RejectCode::Declined,
+                    at_ms: 0,
+                    reason: "push declined due to repository rule violations".into()
                 },
             ]
         );
+        assert_eq!(pushed.state().0, MirrorState::Blocked);
+    }
+
+    #[test]
+    fn keeps_what_the_mirror_said() {
+        let stderr = concat!(
+            "remote: error: GH013: Repository rule violations found for refs/heads/x.\n",
+            "remote: \u{1b}[1;31m- Push cannot contain secrets\u{1b}[0m\n",
+            "remote:\n",
+            "remote: ------\n",
+            "To github.com:acme/web.git\n",
+            "error: failed to push some refs\n",
+        );
+        assert_eq!(
+            remote_lines(stderr.as_bytes()),
+            [
+                "error: GH013: Repository rule violations found for refs/heads/x.",
+                "- Push cannot contain secrets",
+            ]
+        );
+        let many = "remote: line\n".repeat(REMOTE_LINES + 5);
+        assert_eq!(remote_lines(many.as_bytes()).len(), REMOTE_LINES);
+    }
+
+    #[test]
+    fn a_wholesale_decline_is_pushed_again_ref_by_ref_with_leases() {
+        let refs = map(&[("refs/heads/main", B), ("refs/heads/bad", B)]);
+        let leases = map(&[("refs/heads/main", A)]);
+        let plan = plan(&mirror(false, false), &refs, &leases, None);
+        let pushed = porcelain(concat!(
+            "!\trefs/heads/bad:refs/heads/bad\t[remote rejected] (push declined due to repository rule violations)\n",
+            "!\trefs/heads/main:refs/heads/main\t[remote rejected] (push declined due to repository rule violations)\n",
+        ));
+        let singles = declined_singly(&plan, &pushed);
+        assert_eq!(
+            singles,
+            [
+                Plan {
+                    options: Vec::new(),
+                    refspecs: vec!["refs/heads/bad:refs/heads/bad".into()],
+                },
+                Plan {
+                    options: vec![format!("--force-with-lease=refs/heads/main:{A}")],
+                    refspecs: vec!["refs/heads/main:refs/heads/main".into()],
+                },
+            ]
+        );
+        assert_eq!(singles[1].target().as_deref(), Some("refs/heads/main"));
+        // One declined ref is already alone.
+        let one = porcelain(
+            "!\trefs/heads/bad:refs/heads/bad\t[remote rejected] (push declined due to repository rule violations)\n",
+        );
+        assert!(declined_singly(&plan, &one).is_empty());
+    }
+
+    #[test]
+    fn refusals_without_rules_are_divergence() {
+        let pushed = porcelain("!\trefs/heads/main:refs/heads/main\t[rejected] (fetch first)\n");
+        assert_eq!(pushed.state(), (MirrorState::Diverged, None));
+        assert_eq!(porcelain("").state(), (MirrorState::Synced, None));
+    }
+
+    #[test]
+    fn leases_prefer_what_the_mirror_confirmed() {
+        let pending = map(&[("refs/heads/main", A), ("refs/heads/new", ZERO)]);
+        let confirmed = map(&[("refs/heads/main", B), ("refs/heads/other", B)]);
+        assert_eq!(
+            lease_for(&pending, &confirmed),
+            map(&[("refs/heads/main", B), ("refs/heads/new", ZERO)])
+        );
+    }
+
+    #[test]
+    fn stale_updates_are_pushed_again_without_a_lease_but_deletions_are_not() {
+        // Tartan's main was rebased onto the mirror's: the lease is Tartan's old commit, which
+        // the mirror never had, so the fast-forward is refused as stale.
+        let refs = map(&[("refs/heads/main", B), ("refs/heads/dev", B)]);
+        let leases = map(&[
+            ("refs/heads/main", A),
+            ("refs/heads/dev", A),
+            ("refs/heads/gone", A),
+        ]);
+        let plan = plan(&mirror(false, false), &refs, &leases, None);
+        let pushed = porcelain(concat!(
+            "!\trefs/heads/main:refs/heads/main\t[rejected] (stale info)\n",
+            "!\trefs/heads/dev:refs/heads/dev\t[rejected] (fetch first)\n",
+            "!\t:refs/heads/gone\t[rejected] (stale info)\n",
+        ));
+        let retry = stale_updates(&plan, &pushed);
+        assert!(retry.options.is_empty());
+        assert_eq!(retry.refspecs, ["refs/heads/main:refs/heads/main"]);
+        assert!(retry.covers("refs/heads/main"));
+        assert!(!retry.covers("refs/heads/gone"));
     }
 
     #[test]
