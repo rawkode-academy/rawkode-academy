@@ -7,6 +7,8 @@
 # cuenv, BuildKit, the Nix store, read-only caches) is copied onto the VM once, and the attempt
 # then runs on the VM through the same tartan-attempt-bootstrap as in a container.
 set -eu
+# Files written here are read by the unprivileged runner (/etc/subuid by rootlesskit).
+umask 022
 
 image="$1"
 standby_secs="$2"
@@ -61,7 +63,13 @@ if [ ! -e "$prepared" ]; then
 	fi
 	runner=$(getent passwd 1000 | cut -d: -f1)
 	for file in /etc/subuid /etc/subgid; do
-		grep -q "^$runner:" "$file" 2>/dev/null || echo "$runner:100000:65536" >>"$file"
+		touch "$file"
+		if ! grep -q "^$runner:" "$file"; then
+			# Start on a line of its own even when the file lacks a final newline.
+			[ ! -s "$file" ] || [ -z "$(tail -c 1 "$file")" ] || echo >>"$file"
+			echo "$runner:100000:65536" >>"$file"
+		fi
+		chmod 0644 "$file"
 	done
 
 	# The checkout needs git; take the one in the pre-baked Nix store when the VM has none.
