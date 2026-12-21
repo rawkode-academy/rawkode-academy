@@ -80,10 +80,22 @@ fi
 
 [ -x "$bootstrap" ] || fail "$bootstrap is missing after preparing the VM"
 
+# The environment the runner image declares (its ENV), which the bootstrap hands on to cuenv:
+# the pre-baked Nix profile first on PATH, and the system CA bundle for Nix and TLS clients.
+export PATH="/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+for bundle in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
+	if [ -f "$bundle" ]; then
+		export NIX_SSL_CERT_FILE="$bundle" SSL_CERT_FILE="$bundle"
+		break
+	fi
+done
+
 # The command service may end what a command started once it returns, so the attempt is handed
 # to a standby bootstrap that outlives it, as the container's PID 1 does.
 if command -v systemd-run >/dev/null 2>&1; then
 	systemd-run --unit=tartan-attempt-standby --collect --quiet \
+		--setenv=PATH --setenv=NIX_SSL_CERT_FILE --setenv=SSL_CERT_FILE \
 		"$bootstrap" --standby --standby-max-secs "$standby_secs" 2>/dev/null || true
 elif command -v setsid >/dev/null 2>&1; then
 	setsid "$bootstrap" --standby --standby-max-secs "$standby_secs" \
