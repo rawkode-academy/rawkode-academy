@@ -534,25 +534,6 @@ linux_s390x = "sha256:0b91bf19371d012434eba1deeb6aab77158def9b39601dcbd94450b397
 windows_386 = "sha256:5c0a3b8af0be60be4eca12ddee385cfa8babc1ec8e98cdf9de2f2274c73eabfa"
 windows_amd64 = "sha256:8c2b8c6a7ccdec16b73e2fb9f3700ea097f58c592571e4c5de60c93d2301732c"
 
-[infrastructure_providers."registry.terraform.io/hetznercloud/hcloud"]
-version = "1.71.0"
-schema_digest = "sha256:85dc8b662e08a1a40b2c64db2999904caf3f6f7c55a45b6b0b68114c499a6927"
-
-[infrastructure_providers."registry.terraform.io/hetznercloud/hcloud".platforms]
-darwin_amd64 = "sha256:f1dbba4e084cbc1c9fa7b350765dffd75ed3b9c4c892048fc636a7c1a9339637"
-darwin_arm64 = "sha256:c05954badd2a051ea0996f6f612fc9f0f86a7f4ae7bcda9edb9a4aa64231aa9e"
-freebsd_386 = "sha256:7c12b800dd54a25df17022e386834a42e896302d69f18c323523f33e768af59f"
-freebsd_amd64 = "sha256:3097f213d1b5330f8787fd6f790e7bae274feb70c5b5f13ffe4f524157da8cf5"
-freebsd_arm = "sha256:8ac84ab3ccf28f069c0a91553649d15eb6c11f66e2c1d7d11db89385aa9302b7"
-freebsd_arm64 = "sha256:53a61f0edb8e01c8c009277df7f1181cbf995a28c3bc8fa54237a55384f2c530"
-linux_386 = "sha256:a707972184a9a419cf337c1cd1aee4afa8eeede0a0c3a95cadd0d95be903d435"
-linux_amd64 = "sha256:97c98b829ecea2c4904f1fcd558b3c36dc1cc9b129a579467caa05dcdbd22f00"
-linux_arm = "sha256:883eeab4468f97be5261439701e3e61da9f10b82deeebea06b7a22b083384645"
-linux_arm64 = "sha256:57c197a8d507dfc4a84ae6247dc1d56468a38de08a4a5f619eefe777f237fbe9"
-windows_386 = "sha256:01980accbeb167295671b10159dedb7204bac595857577187bf94021eb4af712"
-windows_amd64 = "sha256:da938cba1bfc46f2cf0cbbd684a939957dd1fe5a5a62c469c107d2eb12022335"
-windows_arm64 = "sha256:7641e4b828ce880c29b25f89c8264d731de1eaec94a0782f65b49d79ff963f29"
-
 [infrastructure_providers."registry.terraform.io/infisical/infisical"]
 version = "0.20.10"
 schema_digest = "sha256:7751e54da238ca09a34168ab5d0be5acd741c2ddb134d3c7ab3428d64df6d019"

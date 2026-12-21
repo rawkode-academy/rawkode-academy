@@ -13,7 +13,7 @@ securityContext:
     ciliumAgent: [CHOWN, KILL, NET_ADMIN, NET_RAW, IPC_LOCK, SYS_ADMIN, SYS_RESOURCE, DAC_OVERRIDE, FOWNER, SETGID, SETUID, NET_BIND_SERVICE]
     cleanCiliumState: [NET_ADMIN, SYS_ADMIN, SYS_RESOURCE]
 
-# Pod traffic uses the default VXLAN tunnel. Hetzner does not route pod addresses.
+# Pod traffic uses the default VXLAN tunnel.
 gatewayAPI:
   enabled: true
   hostNetwork:
