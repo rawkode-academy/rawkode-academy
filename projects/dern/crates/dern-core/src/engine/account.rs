@@ -3,18 +3,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::identity::check_identity_in;
 use super::{CONTACTS_ITEM, Engine, PERSONAL_SKEY};
 use crate::bundle::TrustAnchor;
-use crate::cert::{self, VerifiedAccount};
+use crate::cert::{self, AccountRecords, VerifiedAccount};
 use crate::crypto::VerifyingKey;
+use crate::identity;
 use crate::item::{self, ItemPlaintext, ItemType};
 use crate::keys::{AccountKeys, DeviceId, DeviceKeys, DeviceKind, DevicePublic, LocalIdentity};
 use crate::membership::Role;
 use crate::nsid;
 use crate::pairing::Certifier;
-use crate::ports::{
-    Clock, Network, PinStore, RollbackStore, SpacePolicy, TravelStore, TrustStore, VaultCacheStore,
-};
+use crate::ports::{Clock, Network, PinStore, RollbackStore, SpacePolicy, TravelStore, TrustStore};
 use crate::records::{DeviceRecord, RootRecord, RootRotationRecord};
 use crate::recovery_prf::{Factor, Proof, RecoverySet};
 use crate::vault::{self, Recipient, VaultRef};
@@ -55,21 +55,6 @@ pub(super) async fn load_pin_and_revocations<S: PinStore + RollbackStore>(
     Ok((pinned, remembered))
 }
 
-/// Persists a newly verified root key, its revocations, and its cached account
-/// records using only the required narrow trust-store sub-traits.
-pub(super) async fn pin_verified_contact_in<S: PinStore + RollbackStore + VaultCacheStore>(
-    trust: &S,
-    did: &str,
-    account: &VerifiedAccount,
-    records: &crate::cert::AccountRecords,
-) -> Result<()> {
-    trust.pin_root(did, &account.root).await?;
-    if !account.revoked.is_empty() {
-        trust.remember_revocations(did, &account.revoked).await?;
-    }
-    trust.cache_account(did, records).await
-}
-
 /// Reads the local Travel Mode enabled state using only [`TravelStore`].
 async fn is_travel_mode_enabled<S: TravelStore>(trust: &S) -> Result<bool> {
     Ok(trust.travel_state().await?.enabled)
@@ -98,27 +83,23 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok((engine, keys))
     }
 
-    /// Fails with [`Error::AccountExists`] if `net`'s account already
-    /// publishes a root, root rotation, device or revocation. Run it before
-    /// enrolling a credential, so that nothing is shown or
-    /// written for an account that is already set up.
+    /// Fails with [`Error::AccountExists`] if `net`'s account already has
+    /// an identity space holding any identity record or head. Run it before
+    /// enrolling a credential, so that nothing is shown or written for an
+    /// account that is already set up.
     ///
     /// This guards against mistakes, not attackers: a PDS that hides the
-    /// records can still make an account look new, but then the old devices
+    /// space can still make an account look new, but then the old devices
     /// will refuse the new root because they pinned the old one.
     pub async fn ensure_new_account(net: &N) -> Result<()> {
         let did = net.did();
-        let records = net.account_records(did).await?;
-        if records.root.is_some()
-            || !records.devices.is_empty()
-            || !records.revocations.is_empty()
-            || !records.root_rotations.is_empty()
-        {
-            return Err(Error::AccountExists {
+        match net.identity_records(did).await {
+            Ok(served) if !identity::is_empty(did, &served) => Err(Error::AccountExists {
                 did: did.to_owned(),
-            });
+            }),
+            Ok(_) | Err(Error::NotFound(_)) => Ok(()),
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 
     async fn bootstrap(
@@ -140,20 +121,30 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             DeviceKind::Full,
             now,
         )?;
-        net.publish_root(&root).await?;
-        net.publish_device(&cert).await?;
-        trust
-            .pin_root(&did, &account.root().verifying_key())
-            .await?;
+        let root_key = account.root().verifying_key();
         drop(account);
+        net.create_identity_space().await?;
         let me = LocalIdentity {
-            did,
+            did: did.clone(),
             device,
             kind: DeviceKind::Full,
             name: device_name.into(),
             account: None,
         };
         let engine = Self::new(net, trust, clock, me);
+        engine
+            .publish_identity(|current| {
+                if current.root.is_some() || !current.devices.is_empty() {
+                    return Err(Error::AccountExists { did: did.clone() });
+                }
+                Ok(AccountRecords {
+                    root: Some(root.clone()),
+                    devices: vec![cert.clone()],
+                    ..AccountRecords::default()
+                })
+            })
+            .await?;
+        engine.trust.pin_root(&did, &root_key).await?;
         let personal = engine
             .create_vault("Personal", SpacePolicy::Personal, Some(PERSONAL_SKEY))
             .await?;
@@ -232,9 +223,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     ) -> Result<(Self, Vec<(VaultRef, String)>)> {
         cert::validate_device_name(device_name)?;
         let did = net.did().to_owned();
-        let published = net.account_records(&did).await?;
-        let (pinned, remembered) = load_pin_and_revocations(&trust, &did).await?;
-        let verified = VerifiedAccount::verify(&did, &published, pinned.as_ref(), &remembered)?;
+        let verified = check_identity_in(&net, &trust, &did).await?.account;
+        let pinned = trust.pinned_root(&did).await?;
         if expected
             .is_some_and(|anchor| TrustAnchor::for_root(&did, verified.root.as_slice()) != *anchor)
         {
@@ -391,14 +381,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         {
             return true;
         }
-        self.net
-            .account_records(&self.me.did)
+        self.verified_account(&self.me.did)
             .await
-            .is_ok_and(|records| {
-                records
-                    .root
-                    .is_some_and(|published| published.root_key.as_slice() == root.as_slice())
-            })
+            .is_ok_and(|account| account.root == *root)
     }
 
     /// Deletes the recovery envelopes of every root but `root`. A retired
@@ -468,7 +453,6 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             DeviceKind::Full,
             clock.now(),
         )?;
-        net.publish_device(&cert).await?;
         let me = LocalIdentity {
             did,
             device,
@@ -477,6 +461,12 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             account: Some(account),
         };
         let mut engine = Self::new(net, trust, clock, me);
+        engine
+            .publish_identity(|mut current| {
+                current.devices.push(cert.clone());
+                Ok(current)
+            })
+            .await?;
         let mut failed = Vec::new();
         for vault in engine.list_vaults().await? {
             if let Err(e) = engine.open_vault(&vault).await {
@@ -499,9 +489,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         cert::validate_device_name(device_name)?;
         let account = keys.clone();
         let did = net.did().to_owned();
-        let published = net.account_records(&did).await?;
-        let (pinned, remembered) = load_pin_and_revocations(&trust, &did).await?;
-        let verified = VerifiedAccount::verify(&did, &published, pinned.as_ref(), &remembered)?;
+        let verified = check_identity_in(&net, &trust, &did).await?.account;
+        let pinned = trust.pinned_root(&did).await?;
         if verified.root != account.root().verifying_key() {
             return Err(Error::Protocol(
                 "the account keys do not match the verified identity".into(),
@@ -538,10 +527,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             ));
         }
 
-        let records = self.net.account_records(&self.me.did).await?;
-        let (pinned, remembered) = load_pin_and_revocations(&self.trust, &self.me.did).await?;
-        let verified =
-            VerifiedAccount::verify(&self.me.did, &records, pinned.as_ref(), &remembered)?;
+        let verified = self.verified_account(&self.me.did).await?;
+        let pinned = self.trust.pinned_root(&self.me.did).await?;
         let now = self.clock.now();
         let next_seq = verified.rotation_seq.saturating_add(1);
         let rotation_rec =
@@ -565,39 +552,24 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .map(|id| cert::revoke_device(&self.me.did, new_account.root(), id, now))
             .collect();
 
-        // The current root has never been replaced, so any rotation away
-        // from it is left from an attempt that stopped before publishing its
-        // root. Withdraw it: verification refuses a root with two
-        // successors, and rotation records are never overwritten.
-        for orphan in records
-            .root_rotations
-            .iter()
-            .filter(|r| r.old_root_key.as_slice() == old_vk.as_slice())
-        {
-            self.net.withdraw_root_rotation(orphan).await?;
-        }
-        // Publish R1-signed revocations BEFORE publishing R1 so peers never
-        // observe the new root without its revocations, and preserve prior
-        // root-scoped revocations under distinct record keys.
-        for rev in &resigned_revocations {
-            self.net.publish_revocation(rev).await?;
-        }
-        // Publish the transition record BEFORE the new RootRecord so peers
-        // never observe the new root without the signed transition chain.
-        self.net.publish_root_rotation(&rotation_rec).await?;
-        self.net.publish_root(&new_root).await?;
-        for cert in &recertified {
-            self.net.publish_device(cert).await?;
-        }
-
-        if let Some(old_pin) = pinned {
-            self.trust
-                .set_pinned_root(&self.me.did, &old_pin, &new_vk)
-                .await?;
-        } else {
+        // One head carries the whole rotation, so no reader ever sees the
+        // new root without its transition, its devices or its revocations.
+        // A rotation away from the current root that never took effect is
+        // dropped: verification refuses a root with two successors.
+        self.publish_identity(|mut next| {
+            next.root_rotations
+                .retain(|r| r.old_root_key.as_slice() != old_vk.as_slice());
+            next.root_rotations.push(rotation_rec.clone());
+            next.root = Some(new_root.clone());
+            next.devices.clone_from(&recertified);
+            next.revocations
+                .extend(resigned_revocations.iter().cloned());
+            Ok(next)
+        })
+        .await?;
+        if pinned.is_none() {
             self.trust.pin_root(&self.me.did, &new_vk).await?;
         }
-        let _ = self.verified_account(&self.me.did).await?;
 
         let new_acct_kem = new_account.account().public_key();
         for vault in self.list_vaults().await? {
@@ -631,30 +603,6 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(rotation_rec)
     }
 
-    /// Fetches and verifies an account against its pinned root, if any.
-    /// Never pins an unpinned account: an account becomes trusted only through
-    /// [`Self::confirm_account`] or [`Self::join_vault`]. Verified
-    /// [`RootRotationRecord`] chains update the already-pinned root atomically
-    /// via [`PinStore::set_pinned_root`]. Revocations seen once for a
-    /// confirmed account stay in force even if the PDS later hides them.
-    pub async fn verified_account(&self, did: &str) -> Result<VerifiedAccount> {
-        let records = self.net.account_records(did).await?;
-        let (pinned, remembered) = load_pin_and_revocations(&self.trust, did).await?;
-        let account = VerifiedAccount::verify(did, &records, pinned.as_ref(), &remembered)?;
-        if let Some(old_pin) = pinned.as_ref().filter(|_| account.rotated_from_pinned) {
-            self.trust
-                .set_pinned_root(did, old_pin, &account.root)
-                .await?;
-        }
-        if (pinned.is_some() || account.rotated_from_pinned) && account.revoked != remembered {
-            self.trust
-                .remember_revocations(did, &account.revoked)
-                .await?;
-        }
-        self.trust.cache_account(did, &records).await?;
-        Ok(account)
-    }
-
     /// Verifies an account from the records cached when it last verified,
     /// without the network. `None` if none are cached.
     pub(super) async fn cached_account(&self, did: &str) -> Result<Option<VerifiedAccount>> {
@@ -681,7 +629,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// The two accounts in a short-code introduction with `other`
     /// ([`crate::introduction`]): this account's pinned fingerprint and the
     /// one `other` publishes now. Pins nothing.
+    ///
+    /// Lets `other` read this account's identity first, as the exchange
+    /// needs both sides to read each other. Fails with
+    /// [`Error::NotFound`] until `other` has done the same.
     pub async fn introduction_peers(&self, other: &str) -> Result<crate::introduction::Peers> {
+        self.share_identity_with(&BTreeSet::from([other.to_owned()]))
+            .await?;
         let mine = self.trust_anchor().await?;
         let theirs = self.published_anchor(other).await?;
         let peers = crate::introduction::Peers {
@@ -696,10 +650,28 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     /// Pins an account once the user has confirmed its fingerprint, and syncs
     /// the confirmed contact into the account's encrypted `dern.contacts` record
-    /// in the Personal vault. Fails, and pins nothing, if the published root
+    /// in the Personal vault. Fails, and pins nothing, if the account's root
     /// does not match `anchor`.
+    ///
+    /// Lets the account read this one's identity first, so that it can
+    /// confirm this account in turn. Reading its identity needs the same
+    /// from it: until then this fails with [`Error::NotFound`].
     pub async fn confirm_account(&self, anchor: &TrustAnchor) -> Result<VerifiedAccount> {
-        let account = self.verified_account(&anchor.did).await?;
+        if anchor.did != self.me.did {
+            self.share_identity_with(&BTreeSet::from([anchor.did.clone()]))
+                .await?;
+        }
+        let account = match self.verified_account(&anchor.did).await {
+            Err(Error::NotFound(_)) => {
+                return Err(Error::NotFound(format!(
+                    "{}'s identity: they have not let this account read it yet. \
+                     Ask them to confirm this account, or introduce the two \
+                     accounts with a short code",
+                    anchor.did
+                )));
+            }
+            other => other?,
+        };
         if TrustAnchor::for_root(&anchor.did, account.root.as_slice()) != *anchor {
             return Err(Error::NotAuthorized(format!(
                 "the root key {} publishes does not match the confirmed fingerprint",
@@ -768,43 +740,61 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         if self.trust.pinned_root(contact_did).await?.is_some() {
             return Ok(false);
         }
-        let records = match self.net.account_records(contact_did).await {
+        // A synced contact was confirmed on another device of this account:
+        // pin it here once its identity verifies against that fingerprint,
+        // directly or through a verified rotation from it.
+        self.share_identity_with(&BTreeSet::from([contact_did.to_owned()]))
+            .await?;
+        let served = match self.net.identity_records(contact_did).await {
             Ok(r) => r,
             Err(e) => {
                 warnings.push(format!("synced contact {contact_did}: {e}"));
                 return Ok(false);
             }
         };
+        let marker = self.trust.identity_head(contact_did).await?;
         let remembered = self.trust.revocations(contact_did).await?;
-        let verified =
-            if records.root.as_ref().is_some_and(|r| {
-                TrustAnchor::for_root(contact_did, r.root_key.as_slice()) == parsed
-            }) {
-                VerifiedAccount::verify(contact_did, &records, None, &remembered)
-            } else if let Some(rot_old) = records.root_rotations.iter().find_map(|r| {
+        let mut commit =
+            match crate::identity::check(contact_did, &served, marker, None, &remembered) {
+                Ok(c) => c,
+                Err(e) => {
+                    warnings.push(format!(
+                        "synced contact {contact_did} failed verification ({e}); not pinned"
+                    ));
+                    return Ok(false);
+                }
+            };
+        if TrustAnchor::for_root(contact_did, commit.account.root.as_slice()) != parsed {
+            let from = commit.records.root_rotations.iter().find_map(|r| {
                 (TrustAnchor::for_root(contact_did, r.old_root_key.as_slice()) == parsed)
                     .then(|| VerifyingKey::from_bytes(&r.old_root_key).ok())
                     .flatten()
-            }) {
-                VerifiedAccount::verify(contact_did, &records, Some(&rot_old), &remembered)
-            } else {
+            });
+            let Some(old) = from else {
                 warnings.push(format!(
-                    "synced contact {contact_did} does not match its published root; not pinned"
+                    "synced contact {contact_did} does not match its root; not pinned"
                 ));
                 return Ok(false);
             };
-        match verified {
-            Ok(account) => {
-                pin_verified_contact_in(&self.trust, contact_did, &account, &records).await?;
-                Ok(true)
-            }
-            Err(e) => {
-                warnings.push(format!(
-                    "synced contact {contact_did} failed verification ({e}); not pinned"
-                ));
-                Ok(false)
+            match crate::identity::check(contact_did, &served, marker, Some(&old), &remembered) {
+                Ok(c) => commit = c,
+                Err(e) => {
+                    warnings.push(format!(
+                        "synced contact {contact_did} failed verification ({e}); not pinned"
+                    ));
+                    return Ok(false);
+                }
             }
         }
+        // Not pinned here yet, so the commit moves no pin: the pin is set
+        // to the verified root below.
+        commit.pin = None;
+        commit.revocations = Some(commit.account.revoked.clone());
+        self.trust.commit_identity(contact_did, &commit).await?;
+        self.trust
+            .pin_root(contact_did, &commit.account.root)
+            .await?;
+        Ok(true)
     }
 
     pub(super) async fn import_contacts_from_view(&self, view: &mut VaultView) -> Result<usize> {
@@ -877,7 +867,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     /// This account's root record and this device's certificate.
     pub async fn my_records(&self) -> Result<(RootRecord, DeviceRecord)> {
-        let records = self.net.account_records(&self.me.did).await?;
+        let records = self.identity_of(&self.me.did).await?.records;
         let root = records
             .root
             .ok_or_else(|| Error::NotFound("own root record".into()))?;
@@ -894,10 +884,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// the certificates above it. Fails if this device does not count: it
     /// was revoked, or a device above it was.
     pub async fn my_chain(&self) -> Result<(RootRecord, Vec<DeviceRecord>)> {
-        let records = self.net.account_records(&self.me.did).await?;
-        let (pinned, remembered) = load_pin_and_revocations(&self.trust, &self.me.did).await?;
-        let account =
-            VerifiedAccount::verify(&self.me.did, &records, pinned.as_ref(), &remembered)?;
+        let crate::identity::IdentityCommit {
+            account, records, ..
+        } = self.identity_of(&self.me.did).await?;
         let id = self.me.device.id();
         let me = account.device(&id)?;
         let cert = records
@@ -980,8 +969,23 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             kind,
             self.clock.now(),
         )?;
-        self.net.publish_device(&cert).await?;
+        self.publish_identity(|mut current| {
+            current.devices.push(cert.clone());
+            Ok(current)
+        })
+        .await?;
         Ok(cert)
+    }
+
+    /// Adds a device certificate this device issued, by vouching for a new
+    /// device while pairing, to the account's identity.
+    pub async fn publish_device(&self, cert: &DeviceRecord) -> Result<()> {
+        self.publish_identity(|mut current| {
+            current.devices.push(cert.clone());
+            Ok(current)
+        })
+        .await
+        .map(|_| ())
     }
 
     pub(super) async fn check_account_keys(&self, account: &AccountKeys) -> Result<()> {
@@ -1013,7 +1017,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         self.check_account_keys(account).await?;
         // Revoking a device also revokes every device it vouched for, which
         // may include this one.
-        let records = self.net.account_records(&self.me.did).await?;
+        let records = self.identity_of(&self.me.did).await?.records;
         let (pinned, mut remembered) = load_pin_and_revocations(&self.trust, &self.me.did).await?;
         remembered.insert(device.clone());
         let after = VerifiedAccount::verify(&self.me.did, &records, pinned.as_ref(), &remembered)?;
@@ -1024,10 +1028,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             )));
         }
         let rec = cert::revoke_device(&self.me.did, account.root(), device, self.clock.now());
-        self.net.publish_revocation(&rec).await?;
-        self.trust
-            .remember_revocations(&self.me.did, &BTreeSet::from([device.clone()]))
-            .await?;
+        self.publish_identity(|mut current| {
+            current.revocations.push(rec.clone());
+            Ok(current)
+        })
+        .await?;
         let mut outcome = RevokeOutcome::default();
         for vault in self.list_vaults().await? {
             let result = async {

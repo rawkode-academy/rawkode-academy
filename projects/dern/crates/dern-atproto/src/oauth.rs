@@ -89,11 +89,17 @@ impl std::fmt::Debug for SharedGrant {
     }
 }
 
-/// The OAuth scopes Dern asks for.
+/// The OAuth scopes Dern asks for. The public repository is only ever
+/// touched to delete records a client from before the identity space left
+/// there, when the account is purged.
 #[must_use]
 pub fn scope() -> String {
     format!(
-        "atproto repo:{root} repo:{root_rotation} repo:{device} repo:{revocation} \
+        "atproto repo:{root}?action=delete repo:{root_rotation}?action=delete \
+         repo:{device}?action=delete repo:{revocation}?action=delete \
+         space:{identity}?authority=*&collection={root}&collection={root_rotation}\
+         &collection={device}&collection={revocation}&collection={identity_head}\
+         &manage=create&manage=update&manage=delete \
          space:{space}?authority=*&collection={envelope}&collection={item}\
          &collection={meta}&collection={passkey_recovery}&collection={blob}&collection={invite}\
          &collection={audit}&collection={recovery_share}\
@@ -105,6 +111,8 @@ pub fn scope() -> String {
         root_rotation = nsid::ROOT_ROTATION,
         device = nsid::DEVICE,
         revocation = nsid::REVOCATION,
+        identity = nsid::IDENTITY_SPACE,
+        identity_head = nsid::IDENTITY_HEAD,
         space = nsid::VAULT_SPACE,
         envelope = nsid::ENVELOPE,
         item = nsid::ITEM,
@@ -1527,17 +1535,34 @@ mod tests {
     fn scope_names_only_dern_collections() {
         let s = scope();
         assert!(s.starts_with("atproto "));
-        for public_nsid in [
+        for identity_nsid in [
             nsid::ROOT,
             nsid::ROOT_ROTATION,
             nsid::DEVICE,
             nsid::REVOCATION,
         ] {
+            // Identity records live in the identity space; the public repo
+            // scope only lets purge delete what older clients left there.
             assert!(
-                s.contains(&format!("repo:{public_nsid}")),
-                "missing repo scope for {public_nsid}: {s}"
+                s.contains(&format!("repo:{identity_nsid}?action=delete ")),
+                "missing delete-only repo scope for {identity_nsid}: {s}"
+            );
+            assert!(
+                s.contains(&format!("collection={identity_nsid}&")),
+                "missing identity space collection {identity_nsid}: {s}"
             );
         }
+        assert!(
+            !s.split_ascii_whitespace()
+                .any(|t| t.starts_with("repo:") && !t.ends_with("?action=delete")),
+            "the public repo is never written: {s}"
+        );
+        assert!(s.contains(&format!(
+            "space:{}?authority=*&collection={}",
+            nsid::IDENTITY_SPACE,
+            nsid::ROOT
+        )));
+        assert!(s.contains(&format!("collection={}&manage=create", nsid::IDENTITY_HEAD)));
         assert!(s.contains("space:academy.rawkode.dern.vault?authority=*"));
         for space_coll in [
             nsid::ENVELOPE,
@@ -1635,12 +1660,19 @@ mod tests {
         let mut reordered = ok;
         reordered["scope"] = json!(format!(
             "space:{}?manage=delete&manage=create&collection={} \
-             repo:{} repo:{} repo:{} repo:{} \
+             repo:{}?action=delete repo:{}?action=delete repo:{}?action=delete repo:{}?action=delete \
+             space:{}?manage=delete&manage=update&manage=create&collection={}&collection={}&collection={}&collection={}&collection={}&authority=* \
              space:{}?manage=delete&manage=update&manage=create&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&authority=* \
              space:{}?manage=update&manage=delete&manage=create&authority=*&collection={} \
              atproto",
             nsid::PAIRING_SPACE,
             nsid::PAIRING_MESSAGE,
+            nsid::REVOCATION,
+            nsid::DEVICE,
+            nsid::ROOT_ROTATION,
+            nsid::ROOT,
+            nsid::IDENTITY_SPACE,
+            nsid::IDENTITY_HEAD,
             nsid::REVOCATION,
             nsid::DEVICE,
             nsid::ROOT_ROTATION,

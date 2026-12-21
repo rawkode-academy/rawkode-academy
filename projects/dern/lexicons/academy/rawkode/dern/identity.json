@@ -1,0 +1,20 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.dern.identity",
+  "description": "Dern. Space type of an account's identity.",
+  "defs": {
+    "main": {
+      "type": "space",
+      "title": "Dern identity",
+      "description": "One member space per account, on its own PDS, holding its root, root rotations, device certificates and revocations, each covered by a signed head. Only the account writes it. It grants read access, never write, to the accounts it shares a vault or a confirmation with, and to no one else.",
+      "key": "literal:self",
+      "collections": [
+        "academy.rawkode.dern.root",
+        "academy.rawkode.dern.rootRotation",
+        "academy.rawkode.dern.device",
+        "academy.rawkode.dern.revocation",
+        "academy.rawkode.dern.identityHead"
+      ]
+    }
+  }
+}

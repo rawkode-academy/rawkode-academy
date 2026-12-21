@@ -73,6 +73,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "identity"
+path = "fuzz_targets/identity.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "store"
 path = "fuzz_targets/store.rs"
 test = false

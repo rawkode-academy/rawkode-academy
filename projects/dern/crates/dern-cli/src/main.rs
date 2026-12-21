@@ -161,7 +161,12 @@ enum Command {
     Account(commands::account::AccountCommand),
     /// Show this account's trust anchor, for machines and for others to
     /// check before sharing with you.
-    Anchor,
+    Anchor {
+        /// Also let these accounts (DIDs or handles) read this account's
+        /// identity, so they can check the anchor and share with you.
+        #[arg(long = "for", value_name = "ACCOUNT")]
+        readers: Vec<String>,
+    },
     /// Manage devices.
     #[command(subcommand)]
     Device(commands::device::DeviceCommand),
@@ -373,7 +378,7 @@ async fn dispatch_command(ctx: context::Ctx, command: Command) -> anyhow::Result
             commands::account::contacts_verify(&ctx, &account).await
         }
         Command::Account(cmd) => commands::account::run_account(&ctx, cmd).await,
-        Command::Anchor => commands::account::anchor(&ctx).await,
+        Command::Anchor { readers } => commands::account::anchor(&ctx, &readers).await,
         Command::Device(cmd) => commands::device::run(&ctx, cmd).await,
         Command::Vault(cmd) => commands::vault::run(&ctx, cmd).await,
         Command::Item(cmd) => commands::item::run(&ctx, cmd).await,
@@ -720,7 +725,7 @@ mod tests {
                 .command,
             Command::Vault(VaultCommand::Sweep { auto: true, .. })
         ));
-        assert!(matches!(
+        assert!(
             Cli::try_parse_from([
                 "dern",
                 "vault",
@@ -728,43 +733,8 @@ mod tests {
                 "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/academy.rawkode.dern.vault/team",
                 "--dns-trust"
             ])
-            .unwrap()
-            .command,
-            Command::Vault(VaultCommand::Join {
-                dns_trust: true,
-                handle: None,
-                ..
-            })
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
-                "dern",
-                "vault",
-                "join",
-                "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/academy.rawkode.dern.vault/team",
-                "--dns-trust",
-                "--handle",
-                "alice.example.com"
-            ])
-            .unwrap()
-            .command,
-            Command::Vault(VaultCommand::Join {
-                dns_trust: true,
-                handle: Some(ref h),
-                ..
-            }) if h == "alice.example.com"
-        ));
-        assert!(
-            Cli::try_parse_from([
-                "dern",
-                "vault",
-                "join",
-                "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/academy.rawkode.dern.vault/team",
-                "--handle",
-                "alice.example.com"
-            ])
             .is_err(),
-            "--handle is only for --dns-trust"
+            "DNS anchors are gone"
         );
         assert!(
             Cli::try_parse_from(["dern", "device", "add", "--yes"]).is_err(),

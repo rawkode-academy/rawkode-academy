@@ -99,7 +99,7 @@ apps (`apps/desktop`, `apps/extension`, `apps/android`, `ios/`).
 | --- | --- | --- |
 | `dern-core` | `crates/dern-core` | Sans-IO domain model, PQ crypto, `Transcript`, WebAuthn PRF recovery, record types, pure `StateMachine`s (`pairing`, `rotation`, `device`), narrow `TrustStore` sub-trait `ports` (`PinStore`, `RollbackStore`, `VaultCacheStore`, `OutboxStore`, `RotationStore`, `GeneratorHistoryStore`, `TravelStore`), split `engine/*`, `view::build` / `view::build_scoped`, `bundle` + `env_policy`, `blob`, `passkey` (`ML-DSA-44/65/87`, `ES256`, `EdDSA`, `RS256` import via `ciborium`/`coset`/`pkcs8`/`passkey-authenticator`), `totp` (`totp-rs`), `export_auth` (`ExportAuthorization`), `generate`, `travel`, `audit_log`, `shamir` (`vsss-rs`), `workload` |
 | `dern-store` | `crates/dern-store` | `Keyring` (v3 multi-account, `fd-lock`, `O_NOFOLLOW`, `0600` atomic write) with `PassphraseProtector` / `DeviceKeyProtector`; `TursoTrustStore` (Turso AEGIS-256 + schema v4 XChaCha20-Poly1305 column AEAD) |
-| `dern-atproto` | `crates/dern-atproto` | PDS adapter: `AtprotoNetwork`, `Session`, loopback OAuth (`PAR`, `PKCE S256`, `ES256 DPoP`, singleflight refresh), `PlcResolver` (`did:plc:` / `did:web:`), `_dern.<handle>` DNS anchors, RFC 9421 `SpaceCredentials`, SSRF guards, Jetstream `EventStream`, PDS purge inventory/reset |
+| `dern-atproto` | `crates/dern-atproto` | PDS adapter: `AtprotoNetwork`, `Session`, loopback OAuth (`PAR`, `PKCE S256`, `ES256 DPoP`, singleflight refresh), `PlcResolver` (`did:plc:` / `did:web:`), identity space reads, writes and read grants, RFC 9421 `SpaceCredentials`, SSRF guards, Jetstream `EventStream`, PDS purge inventory/reset |
 | `dern-pairing` | `crates/dern-pairing` | `PairingChannel` (`MailboxChannel` / `MemoryChannel`), `SponsorHooks` / `JoinerHooks`, `drive_sponsor` / `drive_joiner`, and `PairingTicket` (`dernpair:...` + QR) |
 | `dern-cue` | `crates/dern-cue` | `CueEvaluator` on [rscue](https://github.com/rawkode/rscue) (pure Rust, pinned git rev) over a wiped-on-drop in-memory file system; refuses registry dependencies, enforces source size, timeout/output/depth/node budgets and refuses a config's new evaluations while its timed-out ones still run (with a process-wide backstop); 20 optional built-in `core_types`, `redact_secrets` error scrubbing, and `Workspace` working copy (`pull` / `push`) |
 | `dern-agent` | `crates/dern-agent` | Unlock daemon (`AgentServer`/`AgentClient`, idle TTL, sleep-jump/OS lock auto-lock, `Zeroize`), OS `KeyProtector`s (macOS Keychain, Linux Secret Service/`keyctl`, Windows DPAPI, FIDO2 `hmac-secret`), `ConcealedClipboard`, OpenSSH `SSH_AUTH_SOCK` + Git `SSHSIG` (`ssh-key` 0.7 with `ssh-mldsa44-ed25519`, `ssh-ed25519`, `ecdsa-sha2-nistp256`, explicit `no-rsa` deferral), and `dern-nmh`; it opens no TCP listener, only local IPC sockets and Native Messaging over standard input and output |
@@ -138,11 +138,28 @@ specs (see [docs/security-design.md](docs/security-design.md) for details):
   credential without rotating keys. Removing or replacing one rotates keys
   after verification of the credentials being kept. Update recovery clients
   before relying on a newly added passkey.
+- **Private identity.** An account's root, rotations, device certificates
+  and revocations live in its own identity space
+  (`at:space/<did>/academy.rawkode.dern.identity/self`), not in the public
+  repository, so a crawler cannot list who uses Dern or their devices. The
+  account lets an account read it only when they confirm each other or share
+  a vault, and never lets anyone write. Each change is covered by a signed,
+  create-only head that lists the digest of every record standing after it,
+  chained to the one before. A device that has pinned an account keeps the
+  newest head it accepted and refuses an older one, a different one at the
+  same position, a gap, a fork, or a head missing a record it lists, so a
+  PDS cannot roll an identity back or hide a revocation once it has been
+  seen. Nothing is remembered about an account that is not pinned, so a
+  forged identity on first contact cannot block the genuine one. Heads are
+  signed only by a full device that counts in the result. There is no DNS
+  anchor and no public fallback.
+  Before two accounts can confirm each other, each must let the other read
+  its identity: `dern contacts verify` does that on both sides,
+  `dern anchor --for <account>` does it when handing out a fingerprint, and
+  confirming or sharing with an account does it for that account.
 - **No silent third-party TOFU.** External accounts require explicit
   out-of-band confirmation (comparing a six-digit code with
-  `dern contacts verify`, the fingerprint from `dern anchor`, or a
-  `_dern.<handle>` DNS TXT record for a handle you typed, never one from the
-  DID document) before keys
+  `dern contacts verify`, or the fingerprint from `dern anchor`) before keys
   are wrapped or shared vaults opened; confirmed contacts sync
   encrypted inside `.dern/contacts` / `.dern/index`.
 - **Cascading revocation & PDS withholding resistance.** Revoking a device
@@ -175,9 +192,11 @@ Schemas live in [`lexicons/`](lexicons/) (NSID authority
 
 | Collection / Type | Where | Content |
 | --- | --- | --- |
-| `.root` | public repo | Root ML-DSA-65 and account X-Wing public keys (`rkey = self`) |
-| `.rootRotation` | public repo | Signed `RootRotationRecord` key transition (`rkey = r<seq>-<digest>`, create-only) |
-| `.device` / `.revocation` | public repo | Device certificates (root or device-vouched) and revocations |
+| `.identity` | space type | One identity space per account (`literal:self`), readable only by accounts it grants |
+| `.root` | identity space | Root ML-DSA-65 and account X-Wing public keys (`rkey = r<digest>`, create-only) |
+| `.rootRotation` | identity space | Signed `RootRotationRecord` key transition (`rkey = o<digest>`, create-only) |
+| `.device` / `.revocation` | identity space | Device certificates (root or device-vouched) and revocations (`rkey = d<digest>` / `x<digest>`, create-only) |
+| `.identityHead` | identity space | Signed head listing the digests of every identity record standing after a change, chained by `prev` (`rkey = h<seq>`, create-only) |
 | `.passkeyRecovery` | personal vault | Root-signed PRF envelopes keyed by root digest, with append generations suffixed by slot count |
 | `.vault` / `.pairing` | space types | Space declarations for vaults and ephemeral pairing mailboxes |
 | `.meta` | vault space | Membership log entry with encrypted vault name (`rkey = s<seq>`) |
@@ -220,6 +239,7 @@ dern account remove <did-or-label>
 dern account purge-pds --dry-run                # inspect Dern records/spaces on PDS
 dern account purge-pds --confirm <did>          # delete all Dern PDS data (or --handle on fresh device)
 dern anchor                                     # print <did>#<fingerprint> trust anchor
+dern anchor --for alice.example.com             # ...and let alice read this account's identity
 dern contacts list
 dern contacts sync
 dern contacts verify bob.example.com             # compare a six-digit code; they run it naming you
@@ -271,9 +291,8 @@ dern item download Personal github <blob-id> --out ./restored.txt
 dern item detach Personal github <blob-id>
 
 # Sharing & key rotation
-dern vault share api-prod alice.example.com --role writer --ttl 30d --dns-trust
+dern vault share api-prod alice.example.com --role writer --ttl 30d
 dern vault join at:space/did:plc:.../academy.rawkode.dern.vault/... --trust did:plc:...#<fp>
-dern vault join at:space/did:plc:.../academy.rawkode.dern.vault/... --dns-trust --handle bob.example.com
 dern vault invite api-prod bob.example.com --role reader
 dern vault invite-link api-prod
 dern vault join-link "dern://join/..."

@@ -28,8 +28,8 @@ mod xrpc;
 pub use credential::SpaceCredentials;
 pub use endpoint::{checked_base_url, checked_endpoint, is_loopback_http, public_http_client};
 pub use identity::{
-    DidResolver, PlcResolver, parse_dns_anchor_txt, resolve_dns_anchor, resolve_dns_anchor_at,
-    resolve_handle_dns, resolve_handle_dns_at, resolve_identity, validate_did, validate_handle,
+    DidResolver, PlcResolver, resolve_handle_dns, resolve_handle_dns_at, resolve_identity,
+    validate_did, validate_handle,
 };
 pub use network::{AtprotoNetwork, PdsPurgePlan, PdsPurgeReport};
 pub use stream::{EventStream, RepoEvent, StreamConfig};

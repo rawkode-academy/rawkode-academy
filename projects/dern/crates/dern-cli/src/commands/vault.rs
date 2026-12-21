@@ -8,8 +8,8 @@ use dern_core::ports::{Clock as _, SpacePolicy, SystemClock};
 use dern_core::vault::VaultRef;
 
 use crate::context::{
-    Ctx, DernEngine, authority_anchor_with_dns, confirm_account_with_dns, parse_duration,
-    print_join, print_json, print_warnings, resolve_account, resolve_vault, sanitize_terminal,
+    Ctx, DernEngine, authority_anchor, confirm_account_interactive, parse_duration, print_join,
+    print_json, print_warnings, resolve_account, resolve_vault, sanitize_terminal,
 };
 
 /// Vault subcommands.
@@ -34,15 +34,6 @@ pub enum VaultCommand {
         /// of band. Without it, the fingerprint is shown and you are asked.
         #[arg(long)]
         trust: Option<String>,
-        /// Verify the owner's root anchor against the `_dern.<handle>` DNS
-        /// TXT record of `--handle` before prompting.
-        #[arg(long)]
-        dns_trust: bool,
-        /// The owner's handle, as you know it, for `--dns-trust`. Handles
-        /// from their DID document are not used: whoever could swap the
-        /// root could also list a domain of theirs there.
-        #[arg(long, requires = "dns_trust")]
-        handle: Option<String>,
     },
     /// Show a vault's members.
     Members {
@@ -64,10 +55,6 @@ pub enum VaultCommand {
         /// Skip the fingerprint check for an account not seen before.
         #[arg(long)]
         yes: bool,
-        /// Verify the recipient's root anchor against `_dern.<handle>` DNS TXT
-        /// records before prompting.
-        #[arg(long)]
-        dns_trust: bool,
     },
     /// Remove members whose time is up, rotating keys. Run it from cron.
     Sweep {
@@ -113,10 +100,6 @@ pub enum VaultCommand {
         /// Skip the fingerprint check for an account not seen before.
         #[arg(long)]
         yes: bool,
-        /// Verify the recipient's root anchor against `_dern.<handle>` DNS TXT
-        /// records before prompting.
-        #[arg(long)]
-        dns_trust: bool,
     },
     /// Print a `dern://join/<vault>#<fingerprint>` invite deep link for a vault.
     InviteLink {
@@ -345,21 +328,9 @@ pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
             }
         }
         VaultCommand::List => list_vaults(&engine, ctx.is_json()).await?,
-        VaultCommand::Join {
-            vault,
-            trust,
-            dns_trust,
-            handle,
-        } => {
+        VaultCommand::Join { vault, trust } => {
             let vault = VaultRef::parse(&vault)?;
-            let anchor = authority_anchor_with_dns(
-                &engine,
-                &vault,
-                trust.as_deref(),
-                dns_trust,
-                handle.as_deref(),
-            )
-            .await?;
+            let anchor = authority_anchor(&engine, &vault, trust.as_deref()).await?;
             let view = engine.join_vault(&vault, anchor.as_ref()).await?;
             println!(
                 "Joined \"{}\" ({} item(s)).",
@@ -375,18 +346,8 @@ pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
             role,
             ttl,
             yes,
-            dns_trust,
         } => {
-            share(
-                &engine,
-                &vault,
-                &account,
-                &role,
-                ttl.as_deref(),
-                yes,
-                dns_trust,
-            )
-            .await?;
+            share(&engine, &vault, &account, &role, ttl.as_deref(), yes).await?;
         }
         VaultCommand::Sweep { vault, auto } => return sweep(&engine, vault, auto).await,
         VaultCommand::Unshare { vault, account } => {
@@ -423,11 +384,10 @@ pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
             role,
             ttl,
             yes,
-            dns_trust,
         } => {
             let vault = resolve_vault(&engine, &vault).await?;
             let did = resolve_account(&engine, &account).await?;
-            confirm_account_with_dns(&engine, &did, Some(&account), yes, dns_trust).await?;
+            confirm_account_interactive(&engine, &did, yes).await?;
             let expires = ttl
                 .as_deref()
                 .map(parse_duration)
@@ -618,11 +578,10 @@ async fn share(
     role: &str,
     ttl: Option<&str>,
     yes: bool,
-    dns_trust: bool,
 ) -> Result<()> {
     let vault = resolve_vault(engine, vault).await?;
     let did = resolve_account(engine, account).await?;
-    confirm_account_with_dns(engine, &did, Some(account), yes, dns_trust).await?;
+    confirm_account_interactive(engine, &did, yes).await?;
     let expires = ttl
         .map(parse_duration)
         .transpose()?

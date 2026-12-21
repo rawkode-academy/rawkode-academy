@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use dern_core::keys::DevicePublic;
 use dern_core::pairing::{PairingRole, PendingDevice, Sponsor, SponsorContext};
-use dern_core::ports::{Clock as _, Publisher as _, SystemClock};
+use dern_core::ports::{Clock as _, SystemClock};
 use dern_core::records::DeviceRecord;
 use dern_pairing::{MailboxChannel, PairingTicket, SponsorHooks, drive_sponsor};
 
@@ -76,7 +76,7 @@ impl SponsorHooks for PhoneSponsor<'_> {
 
     async fn publish_device(&self, cert: &DeviceRecord) -> dern_core::Result<()> {
         self.require_unlocked().await?;
-        self.engine.network().publish_device(cert).await
+        self.engine.publish_device(cert).await
     }
 
     async fn wrap_vault_keys(&self, device: &DevicePublic) -> dern_core::Result<()> {

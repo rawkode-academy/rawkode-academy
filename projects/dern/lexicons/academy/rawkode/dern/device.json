@@ -5,7 +5,7 @@
   "defs": {
     "main": {
       "type": "record",
-      "description": "A device certificate, signed by the account's root key or by an enrolled full device that vouches for it. Public. Record key is the device id.",
+      "description": "A device certificate, signed by the account's root key or by an enrolled full device that vouches for it. In the account's identity space. Record key is d<digest of the record>, created once and never replaced.",
       "key": "any",
       "record": {
         "type": "object",

@@ -906,7 +906,7 @@ mod tests {
         use dern_core::keys::{DeviceKind, LocalIdentity};
         use dern_core::nsid;
         use dern_core::ports::memory::{MemoryNetwork, MemoryTrust};
-        use dern_core::ports::{Directory as _, SystemClock, VaultTransport as _};
+        use dern_core::ports::{SystemClock, VaultTransport as _};
         use dern_core::vault::VaultRef;
         use dern_store::{AccountProfile, OAuthSession, SessionConfig};
         use std::collections::BTreeMap;
@@ -967,11 +967,7 @@ mod tests {
             .snapshot(&vref, None)
             .await
             .unwrap();
-        let recs = mem
-            .client(did, "alice.test")
-            .account_records(did)
-            .await
-            .unwrap();
+        let recs = mem.identity_commit(did).records;
         let root_vk = VerifyingKey::from_bytes(&recs.root.as_ref().unwrap().root_key).unwrap();
 
         let client = DernClient::new(dir.path().to_string_lossy().into_owned());
@@ -1024,7 +1020,10 @@ mod tests {
         {
             let store = client.store(&contents).await.unwrap();
             store.pin_root(did, &root_vk).await.unwrap();
-            store.cache_account(did, &recs).await.unwrap();
+            store
+                .commit_identity(did, &mem.identity_commit(did))
+                .await
+                .unwrap();
             store.remember_vault(&vref).await.unwrap();
             store.cache_snapshot(&snap).await.unwrap();
         }

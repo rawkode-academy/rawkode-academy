@@ -32,7 +32,7 @@ use dern_core::fsm::StateMachine as _;
 use dern_core::keys::{DeviceId, DeviceKeys, DeviceKind, LocalIdentity};
 use dern_core::nsid;
 use dern_core::pairing::{Joiner, JoinerContext, PairingRole};
-use dern_core::ports::{Clock as _, Directory as _, Publisher as _, SystemClock};
+use dern_core::ports::{Clock as _, Publisher as _, SystemClock};
 use dern_core::records::RootRecord;
 
 use dern_core::vault::VaultRef;
@@ -1165,7 +1165,7 @@ impl DernClient {
         let me = engine.identity().device.id();
         let did = engine.identity().did.clone();
         let target = DeviceId(device_id);
-        let records = engine.network().account_records(&did).await?;
+        let records = engine.account_records(&did).await?;
         let pinned = engine.trust().pinned_root(&did).await?;
         let remembered = engine.trust().revocations(&did).await?;
         let before = VerifiedAccount::verify(&did, &records, pinned.as_ref(), &remembered)?;
@@ -3218,11 +3218,7 @@ mod tests {
         .unwrap();
         let eng1 = eng1.with_evaluator(Arc::new(CueEvaluator));
         // Vouch device 2 from device 1, and device 3 from device 2.
-        let acc_recs = net
-            .client(did, "alice.test")
-            .account_records(did)
-            .await
-            .unwrap();
+        let acc_recs = net.identity_commit(did).records;
         let root_rec = acc_recs.root.clone().unwrap();
         let root_vk = dern_core::crypto::VerifyingKey::from_bytes(&root_rec.root_key).unwrap();
         let d2 = DeviceKeys::generate();
@@ -3247,21 +3243,11 @@ mod tests {
             SystemClock.now(),
         )
         .unwrap();
-        net.client(did, "alice.test")
-            .publish_device(&cert2)
-            .await
-            .unwrap();
-        net.client(did, "alice.test")
-            .publish_device(&cert3)
-            .await
-            .unwrap();
+        eng1.publish_device(&cert2).await.unwrap();
+        eng1.publish_device(&cert3).await.unwrap();
 
         // Simulate vouch cascade: revoking tablet (d2) cascades to watch (d3).
-        let all_recs = net
-            .client(did, "alice.test")
-            .account_records(did)
-            .await
-            .unwrap();
+        let all_recs = net.identity_commit(did).records;
         let pinned_vk = VerifyingKey::from_bytes(&root_rec.root_key).unwrap();
         let before = VerifiedAccount::verify(
             did,
@@ -3490,15 +3476,13 @@ mod tests {
             .snapshot(&vref, None)
             .await
             .unwrap();
-        let recs = net
-            .client(did, "alice.test")
-            .account_records(did)
-            .await
-            .unwrap();
         {
             let store = client.store(&contents).await.unwrap();
             store.pin_root(did, &pinned_vk).await.unwrap();
-            store.cache_account(did, &recs).await.unwrap();
+            store
+                .commit_identity(did, &net.identity_commit(did))
+                .await
+                .unwrap();
             store.remember_vault(&vref).await.unwrap();
             store.cache_snapshot(&snap).await.unwrap();
         }
@@ -3763,6 +3747,9 @@ mod tests {
         base: String,
         public_records: std::collections::BTreeMap<String, Vec<(String, serde_json::Value)>>,
         spaces: std::collections::BTreeMap<String, Vec<(String, String)>>,
+        // Record values by (space, collection, rkey), for spaces whose
+        // contents a test reads back, such as the identity space.
+        space_values: std::collections::BTreeMap<(String, String, String), serde_json::Value>,
         revoked_sessions: usize,
         last_oauth_state: Option<String>,
         last_oauth_redirect: Option<String>,
@@ -3966,9 +3953,14 @@ mod tests {
                 if let Some(list) = st.spaces.get(space) {
                     let records: Vec<serde_json::Value> = list
                         .iter()
-                        .map(
-                            |(c, r)| serde_json::json!({ "collection": c, "rkey": r, "value": {} }),
-                        )
+                        .map(|(c, r)| {
+                            let value = st
+                                .space_values
+                                .get(&(space.to_owned(), c.clone(), r.clone()))
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            serde_json::json!({ "collection": c, "rkey": r, "value": value })
+                        })
                         .collect();
                     (200, serde_json::json!({ "records": records }).to_string())
                 } else {
@@ -3984,16 +3976,41 @@ mod tests {
                 let space = req["space"].as_str().unwrap_or_default().to_owned();
                 let coll = req["collection"].as_str().unwrap_or_default().to_owned();
                 let rkey = req["rkey"].as_str().unwrap_or_default().to_owned();
+                st.space_values.insert(
+                    (space.clone(), coll.clone(), rkey.clone()),
+                    req["record"].clone(),
+                );
                 let list = st.spaces.entry(space).or_default();
                 list.retain(|(c, k)| !(c == &coll && k == &rkey));
                 list.push((coll, rkey));
                 (200, serde_json::json!({ "cid": "cid-1" }).to_string())
+            }
+            "/xrpc/com.atproto.space.createRecord" => {
+                let req: serde_json::Value = serde_json::from_slice(body).unwrap();
+                let space = req["space"].as_str().unwrap_or_default().to_owned();
+                let coll = req["collection"].as_str().unwrap_or_default().to_owned();
+                let rkey = req["rkey"].as_str().unwrap_or_default().to_owned();
+                let list = st.spaces.entry(space.clone()).or_default();
+                if list.iter().any(|(c, k)| c == &coll && k == &rkey) {
+                    (
+                        409,
+                        serde_json::json!({ "error": "RecordAlreadyExists", "message": "taken" })
+                            .to_string(),
+                    )
+                } else {
+                    list.push((coll.clone(), rkey.clone()));
+                    st.space_values
+                        .insert((space, coll, rkey), req["record"].clone());
+                    (200, serde_json::json!({ "cid": "cid-1" }).to_string())
+                }
             }
             "/xrpc/com.atproto.space.deleteRecord" => {
                 let req: serde_json::Value = serde_json::from_slice(body).unwrap();
                 let space = req["space"].as_str().unwrap_or_default();
                 let coll = req["collection"].as_str().unwrap_or_default();
                 let rkey = req["rkey"].as_str().unwrap_or_default();
+                st.space_values
+                    .remove(&(space.to_owned(), coll.to_owned(), rkey.to_owned()));
                 if let Some(list) = st.spaces.get_mut(space) {
                     list.retain(|(c, k)| !(c == coll && k == rkey));
                 }
@@ -4003,6 +4020,7 @@ mod tests {
                 let req: serde_json::Value = serde_json::from_slice(body).unwrap();
                 let space = req["space"].as_str().unwrap_or_default();
                 st.spaces.remove(space);
+                st.space_values.retain(|(s, _, _), _| s != space);
                 (200, serde_json::json!({}).to_string())
             }
             _ => (404, serde_json::json!({ "error": "NotFound" }).to_string()),

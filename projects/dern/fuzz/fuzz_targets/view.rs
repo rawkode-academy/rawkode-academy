@@ -56,6 +56,11 @@ fn fixture() -> &'static Fixture {
             let (bob, _) = init("did:plc:bob").await.unwrap();
             let (carol, _) = init("did:plc:carol").await.unwrap();
             for other in [&bob, &carol] {
+                // Confirming needs each side to read the other's identity.
+                let readers = [other.trust_anchor().await.unwrap().did].into();
+                alice.share_identity_with(&readers).await.unwrap();
+                let readers = ["did:plc:alice".to_owned()].into();
+                other.share_identity_with(&readers).await.unwrap();
                 alice
                     .confirm_account(&other.trust_anchor().await.unwrap())
                     .await

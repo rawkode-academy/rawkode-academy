@@ -21,7 +21,7 @@ use crate::introduction::{IntroductionPost, IntroductionRole};
 use crate::membership::Role;
 use crate::nsid;
 use crate::pairing::PairingPost;
-use crate::records::{DeviceRecord, RawRecord, RevocationRecord, RootRecord, RootRotationRecord};
+use crate::records::RawRecord;
 use crate::rotation::Rotation;
 use crate::travel::TravelModeState;
 use crate::vault::VaultRef;
@@ -70,10 +70,18 @@ impl Space {
     }
 }
 
+/// One account's identity space: its records and who may read it.
+#[derive(Default, Clone)]
+struct IdentitySpace {
+    records: BTreeMap<(String, String), serde_json::Value>,
+    readers: BTreeSet<String>,
+}
+
 #[derive(Default)]
 struct World {
     handles: BTreeMap<String, String>,
-    public: BTreeMap<String, AccountRecords>,
+    /// Identity spaces by owner.
+    identities: BTreeMap<String, IdentitySpace>,
     spaces: BTreeMap<VaultRef, Space>,
     blobs: BTreeMap<(String, String), Vec<u8>>,
     next_skey: u64,
@@ -289,10 +297,122 @@ impl MemoryNetwork {
             .contains_key(&(host.to_owned(), session.to_owned()))
     }
 
-    /// Mutates an account's published records, as a malicious PDS might.
-    pub fn tamper_account(&self, did: &str, f: impl FnOnce(&mut AccountRecords)) {
+    /// Mutates the records an account's identity space serves, as a
+    /// malicious PDS might. Creates the space if there is none.
+    pub fn tamper_identity(&self, did: &str, f: impl FnOnce(&mut Vec<RawRecord>)) {
         let mut w = self.world.lock().expect("lock");
-        f(w.public.entry(did.into()).or_default());
+        let space = w.identities.entry(did.into()).or_default();
+        let mut records: Vec<RawRecord> = space
+            .records
+            .iter()
+            .map(|((collection, rkey), value)| RawRecord {
+                collection: collection.clone(),
+                rkey: rkey.clone(),
+                value: value.clone(),
+            })
+            .collect();
+        f(&mut records);
+        space.records = records
+            .into_iter()
+            .map(|r| ((r.collection, r.rkey), r.value))
+            .collect();
+    }
+
+    /// Writes `records` into `did`'s identity space, as they are, with the
+    /// next head signed by `signer`, as a client would but without
+    /// checking anything: for tests that build accounts by hand. Nobody
+    /// else may read the space until granted.
+    ///
+    /// # Panics
+    ///
+    /// If the heads already there do not form a chain.
+    pub fn publish_identity(
+        &self,
+        did: &str,
+        records: &crate::cert::AccountRecords,
+        signer: &crate::keys::DeviceKeys,
+    ) {
+        let served = self.identity_of(did);
+        let prev = if served.is_empty() {
+            None
+        } else {
+            crate::identity::writer_state(did, &served, None)
+                .expect("identity heads chain")
+                .head
+        };
+        let head = crate::identity::sign_head(
+            did,
+            prev,
+            records,
+            &signer.id(),
+            signer.signer(),
+            1_700_000_000,
+        );
+        let mut w = self.world.lock().expect("lock");
+        let space = w.identities.entry(did.to_owned()).or_default();
+        for raw in crate::identity::raws(did, records)
+            .into_iter()
+            .chain([head.raw()])
+        {
+            space.records.insert((raw.collection, raw.rkey), raw.value);
+        }
+    }
+
+    /// An account's identity as its space shows it now, verified from
+    /// scratch with nothing pinned, for seeding a trust store in tests.
+    ///
+    /// # Panics
+    ///
+    /// If the identity space does not verify.
+    #[must_use]
+    pub fn identity_commit(&self, did: &str) -> crate::identity::IdentityCommit {
+        crate::identity::check(
+            did,
+            &self.identity_of(did),
+            None,
+            None,
+            &std::collections::BTreeSet::new(),
+        )
+        .expect("identity verifies")
+    }
+
+    /// Every record in an account's identity space, whoever may read it.
+    #[must_use]
+    pub fn identity_of(&self, did: &str) -> Vec<RawRecord> {
+        let w = self.world.lock().expect("lock");
+        w.identities.get(did).map_or_else(Vec::new, |space| {
+            space
+                .records
+                .iter()
+                .map(|((collection, rkey), value)| RawRecord {
+                    collection: collection.clone(),
+                    rkey: rkey.clone(),
+                    value: value.clone(),
+                })
+                .collect()
+        })
+    }
+
+    /// Deletes an account's identity space, as a host might.
+    pub fn delete_identity(&self, did: &str) {
+        self.world.lock().expect("lock").identities.remove(did);
+    }
+
+    /// Lets `reader` read `did`'s identity space, as a host might without
+    /// the owner asking.
+    pub fn grant_identity_behind_owners_back(&self, did: &str, reader: &str) {
+        if let Some(space) = self.world.lock().expect("lock").identities.get_mut(did) {
+            space.readers.insert(reader.into());
+        }
+    }
+
+    /// Whether `reader` may read `did`'s identity space.
+    #[must_use]
+    pub fn identity_readers(&self, did: &str) -> BTreeSet<String> {
+        let w = self.world.lock().expect("lock");
+        w.identities
+            .get(did)
+            .map_or_else(BTreeSet::new, |s| s.readers.clone())
     }
 }
 
@@ -462,14 +582,42 @@ impl Directory for MemoryClient {
             .ok_or_else(|| Error::NotFound(format!("handle {handle}")))
     }
 
-    async fn account_records(&self, did: &str) -> Result<AccountRecords> {
+    async fn identity_records(&self, did: &str) -> Result<Vec<RawRecord>> {
         self.reachable()?;
         if self.with(|w| w.failing.contains(did)) {
             return Err(Error::port("network", format!("{did}'s host failed")));
         }
-        Ok(self
-            .with(|w| w.public.get(did).cloned())
-            .unwrap_or_default())
+        let space = self.with(|w| {
+            w.identities
+                .get(did)
+                .filter(|s| w.leaky || did == self.did || s.readers.contains(&self.did))
+                .cloned()
+        });
+        // A space this account may not read looks exactly like one that
+        // does not exist, as `SpaceNotFound` does on a PDS.
+        let space = space.ok_or_else(|| Error::NotFound(format!("identity space of {did}")))?;
+        Ok(space
+            .records
+            .into_iter()
+            .map(|((collection, rkey), value)| RawRecord {
+                collection,
+                rkey,
+                value,
+            })
+            .collect())
+    }
+}
+
+impl MemoryClient {
+    fn with_identity<T>(&self, f: impl FnOnce(&mut IdentitySpace) -> Result<T>) -> Result<T> {
+        self.reachable()?;
+        self.with(|w| {
+            let space = w
+                .identities
+                .get_mut(&self.did)
+                .ok_or_else(|| Error::NotFound(format!("identity space of {}", self.did)))?;
+            f(space)
+        })
     }
 }
 
@@ -479,53 +627,70 @@ impl Publisher for MemoryClient {
         &self.did
     }
 
-    async fn publish_root(&self, record: &RootRecord) -> Result<()> {
-        self.with(|w| w.public.entry(self.did.clone()).or_default().root = Some(record.clone()));
+    async fn create_identity_space(&self) -> Result<()> {
+        self.reachable()?;
+        self.with(|w| {
+            w.identities.entry(self.did.clone()).or_default();
+        });
         Ok(())
     }
 
-    async fn publish_root_rotation(&self, record: &RootRotationRecord) -> Result<()> {
-        self.with(|w| {
-            let acct = w.public.entry(self.did.clone()).or_default();
-            if acct
-                .root_rotations
-                .iter()
-                .any(|r| r.rkey(&self.did) == record.rkey(&self.did))
-            {
-                return Err(Error::port("conflict", "root rotation record exists"));
-            }
-            acct.root_rotations.push(record.clone());
-            acct.root_rotations.sort_by_key(|r| r.seq);
+    async fn put_identity_record(&self, record: &RawRecord) -> Result<()> {
+        let refused = self.with(|w| w.refused.contains(&record.collection));
+        if refused {
+            return Err(Error::port("network", "write refused"));
+        }
+        self.with_identity(|space| {
+            space.records.insert(
+                (record.collection.clone(), record.rkey.clone()),
+                record.value.clone(),
+            );
             Ok(())
         })
     }
 
-    async fn withdraw_root_rotation(&self, record: &RootRotationRecord) -> Result<()> {
-        self.with(|w| {
-            if let Some(acct) = w.public.get_mut(&self.did) {
-                acct.root_rotations
-                    .retain(|r| r.rkey(&self.did) != record.rkey(&self.did));
+    async fn create_identity_record(&self, record: &RawRecord) -> Result<()> {
+        let refused = self.with(|w| w.refused.contains(&record.collection));
+        if refused {
+            return Err(Error::port("network", "write refused"));
+        }
+        self.with_identity(|space| {
+            let key = (record.collection.clone(), record.rkey.clone());
+            if space.records.contains_key(&key) {
+                return Err(Error::port("conflict", "identity record exists"));
             }
-        });
-        Ok(())
+            space.records.insert(key, record.value.clone());
+            Ok(())
+        })
     }
 
-    async fn publish_device(&self, record: &DeviceRecord) -> Result<()> {
-        self.with(|w| {
-            let acct = w.public.entry(self.did.clone()).or_default();
-            acct.devices.retain(|d| d.device_id != record.device_id);
-            acct.devices.push(record.clone());
-        });
-        Ok(())
+    async fn delete_identity_record(&self, collection: &str, rkey: &str) -> Result<()> {
+        self.with_identity(|space| {
+            space
+                .records
+                .remove(&(collection.to_owned(), rkey.to_owned()));
+            Ok(())
+        })
     }
 
-    async fn publish_revocation(&self, record: &RevocationRecord) -> Result<()> {
-        self.with(|w| {
-            let revocations = &mut w.public.entry(self.did.clone()).or_default().revocations;
-            revocations.retain(|r| !(r.device_id == record.device_id && r.sig == record.sig));
-            revocations.push(record.clone());
-        });
-        Ok(())
+    async fn identity_readers(&self) -> Result<BTreeSet<String>> {
+        self.with_identity(|space| Ok(space.readers.clone()))
+    }
+
+    async fn grant_identity_readers(&self, dids: &BTreeSet<String>) -> Result<()> {
+        self.with_identity(|space| {
+            space
+                .readers
+                .extend(dids.iter().filter(|d| **d != self.did).cloned());
+            Ok(())
+        })
+    }
+
+    async fn revoke_identity_readers(&self, dids: &BTreeSet<String>) -> Result<()> {
+        self.with_identity(|space| {
+            space.readers.retain(|d| !dids.contains(d));
+            Ok(())
+        })
     }
 }
 
@@ -1008,6 +1173,7 @@ struct TrustState {
     revoked: BTreeMap<String, BTreeSet<crate::keys::DeviceId>>,
     cache: BTreeMap<VaultRef, VaultSnapshot>,
     accounts: BTreeMap<String, AccountRecords>,
+    identity_heads: BTreeMap<String, crate::identity::Marker>,
     known: BTreeSet<VaultRef>,
     rotations: BTreeMap<VaultRef, Rotation>,
     item_index: BTreeMap<(VaultRef, String), IndexedItemMeta>,
@@ -1144,12 +1310,41 @@ impl MemoryTrust {
         self.state.lock().expect("lock").cache.get(vault).cloned()
     }
 
-    fn cache_account_inner(&self, did: &str, records: &AccountRecords) {
-        self.state
-            .lock()
-            .expect("lock")
-            .accounts
-            .insert(did.into(), records.clone());
+    fn commit_identity_inner(
+        &self,
+        did: &str,
+        commit: &crate::identity::IdentityCommit,
+    ) -> Result<()> {
+        let mut guard = self.state.lock().expect("lock");
+        if let (Some((seq, digest)), Some((new_seq, new_digest))) =
+            (guard.identity_heads.get(did), commit.head)
+            && (*seq > new_seq || (*seq == new_seq && *digest != new_digest))
+        {
+            return Err(Error::Rollback(format!("identity of {did}")));
+        }
+        if let Some((old, new)) = &commit.pin {
+            match guard.pins.get(did) {
+                Some(existing) if existing == old || existing == new => {}
+                _ => {
+                    return Err(Error::RootKeyChanged {
+                        did: did.to_owned(),
+                    });
+                }
+            }
+            guard.pins.insert(did.into(), new.clone());
+        }
+        if let Some(revoked) = &commit.revocations {
+            guard
+                .revoked
+                .entry(did.into())
+                .or_default()
+                .extend(revoked.iter().cloned());
+        }
+        if let Some(head) = commit.head {
+            guard.identity_heads.insert(did.into(), head);
+        }
+        guard.accounts.insert(did.into(), commit.records.clone());
+        Ok(())
     }
 
     fn cached_account_inner(&self, did: &str) -> Option<AccountRecords> {
@@ -1552,15 +1747,6 @@ impl MemoryTrust {
     }
 
     /// Stores an account's verified published records.
-    pub fn cache_account(
-        &self,
-        did: &str,
-        records: &AccountRecords,
-    ) -> impl std::future::Future<Output = Result<()>> {
-        self.cache_account_inner(did, records);
-        std::future::ready(Ok(()))
-    }
-
     /// Loads an account's cached records.
     pub fn cached_account(
         &self,
@@ -1779,6 +1965,24 @@ impl PinStore for MemoryTrust {
     ) -> Result<()> {
         self.set_pinned_root_inner(did, expected_old, new_key)
     }
+
+    async fn identity_head(&self, did: &str) -> Result<Option<crate::identity::Marker>> {
+        Ok(self
+            .state
+            .lock()
+            .expect("lock")
+            .identity_heads
+            .get(did)
+            .copied())
+    }
+
+    async fn commit_identity(
+        &self,
+        did: &str,
+        commit: &crate::identity::IdentityCommit,
+    ) -> Result<()> {
+        self.commit_identity_inner(did, commit)
+    }
 }
 
 #[async_trait]
@@ -1904,11 +2108,6 @@ impl VaultCacheStore for MemoryTrust {
 
     async fn cached_snapshot(&self, vault: &VaultRef) -> Result<Option<VaultSnapshot>> {
         Ok(self.cached_snapshot_inner(vault))
-    }
-
-    async fn cache_account(&self, did: &str, records: &AccountRecords) -> Result<()> {
-        self.cache_account_inner(did, records);
-        Ok(())
     }
 
     async fn cached_account(&self, did: &str) -> Result<Option<AccountRecords>> {

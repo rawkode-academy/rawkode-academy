@@ -3800,6 +3800,12 @@ async fn agent_name_lookup_does_not_pass_over_a_vault_that_fails_to_open() {
     )
     .await
     .unwrap();
+    // Bob lets Alice read his identity, as confirming her would.
+    bob.share_identity_with(&std::collections::BTreeSet::from([
+        "did:plc:alice".to_owned()
+    ]))
+    .await
+    .unwrap();
     alice
         .confirm_account(&bob.trust_anchor().await.unwrap())
         .await

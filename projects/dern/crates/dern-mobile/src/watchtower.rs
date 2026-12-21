@@ -911,7 +911,7 @@ mod tests {
         use dern_core::item::{ItemType, UrlBinding, UrlMatchMode};
         use dern_core::keys::{DeviceKind, LocalIdentity};
         use dern_core::ports::memory::MemoryNetwork;
-        use dern_core::ports::{Directory as _, SpacePolicy, VaultTransport as _};
+        use dern_core::ports::{SpacePolicy, VaultTransport as _};
         use dern_core::vault::VaultRef;
         use dern_cue::CueEvaluator;
         use dern_store::{AccountProfile, OAuthSession, SessionConfig, TursoTrustStore};
@@ -989,11 +989,6 @@ mod tests {
             .unwrap();
 
         let did = seed_eng.identity().did.clone();
-        let acc_records = net
-            .client(&did, "alice.test")
-            .account_records(&did)
-            .await
-            .unwrap();
         let snap = net
             .client(&did, "alice.test")
             .snapshot(&vref, None)
@@ -1053,7 +1048,10 @@ mod tests {
         {
             let store = client.store(&contents).await.unwrap();
             store.pin_root(&did, &root_vk).await.unwrap();
-            store.cache_account(&did, &acc_records).await.unwrap();
+            store
+                .commit_identity(&did, &net.identity_commit(&did))
+                .await
+                .unwrap();
             store.remember_vault(&vref).await.unwrap();
             store.cache_snapshot(&snap).await.unwrap();
         }

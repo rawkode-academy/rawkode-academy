@@ -95,6 +95,11 @@ run_fails certs.qnt certs noDeepChain 10 8
 run_fails certs.qnt certs witnessVerifyChainBlindWithoutCrl 10 8
 run_fails certs.qnt certs witnessNoRootRotation 10 8
 
+run_holds identity.qnt identity safety 12 8
+run_fails identity.qnt identityWithoutMarker safety 12 8
+run_fails identity.qnt identity witnessNoRevocationSeen 12 8
+run_fails identity.qnt identity witnessNoForgedAccepted 12 8
+
 run_holds rollback.qnt rollback safety 20 8
 run_fails rollback.qnt rollback witnessNoProgress 20 8
 run_fails rollback.qnt rollback witnessBundleNoProgress 20 8

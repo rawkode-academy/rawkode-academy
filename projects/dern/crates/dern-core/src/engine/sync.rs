@@ -450,6 +450,51 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok((snapshot, fresh, cursors, unsynced))
     }
 
+    /// Verifies vault members with no repository in this snapshot, who can
+    /// still hold an envelope, so their revocations count before a write.
+    async fn verify_missing_members(
+        &self,
+        missing: Vec<String>,
+        accounts: &mut BTreeMap<String, VerifiedAccount>,
+        warnings: &mut Vec<String>,
+        can_repair: &mut bool,
+        tolerate: bool,
+    ) -> Result<()> {
+        for did in missing {
+            match self.verified_account(&did).await {
+                Ok(account) => {
+                    accounts.insert(did, account);
+                }
+                // A member who has not opened this vault since joining
+                // has not let this account read their identity yet, so
+                // there is nothing of theirs to check. One this device
+                // has read before cannot vanish quietly: that is how a
+                // host would hide a revocation.
+                Err(e @ Error::NotFound(_)) if self.trust.cached_account(&did).await?.is_none() => {
+                    *can_repair = false;
+                    warnings.push(format!("cannot verify vault member {did} yet: {e}"));
+                }
+                Err(e) if tolerate => {
+                    *can_repair = false;
+                    warnings.push(format!("cannot verify vault member {did}: {e}"));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Every member needs to read this account's identity to verify what
+    /// it writes here. Granting is idempotent and only adds.
+    async fn share_identity_with_members(&self, view: &VaultView, warnings: &mut Vec<String>) {
+        let members: BTreeSet<String> = view.log.members().into_keys().collect();
+        if let Err(e) = self.share_identity_with(&members).await {
+            warnings.push(format!(
+                "could not let this vault's members read this account: {e}"
+            ));
+        }
+    }
+
     async fn sync_view(
         &self,
         vault: &VaultRef,
@@ -484,19 +529,18 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .filter(|did| !accounts.contains_key(did))
             .collect();
         if !missing.is_empty() && fresh {
-            for did in missing {
-                match self.verified_account(&did).await {
-                    Ok(account) => {
-                        accounts.insert(did, account);
-                    }
-                    Err(e) if allow_cached || rotating => {
-                        can_repair = false;
-                        warnings.push(format!("cannot verify vault member {did}: {e}"));
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+            self.verify_missing_members(
+                missing,
+                &mut accounts,
+                &mut warnings,
+                &mut can_repair,
+                allow_cached || rotating,
+            )
+            .await?;
             (view, item_hw) = self.build_view(&snapshot, &accounts).await?;
+        }
+        if fresh {
+            self.share_identity_with_members(&view, &mut warnings).await;
         }
         view.warnings.splice(0..0, warnings);
         view.unsynced = unsynced;
@@ -1169,6 +1213,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 "the authority cannot change its own grant".into(),
             ));
         }
+        self.share_identity_with(&BTreeSet::from([did.to_owned()]))
+            .await?;
         self.confirmed_account(did).await?;
         let mut members = view.log.members();
         let previous = members.insert(did.into(), role);

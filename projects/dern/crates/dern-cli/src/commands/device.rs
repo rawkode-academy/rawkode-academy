@@ -421,7 +421,7 @@ impl SponsorHooks for SponsorUi<'_> {
     }
 
     async fn publish_device(&self, cert: &DeviceRecord) -> dern_core::Result<()> {
-        self.engine.network().publish_device(cert).await
+        self.engine.publish_device(cert).await
     }
 
     async fn wrap_vault_keys(&self, device: &DevicePublic) -> dern_core::Result<()> {

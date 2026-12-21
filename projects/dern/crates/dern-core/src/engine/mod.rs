@@ -25,6 +25,7 @@ use crate::view::VaultView;
 
 mod account;
 mod enterprise;
+mod identity;
 mod import_check;
 mod items;
 mod passkeys;
@@ -37,6 +38,7 @@ mod tests;
 
 pub use account::{RecoveryRotation, RevokeOutcome};
 pub use enterprise::{AccountIndex, VaultMetaEntry};
+pub use identity::ReaderReconciliation;
 pub use items::{
     BatchAttachment, BatchItem, BatchWrite, CompactionReport, ItemConflict, ItemInput,
     OutboxConflict, OutboxFlushReport, ResolvedItem, RichItemInput, VaultConfig,
@@ -64,6 +66,8 @@ pub struct Engine<N, T, C> {
     pub(super) me: LocalIdentity,
     pub(super) evaluator: Arc<dyn Evaluator>,
     pub(super) views: Mutex<ViewCache>,
+    /// Accounts this engine already let read the account's identity.
+    pub(super) granted: Mutex<BTreeSet<String>>,
 }
 
 /// Verified views kept in memory while the engine lives, so reads need not
@@ -89,6 +93,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             me,
             evaluator: Arc::new(PassThrough),
             views: Mutex::default(),
+            granted: Mutex::default(),
         }
     }
 

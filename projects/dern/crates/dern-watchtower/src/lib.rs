@@ -1761,6 +1761,13 @@ mod tests {
         .unwrap();
 
         for other in [&bob, &carol] {
+            // Each lets Alice read their identity, as confirming her would.
+            other
+                .share_identity_with(&std::collections::BTreeSet::from([
+                    "did:plc:alice".to_owned()
+                ]))
+                .await
+                .unwrap();
             alice
                 .confirm_account(&other.trust_anchor().await.unwrap())
                 .await

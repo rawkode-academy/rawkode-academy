@@ -36,6 +36,7 @@ pub mod error;
 pub mod export_auth;
 pub mod fsm;
 pub mod generate;
+pub mod identity;
 pub mod introduction;
 pub mod item;
 pub mod keys;

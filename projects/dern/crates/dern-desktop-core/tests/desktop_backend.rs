@@ -15,7 +15,7 @@ use dern_agent::{
     ActionKind, ApprovalHandler, ClipboardBackend, ClockSource, LockReason, LockTrigger,
     MockClipboardBackend, NoopLockWatcher, OsLockWatcher,
 };
-use dern_core::cert::{certify_device, sign_root, vouch_for_device};
+use dern_core::cert::{AccountRecords, certify_device, sign_root, vouch_for_device};
 use dern_core::device::{DeviceEvent, DeviceState};
 use dern_core::encoding::Bytes;
 use dern_core::engine::{Engine, RichItemInput};
@@ -26,7 +26,7 @@ use dern_core::item::{
 use dern_core::keys::{AccountKeys, DeviceKeys, DeviceKind, LocalIdentity};
 use dern_core::passkey::{PasskeyCreateRequest, create_credential, export_cxf};
 use dern_core::ports::memory::{MemoryClient, MemoryNetwork, MemoryTrust};
-use dern_core::ports::{Directory as _, Publisher as _, SpacePolicy, SystemClock};
+use dern_core::ports::{SpacePolicy, SystemClock};
 use dern_cue::CueEvaluator;
 use dern_cue::core_types;
 use dern_desktop_core::backend::{
@@ -173,8 +173,15 @@ async fn setup_account(
         100,
     )
     .expect("certify");
-    client.publish_root(&root).await.expect("publish root");
-    client.publish_device(&cert).await.expect("publish device");
+    net.publish_identity(
+        did,
+        &AccountRecords {
+            root: Some(root),
+            devices: vec![cert],
+            ..AccountRecords::default()
+        },
+        &dev,
+    );
     trust
         .pin_root(did, &acct.root().verifying_key())
         .await
@@ -244,9 +251,9 @@ async fn build_rig_with(
         102,
     )
     .expect("vouch C");
-    let p_client = net.client(&personal_did, "alice.test");
-    p_client.publish_device(&cert_b).await.expect("pub B");
-    p_client.publish_device(&cert_c).await.expect("pub C");
+    let mut p_records = net.identity_commit(&personal_did).records;
+    p_records.devices.extend([cert_b, cert_c]);
+    net.publish_identity(&personal_did, &p_records, &p_dev);
 
     // Seed rich #Login, #Database, and #Passkey items
     let p_vref = dern_core::vault::VaultRef::parse(&p_vault).expect("vref");
@@ -1084,11 +1091,7 @@ async fn device_vouch_tree_cascade_revoke_qr_pairing_team() {
     // Team sharing + TTL grants
     let bob_did = "did:plc:bobmember0001";
     let bob_acct = AccountKeys::generate();
-    let bob_client = rig.net.client(bob_did, "bob.test");
-    bob_client
-        .publish_root(&sign_root(bob_did, &bob_acct, 100))
-        .await
-        .unwrap();
+    publish_teammate(&rig, bob_did, &bob_acct);
     let shared_vault = rig
         .backend
         .create_vault("Engineering", false)
@@ -2180,8 +2183,38 @@ impl DesktopFactory for MockOnboardingFactory {
     }
 }
 
+/// Publishes an account for a teammate of the rig's personal account, with
+/// one device, and lets the personal account read it.
+fn publish_teammate(rig: &TestRig, did: &str, acct: &AccountKeys) {
+    // Registers the handle `bob.test` for `did`.
+    let _ = rig.net.client(did, "bob.test");
+    let dev = DeviceKeys::generate();
+    let cert = certify_device(
+        did,
+        acct.root(),
+        &dev.public(),
+        "laptop",
+        DeviceKind::Full,
+        100,
+    )
+    .expect("certify");
+    rig.net.publish_identity(
+        did,
+        &AccountRecords {
+            root: Some(sign_root(did, acct, 100)),
+            devices: vec![cert],
+            ..AccountRecords::default()
+        },
+        &dev,
+    );
+    rig.net
+        .grant_identity_behind_owners_back(did, &rig.personal_did);
+}
+
 struct AutoApproveSponsorHooks {
-    client: MemoryClient,
+    net: MemoryNetwork,
+    did: String,
+    signer: DeviceKeys,
 }
 
 #[async_trait::async_trait]
@@ -2194,7 +2227,10 @@ impl SponsorHooks for AutoApproveSponsorHooks {
         &self,
         cert: &dern_core::records::DeviceRecord,
     ) -> dern_core::Result<()> {
-        self.client.publish_device(cert).await
+        let mut records = self.net.identity_commit(&self.did).records;
+        records.devices.push(cert.clone());
+        self.net.publish_identity(&self.did, &records, &self.signer);
+        Ok(())
     }
 
     async fn wrap_vault_keys(
@@ -2404,9 +2440,15 @@ async fn onboarding_oauth_passkey_init_recovery_and_pairing_flows() {
     let decoded_ticket = PairingTicket::decode(&ticket_str).expect("decode ticket");
 
     let sponsor_client = net_rec.client(rec_did, "recover.test");
-    let sponsor_records = sponsor_client.account_records(rec_did).await.expect("recs");
+    let sponsor_records = net_rec.identity_commit(rec_did).records;
+    let sponsor_signer = dev_a.clone();
     let root_rec = sponsor_records.root.clone().expect("root");
-    let cert_a = sponsor_records.devices.first().cloned().expect("cert_a");
+    let cert_a = sponsor_records
+        .devices
+        .iter()
+        .find(|d| d.device_id == dev_a.id())
+        .cloned()
+        .expect("cert_a");
     let sponsor_machine = dern_core::pairing::Sponsor::new(dern_core::pairing::SponsorContext {
         secret: decoded_ticket.secret.clone(),
         did: rec_did.to_owned(),
@@ -2424,12 +2466,16 @@ async fn onboarding_oauth_passkey_init_recovery_and_pairing_flows() {
     )
     .await
     .expect("sponsor channel");
+    let sponsor_net = net_rec.clone();
+    let sponsor_did = rec_did.to_owned();
     let sponsor_task = tokio::spawn(async move {
         drive_sponsor(
             sponsor_machine,
             &mut sponsor_channel,
             &AutoApproveSponsorHooks {
-                client: sponsor_client,
+                net: sponsor_net,
+                did: sponsor_did,
+                signer: sponsor_signer,
             },
         )
         .await
@@ -3549,11 +3595,7 @@ async fn pairing_sponsor_confirm_and_owner_share_require_reauth_and_lock_cancels
 
     let bob_did = "did:plc:bob7777777777777777777";
     let bob_acct = AccountKeys::generate();
-    let bob_client = rig.net.client(bob_did, "bob.test");
-    bob_client
-        .publish_root(&sign_root(bob_did, &bob_acct, 100))
-        .await
-        .unwrap();
+    publish_teammate(&rig, bob_did, &bob_acct);
     let check = rig.backend.check_account("bob.test").await.expect("check");
     assert!(
         rig.backend

@@ -1627,7 +1627,10 @@ mod tests {
                 .pin_root(did, &VerifyingKey::from_bytes(&root.root_key).unwrap())
                 .await
                 .unwrap();
-            store.cache_account(did, &acct_records).await.unwrap();
+            store
+                .commit_identity(did, &mem.identity_commit(did))
+                .await
+                .unwrap();
             store.cache_snapshot(&snapshot).await.unwrap();
             store.remember_vault(&vault_ref).await.unwrap();
         }

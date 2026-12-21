@@ -5,8 +5,8 @@
   "defs": {
     "main": {
       "type": "record",
-      "description": "An account's Dern root key (ML-DSA-65) and account key (X-Wing). Public.",
-      "key": "literal:self",
+      "description": "An account's Dern root key (ML-DSA-65) and account key (X-Wing). In the account's identity space. Record key is r<digest of the record>, created once and never replaced.",
+      "key": "any",
       "record": {
         "type": "object",
         "required": [

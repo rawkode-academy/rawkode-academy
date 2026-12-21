@@ -5,7 +5,6 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use dern_core::bundle::TrustAnchor;
 use dern_core::{Error, Result};
 use reqwest::header::HeaderMap;
 use url::{Host, Url};
@@ -613,92 +612,6 @@ fn unquote_dns_txt(raw: &str) -> Result<String> {
     Ok(out)
 }
 
-/// Parses a `_dern.<handle>` DNS TXT record payload into a [`TrustAnchor`].
-///
-/// Accepts either bare `<did>#<fingerprint>` or key-value records such as
-/// `v=dern1; anchor=<did>#<fingerprint>` (with optional DNS TXT chunk quoting).
-pub fn parse_dns_anchor_txt(raw: &str) -> Result<TrustAnchor> {
-    let text = unquote_dns_txt(raw)?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(Error::malformed("dns trust anchor", "empty TXT record"));
-    }
-    let anchor = if trimmed.contains('=') {
-        let mut version: Option<&str> = None;
-        let mut anchor_val: Option<&str> = None;
-        let mut did_val: Option<&str> = None;
-        let mut fp_val: Option<&str> = None;
-        for part in trimmed
-            .split([';', ' ', '\t'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let (k, v) = part
-                .split_once('=')
-                .ok_or_else(|| Error::malformed("dns trust anchor", "expected key=value pair"))?;
-            let val = v.trim();
-            match k.trim() {
-                "v" => {
-                    if version.is_some() || val != "dern1" {
-                        return Err(Error::malformed(
-                            "dns trust anchor",
-                            format!("unsupported DNS anchor version {val:?}"),
-                        ));
-                    }
-                    version = Some(val);
-                }
-                "anchor" | "dern" => {
-                    if anchor_val.replace(val).is_some() {
-                        return Err(Error::malformed(
-                            "dns trust anchor",
-                            "duplicate anchor field",
-                        ));
-                    }
-                }
-                "did" => {
-                    if did_val.replace(val).is_some() {
-                        return Err(Error::malformed("dns trust anchor", "duplicate did field"));
-                    }
-                }
-                "fp" | "fingerprint" => {
-                    if fp_val.replace(val).is_some() {
-                        return Err(Error::malformed(
-                            "dns trust anchor",
-                            "duplicate fingerprint field",
-                        ));
-                    }
-                }
-                other => {
-                    return Err(Error::malformed(
-                        "dns trust anchor",
-                        format!("unknown DNS anchor field {other:?}"),
-                    ));
-                }
-            }
-        }
-        match (anchor_val, did_val, fp_val) {
-            (Some(a), None, None) => TrustAnchor::parse(a)?,
-            (None, Some(d), Some(fp)) => TrustAnchor::parse(&format!("{d}#{fp}"))?,
-            _ => {
-                return Err(Error::malformed(
-                    "dns trust anchor",
-                    "expected anchor=<did>#<fp> or did=<did>; fp=<fp>",
-                ));
-            }
-        }
-    } else {
-        TrustAnchor::parse(trimmed)?
-    };
-    validate_did(&anchor.did, false)?;
-    Ok(anchor)
-}
-
-/// Resolves an optional out-of-band root anchor from `_dern.<handle>` TXT
-/// records using DNS-over-HTTPS (`https://cloudflare-dns.com/dns-query`).
-pub async fn resolve_dns_anchor(xrpc: &Xrpc, handle: &str) -> Result<Option<TrustAnchor>> {
-    resolve_dns_anchor_at(xrpc, DEFAULT_DOH_ENDPOINT, handle).await
-}
-
 async fn fetch_doh_txt_answers(
     xrpc: &Xrpc,
     doh_endpoint: &str,
@@ -748,33 +661,6 @@ async fn fetch_doh_txt_answers(
         out.push(data.to_owned());
     }
     Ok(out)
-}
-
-/// Resolves an optional out-of-band root anchor from `_dern.<handle>` TXT
-/// records against an explicit DNS-over-HTTPS JSON endpoint.
-pub async fn resolve_dns_anchor_at(
-    xrpc: &Xrpc,
-    doh_endpoint: &str,
-    handle: &str,
-) -> Result<Option<TrustAnchor>> {
-    let handle = handle.strip_prefix('@').unwrap_or(handle);
-    validate_handle(handle)?;
-    let qname = format!("_dern.{}", handle.to_ascii_lowercase());
-    let answers = fetch_doh_txt_answers(xrpc, doh_endpoint, &qname).await?;
-    let mut found: Option<TrustAnchor> = None;
-    for data in answers {
-        let anchor = parse_dns_anchor_txt(&data)?;
-        if let Some(prev) = &found {
-            if *prev != anchor {
-                return Err(Error::Protocol(format!(
-                    "conflicting _dern TXT anchors for {handle}"
-                )));
-            }
-        } else {
-            found = Some(anchor);
-        }
-    }
-    Ok(found)
 }
 
 #[cfg(test)]
@@ -1059,38 +945,8 @@ mod tests {
         assert_eq!(resolver.handles(did).await.unwrap(), vec!["new.test"]);
     }
 
-    #[test]
-    fn parses_dns_anchor_txt_formats_and_rejects_malformed() {
-        let did = "did:plc:abcdefghijklmnopqrstuvwx";
-        let fp = "ab".repeat(32);
-        let raw = format!("{did}#{fp}");
-        let expected = TrustAnchor::parse(&raw).unwrap();
-
-        assert_eq!(parse_dns_anchor_txt(&raw).unwrap(), expected);
-        assert_eq!(
-            parse_dns_anchor_txt(&format!("\"v=dern1; anchor={raw}\"")).unwrap(),
-            expected
-        );
-        assert_eq!(
-            parse_dns_anchor_txt(&format!("\"v=dern1; \" \"did={did}; fp={fp}\"")).unwrap(),
-            expected
-        );
-
-        for bad in [
-            "",
-            "\"\"",
-            "\"unterminated",
-            &format!("v=dern2; anchor={raw}"),
-            &format!("v=dern1; anchor={raw}; unknown=1"),
-            "v=dern1; anchor=did:web:localhost#ab",
-            &format!("v=dern1; anchor=did:plc:bad#{fp}"),
-        ] {
-            assert!(parse_dns_anchor_txt(bad).is_err(), "{bad:?} must fail");
-        }
-    }
-
     #[tokio::test]
-    async fn resolve_dns_anchor_at_verifies_txt_answers_and_conflicts() {
+    async fn resolve_handle_dns_at_verifies_txt_answers_and_conflicts() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         async fn serve_doh(body: String) -> String {
@@ -1113,47 +969,48 @@ mod tests {
 
         let xrpc = Xrpc::new().with_insecure_local(true);
         let did = "did:plc:abcdefghijklmnopqrstuvwx";
-        let fp = "01".repeat(32);
 
         let url_ok = serve_doh(
             serde_json::json!({
                 "Status": 0,
                 "Answer": [
                     { "name": "other.example.", "type": 16, "data": "\"ignored\"" },
-                    { "name": "_dern.alice.example.", "type": 16, "data": format!("\"v=dern1; anchor={did}#{fp}\"") },
+                    { "name": "_atproto.alice.example.", "type": 16, "data": format!("\"did={did}\"") },
                 ]
             })
             .to_string(),
         )
         .await;
-        let anchor = resolve_dns_anchor_at(&xrpc, &url_ok, "@alice.example")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(anchor, TrustAnchor::parse(&format!("{did}#{fp}")).unwrap());
+        assert_eq!(
+            resolve_handle_dns_at(&xrpc, &url_ok, "@alice.example")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(did)
+        );
 
         let url_nx = serve_doh(serde_json::json!({ "Status": 3 }).to_string()).await;
         assert!(
-            resolve_dns_anchor_at(&xrpc, &url_nx, "alice.example")
+            resolve_handle_dns_at(&xrpc, &url_nx, "alice.example")
                 .await
                 .unwrap()
                 .is_none()
         );
 
-        let fp2 = "02".repeat(32);
+        let other = "did:plc:bcdefghijklmnopqrstuvwxy";
         let url_conflict = serve_doh(
             serde_json::json!({
                 "Status": 0,
                 "Answer": [
-                    { "name": "_dern.alice.example.", "type": 16, "data": format!("\"{did}#{fp}\"") },
-                    { "name": "_dern.alice.example.", "type": 16, "data": format!("\"{did}#{fp2}\"") },
+                    { "name": "_atproto.alice.example.", "type": 16, "data": format!("\"did={did}\"") },
+                    { "name": "_atproto.alice.example.", "type": 16, "data": format!("\"did={other}\"") },
                 ]
             })
             .to_string(),
         )
         .await;
         assert!(
-            resolve_dns_anchor_at(&xrpc, &url_conflict, "alice.example")
+            resolve_handle_dns_at(&xrpc, &url_conflict, "alice.example")
                 .await
                 .is_err()
         );

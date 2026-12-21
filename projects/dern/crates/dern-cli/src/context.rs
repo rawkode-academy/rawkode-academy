@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result, bail};
 use dern_atproto::oauth::{self, GrantSink, Loopback, OAuthGrant, SharedGrant};
 use dern_atproto::{
     AtprotoNetwork, DidResolver as _, PlcResolver, Session, Xrpc, is_loopback_http,
-    resolve_dns_anchor_at, resolve_identity,
+    resolve_identity,
 };
 use dern_core::bundle::TrustAnchor;
 use dern_core::engine::{Engine, UnopenedVaults};
@@ -817,128 +817,31 @@ pub async fn resolve_account(engine: &DernEngine, arg: &str) -> Result<String> {
     Ok(dern_core::ports::Directory::resolve_handle(engine.network(), arg).await?)
 }
 
-/// The handle whose `_dern` TXT record may vouch for an account's root: only
-/// one the user typed. Handles listed in the DID document come from the same
-/// party that publishes the root, so their DNS is not an independent check.
-fn dns_anchor_handle(handle_hint: Option<&str>) -> Option<String> {
-    let handle = handle_hint?.trim().trim_start_matches('@');
-    (!handle.is_empty() && !handle.starts_with("did:")).then(|| handle.to_owned())
-}
-
-/// Checks the `_dern.<handle>` TXT record of the handle the user gave for an
-/// out-of-band root anchor matching `did` and its published anchor. Without
-/// such a handle there is nothing independent to check, so it returns `None`
-/// and the caller falls back to the fingerprint prompt.
-pub async fn check_dns_anchor(
-    engine: &DernEngine,
-    did: &str,
-    handle_hint: Option<&str>,
-) -> Result<Option<(String, TrustAnchor)>> {
-    let xrpc = Xrpc::new();
-    check_dns_anchor_with(
-        engine,
-        did,
-        handle_hint,
-        &xrpc,
-        "https://cloudflare-dns.com/dns-query",
+/// The answer when `did` has not let this account read its identity yet.
+fn unreadable_identity(did: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} has not let this account read their identity yet. Ask them for \
+         `dern anchor --for <this account>`, or run `dern contacts verify` \
+         together, each naming the other, then try again",
+        sanitize_terminal(did)
     )
-    .await
-}
-
-async fn check_dns_anchor_with<N, T, C>(
-    engine: &Engine<N, T, C>,
-    did: &str,
-    handle_hint: Option<&str>,
-    xrpc: &Xrpc,
-    doh_endpoint: &str,
-) -> Result<Option<(String, TrustAnchor)>>
-where
-    N: dern_core::ports::Network,
-    T: dern_core::ports::TrustStore,
-    C: dern_core::ports::Clock,
-{
-    let Some(handle) = dns_anchor_handle(handle_hint) else {
-        return Ok(None);
-    };
-    let Some(dns_anchor) = resolve_dns_anchor_at(xrpc, doh_endpoint, &handle).await? else {
-        return Ok(None);
-    };
-    if dns_anchor.did != did {
-        bail!(
-            "_dern.{} DNS TXT anchor names {}, expected {}",
-            sanitize_terminal(&handle),
-            sanitize_terminal(&dns_anchor.did),
-            sanitize_terminal(did)
-        );
-    }
-    let published = engine.published_anchor(did).await?;
-    if dns_anchor != published {
-        bail!(
-            "_dern.{} DNS TXT anchor ({}) does not match published root ({})",
-            sanitize_terminal(&handle),
-            dns_anchor,
-            published
-        );
-    }
-    Ok(Some((handle, dns_anchor)))
 }
 
 /// Shows who an account is and, the first time, asks the user to confirm
-/// its fingerprint out of band. When `dns_trust` is `true`, checks
-/// `_dern.<handle>` TXT records first and fails closed on mismatch.
-pub async fn confirm_account_with_dns(
-    engine: &DernEngine,
-    did: &str,
-    handle_hint: Option<&str>,
-    yes: bool,
-    dns_trust: bool,
-) -> Result<()> {
-    let xrpc = Xrpc::new();
-    confirm_account_with_dns_at(
-        engine,
-        did,
-        handle_hint,
-        yes,
-        dns_trust,
-        &xrpc,
-        "https://cloudflare-dns.com/dns-query",
-    )
-    .await
-}
-
-async fn confirm_account_with_dns_at<N, T, C>(
-    engine: &Engine<N, T, C>,
-    did: &str,
-    handle_hint: Option<&str>,
-    yes: bool,
-    dns_trust: bool,
-    xrpc: &Xrpc,
-    doh_endpoint: &str,
-) -> Result<()>
-where
-    N: dern_core::ports::Network,
-    T: dern_core::ports::TrustStore,
-    C: dern_core::ports::Clock,
-{
-    let dns_verified = if dns_trust {
-        check_dns_anchor_with(engine, did, handle_hint, xrpc, doh_endpoint).await?
-    } else {
-        None
-    };
+/// its fingerprint out of band. Lets the account read this one's identity
+/// first, as confirming needs both sides to read each other.
+pub async fn confirm_account_interactive(engine: &DernEngine, did: &str, yes: bool) -> Result<()> {
+    engine
+        .share_identity_with(&std::collections::BTreeSet::from([did.to_owned()]))
+        .await?;
     if engine.is_confirmed(did).await? {
         engine.verified_account(did).await?;
         return Ok(());
     }
-    if let Some((handle, dns_anchor)) = dns_verified {
-        eprintln!(
-            "Verified {} via _dern.{} DNS TXT anchor.",
-            sanitize_terminal(did),
-            sanitize_terminal(&handle)
-        );
-        engine.confirm_account(&dns_anchor).await?;
-        return Ok(());
-    }
-    let anchor = engine.published_anchor(did).await?;
+    let anchor = match engine.published_anchor(did).await {
+        Err(dern_core::Error::NotFound(_)) => return Err(unreadable_identity(did)),
+        other => other?,
+    };
     eprintln!("First time sharing with {}.", sanitize_terminal(did));
     eprintln!("Fingerprint: {}", format_fingerprint(&anchor.fingerprint));
     eprintln!("Ask them to run `dern anchor` and check it matches.");
@@ -949,15 +852,12 @@ where
     Ok(())
 }
 
-/// Confirms a vault's authority before joining: by `--trust`, by `--dns-trust`
-/// (the `_dern.<handle>` TXT record of the owner's `handle`, as the user gave
-/// it), or else by showing its fingerprint and asking.
-pub async fn authority_anchor_with_dns(
+/// Confirms a vault's authority before joining: by `--trust`, or else by
+/// showing its fingerprint and asking.
+pub async fn authority_anchor(
     engine: &DernEngine,
     vault: &VaultRef,
     trust: Option<&str>,
-    dns_trust: bool,
-    handle: Option<&str>,
 ) -> Result<Option<TrustAnchor>> {
     let authority = vault.authority();
     if let Some(trust) = trust {
@@ -974,17 +874,10 @@ pub async fn authority_anchor_with_dns(
     if authority == engine.identity().did || engine.is_confirmed(authority).await? {
         return Ok(None);
     }
-    if dns_trust
-        && let Some((handle, dns_anchor)) = check_dns_anchor(engine, authority, handle).await?
-    {
-        eprintln!(
-            "Verified {} via _dern.{} DNS TXT anchor.",
-            sanitize_terminal(authority),
-            sanitize_terminal(&handle)
-        );
-        return Ok(Some(dns_anchor));
-    }
-    let anchor = engine.published_anchor(authority).await?;
+    let anchor = match engine.published_anchor(authority).await {
+        Err(dern_core::Error::NotFound(_)) => return Err(unreadable_identity(authority)),
+        other => other?,
+    };
     eprintln!("This vault belongs to {}.", sanitize_terminal(authority));
     eprintln!("Fingerprint: {}", format_fingerprint(&anchor.fingerprint));
     eprintln!("Ask them to run `dern anchor` and check it matches.");
@@ -1057,24 +950,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        allow_insecure_plc, allow_insecure_xrpc, dns_anchor_handle, format_fingerprint,
-        parse_duration, resolve_vault, revoke_oauth_session, sanitize_terminal,
-        sanitize_terminal_keep_newlines,
+        allow_insecure_plc, allow_insecure_xrpc, format_fingerprint, parse_duration, resolve_vault,
+        revoke_oauth_session, sanitize_terminal, sanitize_terminal_keep_newlines,
     };
-
-    /// Only a handle the user typed is checked for a `_dern` TXT anchor.
-    /// With a DID alone there is no independent domain to ask, so the
-    /// caller falls back to the fingerprint prompt.
-    #[test]
-    fn dns_anchors_come_only_from_handles_the_user_gave() {
-        assert_eq!(dns_anchor_handle(None), None);
-        assert_eq!(dns_anchor_handle(Some("did:plc:alice")), None);
-        assert_eq!(dns_anchor_handle(Some(" @ ")), None);
-        assert_eq!(
-            dns_anchor_handle(Some("@alice.example.com")).as_deref(),
-            Some("alice.example.com")
-        );
-    }
 
     proptest! {
         #[test]
@@ -1150,74 +1028,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn confirm_account_with_dns_checks_anchor_even_when_already_confirmed() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        let net = MemoryNetwork::new();
-        let (alice, _) = Engine::test_account(
-            net.client("did:plc:aliceaaaaaaaaaaaaaaaaaaa", "alice.test"),
-            MemoryTrust::default(),
-            SystemClock,
-            "cli",
-        )
-        .await
-        .unwrap();
-        let (bob, _) = Engine::test_account(
-            net.client("did:plc:bobbbbbbbbbbbbbbbbbbbbbb", "bob.example"),
-            MemoryTrust::default(),
-            SystemClock,
-            "cli",
-        )
-        .await
-        .unwrap();
-        let bob_anchor = bob.trust_anchor().await.unwrap();
-        // Pre-confirm bob.
-        alice.confirm_account(&bob_anchor).await.unwrap();
-        assert!(alice.is_confirmed(&bob_anchor.did).await.unwrap());
-
-        // Mock DoH returning a conflicting anchor for another DID under bob.example.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let other_did = "did:plc:cccccccccccccccccccccccc";
-        let fp = "01".repeat(32);
-        let body = serde_json::json!({
-            "Status": 0,
-            "Answer": [{
-                "name": "_dern.bob.example.",
-                "type": 16,
-                "data": format!("\"v=dern1; anchor={other_did}#{fp}\"")
-            }]
-        })
-        .to_string();
-        tokio::spawn(async move {
-            if let Ok((mut s, _)) = listener.accept().await {
-                let mut buf = [0u8; 2048];
-                let _ = s.read(&mut buf).await;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/dns-json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = s.write_all(resp.as_bytes()).await;
-            }
-        });
-        let doh = format!("http://localhost:{port}/dns-query");
-        let xrpc = dern_atproto::Xrpc::new().with_insecure_local(true);
-        let err = super::confirm_account_with_dns_at(
-            &alice,
-            &bob_anchor.did,
-            Some("bob.example"),
-            false,
-            true,
-            &xrpc,
-            &doh,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("DNS TXT anchor"), "{err}");
-    }
-
     /// A vault whose host makes it fail to open must not drop out of a
     /// search by name, or a same-named vault would be picked in its place.
     #[tokio::test]
@@ -1278,6 +1088,12 @@ mod tests {
             SystemClock,
             "cli",
         )
+        .await
+        .unwrap();
+        // Bob lets Alice read his identity, as confirming her would.
+        bob.share_identity_with(&std::collections::BTreeSet::from([
+            "did:plc:alice".to_owned()
+        ]))
         .await
         .unwrap();
         alice

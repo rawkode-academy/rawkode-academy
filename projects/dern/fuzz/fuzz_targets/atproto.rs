@@ -1,10 +1,10 @@
-//! `dern-atproto` DID, handle, DNS anchor TXT, OAuth callback/metadata,
+//! `dern-atproto` DID, handle, trust anchor, OAuth callback/metadata,
 //! DID document PDS extraction, and SSRF endpoint parsers.
 #![no_main]
 
 use dern_atproto::{
-    checked_base_url, checked_endpoint, is_loopback_http, oauth, parse_dns_anchor_txt,
-    pds_from_did_doc, validate_did, validate_handle,
+    checked_base_url, checked_endpoint, is_loopback_http, oauth, pds_from_did_doc, validate_did,
+    validate_handle,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -53,7 +53,7 @@ fuzz_target!(|data: &[u8]| {
         }
         4 => {
             if let Ok(s) = std::str::from_utf8(rest)
-                && let Ok(anchor) = parse_dns_anchor_txt(s)
+                && let Ok(anchor) = dern_core::bundle::TrustAnchor::parse(s)
             {
                 assert!(anchor.did.starts_with("did:"));
                 assert_eq!(anchor.fingerprint.len(), 64);

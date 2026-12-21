@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use dern_core::cert::AccountRecords;
 use dern_core::crypto::{SymmetricKey, VerifyingKey};
 use dern_core::encoding::{Bytes, Transcript, hex};
+use dern_core::identity::IdentityCommit;
 use dern_core::keys::DeviceId;
 use dern_core::ports::{
     GENERATOR_HISTORY_TTL_SECS, GeneratorHistoryEntry, GeneratorHistoryStore, IndexedItemMeta,
@@ -48,6 +49,10 @@ const AUDIT_HEADS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS audit_heads (
   vault TEXT PRIMARY KEY, seq INTEGER NOT NULL, digest BLOB NOT NULL
 )";
 
+const IDENTITY_HEADS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS identity_heads (
+  did TEXT PRIMARY KEY, seq INTEGER NOT NULL, digest BLOB NOT NULL
+)";
+
 const TRAVEL_STATE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS travel_state (
   id TEXT PRIMARY KEY,
   blob BLOB NOT NULL
@@ -65,6 +70,7 @@ const SCHEMA_V4_ONLY_TABLES: &[&str] = &[
     TRAVEL_STATE_TABLE_SQL,
     RECOVERY_TABLE_SQL,
     AUDIT_HEADS_TABLE_SQL,
+    IDENTITY_HEADS_TABLE_SQL,
 ];
 
 const SCHEMA_V3_ONLY_TABLES: &[&str] = &[
@@ -312,6 +318,22 @@ fn unpack_audit_heads(plain: &[u8], sql_seq: u64) -> Result<Vec<(u64, [u8; 32])>
     Ok(out)
 }
 
+fn identity_head_from_row(
+    col_key: &SymmetricKey,
+    did: &str,
+    row: &[Value],
+) -> Result<(u64, [u8; 32])> {
+    let seq = as_int(&row[0])?;
+    let plain = open_column_blob(
+        col_key,
+        "identity_heads",
+        did,
+        SCHEMA_VERSION,
+        &as_blob(&row[1])?,
+    )?;
+    Ok((seq, unpack_meta_head(&plain, seq)?))
+}
+
 fn pack_meta_head(seq: u64, digest: &[u8; 32]) -> [u8; 40] {
     let mut buf = [0u8; 40];
     buf[..8].copy_from_slice(&seq.to_be_bytes());
@@ -475,6 +497,7 @@ fn open_travel_state_row(col_key: &SymmetricKey, sealed: &[u8]) -> Result<Travel
 async fn ensure_v4_additive_tables(conn: &turso::Connection) -> Result<()> {
     exec_with(conn, RECOVERY_TABLE_SQL, vec![]).await?;
     exec_with(conn, AUDIT_HEADS_TABLE_SQL, vec![]).await?;
+    exec_with(conn, IDENTITY_HEADS_TABLE_SQL, vec![]).await?;
     exec_with(conn, TRAVEL_STATE_TABLE_SQL, vec![]).await
 }
 
@@ -1856,6 +1879,7 @@ impl TursoTrustStore {
             .transpose()
     }
 
+    #[cfg(test)]
     async fn cache_account_inner(&self, did: &str, records: &AccountRecords) -> Result<()> {
         let body = Zeroizing::new(
             serde_json::to_vec(records).map_err(|e| Error::malformed("account", e))?,
@@ -1867,6 +1891,166 @@ impl TursoTrustStore {
             vec![text(did), Value::Blob(sealed)],
         )
         .await
+    }
+
+    async fn identity_head_inner(&self, did: &str) -> Result<Option<(u64, [u8; 32])>> {
+        let rows = self
+            .rows(
+                "SELECT seq, digest FROM identity_heads WHERE did = ?1",
+                vec![text(did)],
+            )
+            .await?;
+        rows.first()
+            .map(|r| identity_head_from_row(&self.col_key, did, r))
+            .transpose()
+    }
+
+    /// Moves the pin from `old` to `new` unless it already names a third
+    /// key. Runs inside the caller's transaction.
+    async fn move_pin_in_tx(
+        &self,
+        did: &str,
+        old: &VerifyingKey,
+        new: &VerifyingKey,
+    ) -> Result<()> {
+        let rows = rows_with(
+            &self.conn,
+            "SELECT root_key FROM pins WHERE did = ?1",
+            vec![text(did)],
+        )
+        .await?;
+        let existing = match rows.first() {
+            Some(row) => {
+                let plain = open_column_blob(
+                    &self.col_key,
+                    "pins",
+                    did,
+                    SCHEMA_VERSION,
+                    &as_blob(&row[0])?,
+                )?;
+                Some(VerifyingKey::from_bytes(&Bytes(plain.to_vec()))?)
+            }
+            None => None,
+        };
+        if existing.as_ref() != Some(old) && existing.as_ref() != Some(new) {
+            return Err(Error::RootKeyChanged {
+                did: did.to_owned(),
+            });
+        }
+        let sealed = seal_column_blob(&self.col_key, "pins", did, SCHEMA_VERSION, new.as_slice());
+        exec_with(
+            &self.conn,
+            "UPDATE pins SET root_key = ?1 WHERE did = ?2",
+            vec![Value::Blob(sealed), text(did)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Adds `revoked` to the remembered revocations. Runs inside the
+    /// caller's transaction.
+    async fn merge_revocations_in_tx(&self, did: &str, revoked: &BTreeSet<DeviceId>) -> Result<()> {
+        let rows = rows_with(
+            &self.conn,
+            "SELECT body FROM revocations WHERE did = ?1",
+            vec![text(did)],
+        )
+        .await?;
+        let mut merged: BTreeSet<DeviceId> = match rows.first() {
+            Some(row) => {
+                let plain = open_column_blob(
+                    &self.col_key,
+                    "revocations",
+                    did,
+                    SCHEMA_VERSION,
+                    &as_blob(&row[0])?,
+                )?;
+                serde_json::from_slice(&plain).map_err(|e| Error::malformed("revocations", e))?
+            }
+            None => BTreeSet::new(),
+        };
+        merged.extend(revoked.iter().cloned());
+        let plain = Zeroizing::new(
+            serde_json::to_vec(&merged).map_err(|e| Error::malformed("revocations", e))?,
+        );
+        let sealed = seal_column_blob(&self.col_key, "revocations", did, SCHEMA_VERSION, &plain);
+        exec_with(
+            &self.conn,
+            "INSERT INTO revocations (did, body) VALUES (?1, ?2)
+                 ON CONFLICT (did) DO UPDATE SET body = excluded.body",
+            vec![text(did), Value::Blob(sealed)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Applies a verified identity in one transaction: refuses a head older
+    /// than, or different at the same position as, the one remembered;
+    /// moves the pin by compare-and-swap; extends the remembered
+    /// revocations; then stores the head and the cached records.
+    async fn commit_identity_inner(&self, did: &str, commit: &IdentityCommit) -> Result<()> {
+        let records = Zeroizing::new(
+            serde_json::to_vec(&commit.records).map_err(|e| Error::malformed("account", e))?,
+        );
+        let _busy = self.busy.lock().await;
+        let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
+        let res = async {
+            if let Some((seq, digest)) = commit.head {
+                let rows = rows_with(
+                    &self.conn,
+                    "SELECT seq, digest FROM identity_heads WHERE did = ?1",
+                    vec![text(did)],
+                )
+                .await?;
+                if let Some(row) = rows.first() {
+                    let (old_seq, old_digest) = identity_head_from_row(&self.col_key, did, row)?;
+                    if old_seq > seq || (old_seq == seq && old_digest != digest) {
+                        return Err(Error::Rollback(format!("identity of {did}")));
+                    }
+                }
+            }
+            if let Some((old, new)) = &commit.pin {
+                self.move_pin_in_tx(did, old, new).await?;
+            }
+            if let Some(revoked) = commit.revocations.as_ref().filter(|r| !r.is_empty()) {
+                self.merge_revocations_in_tx(did, revoked).await?;
+            }
+            if let Some((seq, digest)) = commit.head {
+                let sealed = seal_column_blob(
+                    &self.col_key,
+                    "identity_heads",
+                    did,
+                    SCHEMA_VERSION,
+                    &pack_meta_head(seq, &digest),
+                );
+                exec_with(
+                    &self.conn,
+                    "INSERT INTO identity_heads (did, seq, digest) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (did) DO UPDATE SET seq = excluded.seq, digest = excluded.digest",
+                    vec![text(did), int(seq)?, Value::Blob(sealed)],
+                )
+                .await?;
+            }
+            let sealed = seal_column_blob(&self.col_key, "accounts", did, SCHEMA_VERSION, &records);
+            exec_with(
+                &self.conn,
+                "INSERT INTO accounts (did, body) VALUES (?1, ?2)
+                 ON CONFLICT (did) DO UPDATE SET body = excluded.body",
+                vec![text(did), Value::Blob(sealed)],
+            )
+            .await
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                tx.commit().await.map_err(db_err)?;
+                harden_db_files(&self.path)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     async fn cached_account_inner(&self, did: &str) -> Result<Option<AccountRecords>> {
@@ -2540,6 +2724,16 @@ impl TursoTrustStore {
         self.pin_root_inner(did, key).await
     }
 
+    /// The newest identity head of `did` this device verified, if pinned.
+    pub async fn identity_head(&self, did: &str) -> Result<Option<(u64, [u8; 32])>> {
+        self.identity_head_inner(did).await
+    }
+
+    /// Applies a verified identity atomically ([`PinStore::commit_identity`]).
+    pub async fn commit_identity(&self, did: &str, commit: &IdentityCommit) -> Result<()> {
+        self.commit_identity_inner(did, commit).await
+    }
+
     /// Atomically updates a pinned root key from `expected_old` to `new_key`.
     pub async fn set_pinned_root(
         &self,
@@ -2596,11 +2790,6 @@ impl TursoTrustStore {
     /// Loads the cached snapshot of `vault`.
     pub async fn cached_snapshot(&self, vault: &VaultRef) -> Result<Option<VaultSnapshot>> {
         self.cached_snapshot_inner(vault).await
-    }
-
-    /// Stores an account's verified published records.
-    pub async fn cache_account(&self, did: &str, records: &AccountRecords) -> Result<()> {
-        self.cache_account_inner(did, records).await
     }
 
     /// Loads an account's cached records.
@@ -2771,6 +2960,14 @@ impl PinStore for TursoTrustStore {
     ) -> Result<()> {
         self.set_pinned_root_inner(did, expected_old, new_key).await
     }
+
+    async fn identity_head(&self, did: &str) -> Result<Option<(u64, [u8; 32])>> {
+        self.identity_head_inner(did).await
+    }
+
+    async fn commit_identity(&self, did: &str, commit: &IdentityCommit) -> Result<()> {
+        self.commit_identity_inner(did, commit).await
+    }
 }
 
 #[async_trait]
@@ -2890,10 +3087,6 @@ impl VaultCacheStore for TursoTrustStore {
 
     async fn cached_snapshot(&self, vault: &VaultRef) -> Result<Option<VaultSnapshot>> {
         self.cached_snapshot_inner(vault).await
-    }
-
-    async fn cache_account(&self, did: &str, records: &AccountRecords) -> Result<()> {
-        self.cache_account_inner(did, records).await
     }
 
     async fn cached_account(&self, did: &str) -> Result<Option<AccountRecords>> {
@@ -3098,6 +3291,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn commits_identity_heads_pins_and_revocations_atomically() {
+        use dern_core::cert::VerifiedAccount;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dern.db");
+        let key = SymmetricKey::generate();
+        let old = AccountKeys::generate();
+        let new = AccountKeys::generate();
+        let commit =
+            |head: Option<(u64, [u8; 32])>,
+             pin: Option<(VerifyingKey, VerifyingKey)>,
+             revocations: Option<BTreeSet<DeviceId>>| IdentityCommit {
+                account: VerifiedAccount {
+                    did: "did:a".into(),
+                    root: old.root().verifying_key(),
+                    account_key: old.account().public_key(),
+                    devices: BTreeMap::new(),
+                    revoked: BTreeSet::new(),
+                    revoked_devices: BTreeMap::new(),
+                    rotation_seq: 0,
+                    root_created_at: 0,
+                    rotated_from_pinned: false,
+                },
+                records: AccountRecords::default(),
+                head,
+                pin,
+                revocations,
+            };
+        let gone = BTreeSet::from([DeviceId("stolen".into())]);
+        {
+            let store = TursoTrustStore::open(&path, &key).await.unwrap();
+            store
+                .pin_root("did:a", &old.root().verifying_key())
+                .await
+                .unwrap();
+            // An unpinned account's identity leaves no head behind.
+            store
+                .commit_identity("did:b", &commit(None, None, None))
+                .await
+                .unwrap();
+            assert_eq!(store.identity_head("did:b").await.unwrap(), None);
+            assert!(store.cached_account("did:b").await.unwrap().is_some());
+
+            store
+                .commit_identity(
+                    "did:a",
+                    &commit(Some((2, [2; 32])), None, Some(gone.clone())),
+                )
+                .await
+                .unwrap();
+        }
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        assert_eq!(
+            store.identity_head("did:a").await.unwrap(),
+            Some((2, [2; 32]))
+        );
+        assert_eq!(store.revocations("did:a").await.unwrap(), gone);
+
+        // An older head, or another head at the same position, is a rollback,
+        // and a refused commit changes nothing.
+        for head in [(1, [2; 32]), (2, [9; 32])] {
+            let moved = Some((old.root().verifying_key(), new.root().verifying_key()));
+            assert!(matches!(
+                store
+                    .commit_identity("did:a", &commit(Some(head), moved, None))
+                    .await,
+                Err(Error::Rollback(_))
+            ));
+        }
+        assert_eq!(
+            store.pinned_root("did:a").await.unwrap(),
+            Some(old.root().verifying_key())
+        );
+
+        // The pin moves only from the key that is pinned.
+        let stranger = AccountKeys::generate();
+        assert!(matches!(
+            store
+                .commit_identity(
+                    "did:a",
+                    &commit(
+                        Some((3, [3; 32])),
+                        Some((stranger.root().verifying_key(), new.root().verifying_key())),
+                        None,
+                    ),
+                )
+                .await,
+            Err(Error::RootKeyChanged { .. })
+        ));
+        assert_eq!(
+            store.identity_head("did:a").await.unwrap(),
+            Some((2, [2; 32]))
+        );
+        store
+            .commit_identity(
+                "did:a",
+                &commit(
+                    Some((3, [3; 32])),
+                    Some((old.root().verifying_key(), new.root().verifying_key())),
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.pinned_root("did:a").await.unwrap(),
+            Some(new.root().verifying_key())
+        );
+        assert_eq!(store.revocations("did:a").await.unwrap(), gone);
+    }
+
+    #[tokio::test]
     async fn caches_account_records_and_snapshots() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dern.db");
@@ -3118,7 +3422,7 @@ mod tests {
             let store = TursoTrustStore::open(&path, &key).await.unwrap();
             assert!(store.cached_account("did:a").await.unwrap().is_none());
             store
-                .cache_account("did:a", &AccountRecords::default())
+                .cache_account_inner("did:a", &AccountRecords::default())
                 .await
                 .unwrap();
             store.cache_snapshot(&snapshot).await.unwrap();
@@ -3197,7 +3501,7 @@ mod tests {
             .pin_root("did:a", &account.root().verifying_key())
             .await
             .unwrap();
-        store.cache_account("did:a", &records).await.unwrap();
+        store.cache_account_inner("did:a", &records).await.unwrap();
         store.cache_snapshot(&snapshot).await.unwrap();
         store
             .remember_revocations("did:a", &BTreeSet::from([DeviceId("secret-dev-id".into())]))

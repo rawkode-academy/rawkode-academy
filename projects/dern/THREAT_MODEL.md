@@ -19,7 +19,7 @@ had an external audit.
 | Account root key | Offline recovery kit, or WebAuthn PRF passkeys | Only the account holder can certify devices and rotate the root |
 | Device keys | Local keyring, sealed by a passphrase or hardware (Keystore, Secure Enclave, OS keychain, FIDO2) | Unusable from a copied disk or backup |
 | Vault membership | Signed membership log in the vault space | Only the vault's authority changes who is a member |
-| Who can see what (metadata) | PDS, public repo, DNS | Kept to what [Accepted risks](#accepted-risks) lists |
+| Who can see what (metadata) | PDS (identity, vault and contact spaces) | Kept to what [Accepted risks](#accepted-risks) lists |
 
 ## Who might attack, and what they can do
 
@@ -40,8 +40,11 @@ had an external audit.
    eyes form the trusted computing base. Everything else, including every
    byte a PDS returns, is checked before use (`view::build`).
 2. **The root key is the anchor of an account.** Contacts trust it on first
-   use only after comparing its fingerprint out of band, or through a
-   `_dern.<handle>` DNS anchor checked with DNSSEC or trusted DoH.
+   use only after comparing its fingerprint out of band. Root, device and
+   revocation records live in a private identity space that only the
+   account's own devices and the accounts it shares a vault or contact with
+   can read, and a signed head chain stops a host hiding a revocation or
+   rolling the identity back.
 3. **The vault authority is the anchor of a vault.** Membership changes must
    chain to the authority's signature.
 4. **The browser extension trusts `dern-agent`, not the page.** The extension
@@ -53,9 +56,7 @@ had an external audit.
 - Protecting secrets on a device that is compromised while unlocked (malware,
   a hostile OS, a keylogger, a shoulder-surfer).
 - Hiding from a PDS that the account uses Dern, how many vaults it has, who
-  is in them, how big items are or when they change. See
-  [rawkode/dern#55](https://github.com/rawkode/dern/issues/55) for hiding
-  this from the public.
+  is in them, how big items are or when they change.
 - Revoking what a removed member already read.
 - Availability. A PDS or network can always refuse to serve.
 - Recovering an account whose recovery kit, passkeys and every device are
@@ -64,9 +65,9 @@ had an external audit.
 ## Accepted risks
 
 - **Metadata:** PDS operators see DIDs, space membership, record counts,
-  padded sizes (up to 256 KiB) and write times. The public repo currently
-  shows that an account uses Dern
-  ([rawkode/dern#55](https://github.com/rawkode/dern/issues/55)).
+  padded sizes (up to 256 KiB) and write times. The public repo holds no
+  Dern records; anyone the account shares a vault or contact with can read
+  its identity space.
 - **Trust on first use:** a user who confirms a contact without comparing the
   fingerprint can be given the wrong key.
 - **Classical atproto auth:** OAuth sessions, space credentials and repo

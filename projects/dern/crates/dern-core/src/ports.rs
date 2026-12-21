@@ -20,9 +20,7 @@ use crate::keys::DeviceId;
 use crate::membership::Role;
 use crate::nsid;
 use crate::pairing::PairingPost;
-use crate::records::{
-    DeviceRecord, RawRecord, RevocationRecord, RootRecord, RootRotationRecord, to_value,
-};
+use crate::records::{RawRecord, to_value};
 use crate::rotation::Rotation;
 use crate::shamir::RecoveryShareRecord;
 use crate::travel::TravelModeState;
@@ -49,32 +47,43 @@ impl Clock for SystemClock {
     }
 }
 
-/// Looks up other accounts' published key material.
+/// Reads other accounts' identity spaces ([`crate::identity`]).
 #[async_trait]
 pub trait Directory: Send + Sync {
     /// Resolves a handle such as `alice.example.com` to a DID.
     async fn resolve_handle(&self, handle: &str) -> Result<String>;
-    /// Fetches an account's Dern records from its public repo.
-    async fn account_records(&self, did: &str) -> Result<AccountRecords>;
+    /// Every record `did`'s identity space serves to this account. Fails
+    /// when the space cannot be read for any reason: it does not exist,
+    /// this account was not granted, or the host is unreachable. The caller
+    /// never asks why: every failure leaves the account unverifiable.
+    async fn identity_records(&self, did: &str) -> Result<Vec<RawRecord>>;
 }
 
-/// Writes to the signed-in account's public repo.
+/// Writes the signed-in account's own identity space and decides who may
+/// read it. Only the engine's identity publication calls the writes: every
+/// change ends with a new head ([`crate::identity::IdentityHead`]).
 #[async_trait]
 pub trait Publisher: Send + Sync {
     /// The signed-in account.
     fn did(&self) -> &str;
-    /// Publishes the root record.
-    async fn publish_root(&self, record: &RootRecord) -> Result<()>;
-    /// Publishes a signed root and account key rotation record at
-    /// [`RootRotationRecord::rkey`], create-only: never replaces a record.
-    async fn publish_root_rotation(&self, record: &RootRotationRecord) -> Result<()>;
-    /// Deletes a rotation record this account published that never took
-    /// effect, at its key and at the key older versions used.
-    async fn withdraw_root_rotation(&self, record: &RootRotationRecord) -> Result<()>;
-    /// Publishes a device certificate.
-    async fn publish_device(&self, record: &DeviceRecord) -> Result<()>;
-    /// Publishes a revocation.
-    async fn publish_revocation(&self, record: &RevocationRecord) -> Result<()>;
+    /// Creates this account's identity space. Creating one that exists
+    /// succeeds.
+    async fn create_identity_space(&self) -> Result<()>;
+    /// Writes a record into this account's identity space, replacing any
+    /// record at its key.
+    async fn put_identity_record(&self, record: &RawRecord) -> Result<()>;
+    /// Writes a record into this account's identity space only if its key is
+    /// free. Fails with a `conflict` [`Error::Port`] if it is taken.
+    async fn create_identity_record(&self, record: &RawRecord) -> Result<()>;
+    /// Deletes a record from this account's identity space. Deleting one
+    /// that is gone succeeds.
+    async fn delete_identity_record(&self, collection: &str, rkey: &str) -> Result<()>;
+    /// The accounts that may read this account's identity space.
+    async fn identity_readers(&self) -> Result<BTreeSet<String>>;
+    /// Lets `dids` read this account's identity space, never write it.
+    async fn grant_identity_readers(&self, dids: &BTreeSet<String>) -> Result<()>;
+    /// Stops `dids` reading this account's identity space.
+    async fn revoke_identity_readers(&self, dids: &BTreeSet<String>) -> Result<()>;
 }
 
 /// How a new vault's space is gated.
@@ -623,6 +632,20 @@ pub trait PinStore: Send + Sync {
         expected_old: &VerifyingKey,
         new_key: &VerifyingKey,
     ) -> Result<()>;
+    /// The newest identity head this device accepted for `did`
+    /// ([`crate::identity::Marker`]), pinned or not.
+    async fn identity_head(&self, did: &str) -> Result<Option<crate::identity::Marker>>;
+    /// Commits a verified identity ([`crate::identity::check`]) in one
+    /// transaction: the new pin (for a verified rotation only), the
+    /// revocations to remember, the head marker and the cached records.
+    /// Writes nothing and fails with [`Error::Rollback`] if the stored
+    /// marker is newer than the commit's, or at the same position with
+    /// another digest; with [`Error::RootKeyChanged`] if the pin moved.
+    async fn commit_identity(
+        &self,
+        did: &str,
+        commit: &crate::identity::IdentityCommit,
+    ) -> Result<()>;
 }
 
 /// Anti-rollback high-water marks and remembered device revocations.
@@ -687,11 +710,10 @@ pub trait VaultCacheStore: Send + Sync {
     async fn cache_snapshot(&self, snapshot: &VaultSnapshot) -> Result<()>;
     /// Loads the cached snapshot of a vault.
     async fn cached_snapshot(&self, vault: &VaultRef) -> Result<Option<VaultSnapshot>>;
-    /// Stores an account's published records, once verified, so a vault can
-    /// be opened from the cache without the network. They are verified
-    /// again, against the pinned root, each time they are used.
-    async fn cache_account(&self, did: &str, records: &AccountRecords) -> Result<()>;
-    /// Loads an account's cached records.
+    /// Loads an account's identity records as last committed by
+    /// [`PinStore::commit_identity`], so a vault can be opened without the
+    /// network. They are verified again, against the pinned root, each time
+    /// they are used.
     async fn cached_account(&self, did: &str) -> Result<Option<AccountRecords>>;
     /// Remembers a vault this device has opened, for vaults shared by others
     /// that the network will not list until this account writes to them.

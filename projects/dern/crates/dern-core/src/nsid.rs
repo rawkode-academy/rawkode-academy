@@ -6,13 +6,19 @@
 
 /// Space type of every Dern vault. Also the OAuth consent boundary.
 pub const VAULT_SPACE: &str = "academy.rawkode.dern.vault";
-/// Public record holding an account's root and account keys (`rkey = self`).
+/// Space type of an account's identity: one member space per account (space
+/// key `self`) that holds its root, rotations, devices and revocations, and
+/// which other accounts may only read once granted.
+pub const IDENTITY_SPACE: &str = "academy.rawkode.dern.identity";
+/// Identity record: one head of an account's identity chain (`rkey = h<seq>`).
+pub const IDENTITY_HEAD: &str = "academy.rawkode.dern.identityHead";
+/// Identity record holding an account's root and account keys (`rkey = self`).
 pub const ROOT: &str = "academy.rawkode.dern.root";
-/// Public record certifying a root key and account key rotation (`rkey = r<seq>`).
+/// Identity record certifying a root key and account key rotation.
 pub const ROOT_ROTATION: &str = "academy.rawkode.dern.rootRotation";
-/// Public record certifying one device's keys.
+/// Identity record certifying one device's keys (`rkey = device id`).
 pub const DEVICE: &str = "academy.rawkode.dern.device";
-/// Public record revoking a device.
+/// Identity record revoking a device.
 pub const REVOCATION: &str = "academy.rawkode.dern.revocation";
 /// Signed set of independently sealed passkey recovery envelopes.
 pub const PASSKEY_RECOVERY: &str = "academy.rawkode.dern.passkeyRecovery";
