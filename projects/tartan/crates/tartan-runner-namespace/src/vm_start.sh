@@ -44,7 +44,7 @@ if [ ! -e "$prepared" ]; then
 	command -v docker >/dev/null 2>&1 || fail "no docker on the VM to unpack $image"
 	docker pull -q "$image" >/dev/null || fail "could not pull $image"
 	unpack=$(docker create "$image") || fail "could not unpack $image"
-	for dir in /usr/local/bin /nix /opt/tartan-cache /etc/nix; do
+	for dir in /usr/local/bin /nix /opt/tartan-cache /opt/tartan-uidmap /etc/nix; do
 		mkdir -p "$dir"
 		docker cp "$unpack:$dir/." "$dir/" || fail "could not copy $dir out of $image"
 	done
@@ -73,6 +73,14 @@ if [ ! -e "$prepared" ]; then
 			echo "$runner:100000:65536" >>"$file"
 		fi
 		chmod 0644 "$file"
+	done
+
+	# Rootless BuildKit maps the runner's range with setuid newuidmap/newgidmap. The image ships
+	# copies with their own glibc for VMs without them; keep them root-owned and setuid.
+	chown -R root:root /opt/tartan-uidmap
+	chmod 4755 /opt/tartan-uidmap/bin/newuidmap /opt/tartan-uidmap/bin/newgidmap
+	for tool in newuidmap newgidmap; do
+		command -v "$tool" >/dev/null 2>&1 || ln -sf "/opt/tartan-uidmap/bin/$tool" "/usr/local/bin/$tool"
 	done
 
 	# The checkout needs git; take the one in the pre-baked Nix store when the VM has none.
