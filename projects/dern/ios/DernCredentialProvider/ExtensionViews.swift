@@ -282,7 +282,7 @@ struct ExtensionRootView: View {
                 }
             }
 
-            Section(showAllLogins ? "All Logins" : "Matching Logins") {
+            Section(session.showAllLogins ? "All Logins" : "Matching Logins") {
                 if displayed.isEmpty {
                     Text("No matching logins.")
                         .foregroundStyle(.secondary)
