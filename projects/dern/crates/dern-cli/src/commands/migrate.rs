@@ -501,8 +501,13 @@ pub async fn collect_existing_summaries<N: Network, T: TrustStore, C: Clock>(
 ) -> Result<Vec<ExistingItemSummary>> {
     let mut existing = Vec::new();
     for vref in engine.list_vaults().await? {
-        let view = engine.open_vault(&vref).await?;
-        existing.extend(ExistingItemSummary::from_vault_view(&view));
+        match engine.open_vault(&vref).await {
+            Ok(view) => existing.extend(ExistingItemSummary::from_vault_view(&view)),
+            // Another account may have deleted a vault it shared. An import
+            // never writes there unless told to, so the preview does without.
+            Err(_) if vref.authority() != engine.identity().did => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(existing)
 }
