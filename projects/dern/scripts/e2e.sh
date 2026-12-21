@@ -164,8 +164,12 @@ if as alice-laptop alice run --vault api-prod -- sh -c '[ -n "${DERN_PASSPHRASE:
 fi
 echo "DERN_* variables are not passed on"
 
-step "bob: init on another PDS; alice confirms his fingerprint and shares"
+step "bob: init on another PDS and hands alice his anchor; alice confirms it and shares"
 init_as bob-laptop bob "$WORK/bob-init.txt" --device-name laptop --dir "$WORK/bob-config" >/dev/null
+if echo y | as alice-laptop alice vault share api-prod "$(acct bob did)" --role writer 2>/dev/null; then
+  fail "alice shared before bob let her read his identity"
+fi
+as bob-laptop bob anchor --for "$(acct alice did)" >/dev/null
 echo y | as alice-laptop alice vault share api-prod "$(acct bob did)" --role writer
 ALICE_ANCHOR=$(as alice-laptop alice anchor)
 if as bob-laptop bob vault join "$TEAM" </dev/null 2>/dev/null; then
@@ -179,6 +183,7 @@ as alice-laptop alice item list api-prod
 step "alice: share one item with carol for 15 seconds"
 init_as carol-laptop carol "$WORK/carol-init.txt" --device-name laptop --dir "$WORK/carol-config" \
   --core-types none >/dev/null
+as carol-laptop carol anchor --for "$(acct alice did)" >/dev/null
 SHARED=$(as alice-laptop alice item share Personal github "$(acct carol did)" --ttl 15s --yes | tail -1 | tr -d ' ')
 as carol-laptop carol vault join "$SHARED" --trust "$ALICE_ANCHOR"
 as carol-laptop carol item get "$SHARED" github --field password

@@ -820,9 +820,9 @@ pub async fn resolve_account(engine: &DernEngine, arg: &str) -> Result<String> {
 /// The answer when `did` has not let this account read its identity yet.
 fn unreadable_identity(did: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "{} has not let this account read their identity yet. Run \
-         `dern contacts verify` together, each naming the other, or ask them to \
-         confirm this account first, then try again",
+        "{} has not let this account read their identity yet. Ask them for \
+         `dern anchor --for <this account>`, or run `dern contacts verify` \
+         together, each naming the other, then try again",
         sanitize_terminal(did)
     )
 }

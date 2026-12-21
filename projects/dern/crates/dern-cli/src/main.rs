@@ -161,7 +161,12 @@ enum Command {
     Account(commands::account::AccountCommand),
     /// Show this account's trust anchor, for machines and for others to
     /// check before sharing with you.
-    Anchor,
+    Anchor {
+        /// Also let these accounts (DIDs or handles) read this account's
+        /// identity, so they can check the anchor and share with you.
+        #[arg(long = "for", value_name = "ACCOUNT")]
+        readers: Vec<String>,
+    },
     /// Manage devices.
     #[command(subcommand)]
     Device(commands::device::DeviceCommand),
@@ -373,7 +378,7 @@ async fn dispatch_command(ctx: context::Ctx, command: Command) -> anyhow::Result
             commands::account::contacts_verify(&ctx, &account).await
         }
         Command::Account(cmd) => commands::account::run_account(&ctx, cmd).await,
-        Command::Anchor => commands::account::anchor(&ctx).await,
+        Command::Anchor { readers } => commands::account::anchor(&ctx, &readers).await,
         Command::Device(cmd) => commands::device::run(&ctx, cmd).await,
         Command::Vault(cmd) => commands::vault::run(&ctx, cmd).await,
         Command::Item(cmd) => commands::item::run(&ctx, cmd).await,

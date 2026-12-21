@@ -154,7 +154,8 @@ specs (see [docs/security-design.md](docs/security-design.md) for details):
   signed only by a full device that counts in the result. There is no DNS
   anchor and no public fallback.
   Before two accounts can confirm each other, each must let the other read
-  its identity: `dern contacts verify` does that on both sides, and
+  its identity: `dern contacts verify` does that on both sides,
+  `dern anchor --for <account>` does it when handing out a fingerprint, and
   confirming or sharing with an account does it for that account.
 - **No silent third-party TOFU.** External accounts require explicit
   out-of-band confirmation (comparing a six-digit code with
@@ -238,6 +239,7 @@ dern account remove <did-or-label>
 dern account purge-pds --dry-run                # inspect Dern records/spaces on PDS
 dern account purge-pds --confirm <did>          # delete all Dern PDS data (or --handle on fresh device)
 dern anchor                                     # print <did>#<fingerprint> trust anchor
+dern anchor --for alice.example.com             # ...and let alice read this account's identity
 dern contacts list
 dern contacts sync
 dern contacts verify bob.example.com             # compare a six-digit code; they run it naming you

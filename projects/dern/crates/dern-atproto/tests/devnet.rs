@@ -49,6 +49,10 @@ fn secret(name: &str, value: &str) -> ItemInput {
     }
 }
 
+fn account_did(devnet: &serde_json::Value, who: &str) -> String {
+    devnet["accounts"][who]["did"].as_str().unwrap().to_owned()
+}
+
 #[tokio::test]
 async fn full_flow_against_real_pdses() {
     let Ok(path) = std::env::var("DERN_DEVNET") else {
@@ -56,14 +60,8 @@ async fn full_flow_against_real_pdses() {
         return;
     };
     let devnet: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let alice_did = devnet["accounts"]["alice"]["did"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let bob_did = devnet["accounts"]["bob"]["did"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let alice_did = account_did(&devnet, "alice");
+    let bob_did = account_did(&devnet, "bob");
 
     let (alice, _kit): (DevEngine, _) = Engine::test_account(
         network(&devnet, "alice").await,
@@ -115,6 +113,10 @@ async fn full_flow_against_real_pdses() {
         alice.network().resolve_handle(alice_handle).await.unwrap(),
         alice_did
     );
+    let readers = [alice_did.clone()].into();
+    bob.share_identity_with(&readers)
+        .await
+        .expect("bob lets alice read");
     alice
         .confirm_account(&bob.trust_anchor().await.expect("bob's anchor"))
         .await
@@ -213,7 +215,9 @@ async fn verify_purge_and_reinit(
         .await
         .expect("bob purge");
     assert_eq!(bob_report.did, bob_did);
-    assert!(bob_report.deleted_public_records >= 2);
+    // Identity records live in the identity space, not the public repo.
+    assert_eq!(bob_report.deleted_public_records, 0);
+    assert!(bob_report.deleted_identity_space.is_some());
     assert!(
         !bob_report
             .deleted_vault_spaces
@@ -262,7 +266,8 @@ async fn verify_alice_purge(
         .expect("alice plan_purge_pds");
     assert!(!plan.is_empty());
     assert_eq!(plan.did, alice_did);
-    assert!(plan.total_public_records() >= 2);
+    assert_eq!(plan.total_public_records(), 0);
+    assert!(plan.identity_space.is_some());
     assert!(
         plan.owned_vault_spaces
             .contains(&personal.as_str().to_owned())
@@ -282,7 +287,8 @@ async fn verify_alice_purge(
         .await
         .expect("alice purge_all_dern_records");
     assert_eq!(report.did, alice_did);
-    assert_eq!(report.deleted_public_records, plan.total_public_records());
+    assert_eq!(report.deleted_public_records, 0);
+    assert_eq!(report.deleted_identity_space, plan.identity_space);
     assert_eq!(report.deleted_space_records, plan.own_space_record_count);
     assert_eq!(report.deleted_vault_spaces, plan.owned_vault_spaces);
     assert_eq!(report.deleted_pairing_spaces, plan.pairing_spaces);

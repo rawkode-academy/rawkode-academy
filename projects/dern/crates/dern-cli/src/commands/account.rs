@@ -592,8 +592,15 @@ pub fn passwd(ctx: &Ctx) -> Result<i32> {
 }
 
 /// Prints the trust anchor.
-pub async fn anchor(ctx: &Ctx) -> Result<i32> {
+pub async fn anchor(ctx: &Ctx, readers: &[String]) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
+    if !readers.is_empty() {
+        let mut dids = std::collections::BTreeSet::new();
+        for reader in readers {
+            dids.insert(crate::context::resolve_account(&engine, reader).await?);
+        }
+        engine.share_identity_with(&dids).await?;
+    }
     let anchor = engine.trust_anchor().await?;
     if ctx.is_json() {
         print_json(&serde_json::json!({

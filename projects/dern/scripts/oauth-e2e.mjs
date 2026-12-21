@@ -56,8 +56,10 @@ async function consent(url, approve) {
     await page.locator('button[type=submit]').first().click()
     const button = page.getByRole('button', { name: approve ? /^authorize$/i : /deny/i })
     await button.waitFor({ timeout: 15000 })
+    // The screen names the first two spaces alphabetically and counts the
+    // rest, so the identity space is the one it always shows.
     const text = await page.innerText('body')
-    for (const want of ['academy.rawkode.dern.vault']) {
+    for (const want of ['academy.rawkode.dern.identity']) {
       if (!text.includes(want)) throw new Error(`consent screen does not mention ${want}`)
     }
     await button.click()
