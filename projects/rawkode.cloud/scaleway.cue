@@ -45,6 +45,9 @@ _scaleway: {
 	controlPlanes: {
 		// EM-A610R-NVMe, server c8f6cc6d-05c6-451a-9c2e-e16a54693944 in fr-par-1
 		"01": {name: "rawkode-cloud-control-plane-01", publicIP: "62.210.216.250", ip: "10.78.0.11", mac: "d8:5e:d3:49:98:9c", vlan: 2347}
+		// EM-A610R-NVMe, server fd8fbd1e-e4bb-4dd0-bb4d-65d10f4d3c63 in fr-par-1
+		// `after` makes configuration changes and upgrades roll one node at a time.
+		"02": {name: "rawkode-cloud-control-plane-02", publicIP: "62.210.216.237", ip: "10.78.0.12", mac: "d8:5e:d3:49:91:5c", vlan: 2347, after: "01"}
 	}
 
 	// The Talos API is reached over NetBird, or on the public address when
@@ -272,7 +275,7 @@ infrastructure: environments: scaleway: {
 			}
 
 			"talos_\(k)": talos_machine.#Resource & {
-				dependsOn: ["api_dns_\(k)", "netbird_policy"]
+				dependsOn: ["api_dns_\(k)", "netbird_policy", if node.after != _|_ {"talos_\(node.after)"}]
 				configuration: {
 					node:                            _scaleway.controlPlanes[k].publicIP
 					endpoint:                        _scaleway.endpoints[k]
