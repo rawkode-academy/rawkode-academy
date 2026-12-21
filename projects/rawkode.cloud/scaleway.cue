@@ -44,7 +44,7 @@ _scaleway: {
 	// scripts/scaleway-install.sh. Nodes use private addresses between them.
 	controlPlanes: {
 		// EM-A610R-NVMe, server c8f6cc6d-05c6-451a-9c2e-e16a54693944 in fr-par-1
-		"01": {name: "scaleway-control-plane-01", publicIP: "62.210.216.250", ip: "10.78.0.11", mac: "d8:5e:d3:49:98:9c", vlan: 2347}
+		"01": {name: "rawkode-cloud-control-plane-01", publicIP: "62.210.216.250", ip: "10.78.0.11", mac: "d8:5e:d3:49:98:9c", vlan: 2347}
 	}
 
 	// The Talos API is reached over NetBird, or on the public address when
