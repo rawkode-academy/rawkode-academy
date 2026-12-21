@@ -9,27 +9,49 @@
 //   deno run oncall.ts
 //   deno run --allow-net=127.0.0.1:3001 oncall.ts --http
 //
+// `--auth` (with --http) only lets in requests with an access token from the
+// demo authorization server in auth.ts, which it reaches on port 3002:
+//
+//   deno run --allow-net=127.0.0.1:3001,127.0.0.1:3002 oncall.ts --http --auth
+//
+// `--tasks` lets run_diagnostics answer with a task (the Tasks extension) when
+// the client supports that. Tasks are kept in memory like the incidents.
+//
 // Inside a checkout of the repository, add --no-config so Deno ignores the
 // workspace's package.json. `--read-only` leaves out every tool that changes
 // something. The data is made up and resets when the process stops. The server
-// reads no files and calls nothing on the network.
+// reads no files, and the only thing it ever calls is that authorization server.
 
 import {
+	type AuthInfo,
 	acceptedContent,
+	type CallToolResult,
+	CLIENT_CAPABILITIES_META_KEY,
+	type ClientCapabilities,
 	completable,
 	createMcpHandler,
+	getOAuthProtectedResourceMetadataUrl,
 	hostHeaderValidationResponse,
+	type InputRequest,
+	type InputResponses,
 	inputRequired,
 	localhostAllowedHostnames,
 	localhostAllowedOrigins,
 	McpServer,
+	MissingRequiredClientCapabilityError,
+	OAuthError,
+	OAuthErrorCode,
 	originValidationResponse,
 	ProtocolError,
 	ProtocolErrorCode,
 	ResourceNotFoundError,
 	ResourceTemplate,
+	requireBearerAuth,
+	requireScopes,
+	type ServerContext,
 } from "npm:@modelcontextprotocol/server@2.4.0";
 import { serveStdio } from "npm:@modelcontextprotocol/server@2.4.0/stdio";
+import { createRemoteJWKSet, jwtVerify } from "npm:jose@6.3.1";
 import * as z from "npm:zod@4.6.7";
 
 const service = z.enum(["api", "checkout", "search"]);
@@ -130,18 +152,134 @@ type Publish = {
 const completeId = (value: string) =>
 	[...incidents.keys()].filter((id) => id.startsWith(value.toUpperCase()));
 
+// ── Tasks ───────────────────────────────────────────────────────────────
+// The Tasks extension, https://github.com/modelcontextprotocol/ext-tasks. A
+// task lives in this process, so a restart forgets it. A real server would
+// keep tasks in a database.
+
+const TASKS = "io.modelcontextprotocol/tasks";
+
+type Task = {
+	taskId: string;
+	status: "working" | "input_required" | "completed" | "failed" | "cancelled";
+	statusMessage?: string;
+	createdAt: string;
+	lastUpdatedAt: string;
+	ttlMs: number;
+	pollIntervalMs: number;
+	inputRequests?: Record<string, InputRequest>;
+	result?: CallToolResult;
+	error?: { code: number; message: string };
+};
+type RunningTask = {
+	task: Task;
+	owner: string | undefined;
+	cancel: AbortController;
+	answer?: (responses: InputResponses) => void;
+};
+const tasks = new Map<string, RunningTask>();
+
+// The Tasks and elicitation support the client declared with this request.
+const clientOf = (ctx: ServerContext) =>
+	(ctx.mcpReq.envelope as Record<string, unknown> | undefined)?.[
+		CLIENT_CAPABILITIES_META_KEY
+	] as ClientCapabilities | undefined;
+
+const isOver = ({ status }: Task) =>
+	status === "completed" || status === "failed" || status === "cancelled";
+
+function update(running: RunningTask, change: Partial<Task>) {
+	if (isOver(running.task)) return;
+	Object.assign(running.task, change, {
+		lastUpdatedAt: new Date().toISOString(),
+	});
+}
+
+function startTask(
+	owner: string | undefined,
+	work: (running: RunningTask) => Promise<CallToolResult>,
+): Task {
+	const now = new Date().toISOString();
+	const running: RunningTask = {
+		task: {
+			taskId: crypto.randomUUID(),
+			status: "working",
+			createdAt: now,
+			lastUpdatedAt: now,
+			ttlMs: 3_600_000,
+			pollIntervalMs: 5_000,
+		},
+		owner,
+		cancel: new AbortController(),
+	};
+	const { taskId, ttlMs } = running.task;
+	tasks.set(taskId, running);
+	Deno.unrefTimer(
+		setTimeout(() => {
+			running.cancel.abort();
+			tasks.delete(taskId);
+		}, ttlMs),
+	);
+	// The answer to the tool call is a copy of the task as it is now. The work
+	// goes on after that answer is sent.
+	const created = { ...running.task };
+	work(running).then(
+		(result) =>
+			update(running, {
+				status: "completed",
+				statusMessage: undefined,
+				result,
+			}),
+		(error) =>
+			update(running, {
+				status: "failed",
+				statusMessage: "The task stopped with an internal error.",
+				error: {
+					code: ProtocolErrorCode.InternalError,
+					message: String(error),
+				},
+			}),
+	);
+	return created;
+}
+
+// Puts a question into the task and waits until tasks/update answers it.
+async function ask(running: RunningTask, key: string, request: InputRequest) {
+	const answered = new Promise<InputResponses>((resolve) => {
+		running.answer = (responses) => {
+			if (key in responses) resolve(responses);
+		};
+	});
+	update(running, {
+		status: "input_required",
+		statusMessage: "waiting for an answer",
+		inputRequests: { [key]: request },
+	});
+	const responses = await answered;
+	running.answer = undefined;
+	update(running, { status: "working", inputRequests: undefined });
+	return responses;
+}
+
 function buildServer(
-	readOnly: boolean,
+	{ readOnly, withTasks }: { readOnly: boolean; withTasks: boolean },
 	modern: boolean,
+	authInfo?: AuthInfo,
 	publish?: Publish,
 ): McpServer {
+	// With --auth every request has a user, and answers are only for that user.
+	const user = authInfo?.extra?.user as string | undefined;
+	const cacheScope = user ? "private" : "public";
+	const needsWrite = user
+		? { scopeChallenge: requireScopes("incidents:write") }
+		: {};
 	const server = new McpServer(
 		{ name: "oncall-example", version: "1.0.0" },
 		{
 			capabilities: { resources: { subscribe: true, listChanged: true } },
 			cacheHints: {
-				"tools/list": { ttlMs: 300_000, cacheScope: "public" },
-				"resources/templates/list": { ttlMs: 3_600_000, cacheScope: "public" },
+				"tools/list": { ttlMs: 300_000, cacheScope },
+				"resources/templates/list": { ttlMs: 3_600_000, cacheScope },
 			},
 		},
 	);
@@ -239,10 +377,17 @@ function buildServer(
 				title: "Acknowledge incident",
 				description:
 					"Acknowledge an open incident, so the on-call rotation knows somebody is looking at it.",
+				// Without a login the caller has to say who it is. With one the
+				// token says it, and there's no argument to lie in.
 				inputSchema: z.object({
 					id: z.string().describe("The incident ID, for example INC-101"),
-					by: z.string().min(1).describe("Who acknowledges the incident"),
+					...(user
+						? {}
+						: {
+								by: z.string().min(1).describe("Who acknowledges the incident"),
+							}),
 				}),
+				...needsWrite,
 				annotations: {
 					readOnlyHint: false,
 					destructiveHint: false,
@@ -250,7 +395,8 @@ function buildServer(
 					openWorldHint: false,
 				},
 			},
-			async ({ id, by }) => {
+			async ({ id, ...rest }) => {
+				const by = user ?? String((rest as { by?: string }).by);
 				const incident = find(id);
 				if (!incident || incident.status !== "open") {
 					return {
@@ -281,6 +427,7 @@ function buildServer(
 					title: z.string().describe("What is wrong, in a few words"),
 					severity: z.enum(["sev1", "sev2", "sev3"]).default("sev3"),
 				}),
+				...needsWrite,
 				annotations: {
 					readOnlyHint: false,
 					destructiveHint: false,
@@ -327,6 +474,7 @@ function buildServer(
 					id: z.string().describe("The incident ID, for example INC-101"),
 					note: z.string().describe("What fixed it"),
 				}),
+				...needsWrite,
 				annotations: {
 					readOnlyHint: false,
 					destructiveHint: true,
@@ -392,6 +540,46 @@ function buildServer(
 		},
 		async ({ service }, ctx) => {
 			const checks = ["dns", "tls certificate", "error rate"];
+			const report = () => {
+				const failing = [...incidents.values()].some(
+					(i) => i.service === service && i.status === "open",
+				);
+				return `${service}: dns ok, tls certificate ok, error rate ${failing ? "too high" : "ok"}`;
+			};
+			const client = clientOf(ctx);
+			if (withTasks && client?.extensions?.[TASKS]) {
+				const task = startTask(user, async (running) => {
+					const check = async (name: string) => {
+						update(running, { statusMessage: `checking ${name}` });
+						await new Promise((resolve) => setTimeout(resolve, 5_000));
+					};
+					for (const name of checks) {
+						if (running.cancel.signal.aborted) break;
+						await check(name);
+					}
+					let text = report();
+					if (client.elicitation && !running.cancel.signal.aborted) {
+						const schema = z.object({
+							send: z.boolean().meta({ title: "Yes, send them" }),
+						});
+						const responses = await ask(
+							running,
+							"traffic",
+							inputRequired.elicit({
+								message: `The last check sends 100 test requests to ${service}. Send them?`,
+								requestedSchema: schema,
+							}),
+						);
+						if (acceptedContent(responses, "traffic", schema)?.send) {
+							await check("test requests");
+							text += `, ${text.endsWith("too high") ? 4 : 0} of 100 test requests failed`;
+						}
+					}
+					return { content: [{ type: "text", text }] };
+				});
+				// The SDK has no type for this result. It passes it on as it is.
+				return { resultType: "task", ...task } as unknown as CallToolResult;
+			}
 			const progressToken = ctx.mcpReq._meta?.progressToken;
 			for (const [index, check] of checks.entries()) {
 				await new Promise((resolve) => setTimeout(resolve, 700));
@@ -407,19 +595,66 @@ function buildServer(
 					});
 				}
 			}
-			const failing = [...incidents.values()].some(
-				(i) => i.service === service && i.status === "open",
-			);
-			return {
-				content: [
-					{
-						type: "text",
-						text: `${service}: dns ok, tls certificate ok, error rate ${failing ? "too high" : "ok"}`,
-					},
-				],
-			};
+			return { content: [{ type: "text", text: report() }] };
 		},
 	);
+
+	if (withTasks && modern) {
+		server.server.registerCapabilities({ extensions: { [TASKS]: {} } });
+		const taskParams = z.object({ taskId: z.string() });
+		const findTask = (taskId: string, ctx: ServerContext) => {
+			if (!clientOf(ctx)?.extensions?.[TASKS]) {
+				throw new MissingRequiredClientCapabilityError({
+					requiredCapabilities: { extensions: { [TASKS]: {} } },
+				});
+			}
+			const running = tasks.get(taskId);
+			// Somebody else's task gets the same answer as one that doesn't exist.
+			if (!running || running.owner !== user) {
+				throw new ProtocolError(
+					ProtocolErrorCode.InvalidParams,
+					`No task ${taskId}`,
+				);
+			}
+			return running;
+		};
+		server.server.setRequestHandler(
+			"tasks/get",
+			{ params: taskParams },
+			({ taskId }, ctx) => ({ ...findTask(taskId, ctx).task }),
+		);
+		server.server.setRequestHandler(
+			"tasks/update",
+			{ params: taskParams },
+			({ taskId }, ctx) => {
+				// The SDK takes inputResponses out of the params, like it does for a
+				// repeated tools/call.
+				const responses = ctx.mcpReq.inputResponses;
+				if (!responses) {
+					throw new ProtocolError(
+						ProtocolErrorCode.InvalidParams,
+						"inputResponses is missing",
+					);
+				}
+				findTask(taskId, ctx).answer?.(responses as InputResponses);
+				return {};
+			},
+		);
+		server.server.setRequestHandler(
+			"tasks/cancel",
+			{ params: taskParams },
+			({ taskId }, ctx) => {
+				const running = findTask(taskId, ctx);
+				running.cancel.abort();
+				update(running, {
+					status: "cancelled",
+					statusMessage: undefined,
+					inputRequests: undefined,
+				});
+				return {};
+			},
+		);
+	}
 
 	// ── Resources ─────────────────────────────────────────────────────────
 
@@ -430,7 +665,7 @@ function buildServer(
 			title: "On-call schedule",
 			description: "Who is on call for which service right now.",
 			mimeType: "application/json",
-			cacheHint: { ttlMs: 60_000, cacheScope: "public" },
+			cacheHint: { ttlMs: 60_000, cacheScope },
 		},
 		async (uri) => ({
 			contents: [
@@ -451,7 +686,7 @@ function buildServer(
 				title: `Runbook for ${service}`,
 				description: `What to check when ${service} has an incident.`,
 				mimeType: "text/markdown",
-				cacheHint: { ttlMs: 60_000, cacheScope: "public" },
+				cacheHint: { ttlMs: 60_000, cacheScope },
 			},
 			async (uri) => ({
 				contents: [{ uri: uri.href, mimeType: "text/markdown", text }],
@@ -574,17 +809,62 @@ function buildServer(
 
 const args = new Set(Deno.args);
 for (const arg of args) {
-	if (arg !== "--http" && arg !== "--read-only") {
+	if (!["--http", "--read-only", "--auth", "--tasks"].includes(arg)) {
 		console.error(`Unknown option ${arg}`);
 		Deno.exit(2);
 	}
 }
+if (args.has("--auth") && !args.has("--http")) {
+	console.error("--auth needs --http. Over stdio there is no token to check.");
+	Deno.exit(2);
+}
 const readOnly = args.has("--read-only");
+const options = { readOnly, withTasks: args.has("--tasks") };
 const mode = readOnly ? " (read-only)" : "";
 
 if (args.has("--http")) {
+	const resource = new URL("http://127.0.0.1:3001/mcp");
+	const issuer = "http://127.0.0.1:3002";
+	const metadataUrl = getOAuthProtectedResourceMetadataUrl(resource);
+	const keys = createRemoteJWKSet(new URL(`${issuer}/jwks`));
+	const checkToken = requireBearerAuth({
+		requiredScopes: ["incidents:read"],
+		resourceMetadataUrl: metadataUrl,
+		verifier: {
+			// Signature, issuer, audience and expiry. The audience is what makes
+			// this a token for this server and not just any valid token.
+			async verifyAccessToken(token) {
+				try {
+					const { payload } = await jwtVerify(token, keys, {
+						issuer,
+						audience: resource.href,
+						algorithms: ["ES256"],
+						typ: "at+jwt",
+						requiredClaims: ["sub", "exp", "client_id", "scope"],
+					});
+					return {
+						token,
+						clientId: String(payload.client_id),
+						scopes: String(payload.scope).split(" "),
+						expiresAt: payload.exp,
+						extra: { user: payload.sub },
+					};
+				} catch (error) {
+					const code = (error as { code?: string }).code ?? "";
+					// Only a bad token is the caller's fault. If the keys can't be
+					// fetched, that's a 500.
+					if (!/^ERR_(JWT|JWS|JOSE_ALG|JWKS_NO_MATCHING)/.test(code))
+						throw error;
+					throw new OAuthError(
+						OAuthErrorCode.InvalidToken,
+						(error as Error).message.replaceAll('"', "'"),
+					);
+				}
+			},
+		},
+	});
 	const handler = createMcpHandler((reqCtx) =>
-		buildServer(readOnly, reqCtx.era === "modern", {
+		buildServer(options, reqCtx.era === "modern", reqCtx.authInfo, {
 			updated: (uri) => handler.notify.resourceUpdated(uri),
 			listChanged: () => handler.notify.resourcesChanged(),
 		}),
@@ -600,14 +880,31 @@ if (args.has("--http")) {
 		},
 		// Only requests with a localhost Host and Origin get in, so a website
 		// open in a browser on this machine can't call the server.
-		(request) =>
-			hostHeaderValidationResponse(request, localhostAllowedHostnames()) ??
-			originValidationResponse(request, localhostAllowedOrigins()) ??
-			(new URL(request.url).pathname === "/mcp"
-				? handler.fetch(request)
-				: new Response("Not found", { status: 404 })),
+		async (request) => {
+			const refused =
+				hostHeaderValidationResponse(request, localhostAllowedHostnames()) ??
+				originValidationResponse(request, localhostAllowedOrigins());
+			if (refused) return refused;
+			const { pathname } = new URL(request.url);
+			if (args.has("--auth") && pathname === new URL(metadataUrl).pathname) {
+				return Response.json({
+					resource: resource.href,
+					authorization_servers: [issuer],
+					scopes_supported: ["incidents:read"],
+					bearer_methods_supported: ["header"],
+				});
+			}
+			if (pathname !== resource.pathname) {
+				return new Response("Not found", { status: 404 });
+			}
+			if (!args.has("--auth")) return handler.fetch(request);
+			const authInfo = await checkToken(request);
+			return authInfo instanceof Response
+				? authInfo
+				: handler.fetch(request, { authInfo });
+		},
 	);
 } else {
-	void serveStdio((reqCtx) => buildServer(readOnly, reqCtx.era === "modern"));
+	void serveStdio((reqCtx) => buildServer(options, reqCtx.era === "modern"));
 	console.error(`On-call example server running on stdio${mode}`);
 }

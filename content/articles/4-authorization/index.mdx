@@ -1,0 +1,380 @@
+---
+title: "The MCP Server Won't Take My Word for It"
+subtitle: I get a 401 from an MCP server, follow it to an OAuth login and get in with curl and a browser. Based on spec version 2026-07-28.
+description: "MCP authorization by hand: follow a 401 to the login, get an OAuth token with PKCE, read what's in it, and see why a valid token can still be refused."
+type: guide
+publishedAt: 2026-12-21
+authors:
+  - icepuma
+series: understanding-mcp
+resources:
+  - title: Authorization
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization
+    description: The specification page for the whole flow, with scopes and error codes.
+    category: documentation
+  - title: Client Registration
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration
+    description: The three ways a client gets an ID at an authorization server.
+    category: documentation
+  - title: Authorization Security Considerations
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/security-considerations
+    description: The attacks behind the rules, and what clients and servers have to do about them.
+    category: documentation
+  - title: Security Best Practices
+    type: url
+    url: https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices
+    description: Token passthrough, confused deputies and other things that go wrong.
+    category: documentation
+  - title: The on-call example server
+    type: url
+    url: https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/server.ts
+    description: The server used in this series, one TypeScript file.
+    category: code
+  - title: The demo authorization server
+    type: url
+    url: https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/auth.ts
+    description: The login page and token endpoint used in this part. Only for trying things out.
+    category: code
+---
+
+import Aside from "@/components/Aside.astro";
+
+In [the tools part](/read/1-tools) I acknowledged an incident with `"by": "icepuma"`. The server wrote that into the timeline and never asked if it's true. I could have written `dana`, and everybody would think Dana is looking at it.
+
+On my own machine that's fine. The host starts the server under my account, so it's me anyway. But once a server is on the network, other people can reach it, and then it has to know who's asking.
+
+I want to see how it finds out, so I turn on authorization, send my usual request and follow what comes back until I'm in.
+
+<Aside variant="info">
+I use MCP **2026-07-28**, the [oncall server](https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/server.ts) from the earlier parts and a [small login server](https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/auth.ts) I wrote for this one. Both are single files and need [Deno](https://deno.com) 2. The shell commands are for bash or zsh and use `curl` and `openssl`. I indent the JSON and trim the replies where I say so.
+</Aside>
+
+## Two servers
+
+I download both files into a new folder. This terminal is for the login server.
+
+```bash
+demo_dir=$(mktemp -d "${TMPDIR:-/tmp}/mcp-demo.XXXXXX") &&
+  cd "$demo_dir" &&
+  curl -fsSLo oncall.ts https://raw.githubusercontent.com/rawkode-academy/rawkode-academy/main/content/examples/mcp-oncall/server.ts &&
+  curl -fsSLo auth.ts https://raw.githubusercontent.com/rawkode-academy/rawkode-academy/main/content/examples/mcp-oncall/auth.ts &&
+  pwd
+```
+
+```bash
+deno run --allow-net=127.0.0.1:3002 auth.ts
+```
+
+It prints that it's listening, and a secret for a client called `night-watch` that I don't need in this part. In a second terminal I go to the folder that `pwd` printed and start the oncall server with `--auth`. This time it may also connect to port 3002, and I'll get to why.
+
+```bash
+deno run --allow-net=127.0.0.1:3001,127.0.0.1:3002 oncall.ts --http --auth
+```
+
+It's ready when it prints its address, `http://127.0.0.1:3001/mcp`.
+
+For the login MCP uses **OAuth 2.1**, the kind of flow behind "Sign in with GitHub" buttons, and says which parts of it a client and a server need. There are three roles, and all of them are on my machine now.
+
+- The oncall server is the **resource server**. It has the data and checks tokens, but it has no login page.
+- The login server is the **authorization server**. It knows the users and issues tokens, but it knows nothing about incidents.
+- The **client** wants access. Normally that's the MCP client inside a host, and today it's me with curl.
+
+This is the way I'm about to go:
+
+```text
+client                  oncall server               login server
+  |                           |                           |
+  |-- request --------------->|                           |
+  |<- 401, and an address ----|                           |
+  |-- who does the login? --->|                           |
+  |<- the login server -------|                           |
+  |-- login in the browser ------------------------------>|
+  |<- code -----------------------------------------------|
+  |-- code and verifier --------------------------------->|
+  |<- token ----------------------------------------------|
+  |-- request and token ----->|                           |
+  |<- 200 OK -----------------|                           |
+```
+
+<Aside variant="caution">
+The login server is a toy. It has no passwords, you click on a name and that's who you are. It also uses plain HTTP, although the spec requires HTTPS. For anything other people can reach, use a real identity provider.
+</Aside>
+
+## A 401 with an address in it
+
+Everything else happens in a third terminal, and I keep that one open because my shell variables are in it. The first request doesn't tell the server anything about me.
+
+```bash
+curl -sS -i http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/list' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+```text title="Response (trimmed)"
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer error="invalid_token", error_description="Missing Authorization header", scope="incidents:read", resource_metadata="http://127.0.0.1:3001/.well-known/oauth-protected-resource/mcp"
+
+{"error":"invalid_token","error_description":"Missing Authorization header"}
+```
+
+The body isn't JSON-RPC, because the request never got to the MCP part of the server. Authorization in MCP belongs to the HTTP transport, so it was stopped there.
+
+What I need is in the `WWW-Authenticate` header. It says I need a bearer token, which is a token that works for whoever holds it, and that it needs the permission `incidents:read`. Such a permission is called a **scope**, and the server makes up the names. The header also has an address in `resource_metadata`, and I follow it.
+
+```bash
+curl -sS http://127.0.0.1:3001/.well-known/oauth-protected-resource/mcp
+```
+
+```json title="Response"
+{
+  "resource": "http://127.0.0.1:3001/mcp",
+  "authorization_servers": ["http://127.0.0.1:3002"],
+  "scopes_supported": ["incidents:read"],
+  "bearer_methods_supported": ["header"]
+}
+```
+
+This document is the **protected resource metadata**. The oncall server says what it's called, `http://127.0.0.1:3001/mcp`, and who issues tokens for it. Every protected MCP server needs one. I follow the next address and ask the login server about itself.
+
+```bash
+curl -sS http://127.0.0.1:3002/.well-known/oauth-authorization-server
+```
+
+```json title="Response (trimmed)"
+{
+  "issuer": "http://127.0.0.1:3002",
+  "authorization_endpoint": "http://127.0.0.1:3002/authorize",
+  "token_endpoint": "http://127.0.0.1:3002/token",
+  "jwks_uri": "http://127.0.0.1:3002/jwks",
+  "scopes_supported": ["incidents:read", "incidents:write"],
+  "code_challenge_methods_supported": ["S256"],
+  "authorization_response_iss_parameter_supported": true
+}
+```
+
+Now I know where the login page is and where I get a token, and all I had at the start was the URL of the MCP server. That's why you can paste a URL into a host and it opens the right login page.
+
+## Who is the client
+
+One thing is still missing. The login page has to tell the user who's asking for access, so the client needs an ID that the login server knows. Mine is `by-hand`, and I wrote it into the login server's code in advance. That's called **pre-registration**.
+
+This doesn't work for a host that should connect to any server in the world. For that the spec has the **Client ID Metadata Document**. The ID is then an `https://` URL of a small JSON file with the client's name and the addresses the login may send people back to. The authorization server fetches the file, so nobody has to register anything first.
+
+In older posts you'll also find dynamic client registration, where the client registers itself with a request. It still exists, but it's deprecated in this version.
+
+## The login
+
+I ask for the scope from the header, and I also say which server the token is for.
+
+```bash
+scope='incidents:read'
+resource='http://127.0.0.1:3001/mcp'
+```
+
+Then I build the address of the login page.
+
+```bash
+verifier=$(openssl rand -hex 32)
+challenge=$(printf %s "$verifier" | openssl dgst -sha256 -binary | openssl base64 | tr '+/' '-_' | tr -d '=')
+state=$(openssl rand -hex 8)
+echo "state: $state"
+echo "http://127.0.0.1:3002/authorize?response_type=code&client_id=by-hand&redirect_uri=http://127.0.0.1:3003/callback&scope=${scope// /%20}&resource=$resource&state=$state&code_challenge=$challenge&code_challenge_method=S256"
+```
+
+In the first two lines I make up a secret, the `verifier`, and calculate its hash, the `challenge`. Only the hash goes into the URL. This is called **PKCE**, and MCP clients have to use it. I'll need the secret again in a moment. `state` is a random value I should get back later.
+
+I open the printed URL in a browser. The page says that `by-hand` wants to use `http://127.0.0.1:3001/mcp` and lists one permission, `incidents:read`. I click "Allow as icepuma".
+
+Then the browser shows an error because it can't connect. That's fine! The login server sent it to `http://127.0.0.1:3003/callback`, and nothing is listening there. A real host starts a small web server for this moment or has a page for it. I don't need that, because everything I want is in the address bar:
+
+```text title="The address bar"
+http://127.0.0.1:3003/callback?code=EpB2Zzj8npPzBoMCecLR5bTvR6qF9gGJSsN4NIo3dS4&state=30084257af2cdfbd&iss=http%3A%2F%2F127.0.0.1%3A3002
+```
+
+I compare two of the values by eye, which is normally the client's job. `state` is the value my terminal printed, so this is the answer to the login I started. `iss` is the login server I meant to talk to. If one of them were different, I'd stop here.
+
+The `code` isn't a token yet. I copy everything between `code=` and `&state` and put it into a variable. It's good for five minutes, and yours is a different one.
+
+```bash
+code='PASTE-THE-CODE-HERE'
+```
+
+## Code for token
+
+A code in an address bar isn't very secret. It can end up in the browser history, and another program on my machine might see it, so the code alone has to be useless. That's why I send it together with the verifier:
+
+```bash
+reply=$(curl -sS http://127.0.0.1:3002/token \
+  -d grant_type=authorization_code \
+  -d client_id=by-hand \
+  -d "code=$code" \
+  -d "code_verifier=$verifier" \
+  -d "resource=$resource")
+printf '%s\n' "$reply"
+```
+
+```json title="Response (token shortened)"
+{
+  "access_token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImRlbW8i...",
+  "token_type": "Bearer",
+  "expires_in": 3600,
+  "scope": "incidents:read"
+}
+```
+
+The first line keeps the reply in a variable, so I can take the token out of it without copying:
+
+```bash
+token=$(printf '%s' "$reply" | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')
+```
+
+The login server hashed my verifier and compared it with the challenge from the URL. Somebody who steals the code may have seen the hash too, but can't get from there back to the verifier. That's what PKCE is for.
+
+If I send the same command again, I get `invalid_grant`, because a code works only once. That's also the answer if the code is too old or was copied wrong, and then I open the login URL again.
+
+## What's in it
+
+For a client the token is only a string to pass along. But I'm curious, and this one is a **JWT** (JSON Web Token). The part between its two dots is JSON, encoded in a URL-safe kind of base64.
+
+```bash
+deno eval 'console.log(JSON.parse(atob(Deno.args[0].split(".")[1].replaceAll("-","+").replaceAll("_","/"))))' "$token"
+```
+
+```text title="The payload"
+{
+  client_id: "by-hand",
+  scope: "incidents:read",
+  iss: "http://127.0.0.1:3002",
+  sub: "icepuma",
+  aud: "http://127.0.0.1:3001/mcp",
+  iat: 1797893522,
+  exp: 1797897122,
+  jti: "1d18f40a-1c24-4747-b898-aa1127cdab82"
+}
+```
+
+I can read it like a sentence. The login server (`iss`) says that icepuma (`sub`) allowed by-hand (`client_id`) to read incidents (`scope`) on this server (`aud`) until a certain time (`exp`).
+
+The token is signed but not encrypted, so anybody who has it can read it, and if somebody changes it, the signature no longer fits. To check that, the oncall server fetches the login server's public key from the `jwks_uri`. That's why it may connect to port 3002, and it doesn't have to ask there about each request.
+
+Not every token looks like this. Some are random strings, and then the MCP server has to ask the authorization server what they mean.
+
+## The same server, now with a token
+
+I ask for the open incidents, and this time the token goes along in the `Authorization` header.
+
+```bash
+curl -sS -i http://127.0.0.1:3001/mcp \
+  -H "Authorization: Bearer $token" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: list_incidents' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_incidents","arguments":{"status":"open"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+I get `200 OK` and the two open incidents.
+
+The token goes into every request. There's still no session, so the server checks the signature, the time and the scope again each time.
+
+Now I try what started all this, and acknowledge INC-101 in Dana's name.
+
+```bash
+curl -sS -i http://127.0.0.1:3001/mcp \
+  -H "Authorization: Bearer $token" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: acknowledge_incident' \
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"acknowledge_incident","arguments":{"id":"INC-101","by":"dana"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+```text title="Response (trimmed)"
+HTTP/1.1 403 Forbidden
+WWW-Authenticate: Bearer error="insufficient_scope", error_description="Insufficient scope", scope="incidents:write", resource_metadata="http://127.0.0.1:3001/.well-known/oauth-protected-resource/mcp"
+```
+
+With a `401` the server wants a valid token from me. With this `403` it has one, but the token doesn't allow the call. The header again says what's missing, `incidents:write`.
+
+The oncall server's metadata didn't list that scope, and that's on purpose. A client that only wants to look around shouldn't ask for more. When it needs more, it finds out here and goes back to the login page, which the spec calls **step-up authorization**.
+
+## One permission more
+
+I ask for both scopes this time. The new token doesn't add to the old one. With only `incidents:write` in it I couldn't read anymore.
+
+```bash
+scope='incidents:read incidents:write'
+```
+
+Then I go through the login again:
+
+1. Run the block with `verifier` and `challenge`, because every login needs a new secret.
+2. Open the new URL. The page lists two permissions now, and I click "Allow as icepuma".
+3. Set `code` to the new code and run the token command.
+4. Run the line that fills `token` once more.
+
+Then I repeat the last request, still with `"by": "dana"` in it. The text in the result is:
+
+```text
+INC-101 acknowledged by icepuma
+```
+
+The server ignored what I wrote and took the name from the token. With `--auth`, `by` isn't even in the tool's schema anymore, so the model can't get it wrong or be talked into using somebody else's name. If you build a server, take the user from the token and never from an argument.
+
+## The right token for the wrong door
+
+The oncall server checks one more thing. My login server also issues tokens for a second MCP server, the made-up wiki from [the first part](/read/0-what-is-mcp), and I log in for that one.
+
+```bash
+scope='incidents:read'
+resource='https://mcp.example.com/mcp'
+```
+
+I go through the same four steps. Now I have a real token with the right issuer, a good signature and the right scope. I send the `list_incidents` request that worked before.
+
+```text title="Response (trimmed)"
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer error="invalid_token", error_description="unexpected 'aud' claim value", scope="incidents:read", resource_metadata="http://127.0.0.1:3001/.well-known/oauth-protected-resource/mcp"
+```
+
+`aud` is the audience, the server the token was made for. It comes from the `resource` I sent with the login, which the spec requires from clients.
+
+Imagine the oncall server didn't check it. You connect your host to some wiki server and log in, and now the wiki has your token. It could send that token to the oncall server and act as you there. With the check, the token is only good for the wiki.
+
+It also works in the other direction. If the oncall server had to call a pager service for me, the spec forbids it to pass my token on. It needs a separate token for the pager.
+
+## What a login doesn't solve
+
+The server knows who's asking now, but some problems from the earlier parts are still there.
+
+- The token says what icepuma may do. It doesn't say that icepuma wanted this particular call. The model still picks the tool, so the host should still ask me before a write.
+- A text in an incident can still try to talk the model into something. With a write token the model can do more damage than with a read token, which is another reason to ask for few scopes first.
+- The model never needs the token. The host adds the header, and I'd be suspicious of any tool that asks for one as an argument.
+
+This whole flow is only for HTTP, not for stdio. For a local server the spec says to take credentials from the environment, so you often see an API key under `env` in a host's config file.
+
+## What the host did for me
+
+That was a lot of copying, and with a real host you do none of it. In [Claude Code](https://code.claude.com/docs/en/mcp#authenticate-with-remote-mcp-servers) you add the URL, run `/mcp`, pick the server and log in with the browser. Claude Code does the rest between the `401` and the first `200`.
+
+Access tokens usually don't last long. An authorization server can also issue a **refresh token**, and the client uses it to get a new access token without another login. My login server doesn't do that.
+
+I stop both servers with Ctrl-C and remove the demo folder in the first terminal.
+
+```bash
+cd ~ && rm -r "$demo_dir"
+```
+
+## What's next
+
+I left out logins without a person, for example for a nightly job, and logins that a company manages in one place. There are extensions for both, and they get [their own part](/read/14-login-without-a-person) at the end of the series.
+
+Now the server gets my name from a login server it trusts. But sometimes a tool needs a detail that isn't in the call, or something I shouldn't type into a chat at all. Next time the server hands me a form.

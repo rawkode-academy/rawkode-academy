@@ -1,0 +1,217 @@
+---
+title: "I Changed My Mind, Please Stop"
+subtitle: "MCP progress and cancellation by hand. I start something slow, watch it work and call it off, over stdio and over HTTP. Based on spec version 2026-07-28."
+description: "Long-running MCP requests by hand: ask for progress, cancel over stdio and HTTP, set timeouts, and see what replaces the deprecated log messages."
+type: guide
+publishedAt: 2026-12-21
+authors:
+  - icepuma
+series: understanding-mcp
+resources:
+  - title: Progress
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/progress
+    description: How a server reports how far it is.
+    category: documentation
+  - title: Cancellation
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/cancellation
+    description: How a client calls off a request, and what timeouts have to do with it.
+    category: documentation
+  - title: Logging
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/logging
+    description: The deprecated log messages and what replaces them.
+    category: documentation
+  - title: The handover example server
+    type: url
+    url: https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/handover.ts
+    description: The second server of this series, one TypeScript file.
+    category: code
+---
+
+import Aside from "@/components/Aside.astro";
+
+You ask an agent something, it calls a tool, and then nothing happens. Is it still working, or is it stuck? You press Escape. Did it really stop, or did it only stop telling you about it?
+
+You can't tell from the outside, so I want to see what an MCP client and server say to each other in these moments. My example server has a tool that's slow on purpose, `export_log`. It exports a shift log and needs a second for every line.
+
+<Aside variant="info">
+I use MCP **2026-07-28** and the [handover server](https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/handover.ts) from [the forms part](/read/5-questions-and-forms). It's a single file and needs [Deno](https://deno.com) 2. The shell commands are for bash or zsh. I indent the replies and leave out the server name in `_meta`.
+</Aside>
+
+I download the server into a new folder and start it.
+
+```bash
+demo_dir=$(mktemp -d "${TMPDIR:-/tmp}/mcp-demo.XXXXXX") &&
+  cd "$demo_dir" &&
+  curl -fsSLo handover.ts https://raw.githubusercontent.com/rawkode-academy/rawkode-academy/main/content/examples/mcp-oncall/handover.ts
+```
+
+```bash
+deno run handover.ts
+```
+
+## Silence
+
+The server prints `Handover example server running on stdio` and waits. I paste a plain tool call into the same terminal and press Enter.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"export_log","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+For a while nothing happens, and then the whole log arrives at once. It starts like this:
+
+```text title="The text in the result (first three lines)"
+09:02 api: 5xx rate at 4%
+09:05 api: sam acknowledged INC-102
+09:31 api: rolled back to build 418
+```
+
+The server didn't tell me how far it was because I didn't ask.
+
+## How far are you?
+
+To ask for progress I put a `progressToken` into `_meta`. I did that once over HTTP in [the tools part](/read/1-tools), and it works over stdio too.
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export_log","arguments":{},"_meta":{"progressToken":"export-2","io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+```json title="The first of eight notifications"
+{
+  "jsonrpc": "2.0",
+  "method": "notifications/progress",
+  "params": {
+    "progressToken": "export-2",
+    "progress": 1,
+    "total": 8,
+    "message": "api: 5xx rate at 4%"
+  }
+}
+```
+
+I make up the token, and it has to be different for every request that's still running. The server puts it into each notification, because over stdio everything arrives through the same channel. With two exports at once, the token is how I'd tell them apart.
+
+`progress` has to grow with every notification. `total` is optional, because a server doesn't always know how much there is. With a total the host can draw a progress bar, and without one it can only show that something is moving. `message` is optional too, and it's the text for the person who waits.
+
+The server may ignore the token and stay silent, so a host that sees no progress still can't tell a slow server from a dead one.
+
+## Stop
+
+Now I start the export again and change my mind. I paste the first line, wait for two notifications and paste the second one.
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"export_log","arguments":{},"_meta":{"progressToken":"export-3","io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+```json
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3,"reason":"the user pressed Escape"}}
+```
+
+The notifications end, and the server prints a line to the terminal. That line goes to standard error and isn't part of the protocol:
+
+```text title="The server's own output"
+export_log cancelled after 2 lines
+```
+
+My second line had no `id`, so it's a notification and gets no answer. Request 3 doesn't get one either.
+
+The `reason` is optional and meant for logs. "The user pressed Escape" and "took too long" are different stories when you look for a problem later. The demo server doesn't log it, but a real one should.
+
+## Too late
+
+My "stop" and the server's "done" can cross on the way, and then the result arrives although I've cancelled. The client should ignore it, and the server can ignore a cancellation for something it has already finished. Neither side treats that as an error.
+
+A cancellation also isn't an undo. If the tool had already sent an email when I pressed Escape, the email is out. I only said that I don't want the answer anymore and that the server should stop working on it.
+
+A server doesn't even have to stop, because some things can't be interrupted. If you write a slow tool, check between the steps whether somebody called it off. The TypeScript SDK gives you an `AbortSignal` for that, and `export_log` looks at it after every line.
+
+## The same over HTTP
+
+I press Ctrl-D on a blank line to end the server, and start it again in the same terminal with `--http`.
+
+```bash
+deno run --allow-net=127.0.0.1:3001 handover.ts --http
+```
+
+In a second terminal I start the export. `-N` makes `curl` print everything as it arrives, and each notification now comes in a line that starts with `data:`.
+
+```bash
+curl -sS -N http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: export_log' \
+  -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"export_log","arguments":{},"_meta":{"progressToken":"export-4","io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+After three events I press Ctrl-C, and the server's terminal says `export_log cancelled after 3 lines`. The warning about `request.signal` above it comes from Deno and has nothing to do with my Ctrl-C.
+
+I didn't send a `notifications/cancelled` this time. Over HTTP every request has its own response stream, and closing it is the cancellation. A lost connection counts as a cancellation too, as soon as the server notices it.
+
+Here are the two ways next to each other:
+
+```text
+stdio:  request 3 ----------------------> server
+        notifications/cancelled, id 3 --> server stops
+
+HTTP:   request 4 ----------------------> server
+        connection closed --------------> server stops
+```
+
+But that means a broken connection takes the work with it. The client can't pick up the rest and has to send the request again with a new `id`. For work that takes an hour there are [tasks](/read/10-tasks), which get their own part.
+
+## Timeouts
+
+If nobody is there to press Escape, the client has to stop on its own. The spec says every request should have a time limit, and when it runs out, the client should cancel the way I did.
+
+A progress notification is a sign that something is happening, so a client may restart its clock with each one. It should still have a hard limit on top, otherwise a broken server could keep it waiting forever with one notification per minute.
+
+So if your tool is slow and the client sent a token, send progress, even if you can't say how much is left. The client may wait longer because of it.
+
+## Log messages, now deprecated
+
+A server can also send log messages while it works. I ask for them with a level in `_meta`, and this time I let the export finish.
+
+```bash
+curl -sS -N http://127.0.0.1:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: export_log' \
+  -d '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"export_log","arguments":{},"_meta":{"io.modelcontextprotocol/logLevel":"info","io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+```json title="The log message, after data:"
+{
+  "jsonrpc": "2.0",
+  "method": "notifications/message",
+  "params": {
+    "level": "info",
+    "data": {
+      "archive": "today",
+      "lines": 8
+    },
+    "logger": "archive"
+  }
+}
+```
+
+It looks a lot like progress, but progress is for the person who waits, and a log is for whoever has to find out what the server did. With `debug` instead of `info` I also get a message for each line. With `error` I get no log messages, only the result at the end. The eight levels come from syslog and go from `debug` to `emergency`. Without a level in the request, the server must not send any log messages.
+
+Logging has been **deprecated** since this version. It still works and stays in the spec for at least a year after the release, but new servers shouldn't use it. [The proposal](https://modelcontextprotocol.io/seps/2577-deprecate-roots-sampling-and-logging) says there are better tools for it. Over stdio a server can write to standard error, like the line about the cancelled export, and for more there's [OpenTelemetry](https://opentelemetry.io/), a standard for logs, traces and metrics.
+
+If you work on a server that still sends them, remember that they leave the server. They must not contain passwords or personal data.
+
+I stop the server with Ctrl-C in its terminal and clean up there.
+
+```bash
+cd ~ && rm -r "$demo_dir"
+```
+
+## What's next
+
+I've pasted the version `2026-07-28` into every request in this part. Next time I'll try a date from the future, and then talk to the server like a client from last year.

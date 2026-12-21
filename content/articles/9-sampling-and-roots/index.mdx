@@ -1,0 +1,175 @@
+---
+title: "May I Borrow Your Model? MCP Sampling and Roots"
+subtitle: "I play the host and the model for two deprecated features, and find out why they're going away. Based on spec version 2026-07-28."
+description: "MCP sampling and roots by hand: a server asks the host's model for a summary and the client for its folders. Why both are deprecated and what to use instead."
+type: guide
+publishedAt: 2026-12-21
+authors:
+  - icepuma
+series: understanding-mcp
+resources:
+  - title: Sampling
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/client/sampling
+    description: How a server asks the host's model for an answer (deprecated).
+    category: documentation
+  - title: Roots
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/client/roots
+    description: How a server asks which folders you work in (deprecated).
+    category: documentation
+  - title: The proposal that deprecated them
+    type: url
+    url: https://modelcontextprotocol.io/seps/2577-deprecate-roots-sampling-and-logging
+    description: The reasons, and what to do instead.
+    category: documentation
+  - title: The handover example server
+    type: url
+    url: https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/handover.ts
+    description: The second server of this series, one TypeScript file.
+    category: code
+---
+
+import Aside from "@/components/Aside.astro";
+
+An MCP server works for a model it never sees. The model picks a tool, the host (the app you chat in, like Claude Code) passes the call along, and [the server does the work](/read/0-what-is-mcp). But what if the server needs a model itself?
+
+The server in this part has a tool that writes a note for the next person on call. Somebody has to turn eight lines of log into two sentences, and that's a job for a model. The server doesn't have one, but my host does.
+
+So the server asks to borrow it. That's **sampling**. With **roots**, the other feature in this part, it asks which folders I'm working in. Both are deprecated, so for something new you can jump to [Why it's going away](#why-its-going-away). I still think they're worth seeing once.
+
+<Aside variant="info">
+I use MCP **2026-07-28** and the [handover server](https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/handover.ts), over stdio, so I paste JSON straight into the terminal. The server is a single file and needs [Deno](https://deno.com) 2. Replies are indented and I leave out the server name in `_meta`.
+</Aside>
+
+I download the server into a new folder and start it.
+
+```bash
+demo_dir=$(mktemp -d "${TMPDIR:-/tmp}/mcp-demo.XXXXXX") &&
+  cd "$demo_dir" &&
+  curl -fsSLo handover.ts https://raw.githubusercontent.com/rawkode-academy/rawkode-academy/main/content/examples/mcp-oncall/handover.ts
+```
+
+```bash
+deno run handover.ts
+```
+
+It prints `Handover example server running on stdio` and waits.
+
+## Two requests in one answer
+
+I paste this call into the same terminal and press Enter. The capabilities say that I support both `sampling` and `roots`.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_note","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"sampling":{},"roots":{}}}}}
+```
+
+```json title="tools/call response (trimmed)"
+{
+  "result": {
+    "resultType": "input_required",
+    "inputRequests": {
+      "summary": {
+        "method": "sampling/createMessage",
+        "params": {
+          "systemPrompt": "You write short handover notes for on-call engineers.",
+          "messages": [
+            {
+              "role": "user",
+              "content": {
+                "type": "text",
+                "text": "Sum up this shift log in two sentences:\n\n09:02 api: 5xx rate at 4%\n09:05 api: sam acknowledged INC-102\n..."
+              }
+            }
+          ],
+          "modelPreferences": {
+            "hints": [
+              {
+                "name": "haiku"
+              }
+            ],
+            "speedPriority": 0.8,
+            "intelligencePriority": 0.3
+          },
+          "maxTokens": 200
+        }
+      },
+      "folders": {
+        "method": "roots/list"
+      }
+    }
+  },
+  "jsonrpc": "2.0",
+  "id": 1
+}
+```
+
+The server put two questions into its answer and expects me to call again with the replies, like in [the forms part](/read/5-questions-and-forms). This time neither is for the user. `summary` is for the host's model, and the client can answer `folders` itself.
+
+## I'm the model now
+
+`summary` looks like a request to a model API, with a system prompt, messages and a limit on the length of the answer.
+
+It doesn't name a model, because the server can't know which ones I have. It only says what it would like. The hint `haiku` matches every model with haiku in its name, and if I don't have one, I can take something similar. The priorities go from 0 to 1, so here speed matters more than intelligence. In the end the host picks.
+
+The host also decides whether to ask the model at all. It should show me the request, so I can change it or say no, and then the answer, before the server gets it. I pay for the tokens, after all.
+
+I don't have a host here, so I read the log and write the two sentences myself.
+
+## Which folders am I working in?
+
+`folders` is much simpler. The server wants to know which folders I'm working in, which in an editor would be the open project. The answer is a list of `file://` addresses.
+
+The list looks like a permission, but it only tells the server where to look. The spec says a server should stay inside those folders, and also that the protocol doesn't enforce it. If a program must not read your home folder, the operating system or a sandbox has to stop it. That's Deno's job here. I started the server without any permissions, so it can't read my files unless I allow it.
+
+I call the tool again with a new `id`. Both answers go into `inputResponses`, under the names the server gave its questions.
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"write_note","arguments":{},"inputResponses":{"summary":{"role":"assistant","content":{"type":"text","text":"The api returned errors in the morning and has been stable since the rollback. Watch search, its indexer had to be restarted."},"model":"icepuma-by-hand","stopReason":"endTurn"},"folders":{"roots":[{"uri":"file:///Users/me/notes","name":"notes"}]}},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"sampling":{},"roots":{}}}}}
+```
+
+```text title="The text in the result"
+The api returned errors in the morning and has been stable since the rollback. Watch search, its indexer had to be restarted.
+
+Suggested file: file:///Users/me/notes/handover.md
+```
+
+My sentences came back as the result of the tool. I also had to say which model wrote them, and I could add why it stopped. The server can't check either.
+
+## The server can bring its own tools
+
+A server may also send tools along with its request, if the client allows it with `"sampling":{"tools":{}}`. Then my answer could be "call this tool first". The server runs the tool, asks me again with the result, and so on. It's the loop from [the first part](/read/0-what-is-mcp), but here the server is in charge.
+
+That way a server could be a small agent without an API key. I can see why somebody wanted this.
+
+## Why it's going away
+
+[The proposal](https://modelcontextprotocol.io/seps/2577-deprecate-roots-sampling-and-logging) says that few clients support either feature, that sampling is complex to implement, and that servers don't have to respect roots. And if a server can't count on a feature, it needs a second way for everyone else. Once it has that, I don't see much reason to keep the first.
+
+My own server has that second way. I call the tool once more, without the two capabilities:
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"write_note","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+I get the plain log. With a real host, its model would read that and write the note for me. For many tools that's all you need.
+
+## What to do instead
+
+If your server really needs a model, let it call one directly with its own API key. Then you know which model you get, and you pay for it.
+
+If it needs a folder, make the folder an argument of the tool. The model usually knows the project, and I see the path when I approve the call. A fixed folder can go into the server's configuration.
+
+A server that uses either one today keeps working with clients that support it on the older versions. On 2026-07-28 it has to put its request into the answer, like you've seen here. Both features stay in the spec until at least July 28, 2027.
+
+I press Ctrl-D on an empty line to stop the server, and clean up.
+
+```bash
+cd ~ && rm -r "$demo_dir"
+```
+
+## What's next
+
+This was the last part about the core protocol. The rest of the series is about official extensions, which are optional.
+
+A request over HTTP dies with its connection, as I saw in [the part about cancelling](/read/7-progress-and-cancellation). Close the laptop, and an hour of work is gone. Next time the server gives me a number, and I come back later for the result.
