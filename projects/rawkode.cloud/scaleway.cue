@@ -156,8 +156,9 @@ infrastructure: environments: scaleway: {
 								}
 								certSANs: [node.publicIP, node.ip, "\(node.name).\(_netbirdDomain)"]
 								network: interfaces: [{
-									deviceSelector: hardwareAddr: node.mac
-									dhcp: true
+									// VLAN interfaces share the card's MAC address, so match only the card.
+									deviceSelector: {hardwareAddr: node.mac, physical: true}
+									dhcp:           true
 									vlans: [{
 										vlanId:    node.vlan
 										addresses: ["\(node.ip)/24"]
