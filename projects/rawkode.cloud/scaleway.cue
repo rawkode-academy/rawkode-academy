@@ -39,11 +39,12 @@ _scaleway: {
 	talosSchematic: "93d1d036e8f4651323cbcb6cf28f1811a0111e7ccb7ec1194cf4599593039230"
 	installer:      "factory.talos.dev/metal-installer/\(talosSchematic):\(_talosVersion)"
 
-	// Ordered in the Scaleway console, then installed with
-	// scripts/scaleway-install.sh.
+	// Ordered in the Scaleway console, attached to the private network with
+	// scripts/scaleway-network.sh, which prints the VLAN, and installed with
+	// scripts/scaleway-install.sh. Nodes use private addresses between them.
 	controlPlanes: {
 		// EM-A610R-NVMe, server c8f6cc6d-05c6-451a-9c2e-e16a54693944 in fr-par-1
-		"01": {name: "scaleway-control-plane-01", ip: "62.210.216.250"}
+		"01": {name: "scaleway-control-plane-01", publicIP: "62.210.216.250", ip: "10.78.0.11", mac: "d8:5e:d3:49:98:9c", vlan: 2347}
 	}
 
 	// The Talos API is reached over NetBird, or on the public address when
@@ -52,7 +53,7 @@ _scaleway: {
 	endpoints: {
 		for k, n in controlPlanes {
 			(k): [
-				if len(_operatorCIDRs) > 0 {n.ip},
+				if len(_operatorCIDRs) > 0 {n.publicIP},
 				"\(n.name).\(_netbirdDomain)",
 			][0]
 		}
@@ -153,8 +154,16 @@ infrastructure: environments: scaleway: {
 									disk:  "/dev/nvme0n1"
 									image: _scaleway.installer
 								}
-								certSANs: [node.ip, "\(node.name).\(_netbirdDomain)"]
-								// Without this the kubelet could pick the NetBird address.
+								certSANs: [node.publicIP, node.ip, "\(node.name).\(_netbirdDomain)"]
+								network: interfaces: [{
+									deviceSelector: hardwareAddr: node.mac
+									dhcp: true
+									vlans: [{
+										vlanId:    node.vlan
+										addresses: ["\(node.ip)/24"]
+									}]
+								}]
+								// Not the public or NetBird address.
 								kubelet: nodeIP: validSubnets: ["\(node.ip)/32"]
 								features: {
 									diskQuotaSupport: true
@@ -177,7 +186,7 @@ infrastructure: environments: scaleway: {
 								}
 								proxy: disabled: true
 								apiServer: {
-									certSANs:  [_scaleway.apiHost, node.ip]
+									certSANs:  [_scaleway.apiHost, node.publicIP, node.ip]
 									extraArgs: _oidcArgs
 								}
 								etcd: advertisedSubnets: ["\(node.ip)/32"]
@@ -245,7 +254,7 @@ infrastructure: environments: scaleway: {
 					zone_id: _zoneID
 					name:    _scaleway.apiHost
 					type:    "A"
-					content: node.ip
+					content: node.publicIP
 					ttl:     300
 					proxied: false
 				}
@@ -264,7 +273,7 @@ infrastructure: environments: scaleway: {
 			"talos_\(k)": talos_machine.#Resource & {
 				dependsOn: ["api_dns_\(k)", "netbird_policy"]
 				configuration: {
-					node:                            _scaleway.controlPlanes[k].ip
+					node:                            _scaleway.controlPlanes[k].publicIP
 					endpoint:                        _scaleway.endpoints[k]
 					client_configuration:            _scaleway.clientConfiguration
 					machine_configuration:           _scw.data["talos_config_\(k)"].outputs.machine_configuration

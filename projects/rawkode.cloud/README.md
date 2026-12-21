@@ -78,12 +78,17 @@ The NetBird setup key works once, for a day. To rebuild the NetBird server, repl
 
 To install a server ordered in the Scaleway console:
 
-1. Add it to `_scaleway.controlPlanes` in `scaleway.cue`.
+1. Attach it to the private network, which costs €9.99 a month per server, then add it to `_scaleway.controlPlanes` in `scaleway.cue` with the VLAN this prints and the MAC address of its public interface:
+
+   ```sh
+   export SCW_SECRET_KEY="$(op read op://rawkode.cloud/scaleway/password)"
+   scripts/scaleway-network.sh <server-id> <private-ip>
+   ```
+
 2. Create `operator.cue` with your public address, as in [If NetBird is down](#if-netbird-is-down). The node joins NetBird only after its first configuration.
 3. Install Talos. **This erases both disks.** Without `--erase` it only shows what it would do.
 
    ```sh
-   export SCW_SECRET_KEY="$(op read op://rawkode.cloud/scaleway/password)"
    scripts/scaleway-install.sh <server-id> --erase <server-name>
    ```
 
@@ -95,7 +100,7 @@ To install a server ordered in the Scaleway console:
 
 5. Check your computer is in the NetBird group **Rawkode Cloud operators**, then delete `operator.cue` and apply again. From then on the Talos API is reached over NetBird.
 
-The cluster has one node, so it is down whenever that node is. Talos uses the first disk without RAID, and the second disk is unused. Before adding more nodes, encrypt the traffic between them, for example with KubeSpan: they only share the public network.
+The cluster has one node, so it is down whenever that node is. Talos uses the first disk without RAID, and the second disk is unused.
 
 ## Upgrades
 

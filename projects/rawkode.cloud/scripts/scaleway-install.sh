@@ -20,7 +20,7 @@ if [[ "${2:-}" == --erase ]]; then confirm="${3:?--erase needs the server name}"
 
 api() {
   local method="$1" path="$2"; shift 2
-  curl -fsS --max-time 30 -X "$method" -H @<(printf 'X-Auth-Token: %s' "$SCW_SECRET_KEY") \
+  curl -sS --fail-with-body --max-time 30 -X "$method" -H @<(printf 'X-Auth-Token: %s' "$SCW_SECRET_KEY") \
     -H 'Content-Type: application/json' "https://api.scaleway.com/baremetal/v1/zones/${ZONE}${path}" "$@"
 }
 
@@ -78,6 +78,16 @@ main
 PIVOT
 )"
 bash -n <<<"$user_data"
+# Scaleway only accepts #cloud-config documents.
+cloud_config="#cloud-config
+write_files:
+  - path: /usr/local/bin/talos-install
+    permissions: '0755'
+    encoding: b64
+    content: $(base64 -w0 <<<"$user_data")
+runcmd:
+  - [/usr/local/bin/talos-install]
+"
 
 # Ubuntu goes on the first disk only, without RAID, so it can be overwritten.
 install="$(jq --arg os "$os_id" '
@@ -110,7 +120,7 @@ if [[ -z "$confirm" ]]; then
 fi
 [[ "$confirm" == "$name" ]] || { echo "The server is called ${name}, not ${confirm}." >&2; exit 1; }
 
-jq -n --arg data "$(base64 -w0 <<<"$user_data")" '{user_data: $data}' |
+jq -n --arg data "$(base64 -w0 <<<"$cloud_config")" '{user_data: $data}' |
   api PATCH "/servers/${server_id}" --data-binary @- >/dev/null
 api POST "/servers/${server_id}/install" --data-binary "$install" >/dev/null
 echo "Reinstalling. Talos should answer on ${ip}:50000 in 15 to 30 minutes."
