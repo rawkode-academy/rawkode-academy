@@ -163,7 +163,7 @@ After every push, and for every repository every ten minutes, the forge pushes t
 | Field | Meaning |
 | --- | --- |
 | `url` | the mirror's SSH remote: `user@host:path` or `ssh://[user@]host[:port]/path` |
-| `force` | `true` overwrites the mirror's branches and tags. Default `false`: a branch only moves forward, or from the commit the repository had before a rewrite, so a commit pushed to the mirror directly is never lost and the branch is reported as diverged instead |
+| `force` | `true` overwrites the mirror's branches and tags. Default `false`: a branch only moves forward, or from the commit the repository had before a rewrite, so a commit pushed to the mirror directly is never lost and the branch is reported as diverged instead. When the mirror has moved on from that commit, the new tip still goes through if it is a fast-forward there |
 | `prune` | `true` deletes branches and tags the repository does not have. Default `false`: only those deleted in the repository while the forge mirrors it are deleted |
 
 The forge checks the mirror's host key and knows GitHub's; a deployment trusts other hosts by [listing their keys](/deploying/#push-mirrors), and a mirror on a host it does not know reports `unconfigured`. The mirrors API shows each mirror and how its last push went: `pending`, `synced`, `diverged` (with the refused refs and Git's reasons), `failed` or `unconfigured`. Renaming a mirror makes a new key. Mirrors belong to the repository: a cuenv project's `tartan.cue` that sets `mirrors` is refused.

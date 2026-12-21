@@ -18,8 +18,10 @@
 //!   (`mirrors: known_hosts`); a host it does not know is never pushed to.
 //! - **Safety**: without `force`, a branch moves only forward, or from the commit the
 //!   repository had before the push that rewrote or deleted it (`--force-with-lease`), so
-//!   commits pushed to the mirror directly are reported, not lost. Leases live in memory: a
-//!   rewrite the gateway did not see is reported as diverged until the branch moves again.
+//!   commits pushed to the mirror directly are reported, not lost. A lease the mirror refuses
+//!   as stale (the mirror moved away from the old commit) is retried as a plain fast-forward.
+//!   Leases live in memory: a rewrite the gateway did not see is reported as diverged until
+//!   the branch moves again.
 //!
 //! What happened last is kept in memory per mirror and served with the public keys.
 
@@ -678,7 +680,22 @@ async fn sync(
             None
         };
         let plan = plan(mirror, &refs, leases, remote.as_ref());
-        match copy.push(&mirror.url, &ssh, &plan).await {
+        let mut pushed = copy.push(&mirror.url, &ssh, &plan).await;
+        if let Ok(first) = &mut pushed
+            && let Some(retry) = unleased_retry(&plan, first)
+        {
+            match copy.push(&mirror.url, &ssh, &retry).await {
+                Ok(again) => {
+                    first
+                        .rejected
+                        .retain(|r| !retry.refspecs.contains(&format!("{0}:{0}", r.name)));
+                    first.updated += again.updated;
+                    first.rejected.extend(again.rejected);
+                }
+                Err(error) => pushed = Err(error),
+            }
+        }
+        match pushed {
             Ok(pushed) => {
                 reached = true;
                 let state = if pushed.rejected.is_empty() {
@@ -930,6 +947,25 @@ fn plan(
         }
     }
     plan
+}
+
+/// A second push for the leased branches the mirror refused as `stale info`, without their
+/// leases: the mirror moved away from the commit the lease expected (it was ahead of, or
+/// behind, the repository's old tip), so the branch may still go forward there. Without a
+/// lease Git refuses anything but a fast-forward, so nothing on the mirror is lost.
+/// Deletions are never retried: a branch is deleted on the mirror only from its lease.
+fn unleased_retry(plan: &Plan, pushed: &Pushed) -> Option<Plan> {
+    let refspecs: Vec<String> = pushed
+        .rejected
+        .iter()
+        .filter(|rejected| rejected.reason == "stale info")
+        .map(|rejected| format!("{0}:{0}", rejected.name))
+        .filter(|refspec| plan.refspecs.contains(refspec))
+        .collect();
+    (!refspecs.is_empty()).then(|| Plan {
+        options: Vec::new(),
+        refspecs,
+    })
 }
 
 /// What a push did.
@@ -1269,6 +1305,42 @@ mod tests {
                 ":refs/heads/extra"
             ]
         );
+    }
+
+    #[test]
+    fn stale_leases_retry_as_fast_forwards_only() {
+        let refs = map(&[("refs/heads/main", B), ("refs/heads/dev", B)]);
+        let leases = map(&[
+            ("refs/heads/main", A),
+            ("refs/heads/dev", A),
+            ("refs/heads/gone", A),
+        ]);
+        let plan = plan(&mirror(false, false), &refs, &leases, None);
+        let pushed = Pushed {
+            updated: 0,
+            rejected: vec![
+                Rejected {
+                    name: "refs/heads/main".into(),
+                    reason: "stale info".into(),
+                },
+                Rejected {
+                    name: "refs/heads/dev".into(),
+                    reason: "non-fast-forward".into(),
+                },
+                Rejected {
+                    name: "refs/heads/gone".into(),
+                    reason: "stale info".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            unleased_retry(&plan, &pushed),
+            Some(Plan {
+                options: Vec::new(),
+                refspecs: vec!["refs/heads/main:refs/heads/main".into()],
+            })
+        );
+        assert_eq!(unleased_retry(&plan, &Pushed::default()), None);
     }
 
     #[test]
