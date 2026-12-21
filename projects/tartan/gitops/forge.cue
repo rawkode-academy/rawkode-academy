@@ -82,6 +82,8 @@ ci: {
 			"registry-1.docker.io:443",
 			"auth.docker.io:443",
 			"production.cloudflare.docker.com:443",
+			"production.cloudfront.docker.com:443",
+			"docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com:443",
 			"deb.debian.org:443",
 			"index.crates.io:443",
 			"static.crates.io:443",
