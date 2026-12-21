@@ -1909,6 +1909,8 @@ pub struct BackupExportSummaryDto {
     pub item_count: usize,
     /// Number of encrypted attachments included.
     pub attachment_count: usize,
+    /// Problems found while reading the vaults: the archive may lack items.
+    pub warnings: Vec<ImportWarningDto>,
 }
 
 /// Interactive `ATProto` OAuth loopback sign-in session state.

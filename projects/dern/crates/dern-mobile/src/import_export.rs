@@ -733,6 +733,7 @@ const fn warning_code_str(code: dern_import::WarningCode) -> &'static str {
         dern_import::WarningCode::FallbackType => "fallbackType",
         dern_import::WarningCode::DuplicateInBatch => "duplicateInBatch",
         dern_import::WarningCode::EmptySecret => "emptySecret",
+        dern_import::WarningCode::PossiblyIncomplete => "possiblyIncomplete",
     }
 }
 

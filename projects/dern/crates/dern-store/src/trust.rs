@@ -4368,6 +4368,7 @@ mod tests {
         ]);
         let rot = Rotation::plan(
             vault.clone(),
+            [0; 32],
             1,
             members,
             BTreeMap::new(),
@@ -6014,6 +6015,7 @@ mod tests {
         ));
         let rotation = Rotation::plan(
             work_v.clone(),
+            [0; 32],
             1,
             BTreeMap::new(),
             BTreeMap::new(),

@@ -270,6 +270,8 @@ pub enum WarningCode {
     DuplicateInBatch,
     /// A login item was missing a password or primary secret.
     EmptySecret,
+    /// A vault being exported opened with a problem, so the copy may lack items.
+    PossiblyIncomplete,
 }
 
 /// A non-fatal warning generated while importing or previewing items.

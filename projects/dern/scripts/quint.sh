@@ -76,6 +76,8 @@ run_fails membershiplog.qnt membershipLogAsBefore noForkAccepted 10 8
 run_fails membershiplog.qnt membershipLogAsBefore freshDeviceSeesHead 10 8
 run_fails membershiplog.qnt membershipLog witnessNoSeenProgress 10 8
 run_fails membershiplog.qnt membershipLog witnessNoFailedRotation 10 8
+run_fails membershiplog.qnt membershipLog witnessNoStaleWrite 10 8
+run_fails membershiplog.qnt membershipLogOverwriting ownWritesNeverRollBack 10 8
 
 run_holds pairing.qnt pairing safety 16 10
 run_fails pairing.qnt pairingCompletes notEnrolled 16 10

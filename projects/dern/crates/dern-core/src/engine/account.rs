@@ -594,8 +594,12 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     &self.author(),
                     self.me.device.signer(),
                 )?;
-                let rkey =
-                    crate::records::EnvelopeRecord::rkey_for(view.epoch(), &self.me.did, None);
+                let rkey = crate::records::EnvelopeRecord::rkey_for(
+                    view.epoch(),
+                    &self.me.did,
+                    None,
+                    &env.author.device,
+                );
                 self.put_record(&vault, &Self::record(nsid::ENVELOPE, rkey, &env))
                     .await?;
             }

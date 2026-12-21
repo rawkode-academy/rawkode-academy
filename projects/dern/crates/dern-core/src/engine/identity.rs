@@ -86,6 +86,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             let served = self.net.identity_records(did).await?;
             let marker = self.trust.identity_head(did).await?;
             let state = identity::writer_state(did, &served, marker)?;
+            let covered = identity::raws(did, &state.records);
             let next = change(state.records)?;
             let wanted = identity::raws(did, &next);
             for raw in &wanted {
@@ -108,11 +109,14 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 Ok(()) => {
                     // Superseded records are dead weight once the head no
                     // longer lists them. A failed delete only leaves one.
-                    for stale in served.iter().filter(|s| {
-                        s.collection != crate::nsid::IDENTITY_HEAD
-                            && !wanted
-                                .iter()
-                                .any(|w| w.collection == s.collection && w.rkey == s.rkey)
+                    // A record no head covers yet is left alone: another
+                    // device writes its records before its head, and a head
+                    // that covers a deleted record would make the account
+                    // unverifiable for good.
+                    for stale in covered.iter().filter(|s| {
+                        !wanted
+                            .iter()
+                            .any(|w| w.collection == s.collection && w.rkey == s.rkey)
                     }) {
                         let _ = self
                             .net

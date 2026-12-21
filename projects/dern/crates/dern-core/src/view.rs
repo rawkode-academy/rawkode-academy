@@ -1321,12 +1321,12 @@ mod tests {
             raw(nsid::META, MetaRecord::rkey_for(1), to_value(&m1)),
             raw(
                 nsid::ENVELOPE,
-                EnvelopeRecord::rkey_for(1, &alice.did, Some(&alice.dev.id())),
+                EnvelopeRecord::rkey_for(1, &alice.did, Some(&alice.dev.id()), &alice.dev.id()),
                 to_value(&env1),
             ),
             raw(
                 nsid::ENVELOPE,
-                EnvelopeRecord::rkey_for(2, &alice.did, Some(&alice.dev.id())),
+                EnvelopeRecord::rkey_for(2, &alice.did, Some(&alice.dev.id()), &alice.dev.id()),
                 to_value(&env2),
             ),
         ];
@@ -1920,7 +1920,7 @@ mod tests {
         let mut records = tv.base_alice_records;
         records.push(raw(
             nsid::ENVELOPE,
-            EnvelopeRecord::rkey_for(2, &tv.bob.did, Some(&bob_dev_id)),
+            EnvelopeRecord::rkey_for(2, &tv.bob.did, Some(&bob_dev_id), &tv.alice.dev.id()),
             to_value(&other_env),
         ));
         let snap = VaultSnapshot {

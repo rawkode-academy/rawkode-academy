@@ -176,7 +176,9 @@ specs (see [docs/security-design.md](docs/security-design.md) for details):
 - **Authority-only membership log & crash-resumable rotation.** Only the
   vault authority's devices sign `MembershipLog` entries. `Rotation` persists
   plans encrypted in `TursoTrustStore` before each step and performs a
-  pre-`Activating` delta re-sync so racing writes are never lost. A
+  pre-`Activating` delta re-sync so earlier racing writes are carried over. When
+  two of the authority's devices change a vault at once, one of them gets a
+  conflict error and starts again. A
   non-owner's item that the owner re-encrypts keeps its `origin`, so it still
   counts as the non-owner's for owner-only rules.
 - **Rollback, type safety & environment hygiene.** `TursoTrustStore` pins

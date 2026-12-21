@@ -18,8 +18,8 @@ use dern_core::engine::{Engine, RichItemInput, UnopenedVaults};
 use dern_core::env_policy::{is_dern_var, validate_env};
 use dern_core::item::{CustomFieldKind, ItemType};
 use dern_core::passkey::{
-    DEFAULT_PUB_KEY_CRED_PARAMS, PasskeyCreateRequest, PasskeyGetRequest, attach_passkey,
-    create_credential, get_assertion, item_passkeys, replace_passkey, validate_rp_and_origin,
+    DEFAULT_PUB_KEY_CRED_PARAMS, PasskeyCreateRequest, PasskeyGetRequest, get_assertion,
+    validate_rp_and_origin,
 };
 use dern_core::ports::{Clock, Network, SystemClock, TrustStore};
 use dern_core::vault::VaultRef;
@@ -857,7 +857,8 @@ where
             sections: item.sections.clone(),
             attachments: Vec::new(),
         };
-        let rec = engine.put_rich_item(&vref, input).await?;
+        // The payload carries no attachments, so keep the item's own.
+        let rec = engine.edit_rich_item(&vref, input).await?;
         Ok((rec.vault, rec.item_id, rec.version))
     }
 
@@ -910,7 +911,6 @@ where
             .map_err(|e| AgentError::Unauthorized(e.to_string()))?;
         let engine = self.engine()?;
         let vref = self.resolve_vault_ref(vault).await?;
-        let view = engine.read_vault(&vref).await?;
 
         let challenge = Bytes(decode_b64_any(&req.challenge_b64, "passkey challenge")?);
         let user_handle = Bytes(decode_b64_any(&req.user_handle_b64, "userHandle")?);
@@ -919,17 +919,6 @@ where
             .iter()
             .map(|c| Ok(Bytes(decode_b64_any(c, "excludeCredential")?)))
             .collect::<Result<Vec<_>>>()?;
-
-        let mut existing_credential_ids = Vec::new();
-        for item in view.items().into_values() {
-            if let Ok(pks) = item_passkeys(&item.plaintext) {
-                for pk in pks {
-                    if pk.rp_id.eq_ignore_ascii_case(&req.rp_id) {
-                        existing_credential_ids.push(pk.credential_id.clone());
-                    }
-                }
-            }
-        }
 
         let mut core_req = PasskeyCreateRequest::new(
             req.rp_id.clone(),
@@ -945,49 +934,13 @@ where
             None => DEFAULT_PUB_KEY_CRED_PARAMS.to_vec(),
         };
         core_req.exclude_credentials = exclude_credentials;
-        core_req.existing_credential_ids = existing_credential_ids;
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let created = create_credential(&core_req, now)?;
-
-        let rec = if let Some(login_name) = &req.target_login_name {
-            let existing = view.item(login_name)?;
-            let mut next_pt = existing.plaintext.clone();
-            attach_passkey(&mut next_pt, &created.credential)?;
-            let input = RichItemInput {
-                name: next_pt.name.clone(),
-                kind: next_pt.kind.clone(),
-                fields: next_pt.fields.clone(),
-                notes: next_pt.notes.clone(),
-                tags: next_pt.tags.clone(),
-                favorite: next_pt.favorite,
-                archived: next_pt.archived,
-                urls: next_pt.urls.clone(),
-                sections: next_pt.sections.clone(),
-                attachments: next_pt.attachments.clone(),
-            };
-            engine.put_rich_item(&vref, input).await?
-        } else {
-            let pt = created.credential.to_item_plaintext(None);
-            let input = RichItemInput {
-                name: pt.name.clone(),
-                kind: pt.kind.clone(),
-                fields: pt.fields.clone(),
-                notes: pt.notes.clone(),
-                tags: pt.tags.clone(),
-                favorite: pt.favorite,
-                archived: pt.archived,
-                urls: pt.urls.clone(),
-                sections: pt.sections.clone(),
-                attachments: pt.attachments.clone(),
-            };
-            engine.put_rich_item(&vref, input).await?
-        };
+        let (rec, created) = engine
+            .create_passkey(&vref, &core_req, None, req.target_login_name.as_deref())
+            .await?;
 
         Ok(PasskeyCreatedResult {
-            vault: vref.as_str().to_owned(),
+            vault: rec.vault,
             item_id: rec.item_id,
             credential_id_b64: BASE64_URL.encode(created.credential_id.as_slice()),
             rp_id: created.credential.rp_id.clone(),
@@ -1015,72 +968,53 @@ where
             .collect::<Result<Vec<_>>>()?;
 
         let mut core_req = PasskeyGetRequest::new(req.rp_id.clone(), req.origin.clone(), challenge);
-        core_req.allow_credentials = allow_credentials.clone();
+        core_req.allow_credentials = allow_credentials;
 
-        let target_vaults = match vault {
-            Some(v) => vec![self.resolve_vault_ref(v).await?],
-            None => engine.list_vaults().await?,
+        let vref = match vault {
+            Some(v) => Some(self.resolve_vault_ref(v).await?),
+            None => None,
         };
+        let (mut entry, _) = engine
+            .get_passkey_assertion_cached(vref.as_ref(), &core_req, req.item_id.as_deref())
+            .await?;
 
-        for vref in target_vaults {
-            let Ok(view) = engine.read_vault(&vref).await else {
-                continue;
-            };
-            for item in view.items().into_values() {
-                if let Some(filter) = req.item_id.as_deref()
-                    && item.record.item_id != filter
-                    && item.plaintext.name != filter
-                {
-                    continue;
-                }
-                let Ok(pks) = item_passkeys(&item.plaintext) else {
-                    continue;
-                };
-                for mut cred in pks {
-                    if !cred.matches_rp_and_allow_list(&req.rp_id, &allow_credentials) {
-                        continue;
-                    }
-                    let next_count = cred.sign_count.saturating_add(1);
-                    cred.sign_count = next_count;
-                    let assertion = get_assertion(&cred, &core_req)?;
-
-                    // Persist incremented signCount best-effort when writable.
-                    let mut updated_pt = item.plaintext.clone();
-                    if replace_passkey(&mut updated_pt, &cred).is_ok() {
-                        let input = RichItemInput {
-                            name: updated_pt.name.clone(),
-                            kind: updated_pt.kind.clone(),
-                            fields: updated_pt.fields.clone(),
-                            notes: updated_pt.notes.clone(),
-                            tags: updated_pt.tags.clone(),
-                            favorite: updated_pt.favorite,
-                            archived: updated_pt.archived,
-                            urls: updated_pt.urls.clone(),
-                            sections: updated_pt.sections.clone(),
-                            attachments: updated_pt.attachments.clone(),
-                        };
-                        let _ = engine.put_rich_item(&vref, input).await;
-                    }
-
-                    return Ok(PasskeyAssertionResult {
-                        vault: vref.as_str().to_owned(),
-                        item_id: item.record.item_id.clone(),
-                        credential_id_b64: BASE64_URL.encode(assertion.credential_id.as_slice()),
-                        user_handle_b64: BASE64_URL.encode(assertion.user_handle.as_slice()),
-                        authenticator_data_b64: BASE64_URL
-                            .encode(assertion.authenticator_data.as_slice()),
-                        client_data_json_b64: BASE64_URL
-                            .encode(assertion.client_data_json.as_bytes()),
-                        signature_b64: BASE64_URL.encode(assertion.signature.as_slice()),
-                        sign_count: next_count,
-                    });
-                }
+        // The copy this device holds may be older than an edit made elsewhere,
+        // so the new count goes onto the item as the network has it now.
+        core_req.allow_credentials = vec![entry.credential.credential_id.clone()];
+        let assertion = match engine
+            .get_passkey_assertion(
+                Some(&entry.target_vault),
+                &core_req,
+                Some(&entry.item_id),
+                true,
+            )
+            .await
+        {
+            Ok((saved, assertion)) => {
+                entry = saved;
+                assertion
             }
-        }
-        Err(AgentError::NotFound(format!(
-            "no passkey credential found for RP {}",
-            req.rp_id
-        )))
+            Err(
+                e @ (dern_core::Error::NotFound(_)
+                | dern_core::Error::Rollback(_)
+                | dern_core::Error::RootKeyChanged { .. }),
+            ) => return Err(e.into()),
+            // Signing in must not depend on saving the count.
+            Err(_) => {
+                entry.credential.sign_count = entry.credential.sign_count.saturating_add(1);
+                get_assertion(&entry.credential, &core_req)?
+            }
+        };
+        Ok(PasskeyAssertionResult {
+            vault: entry.target_vault.as_str().to_owned(),
+            item_id: entry.item_id.clone(),
+            credential_id_b64: BASE64_URL.encode(assertion.credential_id.as_slice()),
+            user_handle_b64: BASE64_URL.encode(assertion.user_handle.as_slice()),
+            authenticator_data_b64: BASE64_URL.encode(assertion.authenticator_data.as_slice()),
+            client_data_json_b64: BASE64_URL.encode(assertion.client_data_json.as_bytes()),
+            signature_b64: BASE64_URL.encode(assertion.signature.as_slice()),
+            sign_count: entry.credential.sign_count,
+        })
     }
 
     async fn list_ssh_key_entries(&self) -> Result<Vec<SshKeyEntry>> {

@@ -734,6 +734,7 @@ pub async fn run_export(ctx: &Ctx, args: &ExportArgs) -> Result<i32> {
             let vault_count = batch.vaults.len();
             let item_count = batch.total_items();
             let att_count = batch.total_attachments();
+            let warnings: Vec<String> = batch.warnings.iter().map(describe_warning).collect();
             let bytes = Zeroizing::new(export_backup(
                 &batch,
                 &pw,
@@ -753,12 +754,14 @@ pub async fn run_export(ctx: &Ctx, args: &ExportArgs) -> Result<i32> {
                     "itemCount": item_count,
                     "attachmentCount": att_count,
                     "bytes": bytes.len(),
+                    "warnings": warnings,
                 }))?;
             } else {
                 println!(
                     "Exported encrypted .dern-backup ({vault_count} vault(s), {item_count} item(s), {att_count} attachment(s)) to {} (0600).",
                     args.out_file.display()
                 );
+                warn_incomplete_export(&warnings);
             }
         }
         ExportFormatArg::Cxf => {
@@ -814,6 +817,7 @@ async fn export_plaintext_to_file<N: Network, T: TrustStore, C: Clock>(
     let mut batch = collect_engine_batch_filtered(engine, vref).await?;
     let vault_count = batch.vaults.len();
     let item_count = batch.total_items();
+    let warnings: Vec<String> = batch.warnings.iter().map(describe_warning).collect();
     let verify_now = SystemClock.now();
     let exported = match args.format {
         ExportFormatArg::PlaintextCsv => {
@@ -840,15 +844,30 @@ async fn export_plaintext_to_file<N: Network, T: TrustStore, C: Clock>(
             "itemCount": item_count,
             "bytes": exported.contents.len(),
             "warning": exported.security_warning,
+            "warnings": warnings,
         }))?;
     } else {
         println!(
             "Exported {item_count} item(s) across {vault_count} vault(s) ({fmt_name}) to {} (0600).",
             args.out_file.display()
         );
+        warn_incomplete_export(&warnings);
         eprintln!("{}", exported.security_warning);
     }
     Ok(())
+}
+
+/// Says which problems the vaults had when they were read for an export.
+fn warn_incomplete_export(warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    for w in warnings {
+        eprintln!("warning: {w}");
+    }
+    eprintln!(
+        "This export may not hold everything. Check the warnings above before you rely on it."
+    );
 }
 
 async fn collect_engine_batch_filtered<N: Network, T: TrustStore, C: Clock>(
