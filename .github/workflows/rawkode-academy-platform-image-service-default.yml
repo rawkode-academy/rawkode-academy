@@ -19,6 +19,8 @@ on:
     - projects/rawkode.academy/platform/image-service/package.json
     - projects/rawkode.academy/platform/image-service/package.json/**
     - projects/rawkode.academy/platform/image-service/src/**
+    - projects/rawkode.academy/platform/image-service/tsconfig.json
+    - projects/rawkode.academy/platform/image-service/tsconfig.json/**
     - projects/rawkode.academy/platform/image-service/vitest.config.ts
     - projects/rawkode.academy/platform/image-service/vitest.config.ts/**
     - projects/rawkode.academy/platform/image-service/wrangler.jsonc

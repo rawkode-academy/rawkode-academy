@@ -8,7 +8,6 @@ name:        "rawkode-academy-platform-image-service"
 displayName: "Image Service"
 
 let _t = tasks
-let _taskPath = "/home/runner/.bun/bin:/Users/rawkode/.bun/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 let _previewWorkerName = "rawkode-academy-image-service-preview"
 let _workersDevSubdomain = "rawkodeacademy"
 
@@ -33,6 +32,9 @@ ci: pipelines: {
 	}
 }
 
+// These tasks run in the checkout, not a hermetic execution root: they resolve
+// dependencies from the workspace-hoisted node_modules, which is not declarable
+// as task inputs. In an execution root `vitest` and `astro` are not found.
 tasks: {
 	dev: schema.#Task & {
 		command: "bun"
@@ -40,25 +42,27 @@ tasks: {
 	}
 
 	build: schema.#Task & {
+		hermetic: false
 		command: "sh"
-		args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run build"]
-		env: PATH: _taskPath
+		args: ["-c", "bun run build"]
 		inputs: [
 			"astro.config.ts",
 			"package.json",
 			"src/**",
+			"tsconfig.json",
 			"wrangler.jsonc",
 		]
 		outputs: ["dist/**"]
 	}
 
 	test: schema.#Task & {
+		hermetic: false
 		command: "sh"
-		args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run test"]
-		env: PATH: _taskPath
+		args: ["-c", "bun run test"]
 		inputs: [
 			"package.json",
 			"src/**",
+			"tsconfig.json",
 			"vitest.config.ts",
 		]
 	}
@@ -66,9 +70,9 @@ tasks: {
 	deploy: schema.#TaskGroup & {
 		type: "group"
 		main: schema.#Task & {
+			hermetic: false
 			command: "sh"
-			args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun x wrangler deploy --config ./dist/server/wrangler.json"]
-			env: PATH: _taskPath
+			args: ["-c", "bun x wrangler deploy --config ./dist/server/wrangler.json"]
 			inputs: [
 				"astro.config.ts",
 				"package.json",
@@ -77,9 +81,9 @@ tasks: {
 			]
 		}
 		preview: schema.#Task & {
+			hermetic: false
 			command: "sh"
-			args: ["-lc", "node -e 'const fs = require(\"fs\"); const config = JSON.parse(fs.readFileSync(\"./dist/server/wrangler.json\", \"utf8\")); config.name = \"\(_previewWorkerName)\"; config.workers_dev = true; delete config.routes; fs.writeFileSync(\"./dist/server/wrangler.preview.json\", JSON.stringify(config));' && nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun x wrangler deploy --config ./dist/server/wrangler.preview.json && echo \"Version Preview URL: https://\(_previewWorkerName).\(_workersDevSubdomain).workers.dev\""]
-			env: PATH: _taskPath
+			args: ["-c", "node -e 'const fs = require(\"fs\"); const config = JSON.parse(fs.readFileSync(\"./dist/server/wrangler.json\", \"utf8\")); config.name = \"\(_previewWorkerName)\"; config.workers_dev = true; delete config.routes; fs.writeFileSync(\"./dist/server/wrangler.preview.json\", JSON.stringify(config));' && bun x wrangler deploy --config ./dist/server/wrangler.preview.json && echo \"Version Preview URL: https://\(_previewWorkerName).\(_workersDevSubdomain).workers.dev\""]
 			inputs: [
 				"astro.config.ts",
 				"package.json",
