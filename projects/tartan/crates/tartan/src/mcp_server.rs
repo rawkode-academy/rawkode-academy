@@ -87,6 +87,9 @@ pub(crate) trait McpBackend: Send + Sync {
         body: String,
     ) -> Result<(i64, Draft), ApiError>;
 
+    /// Queues a new attempt of a CI run; the caller needs write access to the repository.
+    async fn rerun_ci_run(&self, repo: &NodeInfo, run_id: &str) -> Result<Value, ApiError>;
+
     async fn code_refs(&self, repo: &NodeInfo) -> Result<Value, ApiError>;
 
     async fn config_status(&self, repo: &NodeInfo) -> Result<Value, ApiError>;
@@ -187,6 +190,18 @@ impl McpBackend for GatewayBackend<'_> {
         )
         .await?;
         Ok((number, draft))
+    }
+
+    async fn rerun_ci_run(&self, repo: &NodeInfo, run_id: &str) -> Result<Value, ApiError> {
+        let principal = &self.session.principal;
+        if !principal.rights.read || !principal.rights.write {
+            return Err(ApiError::Forbidden(
+                "rerunning a build requires write".into(),
+            ));
+        }
+        let detail = crate::ci_routes::rerun(self.state, principal, repo, run_id).await?;
+        serde_json::to_value(detail.0)
+            .map_err(|_| ApiError::Upstream("invalid CI run response".into()))
     }
 
     async fn code_refs(&self, repo: &NodeInfo) -> Result<Value, ApiError> {
@@ -472,6 +487,7 @@ fn canonical_mcp_tool(tool: &str) -> &'static str {
         "read_events" => "read_events",
         "list_extension_tools" => "list_extension_tools",
         "call_extension_tool" => "call_extension_tool",
+        "rerun_ci_run" => "rerun_ci_run",
         _ => "unknown",
     }
 }
@@ -713,6 +729,26 @@ fn tool_definitions() -> Vec<Value> {
                 "readOnlyHint": false,
                 "destructiveHint": false,
                 "idempotentHint": true,
+                "openWorldHint": true
+            }
+        }),
+        json!({
+            "name": "rerun_ci_run",
+            "description": "Queue a new attempt of a cuenv CI run, such as a failed build. Find run ids with the Cuenv Build extension's list tool.",
+            "_meta": write_meta,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repository": repo_schema,
+                    "run_id": { "type": "string", "pattern": "^run_[0-9a-hjkmnp-tv-z]{26}$" }
+                },
+                "required": ["repository", "run_id"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
                 "openWorldHint": true
             }
         }),
@@ -990,6 +1026,7 @@ async fn handle_tool_call(
         "read_events" => call_read_events(backend, args).await,
         "list_extension_tools" => call_list_extension_tools(backend, args).await,
         "call_extension_tool" => call_call_extension_tool(backend, args).await,
+        "rerun_ci_run" => call_rerun_ci_run(backend, args).await,
         _ => return Err(RpcError::new(-32602, "Unknown tool")),
     };
     Ok(result)
@@ -1228,6 +1265,51 @@ async fn call_open_draft_pull_request(
             "repository": repo_str,
             "api_url": format!("{}/-/api/tree/{repo_str}/-/pulls/{number}", backend.origin()),
             "url": format!("{}/{repo_str}/-/pulls/{number}", backend.origin()),
+        }),
+        false,
+    )
+}
+
+/// Whether `id` is a CI run id: `run_` and a lowercase ULID.
+fn is_run_id(id: &str) -> bool {
+    id.strip_prefix("run_").is_some_and(|ulid| {
+        ulid.len() == 26
+            && ulid.bytes().all(|b| {
+                b.is_ascii_digit()
+                    || (b.is_ascii_lowercase() && !matches!(b, b'i' | b'l' | b'o' | b'u'))
+            })
+    })
+}
+
+async fn call_rerun_ci_run(backend: &dyn McpBackend, args: Map<String, Value>) -> Value {
+    if !check_allowed_keys(&args, &["repository", "run_id"]) {
+        return tool_fail(ERR_INVALID_REQUEST);
+    }
+    let Some(repo_str) = required_string(&args, "repository") else {
+        return tool_fail(ERR_INVALID_REQUEST);
+    };
+    let Some(run_id) = required_string(&args, "run_id").filter(|id| is_run_id(id)) else {
+        return tool_fail(ERR_INVALID_REQUEST);
+    };
+    let (repo, _) = match resolve_verified_repo(backend, repo_str, true).await {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+    let detail = match backend.rerun_ci_run(&repo, run_id).await {
+        Ok(v) => v,
+        Err(ApiError::NotFound(_)) => return tool_fail(ERR_NOT_FOUND),
+        Err(ApiError::BadRequest(_)) => return tool_fail(ERR_INVALID_REQUEST),
+        Err(err) => return tool_fail(map_write_error(&err)),
+    };
+    let run = &detail["run"];
+    tool_result(
+        json!({
+            "run_id": run["run_id"],
+            "state": run["state"],
+            "latest_attempt": run["latest_attempt"],
+            "head_sha": run["head_sha"],
+            "pipeline": run["pipeline_name"],
+            "project": run["project_name"],
         }),
         false,
     )
@@ -2075,6 +2157,23 @@ mod tests {
             })
         }
 
+        async fn rerun_ci_run(&self, _repo: &NodeInfo, run_id: &str) -> Result<Value, ApiError> {
+            self.state
+                .lock()
+                .expect("lock")
+                .calls
+                .push(format!("rerun:{run_id}"));
+            self.maybe_err()?;
+            Ok(json!({
+                "run": {
+                    "run_id": run_id, "state": "queued", "latest_attempt": 2,
+                    "head_sha": "a".repeat(40), "pipeline_name": "image", "project_name": "tartan",
+                    "dedupe_key": "secret-free",
+                },
+                "attempts": [],
+            }))
+        }
+
         async fn open_draft(
             &self,
             _repo: &NodeInfo,
@@ -2318,7 +2417,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_all_nine_tools_with_correct_hints_and_security_schemes() {
+    async fn lists_all_ten_tools_with_correct_hints_and_security_schemes() {
         let (backend, _) = MockBackend::new(Some(TEST_REPO));
         let listed = dispatch_rpc(&backend, &test_token(), "tools/list", None)
             .await
@@ -2339,6 +2438,7 @@ mod tests {
                 ("get_clone_info", true),
                 ("get_git_credentials", false),
                 ("open_draft_pull_request", false),
+                ("rerun_ci_run", false),
                 ("get_repository_context", true),
                 ("find_projects", true),
                 ("get_commit_impact", true),
@@ -2360,6 +2460,49 @@ mod tests {
                 .as_array()
                 .is_some_and(|scopes| scopes.iter().any(|v| v == "repo:write"))
         }));
+    }
+
+    #[tokio::test]
+    async fn rerun_ci_run_queues_and_answers_only_the_run_summary() {
+        let (backend, state) = MockBackend::new(Some(TEST_REPO));
+        let run_id = "run_01maavy3cr95tcwvfxdyanp1va";
+        let rerun = call_tool(
+            &backend,
+            "rerun_ci_run",
+            json!({ "repository": TEST_REPO, "run_id": run_id }),
+        )
+        .await;
+        assert_eq!(rerun["isError"], false);
+        assert_eq!(rerun["structuredContent"]["run_id"], run_id);
+        assert_eq!(rerun["structuredContent"]["latest_attempt"], 2);
+        assert!(rerun["structuredContent"].get("dedupe_key").is_none());
+        assert!(
+            state
+                .lock()
+                .expect("lock")
+                .calls
+                .contains(&format!("rerun:{run_id}"))
+        );
+
+        for bad in [
+            json!({ "repository": TEST_REPO, "run_id": "01maavy3cr95tcwvfxdyanp1va" }),
+            json!({ "repository": TEST_REPO, "run_id": "run_../x" }),
+            json!({ "repository": TEST_REPO, "run_id": run_id, "extra": 1 }),
+            json!({ "repository": TEST_REPO }),
+        ] {
+            let failed = call_tool(&backend, "rerun_ci_run", bad).await;
+            assert_eq!(failed["isError"], true);
+        }
+
+        state.lock().expect("lock").force_error = Some(404);
+        let missing = call_tool(
+            &backend,
+            "rerun_ci_run",
+            json!({ "repository": TEST_REPO, "run_id": run_id }),
+        )
+        .await;
+        assert_eq!(missing["isError"], true);
+        assert!(missing.to_string().contains("NOT_FOUND"));
     }
 
     #[tokio::test]
