@@ -405,7 +405,8 @@ pub struct InstanceIdPayload {
 pub struct RunCommandSyncPayload {
     /// Target Namespace instance identifier.
     pub instance_id: String,
-    /// Target container name inside the instance.
+    /// Target container name inside the instance; empty runs the command on the VM itself.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub target_container_name: String,
     /// Command executable + arguments.
     pub command: CommandPayload,

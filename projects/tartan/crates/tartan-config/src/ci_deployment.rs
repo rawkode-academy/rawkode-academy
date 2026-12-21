@@ -134,6 +134,21 @@ pub struct NamespaceBackendConfig {
     pub egress_allowlist: Vec<String>,
     /// How Tartan authenticates to Namespace IAM/Compute.
     pub auth: NamespaceAuthConfig,
+    /// Where an attempt runs on its instance (`ci.backend.namespace.runner`).
+    #[serde(default)]
+    pub runner: RunnerPlacement,
+}
+
+/// Where a Namespace attempt runs on its instance (`ci.backend.namespace.runner`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerPlacement {
+    /// In a container started from `ci.runner_image` (`"container"`, the default).
+    #[default]
+    Container,
+    /// On the VM itself, with no container (`"vm"`): `ci.runner_image` only supplies the
+    /// runner's files, which are copied onto the VM.
+    Vm,
 }
 
 /// Authentication mechanism for the Namespace backend (`ci.backend.auth`).
@@ -367,11 +382,21 @@ fn parse_namespace_backend(
         &format!("{prefix}.auth"),
         required_field(&mut fields, prefix, "auth")?,
     )?;
+    let runner = match fields.remove("runner") {
+        None => RunnerPlacement::Container,
+        Some(Value::String(placement)) if placement == "container" => RunnerPlacement::Container,
+        Some(Value::String(placement)) if placement == "vm" => RunnerPlacement::Vm,
+        Some(other) => {
+            return Err(DeploymentError::Invalid(format!(
+                "{prefix}.runner is {other}, expected \"container\" or \"vm\""
+            )));
+        }
+    };
 
     if let Some(key) = fields.keys().next() {
         return Err(DeploymentError::Invalid(format!(
             "{prefix}.{key} is not a setting: namespace backend has region_endpoint, \
-             iam_endpoint, tenant_id, egress_allowlist and auth"
+             iam_endpoint, tenant_id, egress_allowlist, auth and runner"
         )));
     }
 
@@ -381,6 +406,7 @@ fn parse_namespace_backend(
         tenant_id,
         egress_allowlist,
         auth,
+        runner,
     })
 }
 

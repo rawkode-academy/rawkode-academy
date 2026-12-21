@@ -892,6 +892,7 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
         runner_image: Some(RUNNER_IMAGE.to_owned()),
         cuenv_pin: Some("0.91.0".to_owned()),
         backend: CiBackendConfig::Namespace(Box::new(NamespaceBackendConfig {
+            runner: Default::default(),
             region_endpoint: ns_url.clone(),
             iam_endpoint: ns_url.clone(),
             tenant_id: TENANT_ID.to_owned(),

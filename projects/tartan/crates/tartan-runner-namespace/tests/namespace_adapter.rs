@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use tartan_attempt_bootstrap::{BootstrapEnvelope, REGISTRY_GRANT_ENV_VAR, RESULT_TOKEN_ENV_VAR};
 use tartan_config::deployment::{
     NamespaceAuthConfig, NamespaceBackendConfig, OidcHttpMethod, OidcTokenProviderConfig,
+    RunnerPlacement,
 };
 use tartan_forge::Clock;
 use tartan_forge::ci::{BackendError, CreateInstanceRequest, InstancePhase, RunnerBackend};
@@ -406,6 +407,7 @@ async fn caches_proactively_refreshes_and_retries_once_on_401() {
     });
 
     let cfg = NamespaceBackendConfig {
+        runner: Default::default(),
         region_endpoint: compute_url,
         iam_endpoint: iam_url,
         tenant_id: "dbjdlqg1sjeoq".to_owned(),
@@ -611,6 +613,7 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
     });
 
     let cfg = NamespaceBackendConfig {
+        runner: Default::default(),
         region_endpoint: compute_url.clone(),
         iam_endpoint: compute_url,
         tenant_id: "dbjdlqg1sjeoq".to_owned(),
@@ -880,6 +883,149 @@ fn sample_request() -> CreateInstanceRequest {
     }
 }
 
+/// `runner: "vm"`: the instance has no container, and the attempt is started on the VM itself
+/// by the VM start script, which prepares the VM from the runner image first.
+#[tokio::test]
+async fn vm_runner_creates_no_container_and_starts_the_attempt_on_the_vm() {
+    let clock = Arc::new(FakeClock::new(1_760_000_000_000));
+    let seen_create = Arc::new(Mutex::new(Option::<Value>::None));
+    let seen_commands = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let (seen_create_srv, seen_commands_srv) = (seen_create.clone(), seen_commands.clone());
+    let app = Router::new()
+        .route(
+            "/namespace.cloud.compute.v1beta.ComputeService/CreateInstance",
+            post(move |Json(body): Json<Value>| {
+                let seen = seen_create_srv.clone();
+                async move {
+                    *seen.lock().await = Some(body.clone());
+                    Json(json!({"metadata": {
+                        "instance_id": "ns-vm-02",
+                        "status": "RUNNING",
+                        "deadline": body["deadline"],
+                        "labels": body["labels"],
+                    }}))
+                }
+            }),
+        )
+        .route(
+            "/namespace.cloud.compute.v1beta.ComputeService/DescribeInstance",
+            post(|| async {
+                Json(json!({"metadata": {
+                    "instance_id": "ns-vm-02",
+                    "status": "RUNNING",
+                    "labels": [{"name": LABEL_ATTEMPT_ID, "value": "att_1"}]
+                }}))
+            }),
+        )
+        .route(
+            "/namespace.cloud.compute.v1beta.ComputeService/WaitInstanceSync",
+            post(|| async { Json(json!({})) }),
+        )
+        .route(
+            "/namespace.cloud.compute.v1beta.CommandService/RunCommandSync",
+            post(move |Json(body): Json<Value>| {
+                let seen = seen_commands_srv.clone();
+                async move {
+                    seen.lock().await.push(body);
+                    Json(json!({"exit_code": 0, "stdout": STANDARD.encode("started\n"), "stderr": ""}))
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let cfg = NamespaceBackendConfig {
+        runner: RunnerPlacement::Vm,
+        region_endpoint: url.clone(),
+        iam_endpoint: url,
+        tenant_id: "dbjdlqg1sjeoq".to_owned(),
+        egress_allowlist: vec!["code.rawkode.academy:443".to_owned()],
+        auth: NamespaceAuthConfig::StaticToken {
+            token_env: "UNUSED".to_owned(),
+        },
+    };
+    let auth = Arc::new(
+        NamespaceAuth::new(
+            &cfg.iam_endpoint,
+            &cfg.tenant_id,
+            WorkloadAuth::StaticToken {
+                token: "ns-token".to_owned(),
+            },
+            clock.clone(),
+        )
+        .expect("auth"),
+    );
+    let backend = NamespaceRunnerBackend::new(
+        "forge-test",
+        &cfg,
+        auth,
+        clock,
+        NamespaceBackendOptions::default(),
+    )
+    .expect("backend");
+
+    let req = sample_request();
+    backend.create(&req).await.expect("create");
+    let create = seen_create.lock().await.clone().expect("recorded create");
+    assert_eq!(
+        create["containers"],
+        json!([]),
+        "a VM attempt has no container"
+    );
+    assert_eq!(create["network_policy"]["egress"]["mode"], "BLOCK");
+
+    let observed = backend
+        .observe("ns-vm-02", Some(&req))
+        .await
+        .expect("observe");
+    assert_eq!(observed.phase, InstancePhase::Running);
+    for _ in 0..40 {
+        if !seen_commands.lock().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let start = seen_commands
+        .lock()
+        .await
+        .first()
+        .cloned()
+        .expect("start command");
+    assert!(
+        start.get("target_container_name").is_none(),
+        "the start command runs on the VM, not in a container: {start}"
+    );
+    let command: Vec<String> =
+        serde_json::from_value(start["command"]["command"].clone()).expect("command");
+    assert_eq!(command[..2], ["/bin/sh".to_owned(), "-c".to_owned()]);
+    assert!(
+        command[2].contains("docker cp"),
+        "VM start script prepares the VM"
+    );
+    assert_eq!(command[3], "tartan-vm-start");
+    assert_eq!(command[4], PINNED_IMAGE);
+    assert_eq!(command[5], (req.deadline_secs + 60).to_string());
+    assert_eq!(command[6], "--detach");
+    assert!(command.iter().any(|arg| arg == "--spec-b64"));
+    let names: Vec<&str> = start["command"]["env_vars"]
+        .as_array()
+        .expect("env_vars")
+        .iter()
+        .filter_map(|var| var["name"].as_str())
+        .collect();
+    assert!(names.contains(&RESULT_TOKEN_ENV_VAR));
+    assert!(names.contains(&REGISTRY_GRANT_ENV_VAR));
+
+    // The runner's log is read on the VM too.
+    let _ = backend.runner_log("ns-vm-02").await;
+    let commands = seen_commands.lock().await.clone();
+    let log_read = commands.last().expect("log read");
+    assert!(log_read.get("target_container_name").is_none());
+    assert_eq!(log_read["command"]["command"][1], "--print-log");
+}
+
 #[tokio::test]
 async fn vertical_slice_namespace_backend_executes_real_bootstrap_and_validates_report() {
     use std::path::Path;
@@ -1093,6 +1239,7 @@ JSON
 
     let clock = Arc::new(FakeClock::new(1_760_000_000_000));
     let cfg = NamespaceBackendConfig {
+        runner: Default::default(),
         region_endpoint: url.clone(),
         iam_endpoint: url,
         tenant_id: "dbjdlqg1sjeoq".to_owned(),
@@ -1266,6 +1413,7 @@ async fn multibyte_utf8_error_truncation_never_panics() {
 
     // Exercise Compute RPC error truncation.
     let cfg = NamespaceBackendConfig {
+        runner: Default::default(),
         region_endpoint: url.clone(),
         iam_endpoint: url,
         tenant_id: "t1".to_owned(),
@@ -1332,6 +1480,7 @@ async fn list_managed_paginates_reattach_works_and_bounds_and_validation_hold() 
         "example.com/path",
     ] {
         let cfg = NamespaceBackendConfig {
+            runner: Default::default(),
             region_endpoint: "https://eu.compute.namespaceapis.com".to_owned(),
             iam_endpoint: "https://iam.namespaceapis.com".to_owned(),
             tenant_id: "t1".to_owned(),
@@ -1494,6 +1643,7 @@ async fn list_managed_paginates_reattach_works_and_bounds_and_validation_hold() 
     assert!(matches!(oversized_err, BackendError::Permanent(_)));
 
     let cfg = NamespaceBackendConfig {
+        runner: Default::default(),
         region_endpoint: url.clone(),
         iam_endpoint: url,
         tenant_id: "t1".to_owned(),

@@ -130,7 +130,8 @@ ci: {
 | `allowed_repos` | Repositories enabled for CI (exact `repo_id`, exact path, `<group>/*`, or `*`) |
 | `runner_image` | Container image with a tag (`:latest`) or a digest (`@sha256:<64 hex>`), required when `backend` is enabled |
 | `cuenv_pin` | Non-empty pinned `cuenv` version or digest, required when `backend` is enabled |
-| `backend` | `"disabled"` (default) or a `namespace` struct (`region_endpoint`, `iam_endpoint`, `tenant_id`, `egress_allowlist`, `auth`) |
+| `backend` | `"disabled"` (default) or a `namespace` struct (`region_endpoint`, `iam_endpoint`, `tenant_id`, `egress_allowlist`, `auth`, `runner`) |
+| `backend.namespace.runner` | Where an attempt runs on its instance: `"container"` (default) in a container started from `runner_image`, or `"vm"` on the VM itself (see [Running on the VM](#running-on-the-vm)) |
 
 ### Workload OIDC providers
 
@@ -219,6 +220,10 @@ The pilot Linux `amd64` runner image is defined in `projects/tartan/container/ci
   - Locked `cue.mod/gen` Terraform provider schemas at `/opt/tartan-cache/cue-gen` (restored into the gitignored path before `cuenv ci` runs with `checkout.require_clean: true`).
 
 The "ci pilot image" job of `.github/workflows/tartan-container.yml` builds it whenever its inputs change and publishes it from `main` as `ghcr.io/rawkode-academy/tartan/ci-pilot:latest`, the image `ci.runner_image` names. Every attempt gets a fresh instance that pulls the image, so a new build is used from the next attempt on, with no config change. The runner VM's egress allowlist must include the registry (`ghcr.io` and its blob host `pkg-containers.githubusercontent.com`). Name a `@sha256:` digest instead when you want to pin one build.
+
+## Running on the VM
+
+With `runner: "vm"` the instance is created with no workload, and the forge starts the attempt with `CommandService/RunCommandSync` on the VM itself, the way Namespace's own GitHub and Buildkite runners run jobs. `runner_image` is then a package, never a container: the start script (`crates/tartan-runner-namespace/src/vm_start.sh`) pulls it with the VM's Docker engine, copies its `/usr/local/bin` (bootstrap, `cuenv`, BuildKit), `/nix`, `/opt/tartan-cache` and `/etc/nix` onto the VM, adds the `runner` user (UID `1000`) and its subordinate IDs, and starts a standby `tartan-attempt-bootstrap` under `systemd-run` so the attempt outlives the command. From there the attempt runs exactly as in a container, through the same bootstrap. If the VM cannot be prepared, the start fails and its error lists what the VM offers (OS, Docker, git, systemd).
 
 Every Namespace instance is created with:
 

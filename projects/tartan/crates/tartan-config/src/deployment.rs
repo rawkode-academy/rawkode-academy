@@ -60,7 +60,7 @@ pub use crate::ci_deployment::{
     CiBackendConfig, CiDeploymentConfig, DEFAULT_CI_DEADLINE_SECS, DEFAULT_CI_MAX_CONCURRENT,
     DEFAULT_FLY_OIDC_SOCKET, DEFAULT_NAMESPACE_OIDC_AUDIENCE, MAX_CI_DEADLINE_SECS,
     MAX_SELF_ISSUER_TTL_SECS, MIN_CI_DEADLINE_SECS, NamespaceAuthConfig, NamespaceBackendConfig,
-    OidcHttpMethod, OidcTokenProviderConfig,
+    OidcHttpMethod, OidcTokenProviderConfig, RunnerPlacement,
 };
 pub use crate::did::Did;
 pub use crate::identity_ref::IdentityRef;
@@ -1183,6 +1183,7 @@ ci: {{
         assert_eq!(
             ci.backend,
             CiBackendConfig::Namespace(Box::new(NamespaceBackendConfig {
+                runner: Default::default(),
                 region_endpoint: "https://eu.compute.namespaceapis.com".into(),
                 iam_endpoint: "https://iam.namespaceapis.com".into(),
                 tenant_id: "tenant_123".into(),
@@ -1249,6 +1250,44 @@ ci: {{
             }));
             assert!(parsed.is_ok(), "expected valid auth: {parsed:?}");
         }
+    }
+
+    #[test]
+    fn reads_where_namespace_attempts_run() {
+        let digest_image = "ghcr.io/rawkode-academy/tartan-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let ci = |runner: Option<&str>| {
+            let mut backend = json!({
+                "region_endpoint": "https://eu.compute.namespaceapis.com",
+                "iam_endpoint": "https://iam.namespaceapis.com",
+                "tenant_id": "tenant_123",
+                "auth": {"kind": "static_token", "token_env": "NSC_TOKEN"},
+            });
+            if let Some(runner) = runner {
+                backend["runner"] = json!(runner);
+            }
+            parse(json!({
+                "owners": [OWNER],
+                "ci": {
+                    "runner_image": digest_image,
+                    "cuenv_pin": "0.94.0",
+                    "backend": {"namespace": backend},
+                },
+            }))
+        };
+        let runner = |runner: Option<&str>| match ci(runner).expect("valid").ci.expect("ci").backend
+        {
+            CiBackendConfig::Namespace(ns) => ns.runner,
+            CiBackendConfig::Disabled => panic!("namespace backend expected"),
+        };
+        assert_eq!(runner(None), RunnerPlacement::Container);
+        assert_eq!(runner(Some("container")), RunnerPlacement::Container);
+        assert_eq!(runner(Some("vm")), RunnerPlacement::Vm);
+        assert!(
+            ci(Some("microvm"))
+                .expect_err("refused")
+                .to_string()
+                .contains("expected \"container\" or \"vm\"")
+        );
     }
 
     #[test]

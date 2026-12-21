@@ -70,6 +70,9 @@ ci: {
 	runner_image: "ghcr.io/rawkode-academy/tartan/ci-pilot:latest"
 	cuenv_pin:    "0.94.0"
 	backend: namespace: {
+		// Attempts run on the VM itself, with no container: runner_image only supplies the
+		// runner's files (see "Running on the VM" in docs/ci.mdx). "container" is the fallback.
+		runner:          "vm"
 		region_endpoint: "https://eu.compute.namespaceapis.com"
 		iam_endpoint:    "https://iam.namespaceapis.com"
 		tenant_id:       "tenant_dbjdlqg1sjeoq"

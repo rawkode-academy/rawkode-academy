@@ -15,7 +15,7 @@ use tartan_attempt_bootstrap::{
     BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, MAX_REPORT_BYTES,
     REGISTRY_GRANT_ENV_VAR, RESULT_TOKEN_ENV_VAR, RegistryLogin, UnresolvableBasePolicy,
 };
-use tartan_config::deployment::NamespaceBackendConfig;
+use tartan_config::deployment::{MAX_CI_DEADLINE_SECS, NamespaceBackendConfig, RunnerPlacement};
 use tartan_forge::Clock;
 use tartan_forge::ci::{
     BackendError, CreateInstanceRequest, ExitDiagnostics, InstanceHandle, InstanceObservation,
@@ -41,6 +41,11 @@ use crate::wire::{
 
 /// Container name inside the ephemeral Namespace VM.
 const RUNNER_CONTAINER_NAME: &str = "tartan-runner";
+
+/// Prepares a VM from the runner image and starts the attempt on it, for
+/// `ci.backend.namespace.runner: "vm"`. Runs as `sh -c <script> tartan-vm-start <image>
+/// <standby secs> <bootstrap args...>`.
+const VM_START_SCRIPT: &str = include_str!("vm_start.sh");
 /// Maximum Connect/JSON RPC response size read for control-plane calls (4 MiB — allows 1 MiB
 /// base64-encoded report inside `BootstrapEnvelope` plus log tail and framing overhead).
 const MAX_CONTROL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -121,6 +126,8 @@ struct LaunchPlan {
     result_url: String,
     /// The secret it presents there ([`tartan_forge::ci::registry::result_secret`]).
     result_secret: String,
+    /// The runner image the attempt runs from (in a container) or is prepared from (on a VM).
+    runner_image: String,
 }
 
 #[derive(Default)]
@@ -145,6 +152,8 @@ pub struct NamespaceRunnerBackend {
     command_client: reqwest::Client,
     clock: Arc<dyn Clock>,
     options: NamespaceBackendOptions,
+    /// Where attempts run on their instance.
+    runner: RunnerPlacement,
     tracker: Arc<Mutex<ExecutionTracker>>,
 }
 
@@ -211,6 +220,7 @@ impl NamespaceRunnerBackend {
             command_client,
             clock,
             options,
+            runner: config.runner,
             tracker: Arc::new(Mutex::new(ExecutionTracker::default())),
         })
     }
@@ -286,6 +296,7 @@ impl NamespaceRunnerBackend {
                 &req.attempt_id,
                 &req.lease_token,
             ),
+            runner_image: req.runner_image.clone(),
         })
     }
 
@@ -328,6 +339,47 @@ impl NamespaceRunnerBackend {
             args.push(npm_cache.clone());
         }
         Ok((args, env))
+    }
+
+    /// The command that starts the attempt, and the container it runs in (empty: the VM).
+    fn start_command(
+        &self,
+        plan: &LaunchPlan,
+        bootstrap_args: Vec<String>,
+    ) -> (Vec<String>, String) {
+        match self.runner {
+            RunnerPlacement::Container => {
+                let mut command = Vec::with_capacity(1 + bootstrap_args.len());
+                command.push(self.options.bootstrap_bin.clone());
+                command.extend(bootstrap_args);
+                (command, RUNNER_CONTAINER_NAME.to_owned())
+            }
+            RunnerPlacement::Vm => {
+                let standby_secs = plan
+                    .spec
+                    .deadline_secs
+                    .unwrap_or(MAX_CI_DEADLINE_SECS)
+                    .saturating_add(60);
+                let mut command = vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    VM_START_SCRIPT.to_owned(),
+                    "tartan-vm-start".to_owned(),
+                    plan.runner_image.clone(),
+                    standby_secs.to_string(),
+                ];
+                command.extend(bootstrap_args);
+                (command, String::new())
+            }
+        }
+    }
+
+    /// The container the runner's own commands run in (empty: the VM).
+    fn runner_container(&self) -> String {
+        match self.runner {
+            RunnerPlacement::Container => RUNNER_CONTAINER_NAME.to_owned(),
+            RunnerPlacement::Vm => String::new(),
+        }
     }
 
     fn build_network_policy(&self) -> NetworkPolicyPayload {
@@ -463,16 +515,16 @@ impl NamespaceRunnerBackend {
     fn spawn_command_runner(
         &self,
         instance_id: String,
-        bootstrap_args: Vec<String>,
+        start: (Vec<String>, String),
         command_endpoint: Option<String>,
         bootstrap_env: BTreeMap<String, String>,
     ) -> JoinHandle<()> {
+        let (command, target_container_name) = start;
         let client = self.command_client.clone();
         let region_endpoint = self.region_endpoint.clone();
         let command_endpoint = command_endpoint.unwrap_or_else(|| region_endpoint.clone());
         let auth = self.auth.clone();
         let tracker = self.tracker.clone();
-        let bootstrap_bin = self.options.bootstrap_bin.clone();
         let connect_grace = self.options.command_connect_grace;
 
         tartan_telemetry::spawn_instrumented(async move {
@@ -490,12 +542,9 @@ impl NamespaceRunnerBackend {
             .await
             {
                 Ok(_) => {
-                    let mut command = Vec::with_capacity(1 + bootstrap_args.len());
-                    command.push(bootstrap_bin);
-                    command.extend(bootstrap_args);
                     let run_payload = RunCommandSyncPayload {
                         instance_id: instance_id.clone(),
-                        target_container_name: RUNNER_CONTAINER_NAME.to_owned(),
+                        target_container_name,
                         command: CommandPayload {
                             command,
                             env_vars: EnvVarPayload::list(bootstrap_env),
@@ -646,24 +695,28 @@ impl RunnerBackend for NamespaceRunnerBackend {
             deadline: deadline_rfc3339,
             labels,
             network_policy: self.build_network_policy(),
-            containers: vec![ContainerSpecPayload {
-                name: RUNNER_CONTAINER_NAME.to_owned(),
-                image_ref: req.runner_image.clone(),
-                command: vec![self.options.bootstrap_bin.clone()],
-                args: vec![
-                    "--standby".to_owned(),
-                    "--standby-max-secs".to_owned(),
-                    standby_secs.to_string(),
-                ],
-                // Explicitly no writable shared cache volumes and no secret/token env vars.
-                volumes: Vec::new(),
-                env_vars: Vec::new(),
-                // An image task builds with rootless BuildKit as UID 1000, and rootlesskit must
-                // create a user namespace, which the default container seccomp profile refuses
-                // ("fork/exec /proc/self/exe: operation not permitted"). The task itself stays
-                // unprivileged; the instance is thrown away after the attempt.
-                privileged: true,
-            }],
+            containers: match self.runner {
+                // On a VM the instance has no workload: the attempt is started on the VM itself.
+                RunnerPlacement::Vm => Vec::new(),
+                RunnerPlacement::Container => vec![ContainerSpecPayload {
+                    name: RUNNER_CONTAINER_NAME.to_owned(),
+                    image_ref: req.runner_image.clone(),
+                    command: vec![self.options.bootstrap_bin.clone()],
+                    args: vec![
+                        "--standby".to_owned(),
+                        "--standby-max-secs".to_owned(),
+                        standby_secs.to_string(),
+                    ],
+                    // Explicitly no writable shared cache volumes and no secret/token env vars.
+                    volumes: Vec::new(),
+                    env_vars: Vec::new(),
+                    // An image task builds with rootless BuildKit as UID 1000, and rootlesskit must
+                    // create a user namespace, which the default container seccomp profile refuses
+                    // ("fork/exec /proc/self/exe: operation not permitted"). The task itself stays
+                    // unprivileged; the instance is thrown away after the attempt.
+                    privileged: true,
+                }],
+            },
         };
 
         let response: InstanceResponse = match Self::call_rpc(
@@ -935,6 +988,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
                 if let Some(plan) = maybe_spec {
                     let (att_id, plan) = plan?;
                     let (args, env) = self.build_bootstrap_invocation(&plan)?;
+                    let start = self.start_command(&plan, args);
                     let mut guard = self.tracker.lock().await;
                     if !guard.commands.contains_key(instance_id) {
                         // Drop the in-memory spec once the command task holds its invocation
@@ -945,7 +999,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
                             .insert(instance_id.to_owned(), att_id);
                         let task = self.spawn_command_runner(
                             instance_id.to_owned(),
-                            args,
+                            start,
                             command_endpoint.clone(),
                             env,
                         );
@@ -1003,7 +1057,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
                 RPC_RUN_COMMAND_SYNC,
                 &RunCommandSyncPayload {
                     instance_id: instance_id.to_owned(),
-                    target_container_name: RUNNER_CONTAINER_NAME.to_owned(),
+                    target_container_name: self.runner_container(),
                     command: CommandPayload {
                         command: vec![self.options.bootstrap_bin.clone(), "--print-log".to_owned()],
                         env_vars: Vec::new(),
@@ -1361,6 +1415,7 @@ mod tests {
 
         let url = format!("http://{addr}");
         let cfg = NamespaceBackendConfig {
+            runner: Default::default(),
             region_endpoint: url.clone(),
             iam_endpoint: url,
             tenant_id: "t1".to_owned(),
