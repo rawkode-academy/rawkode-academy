@@ -64,6 +64,17 @@ extensions: "delivery.tartan.rawkode.academy": {
 	settings: {}
 }
 
+// Pull requests land branches on main, and nothing else moves it: a push is refused. People who
+// administer the forge may still push, so that a mistake here can be fixed. Fast-forward is for
+// catching up with commits that were merged on GitHub.
+extensions: "pulls.tartan.rawkode.academy": {
+	version: "0.3.0"
+	settings: {
+		protected: ["main"]
+		strategies: ["rebase", "squash", "fast_forward"]
+	}
+}
+
 // Monorepo-wide architecture decision records, in MADR format.
 extensions: "adr.tartan.rawkode.academy": {
 	version: "0.1.0"
