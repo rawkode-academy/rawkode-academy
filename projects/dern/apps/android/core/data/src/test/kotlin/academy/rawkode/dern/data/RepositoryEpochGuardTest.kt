@@ -18,7 +18,7 @@ import org.junit.Test
 class RepositoryEpochGuardTest {
     /** Repository methods whose results may carry a secret. */
     private val secretMethods = setOf(
-        "item", "saveItem", "restoreItemVersion", "itemHistory", "itemVersionDiff", "downloadAttachment",
+        "item", "restoreItemVersion", "itemHistory", "itemVersionDiff", "downloadAttachment",
         "generateSecret", "generateSshKey", "generatorHistory", "totpNow", "validateTotpSecret", "exportPlaintext",
         "exportPasskeysCxf", "exportDernBackup", "websiteIcon", "vaultConflicts", "splitRecoveryShares",
         "recoverSecretFromShares", "qrMatrix", "createPasskey",

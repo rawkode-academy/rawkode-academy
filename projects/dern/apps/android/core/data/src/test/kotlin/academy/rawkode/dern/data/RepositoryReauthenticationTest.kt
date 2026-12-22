@@ -37,8 +37,12 @@ class RepositoryReauthenticationTest {
         "shareItem" to "shareItemWithReauth",
     )
 
-    /** Methods that may take a [Protection]: opening, sealing and enrolling, never a gated operation. */
-    private val protectionTakers = setOf("unlock", "setupWithPasskeys", "pair", "changeProtection", "enrolPresenceKey")
+    /**
+     * Methods that may take a [Protection]: opening, sealing, enrolling and
+     * asking whether it opens the keyring, never a gated operation.
+     */
+    private val protectionTakers =
+        setOf("unlock", "setupWithPasskeys", "pair", "changeProtection", "enrolPresenceKey", "keyringOpensWith")
 
     @Test
     fun everyGatedMethodPassesItsTicketToTheTicketTakingCall() {
