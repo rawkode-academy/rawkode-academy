@@ -150,6 +150,13 @@ struct ImportBackupView: View {
                         }
                     }
 
+                    // Each may be something the import would leave out.
+                    ForEach(Array(preview.warnings.enumerated()), id: \.offset) { _, w in
+                        Label(w.message, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+
                     if !preview.conflicts.isEmpty {
                         Text("\(preview.conflicts.count) duplicate conflict(s) detected:")
                             .font(.caption.weight(.semibold))
@@ -194,7 +201,7 @@ struct ImportBackupView: View {
                     Text("Written: \(result.writtenItems), Merged: \(result.mergedItems), Skipped: \(result.skippedItems), Passkeys: \(result.importedPasskeys), Attachments: \(result.uploadedAttachments)")
                         .font(.subheadline)
                     if !result.warnings.isEmpty {
-                        ForEach(Array(result.warnings.prefix(10).enumerated()), id: \.offset) { _, w in
+                        ForEach(Array(result.warnings.enumerated()), id: \.offset) { _, w in
                             Text("• \(w.message)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -237,7 +244,7 @@ struct ImportBackupView: View {
                 if !backupWarnings.isEmpty {
                     Label("This backup may be missing items", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
-                    ForEach(Array(backupWarnings.prefix(10).enumerated()), id: \.offset) { _, warning in
+                    ForEach(Array(backupWarnings.enumerated()), id: \.offset) { _, warning in
                         Text("• \(warning)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)

@@ -86,7 +86,14 @@ data class ImportResultSummary(
 }
 
 /** How many warnings a result or preview card lists; the rest are counted. */
-internal const val SHOWN_WARNINGS = 5
+internal const val SHOWN_WARNINGS = 50
+
+/** The [messages] to list, capped, and how many more there are: each may be something left out. */
+internal fun shownWarnings(messages: List<String>): List<String> {
+    val more = messages.size - SHOWN_WARNINGS
+    val shown = messages.take(SHOWN_WARNINGS).map { it.capped() }
+    return if (more > 0) shown + "And $more more, not listed here." else shown
+}
 
 internal fun ImportApplyResult.toSummary() = ImportResultSummary(
     writtenItems = writtenItems.toInt(),
@@ -95,7 +102,7 @@ internal fun ImportApplyResult.toSummary() = ImportResultSummary(
     importedPasskeys = importedPasskeys.toInt(),
     uploadedAttachments = uploadedAttachments.toInt(),
     createdVaults = createdVaults,
-    warnings = warnings.take(SHOWN_WARNINGS).map { it.message.capped() },
+    warnings = shownWarnings(warnings.map { it.message }),
 )
 
 /**

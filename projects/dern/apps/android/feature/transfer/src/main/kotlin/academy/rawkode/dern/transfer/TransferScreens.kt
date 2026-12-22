@@ -255,7 +255,7 @@ fun BackupScreen(viewModel: BackupViewModel) {
             }
             if (state.savedWarnings.isNotEmpty()) {
                 TransferNotice(
-                    "This backup may be missing items. " + state.savedWarnings.take(SHOWN_WARNINGS).joinToString("\n"),
+                    "This backup may be missing items. " + shownWarnings(state.savedWarnings).joinToString("\n"),
                     tone = NoticeTone.Warning,
                 )
             }
