@@ -40,9 +40,10 @@ WALGIT__CACHE__MAX_BYTES = "2GiB"
 # a sealed store.
 TARTAN_ALLOW_UNSEALED_SECRETS = "1"
 # OpenTelemetry tracing, metrics, and JSON structured logs.
-# Supply OTEL_EXPORTER_OTLP_ENDPOINT (and optional OTEL_EXPORTER_OTLP_HEADERS) via Fly secrets
-# to enable OTLP export; when unset, tracing and metrics run in-process without exporting.
+# The deploy sets OTEL_EXPORTER_OTLP_ENDPOINT and OTEL_EXPORTER_OTLP_HEADERS as Fly secrets when
+# Infisical has GRAFANA_OTLP_TOKEN; without them nothing is exported.
 OTEL_SERVICE_NAME = "tartan-gateway"
+OTEL_RESOURCE_ATTRIBUTES = "service.namespace=tartan,deployment.environment.name=fly"
 OTEL_EXPORTER_OTLP_PROTOCOL = "http/protobuf"
 TARTAN_LOG_FORMAT = "json"
 
