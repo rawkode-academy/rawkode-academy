@@ -179,7 +179,9 @@ pub struct CallEnvironment {
     pub config: String,
     /// The call's limits.
     pub limits: CallLimits,
-    /// Names the installation in logs.
+    /// Names the installation in logs and traces, as `<extension>@<installation>` or just the
+    /// extension's id. Metrics use only the extension's id: there is one installation per
+    /// project, too many to keep a series for each.
     pub label: String,
     /// Serves the `calls` import; without one, calls are refused.
     pub caller: Option<Arc<dyn crate::ToolCaller>>,
@@ -431,14 +433,22 @@ impl ExtensionComponent {
             Box<dyn Future<Output = wasmtime::Result<Result<T, ExtensionError>>> + Send + 'a>,
         >,
     {
-        let extension_id = env.label.clone();
+        let installation = env.label.clone();
+        let extension_id = installation
+            .split('@')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
         let limits = env.limits.clamped();
         let initial_fuel = limits.fuel;
         let timeout = limits.timeout;
         let started = Instant::now();
         let span = tracing::info_span!(
             "extension.call",
+            otel.name = %format_args!("extension {export}"),
+            otel.status_code = tracing::field::Empty,
             extension_id = %extension_id,
+            installation = %installation,
             export,
             fuel_consumed = tracing::field::Empty,
             duration_ms = tracing::field::Empty,
@@ -446,7 +456,12 @@ impl ExtensionComponent {
         );
         async {
             let outcome = with_timeout(timeout, async {
-                let (mut store, extension) = self.instantiate(env, kind).await?;
+                let (mut store, extension) = tartan_telemetry::step(
+                    "extension.call",
+                    "instantiate",
+                    self.instantiate(env, kind),
+                )
+                .await?;
                 let result = invoke(&extension, &mut store).await;
                 let remaining_fuel = store.get_fuel().unwrap_or(0);
                 Ok((store, result, remaining_fuel))
@@ -479,6 +494,7 @@ impl ExtensionComponent {
                     current.record("fuel_consumed", fuel_consumed);
                     current.record("duration_ms", elapsed.as_millis() as u64);
                     current.record("outcome", "trap_or_timeout");
+                    current.record("otel.status_code", "ERROR");
                     tartan_telemetry::metrics().record_extension_call(
                         &extension_id,
                         export,
@@ -492,6 +508,7 @@ impl ExtensionComponent {
                     current.record("fuel_consumed", 0_u64);
                     current.record("duration_ms", elapsed.as_millis() as u64);
                     current.record("outcome", "trap_or_timeout");
+                    current.record("otel.status_code", "ERROR");
                     tartan_telemetry::metrics().record_extension_call(
                         &extension_id,
                         export,

@@ -390,7 +390,7 @@ fn oauth_error(error: &RequestError) -> Option<(String, Option<String>)> {
 pub(crate) async fn guarded<T: Send + 'static>(
     future: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Option<T> {
-    let mut handle = tokio::spawn(future);
+    let mut handle = tartan_telemetry::spawn_instrumented(future);
     match tokio::time::timeout(STEP_TIMEOUT, &mut handle).await {
         Ok(Ok(value)) => Some(value),
         Ok(Err(error)) => {

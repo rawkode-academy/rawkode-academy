@@ -16,6 +16,7 @@ use super::{
     stored_row,
 };
 use crate::actors::repo::Repo;
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::clients::identity_handle;
 use crate::sql::{integer, now_ms, optional_text, param_integer, param_text, text};
 
@@ -132,8 +133,11 @@ impl Action for VerifySchedules {
 
 impl Handler<Verify> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Verify) -> Result<()> {
-        crate::actors::trace_actor_rpc("repo", Verify::NAME, async move { self.verify(&ctx).await })
-            .await
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", Verify::NAME, async move {
+            self.verify(&ctx).await
+        })
+        .await
     }
 }
 
@@ -143,7 +147,8 @@ impl Handler<VerifySchedules> for Repo {
         ctx: Ctx<Self>,
         _action: VerifySchedules,
     ) -> Result<Vec<(String, i64)>> {
-        crate::actors::trace_actor_rpc("repo", VerifySchedules::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", VerifySchedules::NAME, async move {
             Ok(ctx
                 .schedule()
                 .list()
@@ -159,7 +164,8 @@ impl Handler<VerifySchedules> for Repo {
 
 impl Handler<ProofReferenced> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ProofReferenced) -> Result<bool> {
-        crate::actors::trace_actor_rpc("repo", ProofReferenced::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", ProofReferenced::NAME, async move {
             let found = ctx
                 .sql()
                 .query(
@@ -348,7 +354,8 @@ impl Handler<SignatureQuery> for Repo {
         ctx: Ctx<Self>,
         action: SignatureQuery,
     ) -> Result<Option<Value>> {
-        crate::actors::trace_actor_rpc("repo", SignatureQuery::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", SignatureQuery::NAME, async move {
             self.signature_view(&ctx, &action.oid).await
         })
         .await
@@ -361,7 +368,8 @@ impl Handler<RefSignatures> for Repo {
         ctx: Ctx<Self>,
         action: RefSignatures,
     ) -> Result<Option<Value>> {
-        crate::actors::trace_actor_rpc("repo", RefSignatures::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", RefSignatures::NAME, async move {
             self.ref_view(&ctx, &action.ref_name).await
         })
         .await
@@ -374,7 +382,8 @@ impl Handler<BranchSignatures> for Repo {
         ctx: Ctx<Self>,
         _action: BranchSignatures,
     ) -> Result<Vec<Value>> {
-        crate::actors::trace_actor_rpc("repo", BranchSignatures::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", BranchSignatures::NAME, async move {
             let refs = ctx
                 .sql()
                 .query(
@@ -476,7 +485,8 @@ impl Handler<ConfigStatusQuery> for Repo {
         ctx: Ctx<Self>,
         _action: ConfigStatusQuery,
     ) -> Result<ConfigStatus> {
-        crate::actors::trace_actor_rpc("repo", ConfigStatusQuery::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", ConfigStatusQuery::NAME, async move {
             let applied = ctx
                 .sql()
                 .query("SELECT sha FROM config_applied WHERE id = 1", None)
@@ -597,7 +607,8 @@ impl Handler<RecheckSignature> for Repo {
         ctx: Ctx<Self>,
         action: RecheckSignature,
     ) -> Result<RecheckOutcome> {
-        crate::actors::trace_actor_rpc("repo", RecheckSignature::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", RecheckSignature::NAME, async move {
             let refused = || {
                 if action.signer.is_some() {
                     RecheckOutcome::NotFound

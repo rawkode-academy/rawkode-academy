@@ -29,14 +29,19 @@ use crate::actors::signing::{
     self, BranchSignatures, CONFIG_BRANCH, ConfigStatusQuery, Gate, ProofReferenced,
     RecheckSignature, RefSignatures, SIGNING_SCHEMA, SignatureQuery, Verify, VerifySchedules,
 };
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::actors::{Destroy, apply_schema, destroy_quietly, key_id, table_exists};
+use crate::clients::TypedClientExt;
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent};
 use crate::outbox::{Flush, FlushTree, Outbox, SubscriberSource};
 use crate::rollup::{self, ChildCount, PushOpenIssues, ROLLUP_SCHEMA, ReportOpenIssues};
 use crate::services::services;
 use crate::sql::{param_integer, param_text, text};
 use crate::{Envelope, NodePath, RefEvent};
-use rivetkit::TypedClientExt;
+use tartan_telemetry::{Operation, step, wait};
+
+/// The operation of applying the configuration at the head of `main`.
+const APPLY: &str = "config.apply";
 
 /// The repository actor.
 #[derive(Debug)]
@@ -303,6 +308,8 @@ impl Actor for Repo {
     type ConnParams = ();
     type Action = action::Raw;
 
+    crate::actors::note_callers!();
+
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
@@ -462,7 +469,8 @@ impl Repo {
 
 impl Handler<Init> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Init) -> Result<()> {
-        crate::actors::trace_actor_rpc("repo", Init::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", Init::NAME, async move {
             if action.id != self.id {
                 bail!("init for repository {} sent to {}", action.id, self.id);
             }
@@ -529,7 +537,8 @@ async fn insert_node(
 
 impl Handler<Adopt> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Adopt) -> Result<()> {
-        crate::actors::trace_actor_rpc("repo", Adopt::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", Adopt::NAME, async move {
             if action.id != self.id {
                 bail!("adopt for repository {} sent to {}", action.id, self.id);
             }
@@ -556,7 +565,8 @@ impl Handler<Adopt> for Repo {
 
 impl Handler<RecordRefEvents> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RecordRefEvents) -> Result<u32> {
-        crate::actors::trace_actor_rpc("repo", RecordRefEvents::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", RecordRefEvents::NAME, async move {
             self.handle_record_ref_events(ctx, action).await
         })
         .await
@@ -723,7 +733,8 @@ impl tartan_config::ConfigSource for HostSource {
 
 impl Handler<DeleteRepo> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: DeleteRepo) -> Result<()> {
-        crate::actors::trace_actor_rpc("repo", DeleteRepo::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", DeleteRepo::NAME, async move {
             // No configuration is applied while the installations are removed.
             let _reconciling = self.reconciling.lock().await;
             let client = ctx.client()?;
@@ -772,7 +783,8 @@ impl Handler<DeleteRepo> for Repo {
 
 impl Handler<Destroy> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Destroy) -> Result<()> {
-        crate::actors::trace_actor_rpc("repo", Destroy::NAME, async move { ctx.destroy() }).await
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", Destroy::NAME, async move { ctx.destroy() }).await
     }
 }
 
@@ -840,7 +852,8 @@ impl Handler<RepoMirrorsQuery> for Repo {
         ctx: Ctx<Self>,
         _action: RepoMirrorsQuery,
     ) -> Result<std::collections::BTreeMap<String, tartan_config::mirrors::Mirror>> {
-        crate::actors::trace_actor_rpc("repo", RepoMirrorsQuery::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", RepoMirrorsQuery::NAME, async move {
             let stored = ctx
                 .sql()
                 .query("SELECT mirrors FROM repo_mirrors WHERE id = 1", None)
@@ -860,7 +873,8 @@ impl Handler<RepoImageQuery> for Repo {
         ctx: Ctx<Self>,
         _action: RepoImageQuery,
     ) -> Result<Option<RepoImage>> {
-        crate::actors::trace_actor_rpc("repo", RepoImageQuery::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", RepoImageQuery::NAME, async move {
             self.image(&ctx).await
         })
         .await
@@ -873,7 +887,8 @@ impl Handler<RepoStatusQuery> for Repo {
         ctx: Ctx<Self>,
         _action: RepoStatusQuery,
     ) -> Result<RepoStatus> {
-        crate::actors::trace_actor_rpc("repo", RepoStatusQuery::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", RepoStatusQuery::NAME, async move {
             let node = self.node(&ctx).await?;
             Ok(RepoStatus {
                 private: self.is_private(&ctx, &node).await?,
@@ -929,7 +944,18 @@ impl Repo {
         let next_attempt = attempt.saturating_add(1);
         let next_delay = crate::clock::RetryPolicy::reconcile().delay_for_failure(next_attempt);
         let last = next_delay.is_none();
-        let reason = match self.reconcile(ctx, last).await {
+        let span = tracing::info_span!(
+            "config.apply",
+            repo_id = %self.id,
+            attempt,
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+            error.message = tracing::field::Empty,
+        );
+        let applied = Operation::new(APPLY, span)
+            .run(self.reconcile(ctx, last))
+            .await;
+        let reason = match applied {
             Ok(Reconciled::Done) => return,
             Ok(Reconciled::Later(reason)) => reason,
             Err(error) => format!("{error:#}"),
@@ -980,7 +1006,7 @@ impl Repo {
     /// says this is reconciliation's last try, when an ancestry check that cannot be made
     /// refuses instead of trying again.
     pub(crate) async fn reconcile(&self, ctx: &Ctx<Self>, last: bool) -> Result<Reconciled> {
-        let _reconciling = self.reconciling.lock().await;
+        let _reconciling = wait(APPLY, "wait_for_turn", self.reconciling.lock()).await;
         let head = ctx
             .sql()
             .query("SELECT sha, applied FROM config_head WHERE id = 1", None)
@@ -992,7 +1018,7 @@ impl Repo {
         if applied {
             return Ok(Reconciled::Done);
         }
-        match self.signing_gate(ctx).await? {
+        match step(APPLY, "check_signature", self.signing_gate(ctx)).await? {
             // The scheduled `verify` action reconciles once the check resolves.
             Gate::Waiting => return Ok(Reconciled::Done),
             Gate::Refused(problem) => {
@@ -1003,15 +1029,26 @@ impl Repo {
             }
             Gate::Open => {}
         }
-        let available = services()?.extensions.available().await;
+        let available = wait(
+            APPLY,
+            "wait_for_module_sync",
+            services()?.extensions.available(),
+        )
+        .await;
         let node = self.node(ctx).await?;
         let source = HostSource {
             owner: node.git_owner.clone(),
             name: node.git_name.clone(),
             rev: sha.clone(),
         };
-        let evaluated = match tartan_config::load(&source, tartan_config::LIMITS).await {
-            Ok(files) => tartan_config::evaluate(files).await,
+        let evaluated = match step(
+            APPLY,
+            "read_config",
+            tartan_config::load(&source, tartan_config::LIMITS),
+        )
+        .await
+        {
+            Ok(files) => step(APPLY, "evaluate", tartan_config::evaluate(files)).await,
             Err(error) => Err(error),
         };
         let config = match evaluated {
@@ -1093,10 +1130,11 @@ impl Repo {
                 project: None,
             };
             let defaults = config.projects.clone();
-            let applied = installations::reconcile(
+            let source = self.source();
+            let installing = installations::reconcile(
                 ctx,
                 &self.outbox,
-                &self.source(),
+                &source,
                 &target,
                 &sha,
                 wanted,
@@ -1105,15 +1143,13 @@ impl Repo {
                 config.private,
                 config.image.as_deref(),
                 &config.mirrors,
-            )
-            .await?;
+            );
+            let applied = step(APPLY, "install", installing).await?;
             if applied && !signers.is_empty() {
                 self.know_rule_signers(ctx, signers);
             }
-            if let Reconciled::Later(reason) = self
-                .apply_projects(ctx, &node, &sha, defaults, &available)
-                .await?
-            {
+            let projects = self.apply_projects(ctx, &node, &sha, defaults, &available);
+            if let Reconciled::Later(reason) = step(APPLY, "apply_projects", projects).await? {
                 return Ok(Reconciled::Later(reason));
             }
         }
@@ -1160,7 +1196,8 @@ impl Repo {
 
 impl Handler<ReconcileConfig> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReconcileConfig) -> Result<()> {
-        crate::actors::trace_actor_rpc("repo", ReconcileConfig::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", ReconcileConfig::NAME, async move {
             self.run_reconcile_attempt(&ctx, action.attempt).await;
             Ok(())
         })
@@ -1174,7 +1211,8 @@ impl Handler<InstallationQuery> for Repo {
         ctx: Ctx<Self>,
         action: InstallationQuery,
     ) -> Result<Option<InstallationInfo>> {
-        crate::actors::trace_actor_rpc("repo", InstallationQuery::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", InstallationQuery::NAME, async move {
             installations::ready(&ctx, &action.project, &action.extension_id).await
         })
         .await
@@ -1187,7 +1225,8 @@ impl Handler<ListInstallations> for Repo {
         ctx: Ctx<Self>,
         action: ListInstallations,
     ) -> Result<Vec<InstallationInfo>> {
-        crate::actors::trace_actor_rpc("repo", ListInstallations::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", ListInstallations::NAME, async move {
             installations::list(&ctx, &action.project).await
         })
         .await
@@ -1196,7 +1235,8 @@ impl Handler<ListInstallations> for Repo {
 
 impl Handler<FlushTree> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: FlushTree) -> Result<()> {
-        crate::actors::trace_actor_rpc("repo", FlushTree::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", FlushTree::NAME, async move {
             self.outbox.flush_later(&ctx, SubscriberSource::Forge);
             let client = ctx.client()?;
             for installation in installations::list(&ctx, &action.project).await? {
@@ -1221,7 +1261,8 @@ impl Handler<FlushTree> for Repo {
 
 impl Handler<ReadEvents> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReadEvents) -> Result<Vec<Envelope>> {
-        crate::actors::trace_actor_rpc("repo", ReadEvents::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", ReadEvents::NAME, async move {
             read(ctx.sql(), &self.source(), action.after, action.limit).await
         })
         .await
@@ -1234,7 +1275,8 @@ impl Handler<ReadRecentEvents> for Repo {
         ctx: Ctx<Self>,
         action: ReadRecentEvents,
     ) -> Result<Vec<Envelope>> {
-        crate::actors::trace_actor_rpc("repo", ReadRecentEvents::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", ReadRecentEvents::NAME, async move {
             read_recent(ctx.sql(), &self.source(), action.before, action.limit).await
         })
         .await
@@ -1243,7 +1285,8 @@ impl Handler<ReadRecentEvents> for Repo {
 
 impl Handler<Flush> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
-        crate::actors::trace_actor_rpc("repo", Flush::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", Flush::NAME, async move {
             self.outbox.flush(&ctx, SubscriberSource::Forge).await
         })
         .await
@@ -1252,7 +1295,8 @@ impl Handler<Flush> for Repo {
 
 impl Handler<ReportOpenIssues> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReportOpenIssues) -> Result<()> {
-        crate::actors::trace_actor_rpc("repo", ReportOpenIssues::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", ReportOpenIssues::NAME, async move {
             let changed = rollup::record(
                 ctx.sql(),
                 vec![ChildCount {
@@ -1273,7 +1317,8 @@ impl Handler<ReportOpenIssues> for Repo {
 
 impl Handler<PushOpenIssues> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: PushOpenIssues) -> Result<()> {
-        crate::actors::trace_actor_rpc("repo", PushOpenIssues::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", PushOpenIssues::NAME, async move {
             self.push_open_issues_later(&ctx);
             Ok(())
         })
@@ -1287,7 +1332,8 @@ impl Handler<ListProjects> for Repo {
         ctx: Ctx<Self>,
         _action: ListProjects,
     ) -> Result<Vec<ProjectInfo>> {
-        crate::actors::trace_actor_rpc("repo", ListProjects::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", ListProjects::NAME, async move {
             projects::list(&ctx).await
         })
         .await
@@ -1300,7 +1346,8 @@ impl Handler<ProjectQuery> for Repo {
         ctx: Ctx<Self>,
         action: ProjectQuery,
     ) -> Result<Option<ProjectInfo>> {
-        crate::actors::trace_actor_rpc("repo", ProjectQuery::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", ProjectQuery::NAME, async move {
             projects::get(&ctx, &action.name).await
         })
         .await

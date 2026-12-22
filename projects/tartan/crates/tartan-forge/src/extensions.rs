@@ -9,9 +9,15 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use rivetkit::client::Client;
 use tartan_extensions::{ExtensionComponent, ExtensionPackage, ExtensionRuntime, Manifest};
+use tartan_telemetry::{Operation, step};
 use tokio::sync::watch;
 
 use crate::{PackageInfo, PackageQuery, PublishPackage, forge_handle};
+
+/// The operation of loading a package that is not in memory.
+const LOAD: &str = "extension.load";
+/// The operation of checking and storing a new package.
+const PUBLISH: &str = "extension.publish";
 
 /// Maximum number of compiled extension components kept resident in memory per process.
 const LOADED_CACHE_CAPACITY: usize = 64;
@@ -194,8 +200,20 @@ impl Extensions {
     /// thread, raw component bytes are dropped after compilation, and compiled components are
     /// kept in a bounded LRU cache.
     pub async fn load(&self, id: &str, version: &str, digest: &str) -> Result<Loaded> {
-        self.load_with(digest, || self.load_uncached(id, version, digest))
-            .await
+        self.load_with(digest, || {
+            let span = tracing::info_span!(
+                "extension.load",
+                extension_id = id,
+                version,
+                outcome = tracing::field::Empty,
+                otel.status_code = tracing::field::Empty,
+                error.message = tracing::field::Empty,
+            );
+            Operation::new(LOAD, span)
+                .with("extension_id", id)
+                .run(self.load_uncached(id, version, digest))
+        })
+        .await
     }
 
     async fn load_with<F, Fut>(&self, digest: &str, mut loader: F) -> Result<Loaded>
@@ -203,6 +221,13 @@ impl Extensions {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<Loaded>>,
     {
+        // One lookup, however often it has to retry.
+        let mut looked_up = false;
+        let mut record = |result| {
+            if !std::mem::replace(&mut looked_up, true) {
+                tartan_telemetry::metrics().record_extension_cache(result);
+            }
+        };
         loop {
             let role = {
                 let mut state = match self.loaded.lock() {
@@ -210,11 +235,14 @@ impl Extensions {
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 if let Some(loaded) = state.lru.get(digest) {
+                    record("hit");
                     return Ok(loaded);
                 }
                 if let Some(rx) = state.in_flight.get(digest) {
+                    record("waited");
                     LoadRole::Waiter(rx.clone())
                 } else {
+                    record("miss");
                     let (tx, rx) = watch::channel(None);
                     state.in_flight.insert(digest.to_owned(), rx);
                     LoadRole::Leader(tx)
@@ -262,10 +290,13 @@ impl Extensions {
 
     async fn load_uncached(&self, id: &str, version: &str, digest: &str) -> Result<Loaded> {
         let dir = package_dir(id, version, digest);
-        let manifest = Manifest::parse(&self.get(&dir, "tartan.json").await?)?;
-        let component_bytes = self.get(&dir, "component.wasm").await?;
-        let migrations: Vec<(String, String)> =
-            serde_json::from_slice(&self.get(&dir, "migrations.json").await?)?;
+        let manifest =
+            Manifest::parse(&step(LOAD, "read_manifest", self.get(&dir, "tartan.json")).await?)?;
+        let component_bytes =
+            step(LOAD, "read_component", self.get(&dir, "component.wasm")).await?;
+        let migrations: Vec<(String, String)> = serde_json::from_slice(
+            &step(LOAD, "read_migrations", self.get(&dir, "migrations.json")).await?,
+        )?;
         let package = ExtensionPackage {
             manifest,
             component: component_bytes,
@@ -281,10 +312,7 @@ impl Extensions {
             component: raw_component,
             migrations,
         } = package;
-        let runtime = self.runtime.clone();
-        let component = tokio::task::spawn_blocking(move || runtime.compile(&raw_component))
-            .await
-            .context("component compilation task panicked")??;
+        let component = step(LOAD, "compile", compile(&self.runtime, raw_component)).await??;
         manifest
             .check_imports(component.imports())
             .with_context(|| {
@@ -352,13 +380,32 @@ pub async fn register_package(
     extensions: &Extensions,
     package: &ExtensionPackage,
 ) -> Result<PackageInfo, RegisterError> {
+    let span = tracing::info_span!(
+        "extension.publish",
+        extension_id = %package.manifest.id,
+        version = %package.manifest.version,
+        outcome = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+        error.message = tracing::field::Empty,
+    );
+    Operation::new(PUBLISH, span)
+        .with("extension_id", package.manifest.id.as_str())
+        .run(check_and_publish(client, extensions, package))
+        .await
+}
+
+async fn check_and_publish(
+    client: &Client,
+    extensions: &Extensions,
+    package: &ExtensionPackage,
+) -> Result<PackageInfo, RegisterError> {
     let digest = package.digest();
     let forge = forge_handle(client).map_err(RegisterError::Unavailable)?;
-    let existing = forge
-        .send(PackageQuery {
-            id: package.manifest.id.clone(),
-            version: package.manifest.version.clone(),
-        })
+    let query = PackageQuery {
+        id: package.manifest.id.clone(),
+        version: package.manifest.version.clone(),
+    };
+    let existing = step(PUBLISH, "look_up", forge.send(query))
         .await
         .map_err(RegisterError::Unavailable)?;
     match existing {
@@ -371,11 +418,13 @@ pub async fn register_package(
         }
         None => {}
     }
-    let runtime = extensions.runtime.clone();
-    let bytes = package.component.clone();
-    let compiled = tokio::task::spawn_blocking(move || runtime.compile(&bytes))
-        .await
-        .map_err(|error| RegisterError::Unavailable(anyhow!("compile task failed: {error}")))?;
+    let compiled = step(
+        PUBLISH,
+        "compile",
+        compile(&extensions.runtime, package.component.clone()),
+    )
+    .await
+    .map_err(RegisterError::Unavailable)?;
     let component = match compiled {
         Ok(component) => component,
         Err(error) => {
@@ -387,21 +436,32 @@ pub async fn register_package(
     if let Err(error) = package.manifest.check_imports(component.imports()) {
         return Err(RegisterError::Refused(error.to_string()));
     }
-    extensions
-        .store(package)
+    step(PUBLISH, "store", extensions.store(package))
         .await
         .map_err(RegisterError::Unavailable)?;
-    forge
-        .send(PublishPackage {
-            package: PackageInfo {
-                id: package.manifest.id.clone(),
-                version: package.manifest.version.clone(),
-                digest,
-                manifest: package.manifest.raw.clone(),
-            },
-        })
+    let publish = PublishPackage {
+        package: PackageInfo {
+            id: package.manifest.id.clone(),
+            version: package.manifest.version.clone(),
+            digest,
+            manifest: package.manifest.raw.clone(),
+        },
+    };
+    step(PUBLISH, "publish", forge.send(publish))
         .await
         .map_err(RegisterError::Unavailable)
+}
+
+/// Compiles a component on a blocking thread. The outer error is the thread's, the inner one
+/// the component's.
+async fn compile(runtime: &ExtensionRuntime, bytes: Vec<u8>) -> Result<Result<ExtensionComponent>> {
+    tartan_telemetry::metrics()
+        .extension_component_size
+        .record(bytes.len() as u64, &[]);
+    let runtime = runtime.clone();
+    tartan_telemetry::spawn_blocking_instrumented(move || runtime.compile(&bytes))
+        .await
+        .map_err(|error| anyhow!("the component compilation task failed: {error}"))
 }
 
 #[cfg(test)]

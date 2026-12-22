@@ -25,6 +25,7 @@ use tartan_identity_api::{
 };
 
 use super::{Identity, SOURCE, parse_did};
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::event_log::append;
 use crate::proof_cache::proof_cache;
 use crate::services::services;
@@ -456,7 +457,8 @@ impl Identity {
 
 impl Handler<RecordSignature> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RecordSignature) -> Result<bool> {
-        crate::actors::trace_actor_rpc("identity", RecordSignature::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", RecordSignature::NAME, async move {
             parse_did(&action.did)?;
             anyhow::ensure!(
                 Tid::parse(&action.rkey).is_ok(),
@@ -524,7 +526,8 @@ impl Handler<RecordSignature> for Identity {
 
 impl Handler<ReproveSignature> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReproveSignature) -> Result<Reproved> {
-        crate::actors::trace_actor_rpc("identity", ReproveSignature::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", ReproveSignature::NAME, async move {
             self.reprove(&ctx, &action.did, &action.rkey).await
         })
         .await
@@ -537,7 +540,8 @@ impl Handler<WithdrawSignature> for Identity {
         ctx: Ctx<Self>,
         action: WithdrawSignature,
     ) -> Result<Withdrawn> {
-        crate::actors::trace_actor_rpc("identity", WithdrawSignature::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", WithdrawSignature::NAME, async move {
             self.withdraw(&ctx, action).await
         })
         .await
@@ -550,7 +554,8 @@ impl Handler<SignerStanding> for Identity {
         ctx: Ctx<Self>,
         action: SignerStanding,
     ) -> Result<Vec<Standing>> {
-        crate::actors::trace_actor_rpc("identity", SignerStanding::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", SignerStanding::NAME, async move {
             anyhow::ensure!(
                 action.pairs.len() <= MAX_STANDING_PAIRS,
                 "at most {MAX_STANDING_PAIRS} pairs per call"
@@ -646,7 +651,8 @@ impl Handler<SignatureRecordQuery> for Identity {
         ctx: Ctx<Self>,
         action: SignatureRecordQuery,
     ) -> Result<Option<SignatureRecordInfo>> {
-        crate::actors::trace_actor_rpc("identity", SignatureRecordQuery::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", SignatureRecordQuery::NAME, async move {
             let result = ctx
                 .sql()
                 .query(
@@ -687,7 +693,8 @@ impl Handler<GetJetstreamCursor> for Identity {
         ctx: Ctx<Self>,
         _action: GetJetstreamCursor,
     ) -> Result<Option<i64>> {
-        crate::actors::trace_actor_rpc("identity", GetJetstreamCursor::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", GetJetstreamCursor::NAME, async move {
             let result = ctx
                 .sql()
                 .query("SELECT cursor_us FROM jetstream WHERE id = 1", None)
@@ -705,7 +712,8 @@ impl Handler<GetJetstreamCursor> for Identity {
 
 impl Handler<SetJetstreamCursor> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SetJetstreamCursor) -> Result<()> {
-        crate::actors::trace_actor_rpc("identity", SetJetstreamCursor::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", SetJetstreamCursor::NAME, async move {
             // Bookkeeping: no event (design D3, *Housekeeping*).
             ctx.sql()
                 .execute(

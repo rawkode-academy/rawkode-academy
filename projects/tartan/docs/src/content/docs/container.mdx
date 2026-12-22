@@ -71,6 +71,7 @@ You set these:
 | `TARTAN_JETSTREAM_URL` | optional: see [Deploying](/deploying/#identity-and-sign-in) |
 | `TARTAN_GIT_HOST_TOKEN`, `TARTAN_WEBHOOK_SECRET` | optional when walgit runs in the same container: left unset, each is generated at startup, since only the two processes use them |
 | `RIVET_ENDPOINT`, `RIVET_TOKEN` | optional: an engine cluster to use instead of starting an engine ([Running the engine as a cluster](#running-the-engine-as-a-cluster)) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`, `TARTAN_METRICS_LISTEN` | optional: where metrics and traces go, and where Prometheus metrics are served ([Observability](/observability/)) |
 
 Any walgit setting can be changed with `WALGIT__SECTION__KEY`, such as `WALGIT__CACHE__MAX_BYTES=20GiB`.
 

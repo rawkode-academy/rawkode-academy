@@ -174,10 +174,16 @@ pub fn router(state: GatewayState) -> Router {
         .layer(
             tower_http::trace::TraceLayer::new_for_http()
                 .make_span_with(|request: &Request<_>| {
+                    let route = crate::http_metrics::route(request);
                     let span = tracing::info_span!(
                         "http.request",
+                        otel.name = %format_args!("{} {route}", request.method()),
+                        otel.kind = "server",
+                        otel.status_code = tracing::field::Empty,
                         http.request.method = %request.method(),
+                        http.route = route,
                         url.path = %request.uri().path(),
+                        user_agent.original = crate::http_metrics::user_agent(request.headers()),
                         http.response.status_code = tracing::field::Empty,
                     );
                     tartan_telemetry::set_parent_from_http_headers(&span, request.headers());
@@ -186,6 +192,9 @@ pub fn router(state: GatewayState) -> Router {
                 .on_response(
                     |response: &Response<_>, latency: Duration, span: &tracing::Span| {
                         span.record("http.response.status_code", response.status().as_u16());
+                        if response.status().is_server_error() {
+                            span.record("otel.status_code", "ERROR");
+                        }
                         tracing::debug!(
                             status = response.status().as_u16(),
                             latency_ms = latency.as_millis() as u64,
@@ -195,6 +204,7 @@ pub fn router(state: GatewayState) -> Router {
                 ),
         )
         .layer(tower_http::catch_panic::CatchPanicLayer::new())
+        .layer(middleware::from_fn(crate::http_metrics::record))
         .with_state(state)
 }
 

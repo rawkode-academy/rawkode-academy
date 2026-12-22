@@ -416,7 +416,14 @@ impl OidcTokenSource for HttpOidcSource {
             req = req.header(reqwest::header::AUTHORIZATION, header_val);
         }
 
-        let mut response = req.send().await.context("send HTTP OIDC token request")?;
+        let method = match self.config.method {
+            OidcHttpMethod::Get => reqwest::Method::GET,
+            OidcHttpMethod::Post => reqwest::Method::POST,
+        };
+        let mut response = tartan_telemetry::HttpCall::new("workload-identity", &method)
+            .send(req.send(), |response| response.status().as_u16())
+            .await
+            .context("send HTTP OIDC token request")?;
         let status = response.status();
         if let Some(len) = response.content_length()
             && len > MAX_TOKEN_RESPONSE_BYTES as u64

@@ -138,7 +138,7 @@ pub(crate) async fn runner_events(
 async fn attempt_ledger(
     state: &GatewayState,
     attempt_id: &str,
-) -> anyhow::Result<Option<rivetkit::TypedActorHandle<tartan_forge::CiLedger>>> {
+) -> anyhow::Result<Option<tartan_forge::TypedActorHandle<tartan_forge::CiLedger>>> {
     let slots = ci_control_handle(&state.client)?
         .send(tartan_forge::ListCiSlots {})
         .await?;

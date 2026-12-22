@@ -83,6 +83,7 @@ pub use crate::actors::subscriber::{Received, ReceivedEvent, Subscriber};
 pub use crate::branch_updates::{
     BranchOutcome, BranchStrategy, BranchUpdate, BranchUpdater, NoBranchUpdates, RefusalCode,
 };
+pub use crate::clients::TypedActorHandle;
 pub use crate::clients::{
     ci_control_handle, ci_ledger_handle, extension_handle, forge_handle, group_handle,
     identity_handle, inbox_handle, repo_handle, subscriber_handle,

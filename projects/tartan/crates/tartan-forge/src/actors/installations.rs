@@ -5,12 +5,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::clients::TypedClientExt;
 use anyhow::Result;
-use rivetkit::TypedClientExt;
 use rivetkit::client::GetOptions;
 use rivetkit::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use tartan_telemetry::{Operation, step};
 
 use crate::actors::extension::{Disable, Init as InitExtension, InstallationSpec};
 use crate::event_log::append;
@@ -19,6 +21,23 @@ use crate::sql::{integer, param_integer, param_optional_text, param_text, text};
 use crate::{
     EventPattern, PackageInfo, PackageQuery, SubscribeInstallation, extension_handle, forge_handle,
 };
+
+/// The operation of installing, upgrading, configuring or removing one extension.
+const INSTALL: &str = "extension.install";
+
+/// The span of changing one installation.
+fn install_span(target: &InstallTarget, extension_id: &str, change: &str) -> tracing::Span {
+    tracing::info_span!(
+        "extension.install",
+        extension_id,
+        change,
+        repo_id = %target.repo_id,
+        project = target.scope(),
+        outcome = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+        error.message = tracing::field::Empty,
+    )
+}
 
 /// The installations table. A removed installation keeps its row (disabled), so configuring it
 /// again finds its id and its data. `project` is the name of the project the installation is
@@ -245,30 +264,27 @@ where
             Some(row) if row.config != config => "configured",
             Some(_) => continue,
         };
-        extension_handle(&client, &installation_id, pool.clone())?
-            .send(InitExtension {
-                spec: InstallationSpec {
-                    installation_id: installation_id.clone(),
-                    extension_id: extension_id.clone(),
-                    version: package.version.clone(),
-                    digest: package.digest.clone(),
-                    config: config.clone(),
-                    parent_id: target.parent_id.clone(),
-                    repo_id: target.repo_id.clone(),
-                    path: target.path.clone(),
-                    project: target.project.clone(),
-                },
-            })
-            .await?;
-        forge
-            .send(SubscribeInstallation {
+        let init = InitExtension {
+            spec: InstallationSpec {
                 installation_id: installation_id.clone(),
-                patterns: subscriptions(&package.manifest)?,
+                extension_id: extension_id.clone(),
+                version: package.version.clone(),
+                digest: package.digest.clone(),
+                config: config.clone(),
+                parent_id: target.parent_id.clone(),
                 repo_id: target.repo_id.clone(),
-                pool: pool.clone(),
-                project: scope.clone(),
-            })
-            .await?;
+                path: target.path.clone(),
+                project: target.project.clone(),
+            },
+        };
+        let subscribe = SubscribeInstallation {
+            installation_id: installation_id.clone(),
+            patterns: subscriptions(&package.manifest)?,
+            repo_id: target.repo_id.clone(),
+            pool: pool.clone(),
+            project: scope.clone(),
+        };
+        let extension = extension_handle(&client, &installation_id, pool.clone())?;
         // Persist the installation row and its `extension.<change>` event atomically in one
         // transaction so a failure on a subsequent extension never loses this event.
         let (scope_tx, ext_tx, inst_tx, ver_tx, dig_tx, cfg_tx, src_tx, sha_tx, proj_tx) = (
@@ -282,7 +298,7 @@ where
             sha.to_owned(),
             project_name.clone(),
         );
-        crate::sql::run_tx(ctx.sql(), "install_extension", move |tx| async move {
+        let record = crate::sql::run_tx(ctx.sql(), "install_extension", move |tx| async move {
             tx.execute(
                 "INSERT INTO installations
                  (project, extension_id, installation_id, version, digest, config, enabled)
@@ -310,8 +326,16 @@ where
             }
             append(&tx, &src_tx, &format!("extension.{change}"), data).await?;
             Ok(())
-        })
-        .await?;
+        });
+        Operation::new(INSTALL, install_span(target, &extension_id, change))
+            .with("extension_id", extension_id.as_str())
+            .with("change", change)
+            .run(async {
+                step(INSTALL, "init", extension.send(init)).await?;
+                step(INSTALL, "subscribe", forge.send(subscribe)).await?;
+                step(INSTALL, "record", record).await
+            })
+            .await?;
         summary.push(json!({ "extension_id": extension_id, "change": change }));
     }
 
@@ -319,23 +343,18 @@ where
         if packages.contains_key(&row.info.extension_id) {
             continue;
         }
-        client
-            .get_typed::<crate::Extension>(
-                crate::actors::EXTENSION,
-                [row.info.installation_id.as_str()],
-                GetOptions::default(),
-            )?
-            .send(Disable {})
-            .await?;
-        forge
-            .send(SubscribeInstallation {
-                installation_id: row.info.installation_id.clone(),
-                patterns: Vec::new(),
-                repo_id: target.repo_id.clone(),
-                pool: pool.clone(),
-                project: scope.clone(),
-            })
-            .await?;
+        let extension = client.get_typed::<crate::Extension>(
+            crate::actors::EXTENSION,
+            [row.info.installation_id.as_str()],
+            GetOptions::default(),
+        )?;
+        let unsubscribe = SubscribeInstallation {
+            installation_id: row.info.installation_id.clone(),
+            patterns: Vec::new(),
+            repo_id: target.repo_id.clone(),
+            pool: pool.clone(),
+            project: scope.clone(),
+        };
         let (scope_tx, ext_tx, inst_tx, ver_tx, src_tx, sha_tx, proj_tx) = (
             scope.clone(),
             row.info.extension_id.clone(),
@@ -345,7 +364,7 @@ where
             sha.to_owned(),
             project_name.clone(),
         );
-        crate::sql::run_tx(ctx.sql(), "uninstall_extension", move |tx| async move {
+        let record = crate::sql::run_tx(ctx.sql(), "uninstall_extension", move |tx| async move {
             tx.execute(
                 "UPDATE installations SET enabled = 0 WHERE project = ? AND extension_id = ?",
                 Some(vec![
@@ -365,8 +384,17 @@ where
             }
             append(&tx, &src_tx, "extension.uninstalled", data).await?;
             Ok(())
-        })
-        .await?;
+        });
+        let span = install_span(target, &row.info.extension_id, "uninstalled");
+        Operation::new(INSTALL, span)
+            .with("extension_id", row.info.extension_id.as_str())
+            .with("change", "uninstalled")
+            .run(async {
+                step(INSTALL, "disable", extension.send(Disable {})).await?;
+                step(INSTALL, "unsubscribe", forge.send(unsubscribe)).await?;
+                step(INSTALL, "record", record).await
+            })
+            .await?;
         summary.push(json!({ "extension_id": row.info.extension_id, "change": "uninstalled" }));
     }
 

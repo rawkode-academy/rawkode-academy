@@ -10,7 +10,8 @@ use rivetkit::{Handler, action};
 use serde::{Deserialize, Serialize};
 
 use crate::Envelope;
-use crate::actors::{apply_schema, trace_actor_rpc};
+use crate::actors::apply_schema;
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::event_log::{READ_BYTES, READ_LIMIT};
 use crate::sql::{integer, param_integer, param_text, text};
 
@@ -109,6 +110,8 @@ impl Actor for Subscriber {
     type ConnParams = ();
     type Action = action::Raw;
 
+    crate::actors::note_callers!();
+
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), SCHEMA).await?;
         Ok(Self)
@@ -117,7 +120,8 @@ impl Actor for Subscriber {
 
 impl Handler<Deliver> for Subscriber {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Deliver) -> Result<()> {
-        trace_actor_rpc("subscriber", Deliver::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "subscriber", Deliver::NAME, async move {
             crate::sql::run_tx(ctx.sql(), "deliver", move |tx| async move {
                 let current = tx
                     .execute(
@@ -178,7 +182,8 @@ impl Handler<Deliver> for Subscriber {
 
 impl Handler<RenameSource> for Subscriber {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RenameSource) -> Result<()> {
-        trace_actor_rpc("subscriber", RenameSource::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "subscriber", RenameSource::NAME, async move {
             crate::sql::run_tx(ctx.sql(), "rename_source", move |tx| async move {
                 tx.execute(
                     "INSERT INTO cursors (source, seq)
@@ -209,7 +214,8 @@ impl Handler<Received> for Subscriber {
         ctx: Ctx<Self>,
         action: Received,
     ) -> Result<Vec<ReceivedEvent>> {
-        trace_actor_rpc("subscriber", Received::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "subscriber", Received::NAME, async move {
             let limit = action.limit.clamp(1, READ_LIMIT);
             let result = ctx
                 .sql()

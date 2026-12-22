@@ -70,7 +70,10 @@ async fn put_until(url: Url, token: Option<&str>, pool: &str, deadline: Duration
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
-        let failure = match request.send().await {
+        let failure = match tartan_telemetry::HttpCall::new("rivet-engine", &reqwest::Method::PUT)
+            .send(request.send(), |response| response.status().as_u16())
+            .await
+        {
             Ok(response) if response.status().is_success() => {
                 tracing::info!(pool, "the engine's node pool is configured");
                 return Ok(());

@@ -1,5 +1,6 @@
 //! A draft is a snapshot. One branch pair can have only one open draft.
 use super::*;
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::sql::integer;
 
 /// Immutable fields of a draft, including both tips as resolved by the gateway.
@@ -36,7 +37,8 @@ impl Handler<OpenDraft> for Repo {
         ctx: Ctx<Self>,
         OpenDraft(draft): OpenDraft,
     ) -> Result<(i64, Draft, bool)> {
-        crate::actors::trace_actor_rpc("repo", OpenDraft::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", OpenDraft::NAME, async move {
             let source = self.source();
             let result = crate::sql::run_tx(ctx.sql(), "open_draft", move |tx| async move {
                 insert(&tx, &source, draft).await
@@ -144,7 +146,8 @@ impl Handler<ReadDraft> for Repo {
         ctx: Ctx<Self>,
         ReadDraft(number): ReadDraft,
     ) -> Result<Option<Draft>> {
-        crate::actors::trace_actor_rpc("repo", ReadDraft::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", ReadDraft::NAME, async move {
             let rows = ctx
                 .sql()
                 .query(
@@ -184,7 +187,8 @@ impl Handler<ListDrafts> for Repo {
         ctx: Ctx<Self>,
         ListDrafts { before, n }: ListDrafts,
     ) -> Result<Vec<(i64, Draft)>> {
-        crate::actors::trace_actor_rpc("repo", ListDrafts::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", ListDrafts::NAME, async move {
             let rows = ctx
                 .sql()
                 .query(

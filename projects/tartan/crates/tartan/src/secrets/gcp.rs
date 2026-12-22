@@ -17,6 +17,7 @@ use base64::engine::general_purpose::STANDARD;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tartan_forge::oidc_source::OidcTokenSource;
+use tartan_telemetry::HttpCall;
 use zeroize::Zeroizing;
 
 use super::cache::CredentialCache;
@@ -113,7 +114,7 @@ impl GcpSecretManager {
                     .fetch_token(&self.options.audience)
                     .await
                     .context("fetch the OIDC token for Google STS")?;
-                let response = self
+                let request = self
                     .http
                     .post(format!("{}/v1/token", self.options.endpoints.sts))
                     .json(&json!({
@@ -124,7 +125,9 @@ impl GcpSecretManager {
                         "subjectTokenType": "urn:ietf:params:oauth:token-type:jwt",
                         "subjectToken": jwt.token,
                     }))
-                    .send()
+                    .send();
+                let response = HttpCall::post("google-sts")
+                    .send(request, |response| response.status().as_u16())
                     .await
                     .context("call Google STS token exchange")?;
                 let federated = json_or_error(response, "Google STS token exchange").await?;
@@ -137,7 +140,7 @@ impl GcpSecretManager {
                 let Some(account) = &self.options.service_account else {
                     return Ok((access_token, Duration::from_secs(lifetime)));
                 };
-                let response = self
+                let request = self
                     .http
                     .post(format!(
                         "{}/v1/projects/-/serviceAccounts/{account}:generateAccessToken",
@@ -148,7 +151,9 @@ impl GcpSecretManager {
                         "scope": [CLOUD_PLATFORM_SCOPE],
                         "lifetime": format!("{IMPERSONATION_SECS}s"),
                     }))
-                    .send()
+                    .send();
+                let response = HttpCall::post("google-iam")
+                    .send(request, |response| response.status().as_u16())
                     .await
                     .context("call Google IAM generateAccessToken")?;
                 let impersonated = json_or_error(
@@ -175,8 +180,8 @@ impl GcpSecretManager {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request
-            .send()
+        let response = HttpCall::new("google-secret-manager", &method)
+            .send(request.send(), |response| response.status().as_u16())
             .await
             .with_context(|| format!("call Google Secret Manager {method} {path}"))?;
         if response.status() == StatusCode::NOT_FOUND {
@@ -299,7 +304,7 @@ impl SecretStore for GcpSecretManager {
 impl GcpSecretManager {
     async fn create_secret(&self, id: &str) -> Result<()> {
         let token = self.access_token().await?;
-        let response = self
+        let request = self
             .http
             .post(format!(
                 "{}/v1/projects/{}/secrets?secretId={id}",
@@ -310,7 +315,9 @@ impl GcpSecretManager {
                 "replication": { "automatic": {} },
                 "labels": { "managed-by": "tartan" },
             }))
-            .send()
+            .send();
+        let response = HttpCall::post("google-secret-manager")
+            .send(request, |response| response.status().as_u16())
             .await
             .context("call Google Secret Manager create secret")?;
         // Another writer may have created it meanwhile.

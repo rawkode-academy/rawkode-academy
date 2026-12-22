@@ -23,6 +23,7 @@ use tartan_identity_api::{
 
 use super::Identity;
 use super::secrets::digest_from_hex;
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::sql::{integer, now_ms, optional_text, param_blob, param_integer, param_text, text};
 
 /// The longest text kept in an outcome's details, in characters.
@@ -84,7 +85,8 @@ impl Handler<SignInCapacity> for Identity {
         ctx: Ctx<Self>,
         action: SignInCapacity,
     ) -> Result<Result<(), SignInRefusal>> {
-        crate::actors::trace_actor_rpc("identity", SignInCapacity::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", SignInCapacity::NAME, async move {
             let now = now_ms();
             crate::sql::run_tx(ctx.sql(), "sign_in_capacity", move |tx| async move {
                 capacity(&tx, &action.client_ip, now).await
@@ -101,7 +103,8 @@ impl Handler<BeginAuth> for Identity {
         ctx: Ctx<Self>,
         action: BeginAuth,
     ) -> Result<Result<(), SignInRefusal>> {
-        crate::actors::trace_actor_rpc("identity", BeginAuth::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", BeginAuth::NAME, async move {
             let pending = action.pending;
             match &pending.purpose {
                 AuthPurpose::LinkAtproto { account } => {
@@ -158,7 +161,8 @@ impl Handler<CompleteAuth> for Identity {
         ctx: Ctx<Self>,
         action: CompleteAuth,
     ) -> Result<Option<PendingSignIn>> {
-        crate::actors::trace_actor_rpc("identity", CompleteAuth::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", CompleteAuth::NAME, async move {
             let now = now_ms();
             crate::sql::run_tx(ctx.sql(), "complete_auth", move |tx| async move {
                 let result = tx
@@ -203,7 +207,8 @@ impl Handler<CompleteAuth> for Identity {
 
 impl Handler<PutOutcome> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: PutOutcome) -> Result<String> {
-        crate::actors::trace_actor_rpc("identity", PutOutcome::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", PutOutcome::NAME, async move {
             let browser = digest_from_hex(&action.browser_sha256)
                 .ok_or_else(|| anyhow::anyhow!("browser_sha256 is not a SHA-256"))?;
             let details: BTreeMap<String, String> = action
@@ -272,7 +277,8 @@ impl Handler<TakeOutcome> for Identity {
         ctx: Ctx<Self>,
         action: TakeOutcome,
     ) -> Result<Option<BTreeMap<String, String>>> {
-        crate::actors::trace_actor_rpc("identity", TakeOutcome::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", TakeOutcome::NAME, async move {
             let Some(browser) = digest_from_hex(&action.browser_sha256) else {
                 return Ok(None);
             };

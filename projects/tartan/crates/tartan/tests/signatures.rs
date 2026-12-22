@@ -77,7 +77,7 @@ impl World {
         }
     }
 
-    fn identity(&self) -> rivetkit::TypedActorHandle<tartan_forge::Identity> {
+    fn identity(&self) -> tartan_forge::TypedActorHandle<tartan_forge::Identity> {
         identity_handle(&self.forge.client).expect("identity")
     }
 

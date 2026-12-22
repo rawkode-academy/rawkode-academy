@@ -17,6 +17,7 @@ use tartan_identity_api::{
 use super::people::{decode_known_as, encode_known_as};
 use super::sessions::insert_session;
 use super::{Identity, SOURCE, is_display_text, parse_did};
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::event_log::append;
 use crate::sql::{
     SQL_VAR_CHUNK, integer, now_ms, optional_text, param_integer, param_optional_text, param_text,
@@ -240,7 +241,8 @@ async fn insert_identity(
 
 impl Handler<SignInOidc> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SignInOidc) -> Result<SignedInOidc> {
-        crate::actors::trace_actor_rpc("identity", SignInOidc::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", SignInOidc::NAME, async move {
             let result: Result<SignedInOidc> = async {
                 if !tartan_config::identity_ref::is_provider_id(&action.provider) {
                     bail!("{:?} is not a provider id", action.provider);
@@ -335,7 +337,8 @@ impl Handler<SignInOidc> for Identity {
 
 impl Handler<LinkAtproto> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: LinkAtproto) -> Result<Linked> {
-        crate::actors::trace_actor_rpc("identity", LinkAtproto::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", LinkAtproto::NAME, async move {
             require_account(&action.account)?;
             parse_did(&action.did)?;
             let now = now_ms();
@@ -454,7 +457,8 @@ impl Handler<UnlinkAtproto> for Identity {
         ctx: Ctx<Self>,
         action: UnlinkAtproto,
     ) -> Result<Option<String>> {
-        crate::actors::trace_actor_rpc("identity", UnlinkAtproto::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", UnlinkAtproto::NAME, async move {
             require_account(&action.account)?;
             let account = action.account;
             let unlinked = run_tx(ctx.sql(), "unlink_atproto", move |tx| async move {
@@ -480,7 +484,8 @@ impl Handler<Accounts> for Identity {
         ctx: Ctx<Self>,
         action: Accounts,
     ) -> Result<Vec<Option<Account>>> {
-        crate::actors::trace_actor_rpc("identity", Accounts::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", Accounts::NAME, async move {
             if action.ids.len() > ACCOUNTS_LIMIT {
                 bail!("at most {ACCOUNTS_LIMIT} accounts per lookup");
             }

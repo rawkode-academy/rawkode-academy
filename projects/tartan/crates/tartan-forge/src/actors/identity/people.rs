@@ -19,6 +19,7 @@ use tartan_identity_api::{
 };
 
 use super::{DAY_MS, HOUR_MS, Identity, SOURCE, parse_did};
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::event_log::append;
 use crate::services::services;
 use crate::sql::{
@@ -496,7 +497,8 @@ pub(super) async fn drop_former_owners(ctx: &Ctx<Identity>) -> Result<Vec<String
 
 impl Handler<KnowDid> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: KnowDid) -> Result<bool> {
-        crate::actors::trace_actor_rpc("identity", KnowDid::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", KnowDid::NAME, async move {
             let (known, never_checked) = self.know(&ctx, &action.did, action.because).await?;
             if known && never_checked {
                 let background = ctx.clone();
@@ -512,7 +514,8 @@ impl Handler<KnowDid> for Identity {
 
 impl Handler<RefreshIdentity> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RefreshIdentity) -> Result<Refreshed> {
-        crate::actors::trace_actor_rpc("identity", RefreshIdentity::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", RefreshIdentity::NAME, async move {
             self.refresh(&ctx, &action.did).await
         })
         .await
@@ -525,7 +528,8 @@ impl Handler<People> for Identity {
         ctx: Ctx<Self>,
         action: People,
     ) -> Result<Vec<Option<Person>>> {
-        crate::actors::trace_actor_rpc("identity", People::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", People::NAME, async move {
             if action.dids.len() > PEOPLE_LIMIT {
                 anyhow::bail!("at most {PEOPLE_LIMIT} DIDs per lookup");
             }
@@ -576,18 +580,18 @@ impl Handler<People> for Identity {
 
 impl Handler<Sweep> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Sweep) -> Result<SweepReport> {
-        crate::actors::trace_actor_rpc(
-            "identity",
-            Sweep::NAME,
-            async move { self.sweep(ctx).await },
-        )
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", Sweep::NAME, async move {
+            self.sweep(ctx).await
+        })
         .await
     }
 }
 
 impl Handler<WatchedDids> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: WatchedDids) -> Result<Vec<String>> {
-        crate::actors::trace_actor_rpc("identity", WatchedDids::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", WatchedDids::NAME, async move {
             let rows = ctx
                 .sql()
                 .query(

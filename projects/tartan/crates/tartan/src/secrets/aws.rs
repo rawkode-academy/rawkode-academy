@@ -17,6 +17,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tartan_forge::Clock;
 use tartan_forge::oidc_source::OidcTokenSource;
+use tartan_telemetry::HttpCall;
 use zeroize::Zeroizing;
 
 use super::cache::CredentialCache;
@@ -103,7 +104,7 @@ impl AwsSecretsManager {
                     .fetch_token(&self.options.audience)
                     .await
                     .context("fetch the OIDC token for AWS STS")?;
-                let response = self
+                let request = self
                     .http
                     .post(self.sts_endpoint.clone())
                     .header("accept", "application/xml")
@@ -115,7 +116,9 @@ impl AwsSecretsManager {
                         ("DurationSeconds", &SESSION_SECS.to_string()),
                         ("WebIdentityToken", token.token.as_str()),
                     ])
-                    .send()
+                    .send();
+                let response = HttpCall::post("aws-sts")
+                    .send(request, |response| response.status().as_u16())
                     .await
                     .context("call AWS STS AssumeRoleWithWebIdentity")?;
                 let status = response.status();
@@ -186,9 +189,10 @@ impl AwsSecretsManager {
         for (name, value) in signed {
             request = request.header(name, value);
         }
-        let response = request
-            .body(body)
-            .send()
+        let response = HttpCall::post("aws-secrets-manager")
+            .send(request.body(body).send(), |response| {
+                response.status().as_u16()
+            })
             .await
             .with_context(|| format!("call AWS Secrets Manager {action}"))?;
         let status = response.status();

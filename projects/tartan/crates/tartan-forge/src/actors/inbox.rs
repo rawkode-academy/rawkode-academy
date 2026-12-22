@@ -26,6 +26,7 @@ use serde_json::Value;
 use crate::Envelope;
 use crate::actors::apply_schema;
 use crate::actors::subscriber::Deliver;
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::sql::{
     SQL_VAR_CHUNK, integer, param_integer, param_optional_text, param_text, placeholders, run_tx,
     text,
@@ -276,6 +277,8 @@ impl Actor for Inbox {
     type ConnParams = ();
     type Action = action::Raw;
 
+    crate::actors::note_callers!();
+
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), SCHEMA).await?;
         Ok(Self)
@@ -417,7 +420,8 @@ async fn receive(tx: &SqliteTransaction, event: &Envelope) -> Result<()> {
 
 impl Handler<Deliver> for Inbox {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Deliver) -> Result<()> {
-        crate::actors::trace_actor_rpc("inbox", Deliver::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "inbox", Deliver::NAME, async move {
             run_tx(ctx.sql(), "inbox_deliver", move |tx| async move {
                 let current = tx
                     .execute(
@@ -460,7 +464,8 @@ impl Handler<ListNotifications> for Inbox {
         ctx: Ctx<Self>,
         action: ListNotifications,
     ) -> Result<Vec<Notification>> {
-        crate::actors::trace_actor_rpc("inbox", ListNotifications::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "inbox", ListNotifications::NAME, async move {
             let recipients = dedup_strings(&action.recipients);
             if recipients.is_empty() {
                 return Ok(Vec::new());
@@ -511,7 +516,8 @@ impl Handler<ListNotifications> for Inbox {
 
 impl Handler<UnreadCount> for Inbox {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: UnreadCount) -> Result<u64> {
-        crate::actors::trace_actor_rpc("inbox", UnreadCount::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "inbox", UnreadCount::NAME, async move {
             let recipients = dedup_strings(&action.recipients);
             if recipients.is_empty() {
                 return Ok(0);
@@ -536,7 +542,8 @@ impl Handler<UnreadCount> for Inbox {
 
 impl Handler<MarkRead> for Inbox {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: MarkRead) -> Result<u64> {
-        crate::actors::trace_actor_rpc("inbox", MarkRead::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "inbox", MarkRead::NAME, async move {
             let recipients: Vec<String> = dedup_strings(&action.recipients)
                 .into_iter()
                 .map(str::to_owned)

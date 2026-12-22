@@ -140,7 +140,7 @@ pub async fn discover(files: ConfigFiles) -> Result<Discovered, ConfigError> {
              evaluates ({LANGUAGE_VERSION})"
         )));
     }
-    tokio::task::spawn_blocking(move || discover_blocking(&files, &dirs))
+    tartan_telemetry::spawn_blocking_instrumented(move || discover_blocking(&files, &dirs))
         .await
         .map_err(|error| ConfigError::Evaluator(error.to_string()))?
 }
@@ -242,7 +242,7 @@ pub async fn evaluate_project(
             )));
         };
         let root = root.to_owned();
-        tokio::task::spawn_blocking(move || {
+        tartan_telemetry::spawn_blocking_instrumented(move || {
             evaluate_project_blocking(&files, &root, &module, defaults.is_some())
         })
         .await

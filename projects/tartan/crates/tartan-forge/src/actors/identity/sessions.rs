@@ -14,6 +14,7 @@ use tartan_identity_api::{
 use super::accounts::credential_facts;
 use super::secrets::{digest_from_hex, random_secret, sha256};
 use super::{DAY_MS, HOUR_MS, Identity, is_display_text, require_account};
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::sql::{
     integer, now_ms, optional_integer, optional_text, param_blob, param_integer,
     param_optional_text, param_text, text,
@@ -134,7 +135,8 @@ pub(super) async fn live_session(
 
 impl Handler<CreateSession> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CreateSession) -> Result<NewSession> {
-        crate::actors::trace_actor_rpc("identity", CreateSession::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", CreateSession::NAME, async move {
             require_account(&action.account)?;
             let device = device_text(action.kind, action.device)?;
             let now = now_ms();
@@ -153,7 +155,8 @@ impl Handler<CreateMcpSession> for Identity {
         ctx: Ctx<Self>,
         action: CreateMcpSession,
     ) -> Result<NewSession> {
-        crate::actors::trace_actor_rpc("identity", CreateMcpSession::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", CreateMcpSession::NAME, async move {
             require_account(&action.account)?;
             let device = device_text(SessionKind::Mcp, action.device)?;
             let now = now_ms();
@@ -182,7 +185,8 @@ impl Handler<Authenticate> for Identity {
         ctx: Ctx<Self>,
         action: Authenticate,
     ) -> Result<Option<Authenticated>> {
-        crate::actors::trace_actor_rpc("identity", Authenticate::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", Authenticate::NAME, async move {
             let kind = match action.kind {
                 CredentialKind::BrowserSession => "browser_session",
                 CredentialKind::CliSession => "cli_session",
@@ -342,7 +346,8 @@ impl Handler<ListSessions> for Identity {
         ctx: Ctx<Self>,
         action: ListSessions,
     ) -> Result<Vec<SessionInfo>> {
-        crate::actors::trace_actor_rpc("identity", ListSessions::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", ListSessions::NAME, async move {
             let now = now_ms();
             let result = ctx
                 .sql()
@@ -380,7 +385,8 @@ impl Handler<ListSessions> for Identity {
 
 impl Handler<EndSession> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: EndSession) -> Result<bool> {
-        crate::actors::trace_actor_rpc("identity", EndSession::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", EndSession::NAME, async move {
             Ok(ctx
                 .sql()
                 .execute(

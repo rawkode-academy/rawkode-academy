@@ -20,6 +20,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::actors::repo::Repo;
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::event_log::append;
 use crate::outbox::SubscriberSource;
 use crate::services::services;
@@ -230,7 +231,8 @@ fn full_name(path: &str, name: &str) -> String {
 
 impl Handler<RecordOciBlob> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RecordOciBlob) -> Result<()> {
-        crate::actors::trace_actor_rpc("repo", RecordOciBlob::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", RecordOciBlob::NAME, async move {
             ctx.sql()
                 .execute(
                     "INSERT OR IGNORE INTO oci_blobs (name, digest, added_at) VALUES (?, ?, ?)",
@@ -249,7 +251,8 @@ impl Handler<RecordOciBlob> for Repo {
 
 impl Handler<OciBlobQuery> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: OciBlobQuery) -> Result<bool> {
-        crate::actors::trace_actor_rpc("repo", OciBlobQuery::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", OciBlobQuery::NAME, async move {
             let rows = ctx
                 .sql()
                 .query(
@@ -271,7 +274,8 @@ impl Handler<ResolveOciManifest> for Repo {
         ctx: Ctx<Self>,
         action: ResolveOciManifest,
     ) -> Result<Option<String>> {
-        crate::actors::trace_actor_rpc("repo", ResolveOciManifest::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", ResolveOciManifest::NAME, async move {
             let query = if action.reference.starts_with("sha256:") {
                 "SELECT digest FROM oci_manifests WHERE name = ? AND digest = ?"
             } else {
@@ -292,7 +296,8 @@ impl Handler<ResolveOciManifest> for Repo {
 
 impl Handler<ListOciTags> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ListOciTags) -> Result<Vec<String>> {
-        crate::actors::trace_actor_rpc("repo", ListOciTags::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", ListOciTags::NAME, async move {
             let rows = ctx
                 .sql()
                 .query(
@@ -315,7 +320,8 @@ impl Handler<PutOciManifest> for Repo {
         ctx: Ctx<Self>,
         action: PutOciManifest,
     ) -> Result<PutOciManifestReply> {
-        crate::actors::trace_actor_rpc("repo", PutOciManifest::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", PutOciManifest::NAME, async move {
             let path = self.node(&ctx).await?.path.to_string();
             let source = self.source();
             let (reply, appended) =
@@ -438,7 +444,8 @@ impl Handler<ListOciTagged> for Repo {
         ctx: Ctx<Self>,
         action: ListOciTagged,
     ) -> Result<Vec<(String, String)>> {
-        crate::actors::trace_actor_rpc("repo", ListOciTagged::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", ListOciTagged::NAME, async move {
             let rows = if action.prefix.is_empty() {
                 ctx.sql()
                     .query(
@@ -558,7 +565,8 @@ impl Handler<PromoteOciImage> for Repo {
         ctx: Ctx<Self>,
         action: PromoteOciImage,
     ) -> Result<PromoteOciImageReply> {
-        crate::actors::trace_actor_rpc("repo", PromoteOciImage::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", PromoteOciImage::NAME, async move {
             let result: Result<PromoteOciImageReply> = async {
                 // Fast check before touching the object store: if `from`'s tag already moved, skip.
                 let current = ctx

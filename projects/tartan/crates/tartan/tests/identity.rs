@@ -23,7 +23,7 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rivetkit::client::{Client, ClientConfig};
-use rivetkit::{EngineSpawnMode, Registry, ServeConfig, TypedActorHandle};
+use rivetkit::{EngineSpawnMode, Registry, ServeConfig};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tartan_atproto::Mode;
@@ -269,7 +269,7 @@ struct World {
 }
 
 impl World {
-    fn identity(&self) -> TypedActorHandle<Identity> {
+    fn identity(&self) -> tartan_forge::TypedActorHandle<Identity> {
         identity_handle(&self.client).expect("the identity handle")
     }
 

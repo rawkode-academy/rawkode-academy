@@ -256,7 +256,7 @@ pub async fn load_tree_with_cache(
     cache: Arc<dyn ProviderSchemaCache>,
 ) -> Result<ConfigFiles, ConfigError> {
     if cue.contains_key("cuenv.lock") {
-        cue = tokio::task::spawn_blocking(move || {
+        cue = tartan_telemetry::spawn_blocking_instrumented(move || {
             cache.sync(&mut cue)?;
             Ok::<_, anyhow::Error>(cue)
         })

@@ -12,6 +12,7 @@ use rivetkit::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::actors::repo::Repo;
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::git_objects::{ObjectKind, RawObject, change_id_header};
 use crate::sql::{integer, now_ms, param_integer, param_text, text};
 
@@ -113,7 +114,8 @@ impl Handler<ChangeRevisions> for Repo {
         ctx: Ctx<Self>,
         action: ChangeRevisions,
     ) -> Result<Vec<Revision>> {
-        crate::actors::trace_actor_rpc("repo", ChangeRevisions::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", ChangeRevisions::NAME, async move {
             let rows = ctx
                 .sql()
                 .query(

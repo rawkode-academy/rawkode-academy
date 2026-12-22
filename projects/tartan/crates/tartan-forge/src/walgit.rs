@@ -158,7 +158,9 @@ impl GitHost for WalgitClient {
         if status == reqwest::StatusCode::NOT_FOUND || status.is_success() {
             if let Some(cache) = self.cache.clone() {
                 let key = format!("{owner}/{name}");
-                let _ = tokio::task::spawn_blocking(move || cache.remove_repo(&key)).await;
+                let _ =
+                    tartan_telemetry::spawn_blocking_instrumented(move || cache.remove_repo(&key))
+                        .await;
             }
             return Ok(());
         }
@@ -275,7 +277,7 @@ impl GitHost for WalgitClient {
         let (token, new_owned, hidden) = (self.token.clone(), new.to_owned(), hidden.to_vec());
         // `skip` cannot cross into the blocking task, so the listing comes first and the bytes
         // of the listed objects `skip` keeps are read after it.
-        let listed = tokio::task::spawn_blocking(move || {
+        let listed = tartan_telemetry::spawn_blocking_instrumented(move || {
             cache.list_new_objects(&key, &url, token.as_deref(), &new_owned, &hidden, limit)
         })
         .await?;
@@ -303,7 +305,7 @@ impl GitHost for WalgitClient {
             let key = format!("{owner}/{name}");
             let url = self.clone_url(owner, name);
             let token = self.token.clone();
-            walk.raw = tokio::task::spawn_blocking(move || {
+            walk.raw = tartan_telemetry::spawn_blocking_instrumented(move || {
                 cache.read_objects_or_fetch(&key, &url, token.as_deref(), &wanted)
             })
             .await??;
@@ -325,7 +327,7 @@ impl GitHost for WalgitClient {
         let url = self.clone_url(owner, name);
         let token = self.token.clone();
         let wanted = oids.to_vec();
-        let raw = tokio::task::spawn_blocking(move || {
+        let raw = tartan_telemetry::spawn_blocking_instrumented(move || {
             cache.read_objects_or_fetch(&key, &url, token.as_deref(), &wanted)
         })
         .await??;
@@ -342,7 +344,7 @@ impl GitHost for WalgitClient {
         let cache = self.cache()?;
         let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
         let (token, ancestor, head) = (self.token.clone(), ancestor.to_owned(), head.to_owned());
-        tokio::task::spawn_blocking(move || {
+        tartan_telemetry::spawn_blocking_instrumented(move || {
             cache.is_ancestor(&key, &url, token.as_deref(), &ancestor, &head)
         })
         .await?
@@ -417,7 +419,7 @@ impl GitHost for WalgitClient {
         let cache = self.cache()?;
         let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
         let (token, commits) = (self.token.clone(), commits.to_vec());
-        tokio::task::spawn_blocking(move || {
+        tartan_telemetry::spawn_blocking_instrumented(move || {
             cache.jj_commits(&key, &url, token.as_deref(), &commits)
         })
         .await?
@@ -427,8 +429,10 @@ impl GitHost for WalgitClient {
         let cache = self.cache()?;
         let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
         let (token, commit) = (self.token.clone(), commit.to_owned());
-        tokio::task::spawn_blocking(move || cache.conflicts(&key, &url, token.as_deref(), &commit))
-            .await?
+        tartan_telemetry::spawn_blocking_instrumented(move || {
+            cache.conflicts(&key, &url, token.as_deref(), &commit)
+        })
+        .await?
     }
 
     async fn files(
@@ -444,7 +448,7 @@ impl GitHost for WalgitClient {
         let cache = self.cache()?;
         let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
         let (token, rev) = (self.token.clone(), rev.to_owned());
-        tokio::task::spawn_blocking(move || {
+        tartan_telemetry::spawn_blocking_instrumented(move || {
             cache.files(
                 &key,
                 &url,
@@ -462,7 +466,7 @@ impl GitHost for WalgitClient {
         let cache = self.cache()?;
         let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
         let (token, commit) = (self.token.clone(), commit.to_owned());
-        tokio::task::spawn_blocking(move || {
+        tartan_telemetry::spawn_blocking_instrumented(move || {
             cache.changed_paths(&key, &url, token.as_deref(), &commit)
         })
         .await?
@@ -478,7 +482,7 @@ impl GitHost for WalgitClient {
         let cache = self.cache()?;
         let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
         let (token, commit, query) = (self.token.clone(), commit.to_owned(), query.to_owned());
-        tokio::task::spawn_blocking(move || {
+        tartan_telemetry::spawn_blocking_instrumented(move || {
             cache.search(
                 &key,
                 &url,

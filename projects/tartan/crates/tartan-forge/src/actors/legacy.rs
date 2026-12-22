@@ -14,6 +14,7 @@ use crate::actors::forge::Forge;
 use crate::actors::group::Group;
 use crate::actors::repo::Repo;
 use crate::actors::subscriber::Subscriber;
+use crate::actors::{CallerSpan, trace_actor_rpc};
 
 /// Runs SQL statements in the actor's database, in order, in one transaction.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -40,7 +41,8 @@ async fn seed<A: Actor>(ctx: &Ctx<A>, statements: Vec<String>) -> Result<()> {
 
 impl Handler<LegacySeed> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: LegacySeed) -> Result<()> {
-        crate::actors::trace_actor_rpc("forge", LegacySeed::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "forge", LegacySeed::NAME, async move {
             seed(&ctx, action.statements).await
         })
         .await
@@ -49,7 +51,8 @@ impl Handler<LegacySeed> for Forge {
 
 impl Handler<LegacySeed> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: LegacySeed) -> Result<()> {
-        crate::actors::trace_actor_rpc("group", LegacySeed::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", LegacySeed::NAME, async move {
             seed(&ctx, action.statements).await
         })
         .await
@@ -58,7 +61,8 @@ impl Handler<LegacySeed> for Group {
 
 impl Handler<LegacySeed> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: LegacySeed) -> Result<()> {
-        crate::actors::trace_actor_rpc("repo", LegacySeed::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", LegacySeed::NAME, async move {
             seed(&ctx, action.statements).await
         })
         .await
@@ -67,7 +71,8 @@ impl Handler<LegacySeed> for Repo {
 
 impl Handler<LegacySeed> for Subscriber {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: LegacySeed) -> Result<()> {
-        crate::actors::trace_actor_rpc("subscriber", LegacySeed::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "subscriber", LegacySeed::NAME, async move {
             seed(&ctx, action.statements).await
         })
         .await

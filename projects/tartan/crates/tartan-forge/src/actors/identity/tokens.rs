@@ -18,6 +18,7 @@ use super::accounts::{account_for_owner, credential_facts};
 use super::secrets::{random_secret, sha256};
 use super::sessions::live_session;
 use super::{DAY_MS, Identity, SOURCE, is_display_text};
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::event_log::append;
 use crate::services::services;
 use crate::sql::{
@@ -393,7 +394,8 @@ impl Handler<CreateToken> for Identity {
         ctx: Ctx<Self>,
         action: CreateToken,
     ) -> Result<Result<NewToken, TokenRefusal>> {
-        crate::actors::trace_actor_rpc("identity", CreateToken::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", CreateToken::NAME, async move {
             self.create_token(&ctx, None, Some(action.session_id), action.request)
                 .await
         })
@@ -403,7 +405,8 @@ impl Handler<CreateToken> for Identity {
 
 impl Handler<ListTokens> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ListTokens) -> Result<Vec<TokenInfo>> {
-        crate::actors::trace_actor_rpc("identity", ListTokens::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", ListTokens::NAME, async move {
             Self::list_tokens(&ctx, &action.account).await
         })
         .await
@@ -416,7 +419,8 @@ impl Handler<RevokeToken> for Identity {
         ctx: Ctx<Self>,
         action: RevokeToken,
     ) -> Result<Result<(), TokenRefusal>> {
-        crate::actors::trace_actor_rpc("identity", RevokeToken::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", RevokeToken::NAME, async move {
             let by = action.by.clone();
             let asking = action.by.clone();
             let facts = crate::sql::run_tx(ctx.sql(), "revoker", move |tx| async move {
@@ -440,7 +444,8 @@ impl Handler<AdminCreateToken> for Identity {
         ctx: Ctx<Self>,
         action: AdminCreateToken,
     ) -> Result<Result<NewToken, TokenRefusal>> {
-        crate::actors::trace_actor_rpc("identity", AdminCreateToken::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", AdminCreateToken::NAME, async move {
             self.create_token(&ctx, Some(action.owner), None, action.request)
                 .await
         })
@@ -454,7 +459,8 @@ impl Handler<AdminListTokens> for Identity {
         ctx: Ctx<Self>,
         action: AdminListTokens,
     ) -> Result<Result<Vec<TokenInfo>, TokenRefusal>> {
-        crate::actors::trace_actor_rpc("identity", AdminListTokens::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", AdminListTokens::NAME, async move {
             match owner_account(&ctx, &action.owner).await? {
                 Ok(Some(account)) => Ok(Ok(Self::list_tokens(&ctx, &account).await?)),
                 Ok(None) => Ok(Ok(Vec::new())),
@@ -471,7 +477,8 @@ impl Handler<AdminRevokeToken> for Identity {
         ctx: Ctx<Self>,
         action: AdminRevokeToken,
     ) -> Result<Result<(), TokenRefusal>> {
-        crate::actors::trace_actor_rpc("identity", AdminRevokeToken::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", AdminRevokeToken::NAME, async move {
             let account = match owner_account(&ctx, &action.owner).await? {
                 Ok(Some(account)) => account,
                 Ok(None) => return Ok(Err(TokenRefusal::NotFound)),

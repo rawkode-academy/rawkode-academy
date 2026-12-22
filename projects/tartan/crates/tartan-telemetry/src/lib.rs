@@ -9,16 +9,19 @@
 //! in-process SDK providers with no network exporters so local development and unit tests generate
 //! valid W3C trace/span IDs without a collector and never panic.
 
+pub mod http_client;
 pub mod metrics;
+pub mod operation;
+pub mod process;
 pub mod propagation;
 
 use std::io::Write as _;
 use std::sync::OnceLock;
 
 use anyhow::{Context as _, Result};
+use opentelemetry::global;
 use opentelemetry::propagation::TextMapCompositePropagator;
 use opentelemetry::trace::TracerProvider as _;
-use opentelemetry::{KeyValue, global};
 use opentelemetry_otlp::{MetricExporter, SpanExporter, WithExportConfig as _};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
@@ -29,7 +32,12 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{EnvFilter, Layer, fmt};
 
+pub use opentelemetry::KeyValue;
+
+pub use crate::http_client::{HttpCall, method_name};
 pub use crate::metrics::{TartanMetrics, metrics};
+pub use crate::operation::{Operation, step, wait};
+pub use crate::process::observe_process;
 pub use crate::propagation::{
     TRACEPARENT_HEADER, TRACESTATE_HEADER, context_from_traceparent, current_trace_headers,
     current_traceparent, current_tracestate, extract_http_context, inject_context_into_headers,

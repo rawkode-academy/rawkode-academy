@@ -1,15 +1,102 @@
 //! Typed handles to the actors, for the gateway and for actors calling each other.
 
+use std::time::Instant;
+
 use anyhow::Result;
-use rivetkit::TypedActorHandle;
-use rivetkit::TypedClientExt;
 use rivetkit::client::{Client, GetOptions, GetOrCreateOptions};
+use rivetkit::prelude::{Action, Actor};
+use rivetkit::{Handler, IntoActorKey};
+use tracing::Instrument as _;
 
 use crate::actors::{
     CI_CONTROL, CI_LEDGER, EXTENSION, FORGE, GROUP, IDENTITY, INBOX, REPO, SUBSCRIBER,
 };
 use crate::services::services;
 use crate::{CiControl, CiLedger, Extension, Forge, Group, Identity, Inbox, Repo, Subscriber};
+
+/// A typed handle that times every call from the caller's side. `tartan.actor.rpc.duration` starts
+/// when the actor's handler does, so what `tartan.actor.call.duration` has on top is the engine:
+/// finding the actor, starting it if it sleeps, and carrying the call there and back.
+pub struct TypedActorHandle<A: Actor> {
+    inner: rivetkit::TypedActorHandle<A>,
+    actor: &'static str,
+}
+
+impl<A: Actor> TypedActorHandle<A> {
+    /// Calls the actor with `action` and waits for its answer.
+    pub async fn send<M>(&self, action: M) -> Result<M::Output>
+    where
+        A: Handler<M>,
+        M: Action,
+    {
+        let started = Instant::now();
+        let span = tracing::info_span!(
+            "actor.call",
+            otel.name = %format_args!("call {}/{}", self.actor, M::NAME),
+            otel.kind = "client",
+            actor = self.actor,
+            action = M::NAME,
+            otel.status_code = tracing::field::Empty,
+        );
+        // Boxed, because actors hold many calls in one future.
+        let result = Box::pin(self.inner.send(action))
+            .instrument(span.clone())
+            .await;
+        if result.is_err() {
+            span.record("otel.status_code", "ERROR");
+        }
+        tartan_telemetry::metrics().record_actor_call(
+            self.actor,
+            M::NAME,
+            started.elapsed(),
+            result.is_ok(),
+        );
+        result
+    }
+}
+
+/// [`rivetkit::TypedClientExt`], with handles that time their calls.
+pub(crate) trait TypedClientExt {
+    fn get_typed<A: Actor>(
+        &self,
+        name: &'static str,
+        key: impl IntoActorKey,
+        options: GetOptions,
+    ) -> Result<TypedActorHandle<A>>;
+
+    fn get_or_create_typed<A: Actor>(
+        &self,
+        name: &'static str,
+        key: impl IntoActorKey,
+        options: GetOrCreateOptions,
+    ) -> Result<TypedActorHandle<A>>;
+}
+
+impl TypedClientExt for Client {
+    fn get_typed<A: Actor>(
+        &self,
+        name: &'static str,
+        key: impl IntoActorKey,
+        options: GetOptions,
+    ) -> Result<TypedActorHandle<A>> {
+        Ok(TypedActorHandle {
+            inner: rivetkit::TypedClientExt::get_typed(self, name, key, options)?,
+            actor: name,
+        })
+    }
+
+    fn get_or_create_typed<A: Actor>(
+        &self,
+        name: &'static str,
+        key: impl IntoActorKey,
+        options: GetOrCreateOptions,
+    ) -> Result<TypedActorHandle<A>> {
+        Ok(TypedActorHandle {
+            inner: rivetkit::TypedClientExt::get_or_create_typed(self, name, key, options)?,
+            actor: name,
+        })
+    }
+}
 
 /// The forge's single [`Forge`] actor.
 pub fn forge_handle(client: &Client) -> Result<TypedActorHandle<Forge>> {

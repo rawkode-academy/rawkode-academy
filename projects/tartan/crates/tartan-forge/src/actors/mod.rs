@@ -16,11 +16,15 @@ pub(crate) mod revisions;
 pub(crate) mod signing;
 pub(crate) mod subscriber;
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use anyhow::Result;
 use rivetkit::SqliteDb;
+use rivetkit::prelude::Actor;
 use tracing::Instrument as _;
 
 /// The registered name of the [`ci::CiControl`] actor type.
@@ -58,7 +62,7 @@ impl rivetkit::prelude::Action for Destroy {
 /// Sends [`Destroy`] to an actor that may be gone already: a failure is logged, never returned,
 /// because the actor stopping can lose the answer.
 pub(crate) async fn destroy_quietly<A>(
-    handle: Result<rivetkit::TypedActorHandle<A>>,
+    handle: Result<crate::clients::TypedActorHandle<A>>,
     what: &str,
     id: &str,
 ) where
@@ -137,9 +141,88 @@ pub(crate) async fn with_actor_scope<T>(actor: &'static str, fut: impl Future<Ou
     CURRENT_ACTOR.scope(actor, fut).await
 }
 
+/// The trace contexts of the calls whose handlers have not begun, by connection. A call has a
+/// connection of its own, and only the hook that opens it sees the call's headers.
+static CALLERS: LazyLock<Mutex<HashMap<String, CallerSpan>>> = LazyLock::new(Mutex::default);
+
+fn callers() -> MutexGuard<'static, HashMap<String, CallerSpan>> {
+    CALLERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The span that called an actor, which the handler's own span belongs under. The runtime traces
+/// the call but doesn't tell the handler (rivetkit 3.1.4), so an actor notes its callers itself:
+/// see [`note_callers`].
+#[derive(Default)]
+pub(crate) struct CallerSpan {
+    traceparent: Option<String>,
+    tracestate: Option<String>,
+}
+
+impl CallerSpan {
+    /// The caller of the action that `ctx` was made for.
+    pub(crate) fn of<A: Actor>(ctx: &rivetkit::Ctx<A>) -> Self {
+        ctx.conn()
+            .and_then(|conn| callers().remove(conn.id()))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn note<A: Actor>(ctx: &rivetkit::Ctx<A>, conn: &rivetkit::ConnCtx<A>) {
+        let header = |name| {
+            let value = ctx.request()?.headers().get(name)?;
+            Some(value.to_str().ok()?.to_owned())
+        };
+        let caller = Self {
+            traceparent: header(tartan_telemetry::TRACEPARENT_HEADER),
+            tracestate: header(tartan_telemetry::TRACESTATE_HEADER),
+        };
+        if caller.traceparent.is_some() {
+            callers().insert(conn.id().to_owned(), caller);
+        }
+    }
+
+    /// Forgets a call that never reached a handler, such as one for an unknown action.
+    pub(crate) fn forget<A: Actor>(conn: &rivetkit::ConnCtx<A>) {
+        callers().remove(conn.id());
+    }
+}
+
+/// An actor's connection hooks, which note the caller of each action for [`CallerSpan::of`]. They are
+/// written as `async_trait` would leave them, because it can't see into a macro.
+macro_rules! note_callers {
+    () => {
+        fn on_connect<'async_trait>(
+            self: std::sync::Arc<Self>,
+            ctx: rivetkit::Ctx<Self>,
+            conn: rivetkit::ConnCtx<Self>,
+        ) -> crate::actors::HookFuture<'async_trait, anyhow::Result<()>>
+        where
+            Self: 'async_trait,
+        {
+            crate::actors::CallerSpan::note(&ctx, &conn);
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        fn on_disconnect<'async_trait>(
+            self: std::sync::Arc<Self>,
+            _ctx: rivetkit::Ctx<Self>,
+            conn: rivetkit::ConnCtx<Self>,
+        ) -> crate::actors::HookFuture<'async_trait, ()>
+        where
+            Self: 'async_trait,
+        {
+            crate::actors::CallerSpan::forget(&conn);
+            Box::pin(std::future::ready(()))
+        }
+    };
+}
+pub(crate) use note_callers;
+
+pub(crate) type HookFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 /// Executes an actor RPC handler inside a structured span, binds the actor name for nested SQLite
 /// transaction telemetry, and records `tartan.actor.rpc.duration` and `tartan.actor.rpc.errors`.
 pub(crate) async fn trace_actor_rpc<T>(
+    caller: CallerSpan,
     actor: &'static str,
     action: &'static str,
     fut: impl Future<Output = Result<T>>,
@@ -150,6 +233,11 @@ pub(crate) async fn trace_actor_rpc<T>(
         actor,
         action,
         otel.status_code = tracing::field::Empty,
+    );
+    tartan_telemetry::set_parent_from_traceparent(
+        &span,
+        caller.traceparent.as_deref(),
+        caller.tracestate.as_deref(),
     );
     let result = CURRENT_ACTOR
         .scope(actor, fut.instrument(span.clone()))

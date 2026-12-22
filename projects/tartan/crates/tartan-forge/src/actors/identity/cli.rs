@@ -12,6 +12,7 @@ use tartan_identity_api::{
 use super::secrets::{constant_time_eq, is_base64url, random_secret, s256, sha256};
 use super::sessions::insert_session;
 use super::{Identity, MINUTE_MS, is_display_text, require_account};
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::sql::{integer, now_ms, param_blob, param_integer, param_text, text};
 
 /// How long a CLI code can be redeemed.
@@ -37,7 +38,8 @@ impl Handler<IssueCliCode> for Identity {
         ctx: Ctx<Self>,
         action: IssueCliCode,
     ) -> Result<Result<String, CliRefusal>> {
-        crate::actors::trace_actor_rpc("identity", IssueCliCode::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", IssueCliCode::NAME, async move {
             require_account(&action.account)?;
             if action.challenge.len() != 43 || !is_base64url(&action.challenge) {
                 return Ok(Err(invalid(
@@ -94,7 +96,8 @@ impl Handler<RedeemCliCode> for Identity {
         ctx: Ctx<Self>,
         action: RedeemCliCode,
     ) -> Result<Result<NewSession, CliRefusal>> {
-        crate::actors::trace_actor_rpc("identity", RedeemCliCode::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", RedeemCliCode::NAME, async move {
             let now = now_ms();
             // Atomic single transaction: the code is always consumed on lookup (returning `Ok(Err)`
             // commits the DELETE even on wrong verifier) and session creation commits in the same

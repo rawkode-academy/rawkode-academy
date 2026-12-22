@@ -52,7 +52,7 @@ fn look_up_later(state: &GatewayState, did: String) {
         }
     }
     let state = state.clone();
-    tokio::spawn(async move {
+    tartan_telemetry::spawn_instrumented(async move {
         let refreshed = match identity_handle(&state.client) {
             Ok(handle) => handle
                 .send(RefreshIdentity { did: did.clone() })
@@ -208,7 +208,9 @@ async fn resolve(
             retry_after,
         });
     }
-    let mut task = tokio::spawn(async move { resolver.resolve_verified_handle(&handle).await });
+    let mut task = tartan_telemetry::spawn_instrumented(async move {
+        resolver.resolve_verified_handle(&handle).await
+    });
     let resolved = match tokio::time::timeout(RESOLVE_TIMEOUT, &mut task).await {
         Ok(Ok(resolved)) => resolved,
         Ok(Err(_)) => {

@@ -8,12 +8,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+use tartan_telemetry::step;
+
 use crate::actors::installations::{self, InstallTarget, InstallationInfo, ProjectRef, Wanted};
 use crate::actors::repo::{Reconciled, Repo, RepoNode};
 use crate::event_log::append;
 use crate::outbox::SubscriberSource;
 use crate::services::services;
 use crate::sql::{integer, optional_text, param_optional_text, param_text, text};
+
+/// The operation of applying each project's configuration.
+const APPLY: &str = "projects.apply";
 
 /// The projects table. A project that is gone keeps its row (`present` 0), so its
 /// installations are found again if it comes back under the same name. `discovery` records the
@@ -365,19 +370,16 @@ impl Repo {
         available: &BTreeSet<String>,
     ) -> Result<Reconciled> {
         let limits = tartan_config::TREE_LIMITS;
-        let cue = match services()?
-            .git_host
-            .files(
-                &node.git_owner,
-                &node.git_name,
-                sha,
-                tartan_config::tree_wants,
-                limits.files,
-                limits.dirs,
-                limits.bytes,
-            )
-            .await
-        {
+        let reading = services()?.git_host.files(
+            &node.git_owner,
+            &node.git_name,
+            sha,
+            tartan_config::tree_wants,
+            limits.files,
+            limits.dirs,
+            limits.bytes,
+        );
+        let cue = match step(APPLY, "read_cue", reading).await {
             Ok(cue) => cue,
             Err(error) => {
                 return Ok(Reconciled::Later(format!(
@@ -390,7 +392,13 @@ impl Repo {
             name: node.git_name.clone(),
             rev: sha.to_owned(),
         };
-        let files = match tartan_config::load_tree(&source, cue, limits).await {
+        let files = match step(
+            APPLY,
+            "load_tree",
+            tartan_config::load_tree(&source, cue, limits),
+        )
+        .await
+        {
             Ok(files) => files,
             Err(error) if error.is_transient() => return Ok(Reconciled::Later(error.to_string())),
             Err(error) => {
@@ -424,7 +432,8 @@ impl Repo {
                 .await?;
             return Ok(Reconciled::Done);
         }
-        let discovered = match tartan_config::discover(files.clone()).await {
+        let discovered = match step(APPLY, "discover", tartan_config::discover(files.clone())).await
+        {
             Ok(discovered) => discovered,
             Err(error) if error.is_transient() => return Ok(Reconciled::Later(error.to_string())),
             Err(error) => {
@@ -469,13 +478,9 @@ impl Repo {
             if in_a_row == MAX_FAILURES_IN_A_ROW {
                 break;
             }
-            let config = match tartan_config::evaluate_project(
-                files.clone(),
-                &project.root,
-                defaults.clone(),
-            )
-            .await
-            {
+            let evaluating =
+                tartan_config::evaluate_project(files.clone(), &project.root, defaults.clone());
+            let config = match step(APPLY, "evaluate", evaluating).await {
                 Ok(config) => config,
                 Err(error) if error.is_transient() => {
                     unfinished.push(format!("{}: {error}", project.name));
@@ -521,21 +526,25 @@ impl Repo {
                     (id, wanted)
                 })
                 .collect();
-            let installed = installations::reconcile(
+            let (source, scope, mirrors) = (
+                self.source(),
+                target(Some(project.clone())),
+                BTreeMap::new(),
+            );
+            let installing = installations::reconcile(
                 ctx,
                 &self.outbox,
-                &self.source(),
-                &target(Some(project.clone())),
+                &source,
+                &scope,
                 sha,
                 wanted,
                 available,
                 None,
                 false,
                 None,
-                &BTreeMap::new(),
-            )
-            .await;
-            let installed = match installed {
+                &mirrors,
+            );
+            let installed = match step(APPLY, "install", installing).await {
                 Ok(installed) => installed,
                 Err(error) => {
                     unfinished.push(format!("{}: {error:#}", project.name));

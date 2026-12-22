@@ -153,7 +153,11 @@ where
 {
     let span = Span::current();
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let queued = std::time::Instant::now();
     tokio::task::spawn_blocking(move || {
+        crate::metrics()
+            .blocking_wait
+            .record(queued.elapsed().as_secs_f64(), &[]);
         tracing::dispatcher::with_default(&dispatch, || span.in_scope(f))
     })
 }

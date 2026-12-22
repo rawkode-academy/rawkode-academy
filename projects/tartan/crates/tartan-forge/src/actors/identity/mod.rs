@@ -39,6 +39,7 @@ use accounts::require_account;
 
 use crate::Envelope;
 use crate::actors::apply_schema;
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, read};
 use crate::outbox::{Flush, Outbox, SubscriberSource};
 
@@ -224,6 +225,8 @@ impl Actor for Identity {
     type ConnParams = ();
     type Action = action::Raw;
 
+    crate::actors::note_callers!();
+
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
@@ -287,7 +290,8 @@ impl Identity {
 
 impl Handler<ReadEvents> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReadEvents) -> Result<Vec<Envelope>> {
-        crate::actors::trace_actor_rpc("identity", ReadEvents::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", ReadEvents::NAME, async move {
             read(ctx.sql(), SOURCE, action.after, action.limit).await
         })
         .await
@@ -296,7 +300,8 @@ impl Handler<ReadEvents> for Identity {
 
 impl Handler<Flush> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
-        crate::actors::trace_actor_rpc("identity", Flush::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", Flush::NAME, async move {
             self.outbox.flush(&ctx, SubscriberSource::Forge).await
         })
         .await
@@ -305,7 +310,8 @@ impl Handler<Flush> for Identity {
 
 impl Handler<Schedules> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Schedules) -> Result<Vec<String>> {
-        crate::actors::trace_actor_rpc("identity", Schedules::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", Schedules::NAME, async move {
             Ok(ctx
                 .cron()
                 .list()

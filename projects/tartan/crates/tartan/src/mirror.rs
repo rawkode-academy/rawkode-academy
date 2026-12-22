@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use axum::Json;
@@ -44,6 +44,7 @@ use tartan_forge::{
     GitLocation, ListChildren, NodeInfo, NodeKind, RepoMirrorsQuery, git_host_forwarding_token,
     git_host_url, group_handle, repo_handle,
 };
+use tartan_telemetry::{Operation, step};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -62,6 +63,8 @@ pub const GITHUB_KNOWN_HOSTS: [&str; 3] = [
     "github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=",
 ];
 
+/// The operation of bringing one repository's mirrors in step.
+const SYNC: &str = "mirror.sync";
 /// The branch whose pushes can change a repository's mirrors.
 const CONFIG_BRANCH: &str = "refs/heads/main";
 /// How long after a push to the configuration branch the repository is mirrored again, so a
@@ -189,6 +192,20 @@ pub enum MirrorState {
     /// The forge cannot push to this mirror as configured, such as to a host it has no host
     /// key for.
     Unconfigured,
+}
+
+impl MirrorState {
+    /// The state as metrics name it.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Synced => "synced",
+            Self::Diverged => "diverged",
+            Self::Blocked => "blocked",
+            Self::Failed => "failed",
+            Self::Unconfigured => "unconfigured",
+        }
+    }
 }
 
 /// A mirror, as `GET /-/api/tree/<repo>/-/mirrors` shows it.
@@ -520,6 +537,7 @@ async fn run_repo_loop(state: GatewayState, repo: Arc<RepoMirrors>) {
             break;
         }
         let leases = std::mem::take(&mut repo.lock_work().leases);
+        let queued = Instant::now();
         let retry = {
             let _slot = tokio::select! {
                 () = state.mirrors.shutdown.cancelled() => {
@@ -533,7 +551,19 @@ async fn run_repo_loop(state: GatewayState, repo: Arc<RepoMirrors>) {
                 }
                 permit = state.mirrors.slots.acquire() => permit,
             };
-            match sync(&state, &repo, &leases).await {
+            tartan_telemetry::metrics()
+                .mirror_queue_wait
+                .record(queued.elapsed().as_secs_f64(), &[]);
+            let span = tracing::info_span!(
+                "mirror.sync",
+                repo_id = tracing::field::Empty,
+                lease_count = leases.len(),
+                outcome = tracing::field::Empty,
+                otel.status_code = tracing::field::Empty,
+                error.message = tracing::field::Empty,
+            );
+            let syncing = Operation::new(SYNC, span).run(sync(&state, &repo, &leases));
+            match syncing.await {
                 Ok(retry) => retry,
                 Err(error) => {
                     tracing::warn!(error = format!("{error:#}"), "mirroring failed");
@@ -619,11 +649,6 @@ async fn sweep(state: &GatewayState, shutdown: &CancellationToken) -> Result<()>
 
 /// One run: fetch from the Git host, push to every mirror. Answers whether the leases should
 /// be kept for another run because no mirror was reached.
-#[tracing::instrument(
-    name = "mirror.sync",
-    skip(state, repo, leases),
-    fields(repo_id = tracing::field::Empty, lease_count = leases.len())
-)]
 async fn sync(
     state: &GatewayState,
     repo: &RepoMirrors,
@@ -694,7 +719,7 @@ async fn sync(
     }
 
     let copy = Copy::open(&state.mirrors.dir, &target.repo_id).await?;
-    if let Err(error) = copy.fetch(&target.location).await {
+    if let Err(error) = step(SYNC, "fetch", copy.fetch(&target.location)).await {
         let detail = format!("Could not read the repository: {error:#}");
         for (name, mirror, key, _) in &usable {
             record(
@@ -728,7 +753,7 @@ async fn sync(
             }
         };
         let remote = if mirror.prune && !mirror.force {
-            match copy.remote_refs(&mirror.url, &ssh).await {
+            match step(SYNC, "list_remote", copy.remote_refs(&mirror.url, &ssh)).await {
                 Ok(remote) => Some(remote),
                 Err(error) => {
                     record(
@@ -749,7 +774,13 @@ async fn sync(
         let confirmed = repo.lock_confirmed().get(name).cloned().unwrap_or_default();
         let leases = lease_for(leases, &confirmed);
         let plan = plan(mirror, &refs, &leases, remote.as_ref());
-        match push_falling_back(&copy, &mirror.url, &ssh, &plan).await {
+        match step(
+            SYNC,
+            "push",
+            push_falling_back(&copy, &mirror.url, &ssh, &plan),
+        )
+        .await
+        {
             Ok(pushed) => {
                 reached = true;
                 {
@@ -985,6 +1016,7 @@ fn record(
     pushed: Pushed,
     detail: Option<String>,
 ) {
+    tartan_telemetry::metrics().record_mirror_result(state.name());
     if matches!(
         state,
         MirrorState::Failed | MirrorState::Diverged | MirrorState::Blocked

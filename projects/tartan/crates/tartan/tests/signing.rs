@@ -139,7 +139,7 @@ impl World {
         );
     }
 
-    async fn repo(&self) -> rivetkit::TypedActorHandle<Repo> {
+    async fn repo(&self) -> tartan_forge::TypedActorHandle<Repo> {
         repo_handle(&self.forge.client, &self.repo_id, None).expect("the repository actor")
     }
 

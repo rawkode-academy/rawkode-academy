@@ -14,6 +14,7 @@
 //! | `TARTAN_JETSTREAM_URL` | Jetstream's `/subscribe`; empty disables it |
 //! | `TARTAN_TRUSTED_PROXIES` | comma-separated CIDRs whose `X-Forwarded-For` gives the client address |
 //! | `TARTAN_LISTEN` | the gateway's address, default `127.0.0.1:8080` |
+//! | `TARTAN_METRICS_LISTEN` | optional: an address, apart from the gateway's, serving Prometheus metrics: the actor runtime's at `/metrics` and the Git host's at `/git-host/metrics` |
 //! | `TARTAN_FORGE_ID` | this forge's id within the Rivet namespace, default `forge` |
 //! | `TARTAN_DEV_IDENTITY`, `TARTAN_PLC_URL`, `TARTAN_DEV_HANDLE_RESOLVER` | `dev-identity` builds: the development identity network |
 //! | `TARTAN_DEV_LOCALHOST_CLIENT` | `dev-identity` builds: sign in as ATProto's `http://localhost` client |
@@ -61,6 +62,8 @@ async fn main() -> Result<()> {
         tartan_telemetry::TelemetryConfig::from_env("tartan-gateway")
             .with_service_version(env!("CARGO_PKG_VERSION")),
     )?;
+
+    tartan_telemetry::observe_process();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     tartan::settings::refuse_arguments(&args).map_err(refuse)?;
@@ -137,7 +140,9 @@ async fn main() -> Result<()> {
         .with_secret_access_key(required("TARTAN_S3_SECRET_KEY")?)
         .build()
         .context("the object store")?;
-    let store: Arc<dyn ObjectStore> = Arc::new(PrefixStore::new(object_store, "tartan"));
+    let store: Arc<dyn ObjectStore> = Arc::new(tartan::measured_store::MeasuredStore::new(
+        Arc::new(PrefixStore::new(object_store, "tartan")),
+    ));
     let secrets: Arc<dyn tartan::secrets::SecretStore> = match &deployment.secrets {
         Some(backend) => tartan::secrets::cloud_store(
             backend,
@@ -219,6 +224,14 @@ async fn main() -> Result<()> {
     );
 
     let shutdown = CancellationToken::new();
+    if let Some(listen) = std::env::var("TARTAN_METRICS_LISTEN")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        let listen = listen.parse().context("TARTAN_METRICS_LISTEN")?;
+        tartan::prometheus::serve(listen, &required("TARTAN_GIT_HOST_URL")?, shutdown.clone())
+            .await?;
+    }
     let mut actor_registry = Registry::new();
     register_actors(&mut actor_registry);
     let actors = tokio::spawn({

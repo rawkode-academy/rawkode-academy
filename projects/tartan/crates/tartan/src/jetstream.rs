@@ -23,7 +23,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use rivetkit::client::Client;
@@ -421,6 +421,11 @@ impl Jetstream {
                     };
                     if let Some(time) = event.time_us {
                         latest = Some(latest.map_or(time, |latest| latest.max(time)));
+                        let sent = UNIX_EPOCH + Duration::from_micros(time.max(0).unsigned_abs());
+                        let lag = SystemTime::now().duration_since(sent).unwrap_or_default();
+                        tartan_telemetry::metrics()
+                            .jetstream_lag
+                            .record(lag.as_secs_f64(), &[]);
                     }
                     self.handle(&filter_set, event).await;
                     since_stored += 1;

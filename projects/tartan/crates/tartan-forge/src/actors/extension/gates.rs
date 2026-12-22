@@ -1,12 +1,14 @@
 //! The `gate` export: whether the extension lets refs move.
 
 use super::*;
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::ref_gates::{GateRefs, GateReply};
 use tartan_extensions::{GatePoint, Verdict};
 
 impl Handler<GateRefs> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: GateRefs) -> Result<GateReply> {
-        crate::actors::trace_actor_rpc("extension", GateRefs::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "extension", GateRefs::NAME, async move {
             let _call = self.calls.read().await;
             let (spec, loaded) = self.installed(&ctx).await?;
             let point = GatePoint::RefUpdate;

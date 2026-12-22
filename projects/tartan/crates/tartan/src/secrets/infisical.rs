@@ -17,6 +17,7 @@ use base64::engine::general_purpose::STANDARD;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tartan_forge::oidc_source::OidcTokenSource;
+use tartan_telemetry::HttpCall;
 use zeroize::Zeroizing;
 
 use super::cache::CredentialCache;
@@ -103,11 +104,13 @@ impl Infisical {
                 if let Some(organization) = &self.options.organization {
                     body["organizationSlug"] = json!(organization);
                 }
-                let response = self
+                let request = self
                     .http
                     .post(self.url(&["api", "v1", "auth", "oidc-auth", "login"]))
                     .json(&body)
-                    .send()
+                    .send();
+                let response = HttpCall::post("infisical")
+                    .send(request, |response| response.status().as_u16())
                     .await
                     .context("call Infisical OIDC login")?;
                 let login = json_or_error(response, "Infisical OIDC login").await?;
@@ -144,8 +147,8 @@ impl Infisical {
             self.http.request(method.clone(), url)
         };
         request = request.bearer_auth(token);
-        let response = request
-            .send()
+        let response = HttpCall::new("infisical", &method)
+            .send(request.send(), |response| response.status().as_u16())
             .await
             .with_context(|| format!("call Infisical {method} secret {key}"))?;
         if response.status() == StatusCode::NOT_FOUND {

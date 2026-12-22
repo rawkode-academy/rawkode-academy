@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::actors::ci::ledger::CancelCiRun;
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::actors::{Destroy, add_column, apply_schema, key_id};
 use crate::clients::ci_ledger_handle;
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent};
@@ -224,6 +225,8 @@ impl Actor for CiControl {
     type ConnParams = ();
     type Action = action::Raw;
 
+    crate::actors::note_callers!();
+
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
@@ -364,7 +367,8 @@ impl Handler<GetCiAdmissions> for CiControl {
         ctx: Ctx<Self>,
         _action: GetCiAdmissions,
     ) -> Result<CiAdmissionsStatus> {
-        crate::actors::trace_actor_rpc("ci_control", GetCiAdmissions::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_control", GetCiAdmissions::NAME, async move {
             crate::sql::run_tx(ctx.sql(), "get_ci_admissions", |tx| async move {
                 Self::read_status(&tx).await
             })
@@ -380,7 +384,8 @@ impl Handler<SetCiAdmissions> for CiControl {
         ctx: Ctx<Self>,
         action: SetCiAdmissions,
     ) -> Result<CiAdmissionsStatus> {
-        crate::actors::trace_actor_rpc("ci_control", SetCiAdmissions::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_control", SetCiAdmissions::NAME, async move {
             if let Some(max) = action.max_concurrent
                 && max == 0
             {
@@ -500,13 +505,17 @@ impl Handler<AcquireCiSlot> for CiControl {
         ctx: Ctx<Self>,
         action: AcquireCiSlot,
     ) -> Result<SlotAcquireResult> {
-        crate::actors::trace_actor_rpc("ci_control", AcquireCiSlot::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_control", AcquireCiSlot::NAME, async move {
             let ttl = action.lease_ttl_ms.max(1_000);
             crate::sql::run_tx(ctx.sql(), "acquire_ci_slot", move |tx| async move {
                 Self::ensure_row(&tx).await?;
                 let now = now_ms();
                 Self::prune_expired(&tx, now).await?;
                 let status = Self::read_status(&tx).await?;
+                tartan_telemetry::metrics()
+                    .ci_slots_in_use
+                    .record(u64::from(status.active_slots), &[]);
                 if !status.admissions_enabled {
                     return Ok(SlotAcquireResult::AdmissionsDisabled);
                 }
@@ -570,7 +579,8 @@ impl Handler<AcquireCiSlot> for CiControl {
 
 impl Handler<RenewCiSlot> for CiControl {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RenewCiSlot) -> Result<bool> {
-        crate::actors::trace_actor_rpc("ci_control", RenewCiSlot::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_control", RenewCiSlot::NAME, async move {
             let ttl = action.lease_ttl_ms.max(1_000);
             crate::sql::run_tx(ctx.sql(), "renew_ci_slot", move |tx| async move {
                 let now = now_ms();
@@ -592,7 +602,8 @@ impl Handler<RenewCiSlot> for CiControl {
 
 impl Handler<ReleaseCiSlot> for CiControl {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReleaseCiSlot) -> Result<()> {
-        crate::actors::trace_actor_rpc("ci_control", ReleaseCiSlot::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_control", ReleaseCiSlot::NAME, async move {
             ctx.sql()
                 .execute(
                     "DELETE FROM ci_lease_slots WHERE lease_token = ?",
@@ -611,7 +622,8 @@ impl Handler<ListCiSlots> for CiControl {
         ctx: Ctx<Self>,
         _action: ListCiSlots,
     ) -> Result<Vec<CiLeaseSlot>> {
-        crate::actors::trace_actor_rpc("ci_control", ListCiSlots::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_control", ListCiSlots::NAME, async move {
             crate::sql::run_tx(ctx.sql(), "list_ci_slots", |tx| async move {
                 Self::prune_expired(&tx, now_ms()).await?;
                 let rows = tx
@@ -647,7 +659,8 @@ impl Handler<ReadEvents> for CiControl {
         ctx: Ctx<Self>,
         action: ReadEvents,
     ) -> Result<Vec<crate::Envelope>> {
-        crate::actors::trace_actor_rpc("ci_control", ReadEvents::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_control", ReadEvents::NAME, async move {
             read(ctx.sql(), &self.source(), action.after, action.limit).await
         })
         .await
@@ -660,7 +673,8 @@ impl Handler<ReadRecentEvents> for CiControl {
         ctx: Ctx<Self>,
         action: ReadRecentEvents,
     ) -> Result<Vec<crate::Envelope>> {
-        crate::actors::trace_actor_rpc("ci_control", ReadRecentEvents::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_control", ReadRecentEvents::NAME, async move {
             read_recent(ctx.sql(), &self.source(), action.before, action.limit).await
         })
         .await
@@ -669,7 +683,8 @@ impl Handler<ReadRecentEvents> for CiControl {
 
 impl Handler<Flush> for CiControl {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
-        crate::actors::trace_actor_rpc("ci_control", Flush::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_control", Flush::NAME, async move {
             self.outbox.flush(&ctx, SubscriberSource::Forge).await
         })
         .await
@@ -678,7 +693,13 @@ impl Handler<Flush> for CiControl {
 
 impl Handler<Destroy> for CiControl {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Destroy) -> Result<()> {
-        crate::actors::trace_actor_rpc("ci_control", Destroy::NAME, async move { ctx.destroy() })
-            .await
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(
+            caller,
+            "ci_control",
+            Destroy::NAME,
+            async move { ctx.destroy() },
+        )
+        .await
     }
 }

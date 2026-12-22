@@ -1,0 +1,95 @@
+---
+title: Observability
+description: The metrics and traces the forge records, where they come from and how to collect them.
+sidebar:
+  order: 2.7
+---
+
+The forge records OpenTelemetry metrics and traces, and sends them nowhere until it is told where:
+
+| Variable | Meaning |
+| --- | --- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | a collector that accepts OTLP; unset, nothing is sent |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` (the default) or `grpc` |
+| `OTEL_EXPORTER_OTLP_HEADERS` | optional: headers for the collector, such as its credential |
+| `OTEL_SERVICE_NAME` | the service's name, default `tartan-gateway` |
+| `OTEL_RESOURCE_ATTRIBUTES` | optional: attributes for everything sent, such as `deployment.environment.name=production` |
+| `OTEL_METRIC_EXPORT_INTERVAL` | how often metrics are sent, in milliseconds, default 60000 |
+| `TARTAN_METRICS_LISTEN` | optional: an address serving Prometheus metrics (below). Keep it private |
+
+Spans are recorded at the `info` level, so a stricter `RUST_LOG` drops them.
+
+## Why is it slow?
+
+Long work is an operation with named steps. Each operation is a span and a point in `tartan.operation.duration`, and each of its steps is a child span and a point in `tartan.operation.step.duration`. Both carry `operation` and `outcome` (`ok`, `error`, or `cancelled` when the caller gave up), and steps carry `step`.
+
+| Operation | What it is | Steps |
+| --- | --- | --- |
+| `module.sync` | copying and registering every listed module at startup | |
+| `module.copy` | copying one module from its source | `read_held_manifest`, `pull_manifest`, `pull_blob`, `store_blob`, `store_manifest` |
+| `module.register` | registering the extension in one module | `read_manifest`, `read_zip`, `unzip`, `wait_for_forge` |
+| `extension.publish` | checking and storing one package | `look_up`, `compile`, `store`, `publish` |
+| `extension.load` | loading a package that is not in memory | `read_manifest`, `read_component`, `read_migrations`, `compile` |
+| `config.apply` | applying a repository's configuration | `wait_for_turn`, `check_signature`, `wait_for_module_sync`, `read_config`, `evaluate`, `install`, `apply_projects` |
+| `projects.apply` | the projects' part of that, in steps only | `read_cue`, `load_tree`, `discover`, `evaluate`, `install` |
+| `extension.install` | changing one installation; `change` is `installed`, `upgraded`, `configured` or `uninstalled` | `init`, `subscribe`, `record`, `disable`, `unsubscribe` |
+| `extension.init` | the installation's own part of that, in steps only | `wait_for_calls`, `read_installation`, `load_package`, `begin_transaction`, `migrate`, `call_init`, `stage_effects`, `commit`, `finish_effects` |
+| `mirror.sync` | bringing one repository's mirrors in step | `fetch`, `list_remote`, `push` |
+
+To find the slowest step of registering an extension:
+
+```promql
+topk(5, sum by (operation, step) (
+  rate(tartan_operation_step_duration_seconds_sum{operation=~"module.register|extension.publish"}[1h])
+))
+```
+
+When every step is slow at once, look at the engine. `tartan.actor.call.duration` times a call to an actor from the caller's side and `tartan.actor.rpc.duration` from the actor's, so the difference is the engine finding the actor, starting it and carrying the call. A request's trace shows the same: the gap between a `call` span and the `actor.rpc` span under it.
+
+## Who is asking?
+
+`http.server.request.duration` also carries `tartan.client.kind` (`browser`, `crawler`, `git` or `other`, from the user agent) and `tartan.client.credentials` (`session`, `token` or `none`, as presented). To see what signed-out traffic costs, by route:
+
+```promql
+topk(10, sum by (http_route, tartan_client_kind) (
+  rate(http_server_request_duration_seconds_sum{tartan_client_credentials="none"}[5m])
+))
+```
+
+The user agent itself is on each request's span, as `user_agent.original`.
+
+## The forge's metrics
+
+| Metric | What it measures |
+| --- | --- |
+| `http.server.request.duration`, `http.server.active_requests`, `http.server.response.body.size`, `tartan.http.server.body.duration` | requests by route, never by path. The duration ends with the response headers; the body's is apart |
+| `tartan.http.client.duration` | requests to walgit, GitHub, sign-in providers, the engine and secret stores |
+| `tartan.actor.call.duration` | calls to actors, timed where they are made |
+| `tartan.actor.rpc.duration`, `tartan.actor.rpc.errors` | actors' actions, timed where they run |
+| `tartan.sqlite.tx.duration` | actors' transactions |
+| `tartan.object_store.duration`, `tartan.object_store.io` | object store requests, reading the object included, and bytes, by the first part of the path |
+| `tartan.extension.call.duration`, `tartan.extension.fuel.consumed`, `tartan.extension.lock.wait` | calls into extensions, and how long they waited for the installation to be free |
+| `tartan.extension.cache.requests`, `tartan.extension.component.size` | whether a compiled extension was in memory, and the size of those compiled |
+| `tartan.outbox.delivery.lag`, `tartan.outbox.retries` | events on their way between actors |
+| `tartan.ci.queue.duration`, `tartan.ci.dispatch.duration`, `tartan.ci.slots.in_use`, `tartan.ci.attempt.duration`, `tartan.ci.attempt.outcomes`, `tartan.ci.sweeper.reaped` | native CI |
+| `tartan.mirror.results`, `tartan.mirror.queue.wait` | push mirrors, by the state each attempt left them in |
+| `tartan.jetstream.lag`, `tartan.jetstream.events` | how far behind Jetstream the forge is |
+| `tartan.git_cache.duration`, `tartan.git_cache.ops`, `tartan.proof_cache.requests` | caches |
+| `tartan.mcp.requests`, `tartan.mcp.duration`, `tartan.oci.requests`, `tartan.identity.auth` | MCP, the registry and sign-in |
+| `process.cpu.time`, `process.memory.usage`, `process.thread.count`, `process.unix.file_descriptor.count` | the process |
+| `tartan.process.cpu.throttled`, `tartan.host.cpu.steal` | CPU the container or the machine was denied |
+| `tartan.runtime.delay`, `tartan.runtime.blocking.wait`, `tartan.runtime.queue.depth`, `tartan.runtime.tasks`, `tartan.runtime.busy.time` | how long work waits for a thread |
+
+Metrics name extensions, actions and routes, but not repositories, installations or people: those are on the spans.
+
+## Metrics kept elsewhere
+
+Three parts keep metrics of their own in Prometheus's format, for a collector to scrape:
+
+| Where | What |
+| --- | --- |
+| `/metrics` on `TARTAN_METRICS_LISTEN` | the actor runtime: SQLite commits and page reads, actor starts, queue depths |
+| `/git-host/metrics` on `TARTAN_METRICS_LISTEN` | walgit's, which the forge passes on: lock waits, storage, event lag |
+| `/metrics` on port 6430 of each engine instance | the Rivet engine: CPU, storage latency, request queues |
+
+The engine sends traces too, but has its own names for the settings and ignores OpenTelemetry's: `RIVET_OTEL_ENABLED=1`, `RIVET_OTEL_GRPC_ENDPOINT` and `RIVET_OTEL_SAMPLER_RATIO`, the share of traces it keeps.

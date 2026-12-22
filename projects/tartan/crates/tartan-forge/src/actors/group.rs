@@ -10,7 +10,10 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use rivetkit::prelude::*;
-use rivetkit::{Handler, TypedClientExt, action};
+use rivetkit::{Handler, action};
+
+use crate::actors::{CallerSpan, trace_actor_rpc};
+use crate::clients::TypedClientExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -381,6 +384,8 @@ impl Actor for Group {
     type ConnParams = ();
     type Action = action::Raw;
 
+    crate::actors::note_callers!();
+
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
@@ -652,7 +657,8 @@ async fn record_location<A: Actor>(ctx: &Ctx<A>, entry: &GitLocation) -> Result<
 
 impl Handler<InitGroup> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: InitGroup) -> Result<()> {
-        crate::actors::trace_actor_rpc("group", InitGroup::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", InitGroup::NAME, async move {
             if action.id != self.id {
                 bail!("init for group {} sent to group {}", action.id, self.id);
             }
@@ -694,7 +700,8 @@ impl Handler<CreateChild> for Group {
         ctx: Ctx<Self>,
         action: CreateChild,
     ) -> Result<CreateChildReply> {
-        crate::actors::trace_actor_rpc("group", CreateChild::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", CreateChild::NAME, async move {
             self.handle_create_child(ctx, action).await
         })
         .await
@@ -761,7 +768,8 @@ impl Handler<ResolveChild> for Group {
         ctx: Ctx<Self>,
         action: ResolveChild,
     ) -> Result<Option<NodeInfo>> {
-        crate::actors::trace_actor_rpc("group", ResolveChild::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", ResolveChild::NAME, async move {
             let (_, own) = self.identity(&ctx).await?;
             Ok(self
                 .child(&ctx, &own, &action.slug)
@@ -778,7 +786,8 @@ impl Handler<ListChildren> for Group {
         ctx: Ctx<Self>,
         _action: ListChildren,
     ) -> Result<Vec<NodeInfo>> {
-        crate::actors::trace_actor_rpc("group", ListChildren::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", ListChildren::NAME, async move {
             let (_, own) = self.identity(&ctx).await?;
             let result = ctx
                 .sql()
@@ -809,7 +818,8 @@ impl Handler<GroupStatusQuery> for Group {
         ctx: Ctx<Self>,
         _action: GroupStatusQuery,
     ) -> Result<GroupStatus> {
-        crate::actors::trace_actor_rpc("group", GroupStatusQuery::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", GroupStatusQuery::NAME, async move {
             let (parent_id, path) = self.identity(&ctx).await?;
             Ok(GroupStatus {
                 id: self.id.clone(),
@@ -825,7 +835,8 @@ impl Handler<GroupStatusQuery> for Group {
 
 impl Handler<RecordLocation> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RecordLocation) -> Result<()> {
-        crate::actors::trace_actor_rpc("group", RecordLocation::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", RecordLocation::NAME, async move {
             record_location(&ctx, &action.location).await
         })
         .await
@@ -838,7 +849,8 @@ impl Handler<ResolveLocation> for Group {
         ctx: Ctx<Self>,
         action: ResolveLocation,
     ) -> Result<Option<GitLocation>> {
-        crate::actors::trace_actor_rpc("group", ResolveLocation::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", ResolveLocation::NAME, async move {
             let result = ctx
                 .sql()
                 .query(
@@ -864,7 +876,8 @@ impl Handler<ResolveLocation> for Group {
 
 impl Handler<Adopt> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Adopt) -> Result<Vec<GitLocation>> {
-        crate::actors::trace_actor_rpc("group", Adopt::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", Adopt::NAME, async move {
             if action.id != self.id {
                 bail!("adopt for group {} sent to group {}", action.id, self.id);
             }
@@ -949,7 +962,8 @@ impl Handler<Adopt> for Group {
 
 impl Handler<AdoptChild> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: AdoptChild) -> Result<()> {
-        crate::actors::trace_actor_rpc("group", AdoptChild::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", AdoptChild::NAME, async move {
             let (parent, own) = self.identity(&ctx).await?;
             if parent.is_some() {
                 bail!("only the root group adopts migrated groups");
@@ -1049,7 +1063,8 @@ impl Handler<DeleteChild> for Group {
         ctx: Ctx<Self>,
         action: DeleteChild,
     ) -> Result<DeleteChildReply> {
-        crate::actors::trace_actor_rpc("group", DeleteChild::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", DeleteChild::NAME, async move {
             let (parent, own) = self.identity(&ctx).await?;
             let Some(row) = self.child(&ctx, &own, &action.slug).await? else {
                 return Ok(DeleteChildReply::NotFound);
@@ -1144,7 +1159,8 @@ impl Handler<DeleteChild> for Group {
 
 impl Handler<CloseGroup> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: CloseGroup) -> Result<bool> {
-        crate::actors::trace_actor_rpc("group", CloseGroup::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", CloseGroup::NAME, async move {
             ctx.sql()
                 .execute(
                     "INSERT OR IGNORE INTO closed (id)
@@ -1160,7 +1176,8 @@ impl Handler<CloseGroup> for Group {
 
 impl Handler<ForgetLocation> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ForgetLocation) -> Result<()> {
-        crate::actors::trace_actor_rpc("group", ForgetLocation::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", ForgetLocation::NAME, async move {
             forget_location(&ctx, &action.location).await
         })
         .await
@@ -1169,13 +1186,15 @@ impl Handler<ForgetLocation> for Group {
 
 impl Handler<Destroy> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Destroy) -> Result<()> {
-        crate::actors::trace_actor_rpc("group", Destroy::NAME, async move { ctx.destroy() }).await
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", Destroy::NAME, async move { ctx.destroy() }).await
     }
 }
 
 impl Handler<ReadEvents> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReadEvents) -> Result<Vec<Envelope>> {
-        crate::actors::trace_actor_rpc("group", ReadEvents::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", ReadEvents::NAME, async move {
             read(ctx.sql(), &self.source(), action.after, action.limit).await
         })
         .await
@@ -1184,7 +1203,8 @@ impl Handler<ReadEvents> for Group {
 
 impl Handler<Flush> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
-        crate::actors::trace_actor_rpc("group", Flush::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", Flush::NAME, async move {
             self.outbox.flush(&ctx, SubscriberSource::Forge).await
         })
         .await
@@ -1193,7 +1213,8 @@ impl Handler<Flush> for Group {
 
 impl Handler<ReportOpenIssues> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReportOpenIssues) -> Result<()> {
-        crate::actors::trace_actor_rpc("group", ReportOpenIssues::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", ReportOpenIssues::NAME, async move {
             let changed = rollup::record(
                 ctx.sql(),
                 vec![ChildCount {
@@ -1214,7 +1235,8 @@ impl Handler<ReportOpenIssues> for Group {
 
 impl Handler<PushOpenIssues> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: PushOpenIssues) -> Result<()> {
-        crate::actors::trace_actor_rpc("group", PushOpenIssues::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "group", PushOpenIssues::NAME, async move {
             self.push_open_issues_later(&ctx);
             Ok(())
         })

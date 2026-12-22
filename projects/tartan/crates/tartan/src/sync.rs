@@ -20,6 +20,7 @@
 //! than that, uncompressed, is registered.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::io::Read;
 use std::time::Duration;
 
@@ -35,10 +36,15 @@ use serde::Serialize;
 use tartan_config::deployment::{Deployment, ModuleVersion, Source};
 use tartan_extensions::ExtensionPackage;
 use tartan_forge::{Extensions, RegisterError, register_package};
+use tartan_telemetry::{Operation, step, wait};
 use tokio_util::sync::CancellationToken;
 
 use crate::registry::{RegistryStore, digest_of};
 
+/// The operation of copying one module into the registry.
+const COPY: &str = "module.copy";
+/// The operation of registering the package in one module.
+const REGISTER: &str = "module.register";
 /// The media type of a CUE module's zip layer.
 const MODULE_ZIP: &str = "application/zip";
 /// The most a module's files may hold, uncompressed.
@@ -112,6 +118,25 @@ pub async fn sync_modules_with_cancel(
     targets: &SyncTargets<'_>,
     cancel: &CancellationToken,
 ) -> SyncReport {
+    let span = tracing::info_span!(
+        "module.sync",
+        modules = deployment.modules.len(),
+        outcome = tracing::field::Empty,
+    );
+    let synced = Operation::new("module.sync", span)
+        .run(async { Ok::<_, Infallible>(sync_listed(deployment, targets, cancel).await) })
+        .await;
+    match synced {
+        Ok(report) => report,
+        Err(never) => match never {},
+    }
+}
+
+async fn sync_listed(
+    deployment: &Deployment,
+    targets: &SyncTargets<'_>,
+    cancel: &CancellationToken,
+) -> SyncReport {
     targets.registry.list(
         deployment
             .modules
@@ -131,7 +156,7 @@ pub async fn sync_modules_with_cancel(
             reason,
         };
         match deployment.source_for(&module.path) {
-            Some(source) => match copy(targets.registry, source, module, cancel).await {
+            Some(source) => match fetch(targets.registry, source, module, cancel).await {
                 Ok(CopyOutcome::Copied) => report.copied.push(name.clone()),
                 Ok(CopyOutcome::Unchanged) => report.unchanged.push(name.clone()),
                 Ok(CopyOutcome::Mismatched { held, source }) => {
@@ -182,6 +207,26 @@ fn source_client(source: &Source) -> OciClient {
     })
 }
 
+/// [`copy`], timed as the operation `module.copy`.
+async fn fetch(
+    registry: &RegistryStore,
+    source: &Source,
+    module: &ModuleVersion,
+    cancel: &CancellationToken,
+) -> Result<CopyOutcome> {
+    let span = tracing::info_span!(
+        "module.copy",
+        module = %module,
+        source = %source.host,
+        outcome = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+        error.message = tracing::field::Empty,
+    );
+    Operation::new(COPY, span)
+        .run(copy(registry, source, module, cancel))
+        .await
+}
+
 /// Copies `module` from `source` unless the registry holds it already.
 async fn copy(
     registry: &RegistryStore,
@@ -189,7 +234,12 @@ async fn copy(
     module: &ModuleVersion,
     cancel: &CancellationToken,
 ) -> Result<CopyOutcome> {
-    let held = registry.manifest(&module.path, &module.version).await?;
+    let held = step(
+        COPY,
+        "read_held_manifest",
+        registry.manifest(&module.path, &module.version),
+    )
+    .await?;
     let client = source_client(source);
     let reference = Reference::with_tag(
         source.host.clone(),
@@ -201,7 +251,11 @@ async fn copy(
         () = cancel.cancelled() => bail!("module sync cancelled"),
         result = tokio::time::timeout(
             OCI_MANIFEST_TIMEOUT,
-            client.pull_manifest_raw(&reference, &auth, &[OCI_IMAGE_MEDIA_TYPE]),
+            step(
+                COPY,
+                "pull_manifest",
+                client.pull_manifest_raw(&reference, &auth, &[OCI_IMAGE_MEDIA_TYPE]),
+            ),
         ) => {
             result
                 .with_context(|| format!("timed out pulling the manifest of {reference}"))?
@@ -240,20 +294,30 @@ async fn copy(
             () = cancel.cancelled() => bail!("module sync cancelled"),
             result = tokio::time::timeout(
                 OCI_BLOB_TIMEOUT,
-                client.pull_blob(&reference, digest.as_str(), &mut bytes),
+                step(
+                    COPY,
+                    "pull_blob",
+                    client.pull_blob(&reference, digest.as_str(), &mut bytes),
+                ),
             ) => {
                 result
                     .with_context(|| format!("timed out pulling blob {digest} of {reference}"))?
                     .with_context(|| format!("pull blob {digest} of {reference}"))?;
             }
         }
-        registry
-            .put_blob(&digest, Bytes::from(bytes.into_inner()))
-            .await?;
-    }
-    registry
-        .put_manifest(&module.path, &module.version, manifest)
+        step(
+            COPY,
+            "store_blob",
+            registry.put_blob(&digest, Bytes::from(bytes.into_inner())),
+        )
         .await?;
+    }
+    step(
+        COPY,
+        "store_manifest",
+        registry.put_manifest(&module.path, &module.version, manifest),
+    )
+    .await?;
     Ok(CopyOutcome::Copied)
 }
 
@@ -316,20 +380,49 @@ enum Registration {
     Mismatched(String),
 }
 
-/// Registers the package in the registry's copy of `module`, if it holds one: returns its
-/// `id@version`, or `None` for a module that is not an extension.
+impl std::fmt::Display for Registration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotHeld => f.write_str("the registry does not hold the module"),
+            Self::Refused(reason) | Self::Mismatched(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// [`register_held`], timed as the operation `module.register`.
 async fn register(
     targets: &SyncTargets<'_>,
     module: &ModuleVersion,
     cancel: &CancellationToken,
 ) -> Result<Option<String>, Registration> {
-    let refused = |error: anyhow::Error| Registration::Refused(format!("{error:#}"));
-    let Some((manifest, _)) = targets
-        .registry
-        .manifest(&module.path, &module.version)
+    let span = tracing::info_span!(
+        "module.register",
+        module = %module,
+        outcome = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+        error.message = tracing::field::Empty,
+    );
+    Operation::new(REGISTER, span)
+        .run(register_held(targets, module, cancel))
         .await
-        .map_err(refused)?
-    else {
+}
+
+/// Registers the package in the registry's copy of `module`, if it holds one: returns its
+/// `id@version`, or `None` for a module that is not an extension.
+async fn register_held(
+    targets: &SyncTargets<'_>,
+    module: &ModuleVersion,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, Registration> {
+    let refused = |error: anyhow::Error| Registration::Refused(format!("{error:#}"));
+    let held = step(
+        REGISTER,
+        "read_manifest",
+        targets.registry.manifest(&module.path, &module.version),
+    )
+    .await
+    .map_err(refused)?;
+    let Some((manifest, _)) = held else {
         return Err(Registration::NotHeld);
     };
     let files = module_files(targets.registry, &manifest)
@@ -362,7 +455,7 @@ async fn register(
                     () = cancel.cancelled() => {
                         return Err(Registration::Refused("module sync cancelled".to_owned()));
                     }
-                    () = tokio::time::sleep(delay) => {}
+                    () = wait(REGISTER, "wait_for_forge", tokio::time::sleep(delay)) => {}
                 }
                 delay = (delay * 2).min(REGISTER_LAST_DELAY);
             }
@@ -389,11 +482,13 @@ async fn module_files(
         .find(|layer| layer.media_type().to_string() == MODULE_ZIP)
         .ok_or_else(|| anyhow!("the module has no {MODULE_ZIP} layer"))?;
     let digest = layer.digest().to_string();
-    let zip = registry
-        .blob(&digest)
+    let zip = step(REGISTER, "read_zip", registry.blob(&digest))
         .await?
         .ok_or_else(|| anyhow!("the registry is missing blob {digest}"))?;
-    tokio::task::spawn_blocking(move || unzip(&zip)).await?
+    step(REGISTER, "unzip", async {
+        tartan_telemetry::spawn_blocking_instrumented(move || unzip(&zip)).await?
+    })
+    .await
 }
 
 fn unzip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {

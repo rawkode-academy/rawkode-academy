@@ -13,6 +13,7 @@ use serde_json::json;
 
 use crate::actors::group::{Adopt, AdoptChild, InitGroup, group_source};
 use crate::actors::subscriber::{Received, RenameSource};
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::actors::{apply_schema, table_exists};
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, append, read};
 use crate::outbox::{Flush, FlushTree, Outbox, SubscriberSource};
@@ -375,6 +376,8 @@ impl Actor for Forge {
     type ConnParams = ();
     type Action = action::Raw;
 
+    crate::actors::note_callers!();
+
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         crate::actors::add_column(
@@ -581,18 +584,18 @@ impl Forge {
 
 impl Handler<RootGroup> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: RootGroup) -> Result<RootGroupInfo> {
-        crate::actors::trace_actor_rpc(
-            "forge",
-            RootGroup::NAME,
-            async move { Self::root(&ctx).await },
-        )
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "forge", RootGroup::NAME, async move {
+            Self::root(&ctx).await
+        })
         .await
     }
 }
 
 impl Handler<Migrate> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Migrate) -> Result<MigrationReport> {
-        crate::actors::trace_actor_rpc("forge", Migrate::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "forge", Migrate::NAME, async move {
             let report = Self::migrate(&ctx, &action).await?;
             if report.groups > 0 {
                 self.flush_later(&ctx).await;
@@ -605,7 +608,8 @@ impl Handler<Migrate> for Forge {
 
 impl Handler<MigrationPending> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: MigrationPending) -> Result<bool> {
-        crate::actors::trace_actor_rpc("forge", MigrationPending::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "forge", MigrationPending::NAME, async move {
             table_exists(ctx.sql(), "orgs").await
         })
         .await
@@ -614,7 +618,8 @@ impl Handler<MigrationPending> for Forge {
 
 impl Handler<SetPlacement> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SetPlacement) -> Result<()> {
-        crate::actors::trace_actor_rpc("forge", SetPlacement::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "forge", SetPlacement::NAME, async move {
             if !valid_placement_target(&action.target) {
                 bail!(
                     "placement target {:?} is not group/<path> or repo/<path>",
@@ -653,7 +658,8 @@ impl Handler<SetPlacement> for Forge {
 
 impl Handler<Placement> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Placement) -> Result<Option<String>> {
-        crate::actors::trace_actor_rpc("forge", Placement::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "forge", Placement::NAME, async move {
             if !valid_placement_target(&action.target) {
                 bail!(
                     "placement target {:?} is not group/<path> or repo/<path>",
@@ -668,7 +674,8 @@ impl Handler<Placement> for Forge {
 
 impl Handler<RegisterSubscriber> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RegisterSubscriber) -> Result<()> {
-        crate::actors::trace_actor_rpc("forge", RegisterSubscriber::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "forge", RegisterSubscriber::NAME, async move {
             self.handle_register_subscriber(ctx, action).await
         })
         .await
@@ -725,7 +732,8 @@ impl Handler<ListSubscribers> for Forge {
         ctx: Ctx<Self>,
         _action: ListSubscribers,
     ) -> Result<Vec<SubscriberSpec>> {
-        crate::actors::trace_actor_rpc("forge", ListSubscribers::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "forge", ListSubscribers::NAME, async move {
             subscribers(&ctx).await
         })
         .await
@@ -738,7 +746,8 @@ impl Handler<PublishPackage> for Forge {
         ctx: Ctx<Self>,
         action: PublishPackage,
     ) -> Result<PackageInfo> {
-        crate::actors::trace_actor_rpc("forge", PublishPackage::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "forge", PublishPackage::NAME, async move {
             let package = action.package;
             if let Some(existing) = package_row(&ctx, &package.id, &package.version).await? {
                 if existing.digest != package.digest {
@@ -784,7 +793,8 @@ impl Handler<PackageQuery> for Forge {
         ctx: Ctx<Self>,
         action: PackageQuery,
     ) -> Result<Option<PackageInfo>> {
-        crate::actors::trace_actor_rpc("forge", PackageQuery::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "forge", PackageQuery::NAME, async move {
             package_row(&ctx, &action.id, &action.version).await
         })
         .await
@@ -797,7 +807,8 @@ impl Handler<ListPackages> for Forge {
         ctx: Ctx<Self>,
         _action: ListPackages,
     ) -> Result<Vec<PackageInfo>> {
-        crate::actors::trace_actor_rpc("forge", ListPackages::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "forge", ListPackages::NAME, async move {
             let result = ctx
                 .sql()
                 .query(
@@ -835,7 +846,8 @@ impl crate::sql::FromRow for PackageInfo {
 
 impl Handler<ReadEvents> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReadEvents) -> Result<Vec<Envelope>> {
-        crate::actors::trace_actor_rpc("forge", ReadEvents::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "forge", ReadEvents::NAME, async move {
             read(ctx.sql(), SOURCE, action.after, action.limit).await
         })
         .await
@@ -844,7 +856,8 @@ impl Handler<ReadEvents> for Forge {
 
 impl Handler<Flush> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
-        crate::actors::trace_actor_rpc("forge", Flush::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "forge", Flush::NAME, async move {
             let list = forge_recipients(&ctx).await?;
             self.outbox.flush(&ctx, SubscriberSource::Known(list)).await
         })
@@ -858,7 +871,8 @@ impl Handler<ListRecipients> for Forge {
         ctx: Ctx<Self>,
         _action: ListRecipients,
     ) -> Result<Vec<Recipient>> {
-        crate::actors::trace_actor_rpc("forge", ListRecipients::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "forge", ListRecipients::NAME, async move {
             recipients(&ctx).await
         })
         .await
@@ -871,7 +885,8 @@ impl Handler<ListScopedRecipients> for Forge {
         ctx: Ctx<Self>,
         action: ListScopedRecipients,
     ) -> Result<ScopedRecipientsPage> {
-        crate::actors::trace_actor_rpc("forge", ListScopedRecipients::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "forge", ListScopedRecipients::NAME, async move {
             scoped_recipients(&ctx, &action).await
         })
         .await
@@ -880,7 +895,8 @@ impl Handler<ListScopedRecipients> for Forge {
 
 impl Handler<SubscribeInstallation> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SubscribeInstallation) -> Result<()> {
-        crate::actors::trace_actor_rpc("forge", SubscribeInstallation::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "forge", SubscribeInstallation::NAME, async move {
             // An upgrade usually keeps its subscriptions. Its sources then have nothing to send
             // that they would not send anyway, and waking them all for each of a repository's
             // projects is what overloads the engine.
@@ -922,7 +938,7 @@ impl Handler<SubscribeInstallation> for Forge {
             // Wake the sources it receives events from, so it gets their history now.
             let client = ctx.client()?;
             ctx.wait_until(async move {
-                use rivetkit::TypedClientExt;
+                use crate::clients::TypedClientExt;
                 use rivetkit::client::GetOptions;
 
                 let flushed = match client.get_typed::<crate::Repo>(

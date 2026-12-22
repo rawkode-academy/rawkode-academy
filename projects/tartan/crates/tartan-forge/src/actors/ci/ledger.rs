@@ -20,6 +20,7 @@ use crate::actors::ci::control::{AcquireCiSlot, ReleaseCiSlot, RenewCiSlot, Slot
 use crate::actors::oci::{ListOciTagged, PromoteOciImage};
 use crate::actors::projects::ListProjects;
 use crate::actors::repo::RepoStatusQuery;
+use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::actors::{Destroy, add_column, apply_schema, key_id};
 use crate::ci::backend::{
     BackendError, CreateInstanceRequest, ExitDiagnostics, InstancePhase, RunnerBackend,
@@ -686,6 +687,8 @@ impl Actor for CiLedger {
     type Events = ();
     type ConnParams = ();
     type Action = action::Raw;
+
+    crate::actors::note_callers!();
 
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
@@ -1980,7 +1983,14 @@ impl CiLedger {
             dispatched += 1;
 
             let req = self.build_create_request(ctx, &attempt).await;
-            match backend.create(&req).await {
+            let creating = std::time::Instant::now();
+            let created = backend.create(&req).await;
+            let outcome = if created.is_ok() { "ok" } else { "error" };
+            tartan_telemetry::metrics().ci_dispatch_duration.record(
+                creating.elapsed().as_secs_f64(),
+                &[tartan_telemetry::KeyValue::new("outcome", outcome)],
+            );
+            match created {
                 Ok(handle) => {
                     self.mark_attempt_running(ctx, &attempt, &handle.instance_id)
                         .await?;
@@ -2118,7 +2128,7 @@ impl CiLedger {
         let repo_id = self.repo_id.clone();
         let attempt = attempt.clone();
 
-        let committed = crate::sql::run_tx(
+        let created_at_ms = crate::sql::run_tx(
             ctx.sql(),
             "mark_attempt_dispatching",
             move |tx| async move {
@@ -2139,8 +2149,19 @@ impl CiLedger {
                     )
                     .await?;
                 if updated.changes != 1 {
-                    return Ok(false);
+                    return Ok(None);
                 }
+                let created = tx
+                    .execute(
+                        "SELECT created_at_ms FROM ci_attempts WHERE attempt_id = ?",
+                        Some(vec![param_text(attempt.attempt_id.as_str())]),
+                    )
+                    .await?;
+                let created_at_ms = created
+                    .rows
+                    .first()
+                    .map(|row| integer(row, 0))
+                    .transpose()?;
 
                 tx.execute(
                     "UPDATE ci_runs SET state = 'dispatching', updated_at_ms = ?
@@ -2216,15 +2237,20 @@ impl CiLedger {
                     .await?;
                 }
 
-                Ok(true)
+                Ok(Some(created_at_ms.unwrap_or(now)))
             },
         )
         .await?;
 
-        if committed {
-            self.outbox.flush_later(ctx, SubscriberSource::Forge);
-        }
-        Ok(committed)
+        let Some(created_at_ms) = created_at_ms else {
+            return Ok(false);
+        };
+        tartan_telemetry::metrics().ci_queue_duration.record(
+            now_ms().saturating_sub(created_at_ms).max(0) as f64 / 1_000.0,
+            &[],
+        );
+        self.outbox.flush_later(ctx, SubscriberSource::Forge);
+        Ok(true)
     }
 
     async fn mark_attempt_running(
@@ -2826,7 +2852,8 @@ impl Handler<ManualDispatchCi> for CiLedger {
         ctx: Ctx<Self>,
         action: ManualDispatchCi,
     ) -> Result<DispatchCiReply> {
-        crate::actors::trace_actor_rpc("ci_ledger", ManualDispatchCi::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_ledger", ManualDispatchCi::NAME, async move {
             let project = action.project.trim().to_owned();
             let pipeline = action.pipeline.trim().to_owned();
             let ref_name = action.ref_name.trim().to_owned();
@@ -3138,7 +3165,8 @@ impl Handler<IngestRefUpdate> for CiLedger {
         ctx: Ctx<Self>,
         action: IngestRefUpdate,
     ) -> Result<Option<CiRunDetail>> {
-        crate::actors::trace_actor_rpc("ci_ledger", IngestRefUpdate::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_ledger", IngestRefUpdate::NAME, async move {
             let (detail, _) = self.ingest_push_run(&ctx, action).await?;
             Ok(detail)
         })
@@ -3152,7 +3180,8 @@ impl Handler<RerunCiRun> for CiLedger {
         ctx: Ctx<Self>,
         action: RerunCiRun,
     ) -> Result<CiRunMutationReply> {
-        crate::actors::trace_actor_rpc("ci_ledger", RerunCiRun::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_ledger", RerunCiRun::NAME, async move {
             let source = self.source();
             let repo_id = self.repo_id.clone();
             let run_id = action.run_id.clone();
@@ -3312,7 +3341,8 @@ impl Handler<CancelCiRun> for CiLedger {
         ctx: Ctx<Self>,
         action: CancelCiRun,
     ) -> Result<CiRunMutationReply> {
-        crate::actors::trace_actor_rpc("ci_ledger", CancelCiRun::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_ledger", CancelCiRun::NAME, async move {
             let source = self.source();
             let repo_id = self.repo_id.clone();
             let run_id = action.run_id.clone();
@@ -3463,7 +3493,8 @@ impl Handler<ListCiRuns> for CiLedger {
         ctx: Ctx<Self>,
         action: ListCiRuns,
     ) -> Result<Vec<CiRunSummary>> {
-        crate::actors::trace_actor_rpc("ci_ledger", ListCiRuns::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_ledger", ListCiRuns::NAME, async move {
             let limit = i64::from(action.limit.unwrap_or(50).clamp(1, 200));
             let rows = ctx
                 .sql()
@@ -3508,7 +3539,8 @@ impl Handler<GetCiRun> for CiLedger {
         ctx: Ctx<Self>,
         action: GetCiRun,
     ) -> Result<Option<CiRunDetail>> {
-        crate::actors::trace_actor_rpc("ci_ledger", GetCiRun::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_ledger", GetCiRun::NAME, async move {
             self.load_run_detail(&ctx, &action.run_id).await
         })
         .await
@@ -3517,7 +3549,8 @@ impl Handler<GetCiRun> for CiLedger {
 
 impl Handler<CheckRegistryGrant> for CiLedger {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CheckRegistryGrant) -> Result<bool> {
-        crate::actors::trace_actor_rpc("ci_ledger", CheckRegistryGrant::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_ledger", CheckRegistryGrant::NAME, async move {
             let rows = ctx
                 .sql()
                 .query(
@@ -3812,7 +3845,8 @@ impl Handler<ListCiChecks> for CiLedger {
         ctx: Ctx<Self>,
         action: ListCiChecks,
     ) -> Result<Vec<CiCheckView>> {
-        crate::actors::trace_actor_rpc("ci_ledger", ListCiChecks::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_ledger", ListCiChecks::NAME, async move {
             let rows = ctx
                 .sql()
                 .query(
@@ -3865,7 +3899,8 @@ impl Handler<WakeFromRepo> for CiLedger {
         ctx: Ctx<Self>,
         _action: WakeFromRepo,
     ) -> Result<ReconcileSummary> {
-        crate::actors::trace_actor_rpc("ci_ledger", WakeFromRepo::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_ledger", WakeFromRepo::NAME, async move {
             self.run_reconcile(&ctx, true).await
         })
         .await
@@ -3878,7 +3913,8 @@ impl Handler<ReconcileCi> for CiLedger {
         ctx: Ctx<Self>,
         action: ReconcileCi,
     ) -> Result<ReconcileSummary> {
-        crate::actors::trace_actor_rpc("ci_ledger", ReconcileCi::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_ledger", ReconcileCi::NAME, async move {
             self.run_reconcile(&ctx, action.sync_repo_events).await
         })
         .await
@@ -3891,7 +3927,8 @@ impl Handler<ReadEvents> for CiLedger {
         ctx: Ctx<Self>,
         action: ReadEvents,
     ) -> Result<Vec<crate::Envelope>> {
-        crate::actors::trace_actor_rpc("ci_ledger", ReadEvents::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_ledger", ReadEvents::NAME, async move {
             read(ctx.sql(), &self.source(), action.after, action.limit).await
         })
         .await
@@ -3904,7 +3941,8 @@ impl Handler<ReadRecentEvents> for CiLedger {
         ctx: Ctx<Self>,
         action: ReadRecentEvents,
     ) -> Result<Vec<crate::Envelope>> {
-        crate::actors::trace_actor_rpc("ci_ledger", ReadRecentEvents::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_ledger", ReadRecentEvents::NAME, async move {
             read_recent(ctx.sql(), &self.source(), action.before, action.limit).await
         })
         .await
@@ -3913,7 +3951,8 @@ impl Handler<ReadRecentEvents> for CiLedger {
 
 impl Handler<Flush> for CiLedger {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
-        crate::actors::trace_actor_rpc("ci_ledger", Flush::NAME, async move {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_ledger", Flush::NAME, async move {
             self.outbox.flush(&ctx, SubscriberSource::Forge).await
         })
         .await
@@ -3922,8 +3961,14 @@ impl Handler<Flush> for CiLedger {
 
 impl Handler<Destroy> for CiLedger {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Destroy) -> Result<()> {
-        crate::actors::trace_actor_rpc("ci_ledger", Destroy::NAME, async move { ctx.destroy() })
-            .await
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(
+            caller,
+            "ci_ledger",
+            Destroy::NAME,
+            async move { ctx.destroy() },
+        )
+        .await
     }
 }
 
