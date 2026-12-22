@@ -8,12 +8,13 @@
 # A third node removes both.
 #
 # To restore lost disks, without a release, because Tartan is down:
-#   1. flux suspend kustomization tartan
+#   1. flux suspend kustomization bootstrap, then config, then tartan. In this order, because each
+#      applies the next one again within five minutes and would resume it.
 #   2. kubectl scale statefulset tartan-engine --replicas=0
 #   3. kubectl delete pvc data-tartan-engine-<n>, for each lost disk only
 #   4. kubectl set env statefulset/tartan-engine -c restore TARTAN_ENGINE_RESTORE=<hour, UTC>
 #   5. kubectl scale statefulset tartan-engine --replicas=3
-#   6. flux resume kustomization tartan, once Tartan is back
+#   6. flux resume kustomization tartan, then config, then bootstrap, once Tartan is back
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -54,6 +55,34 @@ spec:
         - name: restore
           image: ghcr.io/rawkode-academy/tartan:448cbe4ce6eae24334a271861b1481f49e807213
           command: ["bash", "/etc/tartan/disks/engine-restore.sh"]
+          envFrom:
+            - configMapRef:
+                name: tartan-engine-env
+          env:
+            - name: TARTAN_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tartan
+                  key: TARTAN_S3_ACCESS_KEY
+            - name: TARTAN_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tartan
+                  key: TARTAN_S3_SECRET_KEY
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/tartan
+            - name: disks
+              mountPath: /etc/tartan/disks
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+        - name: import
+          # After restore: it leaves an instance that has a disk alone.
+          image: ghcr.io/rawkode-academy/tartan:448cbe4ce6eae24334a271861b1481f49e807213
+          command: ["bash", "/etc/tartan/disks/import.sh"]
           envFrom:
             - configMapRef:
                 name: tartan-engine-env

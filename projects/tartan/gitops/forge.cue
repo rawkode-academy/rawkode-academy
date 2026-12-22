@@ -1,6 +1,6 @@
 package forge
 
-// code.rawkode.academy: Rawkode Academy's forge. People sign in with their
+// code.rawkode.dev: Rawkode Academy's forge. People sign in with their
 // Rawkode Academy account (id.rawkode.academy), which registers the forge as
 // the public PKCE client `tartan`, so it needs no client secret.
 
@@ -76,19 +76,6 @@ owners: ["rawkode-academy:sub:HmYDQjc3JVFo7visJIL5FneGFzNAJjDT"]
 readers:      "signed_in"
 participants: "signed_in"
 
-// The telemetry collector (projects/rawkode.tools/telemetry-collector) admits this subject. The
-// issuer and its key are native CI's, below.
-telemetry: {
-	audience: "https://telemetry.rawkode.tools"
-	identity: {
-		kind:         "self_issuer"
-		issuer:       "https://code.rawkode.academy"
-		subject:      "tartan-telemetry"
-		key_file_env: "TARTAN_CI_OIDC_KEY_FILE"
-		ttl_secs:     300
-	}
-}
-
 // Crawlers that ask for every file at every commit although robots.txt disallows it. ExaSearchBot
 // made over 99% of the forge's page requests on 2026-12-23.
 refused_crawlers: ["ExaSearchBot"]
@@ -96,9 +83,8 @@ refused_crawlers: ["ExaSearchBot"]
 // Native CI on Namespace Compute (docs/ci.mdx). Tartan signs in to Namespace as its own OIDC
 // issuer (self_issuer): Namespace fetches /.well-known/openid-configuration and
 // /-/oidc/jwks.json from code.rawkode.academy, and its trust relationship admits subject
-// "tartan-ci" with audience "federation.namespaceapis.com". (Fly machine tokens are refused:
-// Namespace only accepts Fly orgs it has linked itself.) The signing key is the Fly secret
-// TARTAN_CI_OIDC_KEY_B64, written to a file by deploy/fly/entrypoint.sh.
+// "tartan-ci" with audience "federation.namespaceapis.com". The signing key comes from
+// Infisical (external-secret.yaml).
 // Runner VMs block egress except for the hosts below. The forge and ghcr.io (with its blob host)
 // are needed to pull the runner image and report back: without them the container never starts.
 // The rest are what `cuenv ci` and the `image` pipeline fetch: CUE modules, the Nix cache, and the
@@ -123,6 +109,7 @@ ci: {
 		iam_endpoint:    "https://iam.namespaceapis.com"
 		tenant_id:       "tenant_dbjdlqg1sjeoq"
 		egress_allowlist: [
+			"code.rawkode.dev:443",
 			"code.rawkode.academy:443",
 			"ghcr.io:443",
 			"pkg-containers.githubusercontent.com:443",
@@ -152,6 +139,8 @@ ci: {
 			audience: "federation.namespaceapis.com"
 			provider: {
 				kind:         "self_issuer"
+				// The forge's old address, which Namespace's trust relationship names. It still
+				// serves the two documents (http-route.yaml).
 				issuer:       "https://code.rawkode.academy"
 				subject:      "tartan-ci"
 				key_file_env: "TARTAN_CI_OIDC_KEY_FILE"
