@@ -7,7 +7,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::Engine;
 use super::items::{
-    RichItemInput, find_active_or_archived_by_name, find_user_item, item_data_of, trusted_link,
+    RichItemInput, find_active_or_archived_by_name, find_user_item, item_data_of,
+    linked_active_item, linked_item, trusted_link,
 };
 use crate::encoding::Bytes;
 use crate::export_auth::{ExportAuthorization, ExportFormat, verify_export_authorization};
@@ -160,12 +161,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let mut effective_req = req.clone();
         if let Some(login_ref) = attach_to_login {
             let cur = find_user_item(&view, login_ref)?;
-            if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
+            if let Some((target_vault, id)) = trusted_link(&view, cur)? {
                 let target_view = self.open_for_write(&target_vault).await?;
-                let target_cur = find_user_item(&target_view, &target_name)?;
-                if target_cur.plaintext.kind.as_str() == ItemType::LINK {
-                    return Err(Error::Protocol("links do not chain".into()));
-                }
+                let target_cur = linked_item(&target_view, &id)?;
                 if effective_req.existing_credential_ids.is_empty() {
                     effective_req.existing_credential_ids =
                         Self::collect_existing_credential_ids(&target_view, &effective_req.rp_id);
@@ -248,12 +246,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     ) -> Result<ItemRecord> {
         let view = self.open_for_write(vault).await?;
         let cur = find_user_item(&view, item_name_or_id)?;
-        if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
+        if let Some((target_vault, id)) = trusted_link(&view, cur)? {
             let target_view = self.open_for_write(&target_vault).await?;
-            let target_cur = find_user_item(&target_view, &target_name)?;
-            if target_cur.plaintext.kind.as_str() == ItemType::LINK {
-                return Err(Error::Protocol("links do not chain".into()));
-            }
+            let target_cur = linked_item(&target_view, &id)?;
             return self.attach_passkey_in(&target_view, target_cur, cred).await;
         }
         self.attach_passkey_in(&view, cur, cred).await
@@ -286,12 +281,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     ) -> Result<Option<PasskeyCredential>> {
         let view = self.open_for_write(vault).await?;
         let cur = find_user_item(&view, item_name_or_id)?;
-        if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
+        if let Some((target_vault, id)) = trusted_link(&view, cur)? {
             let target_view = self.open_for_write(&target_vault).await?;
-            let target_cur = find_user_item(&target_view, &target_name)?;
-            if target_cur.plaintext.kind.as_str() == ItemType::LINK {
-                return Err(Error::Protocol("links do not chain".into()));
-            }
+            let target_cur = linked_item(&target_view, &id)?;
             return self
                 .detach_passkey_in(&target_view, target_cur, credential_id)
                 .await;
@@ -340,18 +332,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             };
             for item in view.items().into_values() {
                 if item.plaintext.kind.as_str() == ItemType::LINK {
-                    let Ok(Some((target_vault, target_name))) = trusted_link(&view, item) else {
+                    let Ok(Some((target_vault, id))) = trusted_link(&view, item) else {
                         continue;
                     };
                     let Ok(target_view) = self.read_vault_if(&target_vault, cached).await else {
                         continue;
                     };
-                    let Ok(target_item) = target_view.item(&target_name) else {
+                    let Ok(target_item) = linked_active_item(&target_view, &id) else {
                         continue;
                     };
-                    if target_item.plaintext.kind.as_str() == ItemType::LINK {
-                        continue;
-                    }
                     if target_item.plaintext.has_passkey()
                         && let Ok(creds) = passkey::item_passkeys(&target_item.plaintext)
                     {
@@ -549,9 +538,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     ) -> Result<()> {
         let view = self.open_for_write(vault).await?;
         let cur = find_user_item(&view, item_name_or_id)?;
-        if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
+        if let Some((target_vault, id)) = trusted_link(&view, cur)? {
             let target_view = self.open_for_write(&target_vault).await?;
-            let target_cur = find_user_item(&target_view, &target_name)?;
+            let target_cur = linked_item(&target_view, &id)?;
             if target_cur.plaintext.kind.as_str() == item::PASSKEY_ITEM_TYPE {
                 if let Some(cid) = credential_id {
                     let cred = PasskeyCredential::from_item_plaintext(&target_cur.plaintext)?;
@@ -559,7 +548,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                         return Err(Error::NotFound("matching passkey credential".into()));
                     }
                 }
-                return self.delete_item(vault, &cur.plaintext.name).await;
+                return self.delete_item(vault, &cur.record.item_id).await;
             }
             return self
                 .detach_passkey_matching(&target_view, target_cur, credential_id)
@@ -572,7 +561,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     return Err(Error::NotFound("matching passkey credential".into()));
                 }
             }
-            return self.delete_item(vault, &cur.plaintext.name).await;
+            return self.delete_item(vault, &cur.record.item_id).await;
         }
         self.detach_passkey_matching(&view, cur, credential_id)
             .await
@@ -629,6 +618,33 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let doc =
             passkey::export_cxf_for_account(&creds, &self.me.did, &self.me.did, self.clock.now())?;
         Ok(doc)
+    }
+
+    /// Why a passkey export of every vault may not hold every passkey: the
+    /// vaults that cannot be read, and the items whose passkeys cannot.
+    pub async fn passkeys_left_out(&self) -> Result<Vec<String>> {
+        let mut left_out = Vec::new();
+        for vref in self.list_vaults().await? {
+            match self.open_vault(&vref).await {
+                Err(why) => left_out.push(format!("{vref} could not be read: {why}")),
+                Ok(view) => left_out.extend(
+                    view.items()
+                        .into_values()
+                        .filter(|item| {
+                            item.plaintext.has_passkey()
+                                && passkey::item_passkeys(&item.plaintext).is_err()
+                        })
+                        .map(|item| {
+                            format!(
+                                "the passkeys of {:?} in {:?} could not be read",
+                                item.plaintext.name, view.name
+                            )
+                        })
+                        .chain(view.warnings.iter().map(|w| format!("{}: {w}", view.name))),
+                ),
+            }
+        }
+        Ok(left_out)
     }
 
     /// Exports passkey credentials from `vault` (or all readable vaults when

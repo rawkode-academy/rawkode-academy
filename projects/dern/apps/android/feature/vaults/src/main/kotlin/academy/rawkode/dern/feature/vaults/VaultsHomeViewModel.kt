@@ -4,6 +4,7 @@ import academy.rawkode.dern.core.AccountCheck
 import academy.rawkode.dern.core.SearchItemSummary
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.edited
 import academy.rawkode.dern.data.PendingApproval
 import academy.rawkode.dern.security.SecretInput
 import androidx.lifecycle.ViewModel
@@ -310,7 +311,7 @@ class VaultsHomeViewModel(
         }
         val saved = guarded(lockEpoch, ::fail) {
             val existing = card?.let { source.item(it.vault, it.itemId) }
-            source.saveItem(vault, card?.itemId, ContactCards.input(contact, existing))
+            source.saveItem(vault, existing?.edited(), ContactCards.input(contact, existing))
         }?.getOrNull() ?: return@busy
         dependencies.contactCardLinks.save(
             ContactCardLink(

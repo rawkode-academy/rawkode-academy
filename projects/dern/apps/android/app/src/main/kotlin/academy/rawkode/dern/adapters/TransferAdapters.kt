@@ -1,5 +1,6 @@
 package academy.rawkode.dern.adapters
 
+import academy.rawkode.dern.core.DernBackupExport
 import academy.rawkode.dern.core.DernBackupHeaderInfo
 import academy.rawkode.dern.core.ImportApplyResult
 import academy.rawkode.dern.core.ImportDuplicatePolicy
@@ -40,7 +41,7 @@ class RepositoryTransferOperations(private val repository: DernRepository) : Tra
         continueOnItemError = true,
     )
 
-    override suspend fun exportDernBackup(reauthentication: ReauthTicket, backupPassword: String): ByteArray =
+    override suspend fun exportDernBackup(reauthentication: ReauthTicket, backupPassword: String): DernBackupExport =
         repository.exportDernBackup(reauthentication, backupPassword)
 
     override suspend fun inspectDernBackup(backupBytes: ByteArray): DernBackupHeaderInfo =

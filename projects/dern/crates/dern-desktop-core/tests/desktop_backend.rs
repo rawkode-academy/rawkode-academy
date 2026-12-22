@@ -37,12 +37,15 @@ use dern_desktop_core::backend::{
 use dern_desktop_core::clipboard::DesktopClipboard;
 use dern_desktop_core::commands::validate_launch_url;
 use dern_desktop_core::state::{
-    ApprovalKindDto, DesktopError, GeneratorInput, ImportConflictPolicyDto, ImportFormatDto,
-    ImportPreviewInput, LockReasonDto, OnboardingInitInput, OnboardingPairInput,
-    OnboardingRecoverInput, ProtectorKind, PutItemInput, ReauthInput, SavedFilesFolderDto,
+    ApprovalKindDto, CustomFieldPosition, DesktopError, GeneratorInput, ImportConflictPolicyDto,
+    ImportFormatDto, ImportPreviewInput, ItemDetailDto, ItemRevisionInput, LockReasonDto,
+    OnboardingInitInput, OnboardingPairInput, OnboardingRecoverInput, ProtectorKind,
+    PutCustomFieldInput, PutItemInput, PutSectionInput, ReauthInput, SavedFilesFolderDto,
     SignInSessionDto, UnlockInput,
 };
-use dern_pairing::{MailboxChannel, PairingTicket, SponsorHooks, drive_sponsor};
+use dern_pairing::{
+    JoinerHooks, MailboxChannel, PairingTicket, SponsorHooks, drive_joiner, drive_sponsor,
+};
 use dern_store::{AccountProfile, KeyringContents, SessionConfig};
 use dern_watchtower::hibp::{BreachChecker, BreachStatus};
 use zeroize::Zeroizing;
@@ -609,31 +612,26 @@ async fn security_invariant_never_leaks_secrets_across_ipc_dtos() {
         .await;
     assert!(pk_err.is_err());
 
-    // A passkey attached to a Login lives in its "Passkey" section: neither
-    // reveal nor copy may hand out its private key.
-    let section_scope = format!("section:{}", dern_core::item::PASSKEY_SECTION_TITLE);
-    assert!(matches!(
-        rig.backend
-            .reveal_item_field(
-                &rig.personal_vault,
-                &github.item_id,
-                &section_scope,
-                "privateKey"
-            )
-            .await,
-        Err(DesktopError::Unauthorized(_))
-    ));
-    assert!(matches!(
-        rig.backend
-            .copy_item_field(
-                &rig.personal_vault,
-                &github.item_id,
-                &section_scope,
-                "privateKey"
-            )
-            .await,
-        Err(DesktopError::Unauthorized(_))
-    ));
+    // A passkey attached to a Login lives in its "Passkey" section: no scope
+    // names it, so neither reveal nor copy may hand out its private key.
+    for scope in [
+        "section:0:0",
+        "section:1:0",
+        "section:1:1",
+        "section:Passkey",
+    ] {
+        let vault = &rig.personal_vault;
+        let reveal = rig
+            .backend
+            .reveal_item_field(vault, &github.item_id, scope, "privateKey")
+            .await;
+        assert!(matches!(reveal, Err(DesktopError::NotFound(_))), "{scope}");
+        let copy = rig
+            .backend
+            .copy_item_field(vault, &github.item_id, scope, "privateKey")
+            .await;
+        assert!(matches!(copy, Err(DesktopError::NotFound(_))), "{scope}");
+    }
     assert!(!rig.backend.clipboard_status().active);
 }
 
@@ -734,8 +732,17 @@ async fn item_history_restore_trash_attachments_and_cue_studio() {
         .expect("unlock");
 
     // Update GitHub to v3, check history diff, restore v1
+    let opened = rig
+        .backend
+        .get_item(&rig.personal_vault, "GitHub")
+        .await
+        .expect("open");
     rig.backend
         .put_item(PutItemInput {
+            replaces: Some(ItemRevisionInput {
+                item_id: opened.item_id.clone(),
+                version: opened.version,
+            }),
             vault: rig.personal_vault.clone(),
             name: "GitHub".into(),
             kind: "#Login".into(),
@@ -749,7 +756,6 @@ async fn item_history_restore_trash_attachments_and_cue_studio() {
             archived: false,
             urls: vec![],
             sections: vec![],
-            keep_attachment_blob_ids: vec![],
         })
         .await
         .expect("put v3");
@@ -912,6 +918,61 @@ fn windows_protector_is_named_for_dpapi_not_windows_hello() {
     );
 }
 
+/// A new device that accepts the code it is shown and reports it.
+struct NewDevice {
+    code: Mutex<Option<tokio::sync::oneshot::Sender<String>>>,
+}
+
+#[async_trait::async_trait]
+impl JoinerHooks for NewDevice {
+    async fn approve(&self, sas: &str) -> bool {
+        if let Some(code) = self.code.lock().expect("lock").take() {
+            let _ = code.send(sas.to_owned());
+        }
+        true
+    }
+
+    async fn store_identity(
+        &self,
+        _identity: &LocalIdentity,
+        _root: &dern_core::records::RootRecord,
+    ) -> dern_core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Joins a new device to the rig's personal account with `ticket`. Returns
+/// the code it shows and the running task.
+async fn join_new_device(
+    rig: &TestRig,
+    ticket: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<String>,
+    tokio::task::JoinHandle<dern_core::Result<LocalIdentity>>,
+) {
+    let secret = PairingTicket::decode(ticket).expect("ticket").secret;
+    let machine = dern_core::pairing::Joiner::new(dern_core::pairing::JoinerContext {
+        secret: secret.clone(),
+        expected_did: rig.personal_did.clone(),
+        keys: DeviceKeys::generate(),
+        name: "Paired Laptop".into(),
+        kind: DeviceKind::Full,
+    });
+    let mut channel = MailboxChannel::open_shared(
+        Arc::new(rig.net.client(&rig.personal_did, "alice.test")),
+        &secret,
+        dern_core::pairing::PairingRole::Joiner,
+    )
+    .await
+    .expect("joiner channel");
+    let (code, shown) = tokio::sync::oneshot::channel();
+    let hooks = NewDevice {
+        code: Mutex::new(Some(code)),
+    };
+    let task = tokio::spawn(async move { drive_joiner(machine, &mut channel, &hooks).await });
+    (shown, task)
+}
+
 #[tokio::test]
 async fn sponsor_pairing_cannot_be_approved_after_lock() {
     let rig = build_rig().await;
@@ -931,15 +992,7 @@ async fn sponsor_pairing_cannot_be_approved_after_lock() {
         .start_pairing_sponsor(None, None, Some(passphrase_reauth()))
         .await
         .expect("sponsor");
-    let joiner = rig
-        .backend
-        .start_pairing_joiner(
-            "Late Laptop".into(),
-            "full",
-            Some(sponsor.ticket.clone().expect("ticket")),
-        )
-        .await
-        .expect("joiner");
+    let (_code, joiner) = join_new_device(&rig, &sponsor.ticket.clone().expect("ticket")).await;
 
     let mut awaiting = false;
     for _ in 0..100 {
@@ -965,7 +1018,6 @@ async fn sponsor_pairing_cannot_be_approved_after_lock() {
         rig.backend.respond_pairing(&sponsor.session_id, true).await,
         Err(DesktopError::Locked)
     ));
-    let _ = rig.backend.respond_pairing(&joiner.session_id, true).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let s = rig
         .backend
@@ -979,6 +1031,7 @@ async fn sponsor_pairing_cannot_be_approved_after_lock() {
         .respond_pairing(&sponsor.session_id, false)
         .await
         .expect("deny while locked");
+    joiner.abort();
 }
 
 #[tokio::test]
@@ -1017,64 +1070,43 @@ async fn device_vouch_tree_cascade_revoke_qr_pairing_team() {
     assert!(qr.is_dark(0, 0));
     let ticket = sponsor.ticket.clone().expect("ticket");
 
-    let joiner = rig
-        .backend
-        .start_pairing_joiner("Paired Laptop".into(), "full", Some(ticket))
-        .await
-        .expect("joiner");
+    let (code, joiner) = join_new_device(&rig, &ticket).await;
 
-    // Poll until both reach AwaitingApproval
-    let mut sp_sas = None;
-    let mut jn_sas = None;
+    // Both sides show the same code.
+    let mut sponsor_code = None;
     for _ in 0..100 {
-        let s = rig
+        let status = rig
             .backend
             .pairing_status(&sponsor.session_id)
             .await
             .unwrap();
-        let j = rig
-            .backend
-            .pairing_status(&joiner.session_id)
-            .await
-            .unwrap();
-        if s.state == "AwaitingApproval" && j.state == "AwaitingApproval" {
-            sp_sas = s.sas_code;
-            jn_sas = j.sas_code;
+        if status.state == "AwaitingApproval" {
+            sponsor_code = status.sas_code;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(sp_sas.is_some());
-    assert_eq!(sp_sas, jn_sas);
+    assert_eq!(sponsor_code, Some(code.await.expect("code")));
 
     rig.backend
         .respond_pairing(&sponsor.session_id, true)
         .await
         .expect("approve sponsor");
-    rig.backend
-        .respond_pairing(&joiner.session_id, true)
-        .await
-        .expect("approve joiner");
-
-    let mut enrolled = false;
+    let paired = joiner.await.expect("join").expect("enrolled");
+    let mut enrolled = None;
     for _ in 0..100 {
-        let s = rig
+        let status = rig
             .backend
             .pairing_status(&sponsor.session_id)
             .await
             .unwrap();
-        let j = rig
-            .backend
-            .pairing_status(&joiner.session_id)
-            .await
-            .unwrap();
-        if s.state == "Done" && j.state == "Done" {
-            enrolled = true;
+        if status.state == "Done" {
+            enrolled = status.peer_device_id;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(enrolled, "pairing did not complete");
+    assert_eq!(enrolled, Some(paired.device.id().0));
 
     // Revoke Device B -> cascade revokes Device C too
     let rotated = rig
@@ -1167,7 +1199,10 @@ async fn authorization_host_handles_nmh_sas_passkey_and_ssh() {
     }
     let id = prompt_id.expect("nmh prompt");
 
-    // Wrong 6-digit SAS must fail
+    // Without the browser's code, or with a wrong one, nothing is paired.
+    for code in [None, Some(""), Some(" ")] {
+        assert!(rig.backend.resolve_approval(&id, true, code).await.is_err());
+    }
     assert!(
         rig.backend
             .resolve_approval(&id, true, Some("000000"))
@@ -1250,6 +1285,7 @@ async fn watchtower_audit_hibp_offline_fallback_dismissals_and_zero_secret_leaka
     // Seed items with weak/breached password, HTTP URL, missing 2FA, and reused password.
     rig.backend
         .put_item(PutItemInput {
+            replaces: None,
             vault: rig.personal_vault.clone(),
             name: "Legacy Cloudflare".into(),
             kind: "#Login".into(),
@@ -1268,7 +1304,6 @@ async fn watchtower_audit_hibp_offline_fallback_dismissals_and_zero_secret_leaka
                 label: None,
             }],
             sections: vec![],
-            keep_attachment_blob_ids: vec![],
         })
         .await
         .expect("put Legacy Cloudflare");
@@ -1276,6 +1311,7 @@ async fn watchtower_audit_hibp_offline_fallback_dismissals_and_zero_secret_leaka
     for suffix in ["Alpha", "Beta"] {
         rig.backend
             .put_item(PutItemInput {
+                replaces: None,
                 vault: rig.personal_vault.clone(),
                 name: format!("Reused Login {suffix}"),
                 kind: "#Login".into(),
@@ -1294,7 +1330,6 @@ async fn watchtower_audit_hibp_offline_fallback_dismissals_and_zero_secret_leaka
                     label: None,
                 }],
                 sections: vec![],
-                keep_attachment_blob_ids: vec![],
             })
             .await
             .expect("put Reused Login");
@@ -2597,7 +2632,7 @@ async fn secret_field_rule_is_default_deny() {
         .copy_item_field(
             &rig.personal_vault,
             &github.item_id,
-            "section:Backup",
+            "section:0:0",
             "RecoveryCode",
         )
         .await
@@ -3261,6 +3296,7 @@ async fn a_derived_field_never_reveals_a_passkey_private_key() {
     let leaky = rig
         .backend
         .put_item(PutItemInput {
+            replaces: None,
             vault: rig.personal_vault.clone(),
             name: "Leaky".into(),
             kind: "#Leaky".into(),
@@ -3271,7 +3307,6 @@ async fn a_derived_field_never_reveals_a_passkey_private_key() {
             archived: false,
             urls: Vec::new(),
             sections: Vec::new(),
-            keep_attachment_blob_ids: Vec::new(),
         })
         .await
         .expect("put Leaky");
@@ -3542,6 +3577,7 @@ async fn specs_for_kind_and_item_views_enforce_custom_cue_secret_and_open_fields
 
     rig.backend
         .put_item(PutItemInput {
+            replaces: None,
             vault: rig.personal_vault.clone(),
             name: "CustomSvc".into(),
             kind: "#VaultApi".into(),
@@ -3556,7 +3592,6 @@ async fn specs_for_kind_and_item_views_enforce_custom_cue_secret_and_open_fields
             archived: false,
             urls: Vec::new(),
             sections: Vec::new(),
-            keep_attachment_blob_ids: Vec::new(),
         })
         .await
         .expect("put");
@@ -3682,4 +3717,132 @@ async fn onboarding_start_pairing_requires_auth_before_checking_passphrase() {
         .await
         .unwrap_err();
     assert!(matches!(err, DesktopError::NotFound(_)));
+}
+
+/// What the editor sends for an item it was opened on and left untouched.
+fn untouched(item: &ItemDetailDto) -> PutItemInput {
+    let fields = item.fields.iter().filter(|f| f.has_value);
+    PutItemInput {
+        replaces: Some(ItemRevisionInput {
+            item_id: item.item_id.clone(),
+            version: item.version,
+        }),
+        vault: item.vault.clone(),
+        name: item.name.clone(),
+        kind: item.kind.clone(),
+        fields: fields
+            .map(|f| {
+                let value = f.value.clone();
+                (
+                    f.key.clone(),
+                    value.unwrap_or_else(|| "__DERN_PRESERVE__".into()),
+                )
+            })
+            .collect(),
+        notes: item.notes.clone(),
+        tags: item.tags.clone(),
+        favorite: item.favorite,
+        archived: item.archived,
+        urls: item.urls.clone(),
+        sections: item
+            .sections
+            .iter()
+            .enumerate()
+            .map(|(section, s)| PutSectionInput {
+                title: s.title.clone(),
+                fields: s
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(field, f)| PutCustomFieldInput {
+                        label: f.label.clone(),
+                        value: String::new(),
+                        kind: f.kind,
+                        preserved_from: Some(CustomFieldPosition { section, field }),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// The editor never sees masked values, so whatever the user changes, the
+/// ones left alone must come through as they were.
+#[tokio::test]
+async fn an_edit_keeps_every_masked_value_it_did_not_touch() {
+    let rig = build_rig().await;
+    unlock_rig(&rig.backend).await;
+    let vault = rig.personal_vault.clone();
+    let opened = rig.backend.get_item(&vault, "GitHub").await.unwrap();
+    let password_len = |item: &ItemDetailDto| {
+        let field = item.fields.iter().find(|f| f.key == "password").unwrap();
+        field.value_len
+    };
+    let original = password_len(&opened);
+    assert!(original > 0);
+    rig.backend
+        .upload_attachment(
+            &vault,
+            "GitHub",
+            "codes.txt",
+            "text/plain",
+            &BASE64_STD.encode(b"codes"),
+        )
+        .await
+        .unwrap();
+
+    // Another version was saved since the editor was opened.
+    let stale = rig.backend.put_item(untouched(&opened)).await;
+    assert!(matches!(
+        stale,
+        Err(DesktopError::Core(dern_core::Error::ItemChanged(_)))
+    ));
+
+    // Two sections with one title, each with two fields with one label.
+    let opened = rig.backend.get_item(&vault, "GitHub").await.unwrap();
+    let mut input = untouched(&opened);
+    input.sections = [["a", "bb"], ["ccc", "dddd"]]
+        .map(|values| PutSectionInput {
+            title: "Codes".into(),
+            fields: values
+                .map(|value| PutCustomFieldInput {
+                    label: "code".into(),
+                    value: value.into(),
+                    kind: CustomFieldKind::Concealed,
+                    preserved_from: None,
+                })
+                .into(),
+        })
+        .into();
+    let saved = rig.backend.put_item(input).await.unwrap();
+
+    // Rename the item, a section and a field, remove another field, archive.
+    let mut input = untouched(&saved);
+    input.name = "GitHub work".into();
+    input.archived = true;
+    input.sections[1].title = "Spare codes".into();
+    input.sections[1].fields[1].label = "last".into();
+    input.sections[0].fields.remove(0);
+    let renamed = rig.backend.put_item(input).await.unwrap();
+    // The editor also has to work on an archived item.
+    let renamed = rig.backend.put_item(untouched(&renamed)).await.unwrap();
+    assert_eq!(renamed.item_id, opened.item_id);
+    assert_eq!(password_len(&renamed), original);
+    assert_eq!(renamed.attachments.len(), 1);
+    let lens: Vec<Vec<usize>> = renamed
+        .sections
+        .iter()
+        .map(|s| s.fields.iter().map(|f| f.value_len).collect())
+        .collect();
+    assert_eq!(lens, [vec![2], vec![3, 4]]);
+
+    // A new item never takes over one that has its name, archived or not.
+    let mut new = untouched(&renamed);
+    new.replaces = None;
+    new.fields = BTreeMap::from([("password".into(), "mine".into())]);
+    new.sections.clear();
+    assert!(matches!(
+        rig.backend.put_item(new).await,
+        Err(DesktopError::Core(dern_core::Error::NameTaken(_)))
+    ));
 }

@@ -94,6 +94,8 @@ class SessionPolicySettingsTest {
         override suspend fun presenceKeyEnrolled(publicKey: ByteArray): Boolean = true
 
         override suspend fun enrolPresenceKey(current: Protection, publicKey: ByteArray) = error("already enrolled")
+
+        override suspend fun keyringOpensWith(protection: Protection): Boolean = false
     }
 
     private fun settings(

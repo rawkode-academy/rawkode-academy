@@ -7,6 +7,7 @@ import academy.rawkode.dern.core.ItemField
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.core.UrlBindingEntry
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.edited
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -109,9 +110,10 @@ class ItemEditorViewModelTest {
         assertTrue(model.hasUnsavedChanges)
         model.save()
 
-        val (vault, itemId, input) = fakes.source.saves.single()
+        val (vault, edited, input) = fakes.source.saves.single()
         assertEquals(VAULT, vault)
-        assertEquals("forge", itemId)
+        // Rust refuses the save if the item is no longer at this version.
+        assertEquals(loginDetail().edited(), edited)
         assertEquals("Forge (work)", input.name)
         assertEquals("#Login", input.kind)
         assertEquals(
@@ -160,8 +162,8 @@ class ItemEditorViewModelTest {
 
         model.save()
 
-        val (_, itemId, input) = fakes.source.saves.single()
-        assertNull(itemId)
+        val (_, edited, input) = fakes.source.saves.single()
+        assertNull(edited)
         assertEquals(listOf(ItemField("username", "bob", false), ItemField("password", "pw", false)), input.fields)
         assertNull(input.notes)
     }
@@ -316,6 +318,26 @@ class ItemEditorViewModelTest {
 
         assertEquals(
             listOf(CustomSectionEntry("Recovery", listOf(CustomFieldEntry("Code", "1234-5678", "concealed")))),
+            fakes.source.saves.single().third.sections,
+        )
+    }
+
+    @Test
+    fun aCustomValueWithNoTitleReachesRustWhichRefusesIt() {
+        val fakes = FakeItemEditor(source = FakeItemEditorSource(item = null))
+        val model = editor(fakes, itemId = null)
+        model.setName("Bank")
+        model.addSection()
+        val section = model.state.value.sections.single()
+        val field = section.fields.single()
+        model.setSectionTitle(section.id, "")
+        model.setSectionFieldLabel(section.id, field.id, "Code")
+        model.secret(SecretSlot.SectionValue(field.id)).replace("1234-5678")
+
+        model.save()
+
+        assertEquals(
+            listOf(CustomSectionEntry("", listOf(CustomFieldEntry("Code", "1234-5678", "text")))),
             fakes.source.saves.single().third.sections,
         )
     }

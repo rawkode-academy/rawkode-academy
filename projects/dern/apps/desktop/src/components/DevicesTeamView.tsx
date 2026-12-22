@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   GitFork,
@@ -34,7 +34,6 @@ interface DevicesTeamViewProps {
     rootAuth?: RootAuthInput,
     reauth?: ReauthInput,
   ) => Promise<PairingSession>;
-  onStartPairingJoiner: (deviceName: string, kind: string, ticket?: string) => Promise<PairingSession>;
   onPairingStatus: (sessionId: string) => Promise<PairingSession>;
   onRespondPairing: (sessionId: string, approved: boolean) => Promise<PairingSession>;
   onListMembers: (vault: string) => Promise<MemberInfo[]>;
@@ -70,7 +69,6 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
   onGetDeviceTree,
   onRevokeDevice,
   onStartPairingSponsor,
-  onStartPairingJoiner,
   onPairingStatus,
   onRespondPairing,
   onListMembers,
@@ -86,10 +84,7 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
   const [selectedRevokeTarget, setSelectedRevokeTarget] = useState<DeviceTreeNode | null>(null);
 
   // Pairing
-  const [pairingMode, setPairingMode] = useState<'sponsor' | 'joiner'>('sponsor');
   const [pairingTicketInput, setPairingTicketInput] = useState('');
-  const [joinerName, setJoinerName] = useState('Desktop Workstation');
-  const [joinerKind, setJoinerKind] = useState<'full' | 'machine'>('full');
   const [pairingSession, setPairingSession] = useState<PairingSession | null>(null);
   const [sponsorReauthKind, setSponsorReauthKind] = useState<'passphrase' | 'hardwareKey'>('passphrase');
   const [sponsorReauthPassphrase, setSponsorReauthPassphrase] = useState('');
@@ -109,6 +104,10 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
   const [banner, setBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // The vault the members on screen belong to, so that a list that arrives
+  // after the user picked another vault is dropped.
+  const shownVault = useRef(selectedVault);
+
   async function loadAll() {
     setError(null);
     try {
@@ -116,7 +115,7 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
       setTree(t);
       if (selectedVault) {
         const m = await onListMembers(selectedVault);
-        setMembers(m);
+        if (shownVault.current === selectedVault) setMembers(m);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -124,8 +123,23 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
   }
 
   useEffect(() => {
+    shownVault.current = selectedVault;
+    setMembers([]);
     void loadAll();
   }, [selectedVault]);
+
+  /** Runs a change to the vault's members or key, and shows its failure. */
+  async function changeVault(change: () => Promise<string>) {
+    setError(null);
+    setBanner(null);
+    try {
+      const done = await change();
+      await loadAll();
+      setBanner(done);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
 
   useEffect(() => {
     if (!pairingSession || isPairingFinished(pairingSession.state)) {
@@ -164,23 +178,21 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
 
   async function startPairing() {
     setError(null);
-    let sponsorReauth: ReauthInput | undefined;
-    if (pairingMode === 'sponsor') {
-      if (sponsorReauthKind === 'passphrase' && !sponsorReauthPassphrase) {
-        setError('Enter your keyring passphrase (or select hardware key) to sponsor a new device.');
-        return;
-      }
-      sponsorReauth =
-        sponsorReauthKind === 'passphrase'
-          ? { kind: 'passphrase', passphrase: sponsorReauthPassphrase }
-          : { kind: 'hardwareKey' };
-      setSponsorReauthPassphrase('');
+    if (sponsorReauthKind === 'passphrase' && !sponsorReauthPassphrase) {
+      setError('Enter your keyring passphrase (or select hardware key) to sponsor a new device.');
+      return;
     }
+    const sponsorReauth: ReauthInput =
+      sponsorReauthKind === 'passphrase'
+        ? { kind: 'passphrase', passphrase: sponsorReauthPassphrase }
+        : { kind: 'hardwareKey' };
+    setSponsorReauthPassphrase('');
     try {
-      const sess =
-        pairingMode === 'sponsor'
-          ? await onStartPairingSponsor(pairingTicketInput || undefined, undefined, sponsorReauth)
-          : await onStartPairingJoiner(joinerName, joinerKind, pairingTicketInput || undefined);
+      const sess = await onStartPairingSponsor(
+        pairingTicketInput || undefined,
+        undefined,
+        sponsorReauth,
+      );
       setPairingSession(sess);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -382,79 +394,34 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
           )}
         </div>
 
-        {/* Right: QR Device Pairing (Sponsor & Joiner + 8-digit SAS) */}
+        {/* Right: QR Device Pairing (8-digit SAS) */}
         <div className="card">
           <div className="card-header">
             <div className="card-title">
               <QrCode size={14} />
-              QR Device Pairing (Sponsor &amp; Joiner + 8-digit SAS)
+              Add a Device (QR + 8-digit SAS)
             </div>
           </div>
 
-          <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
-            <button
-              type="button"
-              className={`btn btn-sm ${pairingMode === 'sponsor' ? 'btn-primary' : ''}`}
-              onClick={() => {
-                setPairingMode('sponsor');
-                setPairingSession(null);
-              }}
+          <div className="grid-2" style={{ marginBottom: 10 }}>
+            <select
+              className="select"
+              value={sponsorReauthKind}
+              onChange={(e) => setSponsorReauthKind(e.target.value as 'passphrase' | 'hardwareKey')}
             >
-              Sponsor (Add Device)
-            </button>
-            <button
-              type="button"
-              className={`btn btn-sm ${pairingMode === 'joiner' ? 'btn-primary' : ''}`}
-              onClick={() => {
-                setPairingMode('joiner');
-                setPairingSession(null);
-              }}
-            >
-              Joiner (Enroll This Device)
-            </button>
-          </div>
-
-          {pairingMode === 'sponsor' && (
-            <div className="grid-2" style={{ marginBottom: 10 }}>
-              <select
-                className="select"
-                value={sponsorReauthKind}
-                onChange={(e) => setSponsorReauthKind(e.target.value as 'passphrase' | 'hardwareKey')}
-              >
-                <option value="passphrase">Re-auth: Passphrase</option>
-                <option value="hardwareKey">Re-auth: Hardware Key</option>
-              </select>
-              {sponsorReauthKind === 'passphrase' && (
-                <input
-                  type="password"
-                  className="input"
-                  placeholder="Keyring passphrase (required to sponsor)"
-                  value={sponsorReauthPassphrase}
-                  onChange={(e) => setSponsorReauthPassphrase(e.target.value)}
-                />
-              )}
-            </div>
-          )}
-
-          {pairingMode === 'joiner' && (
-            <div className="grid-2" style={{ marginBottom: 10 }}>
+              <option value="passphrase">Re-auth: Passphrase</option>
+              <option value="hardwareKey">Re-auth: Hardware Key</option>
+            </select>
+            {sponsorReauthKind === 'passphrase' && (
               <input
-                type="text"
+                type="password"
                 className="input"
-                placeholder="Device Name"
-                value={joinerName}
-                onChange={(e) => setJoinerName(e.target.value)}
+                placeholder="Keyring passphrase (required to sponsor)"
+                value={sponsorReauthPassphrase}
+                onChange={(e) => setSponsorReauthPassphrase(e.target.value)}
               />
-              <select
-                className="select"
-                value={joinerKind}
-                onChange={(e) => setJoinerKind(e.target.value as 'full' | 'machine')}
-              >
-                <option value="full">Full Device</option>
-                <option value="machine">Machine Device</option>
-              </select>
-            </div>
-          )}
+            )}
+          </div>
 
           <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
             <input
@@ -572,22 +539,24 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
             <button
               type="button"
               className="btn btn-sm"
-              onClick={async () => {
-                const removed = await onSweepVault(selectedVault);
-                setBanner(`Swept ${removed.length} expired grant(s) and rotated revoked devices.`);
-                await loadAll();
-              }}
+              onClick={() =>
+                void changeVault(async () => {
+                  const removed = await onSweepVault(selectedVault);
+                  return `Swept ${removed.length} expired grant(s) and rotated revoked devices.`;
+                })
+              }
             >
               Sweep Expired
             </button>
             <button
               type="button"
               className="btn btn-sm"
-              onClick={async () => {
-                const epoch = await onRotateVault(selectedVault);
-                setBanner(`Rotated vault key to epoch ${epoch}.`);
-                await loadAll();
-              }}
+              onClick={() =>
+                void changeVault(async () => {
+                  const epoch = await onRotateVault(selectedVault);
+                  return `Rotated vault key to epoch ${epoch}.`;
+                })
+              }
             >
               Rotate Key
             </button>
@@ -622,7 +591,7 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
           >
             <div style={{ fontSize: 12, marginBottom: 6 }}>
               DID: <span className="mono">{checkedAccount.did}</span> · Fingerprint:{' '}
-              <span className="mono">{checkedAccount.fingerprint.slice(0, 24)}...</span>
+              <span className="mono" style={{ wordBreak: 'break-all' }}>{checkedAccount.fingerprint}</span>
             </div>
             {(!checkedAccount.confirmed || inviteRole === 'owner') && (
               <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
@@ -710,11 +679,12 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
               <button
                 type="button"
                 className="btn btn-danger btn-sm"
-                onClick={async () => {
-                  await onUnshareVault(selectedVault, m.did);
-                  setBanner(`Removed ${m.did} and rotated vault key.`);
-                  await loadAll();
-                }}
+                onClick={() =>
+                  void changeVault(async () => {
+                    await onUnshareVault(selectedVault, m.did);
+                    return `Removed ${m.did} and rotated vault key.`;
+                  })
+                }
               >
                 Remove &amp; Rotate
               </button>

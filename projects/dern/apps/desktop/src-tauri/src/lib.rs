@@ -66,7 +66,6 @@ pub fn run_tauri_app() -> std::result::Result<(), Box<dyn std::error::Error>> {
             commands::tauri_commands::get_device_tree,
             commands::tauri_commands::revoke_device,
             commands::tauri_commands::start_pairing_sponsor,
-            commands::tauri_commands::start_pairing_joiner,
             commands::tauri_commands::pairing_status,
             commands::tauri_commands::respond_pairing,
             commands::tauri_commands::list_members,

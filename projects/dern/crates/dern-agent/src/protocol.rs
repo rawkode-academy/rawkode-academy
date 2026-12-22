@@ -421,10 +421,24 @@ impl Drop for ItemDetail {
 
 impl ZeroizeOnDrop for ItemDetail {}
 
+/// The item, and the version of it, that a `PutItem` replaces.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemRevision {
+    /// Stable item identifier.
+    pub item_id: String,
+    /// Version the new content was made from.
+    pub version: u64,
+}
+
 /// Item write payload for `PutItem`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PutItemPayload {
+    /// The item to update. Without it the item is new, and a name already in
+    /// use is refused.
+    #[serde(default)]
+    pub replaces: Option<ItemRevision>,
     /// Item display name.
     pub name: String,
     /// Item type (e.g. `#Login`).
@@ -463,6 +477,7 @@ impl std::fmt::Debug for PutItemPayload {
 
 impl Zeroize for PutItemPayload {
     fn zeroize(&mut self) {
+        self.replaces.zeroize();
         self.name.zeroize();
         self.kind.zeroize();
         while let Some((mut k, mut v)) = self.fields.pop_first() {
@@ -1283,6 +1298,12 @@ pub enum AgentRequest {
         /// Item name or stable item ID.
         name_or_id: String,
     },
+    /// Copy a secret to the clipboard: marked concealed, wiped after 30
+    /// seconds and on every lock. The browser cannot do either itself.
+    CopySecret {
+        /// The secret to copy.
+        text: String,
+    },
     /// Evaluate and return a vault's validated environment variables.
     EnvForVault {
         /// Vault name or `at:space/...` reference.
@@ -1409,6 +1430,7 @@ impl std::fmt::Debug for AgentRequest {
                 .field("vault", vault)
                 .field("name_or_id", name_or_id)
                 .finish(),
+            Self::CopySecret { .. } => f.write_str("AgentRequest::CopySecret { .. }"),
             Self::EnvForVault { vault } => f
                 .debug_struct("AgentRequest::EnvForVault")
                 .field("vault", vault)
@@ -1495,6 +1517,7 @@ impl Zeroize for AgentRequest {
                 vault.zeroize();
                 item.zeroize();
             }
+            Self::CopySecret { text } => text.zeroize(),
             Self::EnvForVault { vault } | Self::ResolveVault { vault } => vault.zeroize(),
             Self::CreatePasskey { vault, request } => {
                 vault.zeroize();

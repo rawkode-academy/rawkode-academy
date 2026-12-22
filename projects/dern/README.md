@@ -102,7 +102,7 @@ apps (`apps/desktop`, `apps/extension`, `apps/android`, `ios/`).
 | `dern-atproto` | `crates/dern-atproto` | PDS adapter: `AtprotoNetwork`, `Session`, loopback OAuth (`PAR`, `PKCE S256`, `ES256 DPoP`, singleflight refresh), `PlcResolver` (`did:plc:` / `did:web:`), identity space reads, writes and read grants, RFC 9421 `SpaceCredentials`, SSRF guards, Jetstream `EventStream`, PDS purge inventory/reset |
 | `dern-pairing` | `crates/dern-pairing` | `PairingChannel` (`MailboxChannel` / `MemoryChannel`), `SponsorHooks` / `JoinerHooks`, `drive_sponsor` / `drive_joiner`, and `PairingTicket` (`dernpair:...` + QR) |
 | `dern-cue` | `crates/dern-cue` | `CueEvaluator` on [rscue](https://github.com/rawkode/rscue) (pure Rust, pinned git rev) over a wiped-on-drop in-memory file system; refuses registry dependencies, enforces source size, timeout/output/depth/node budgets and refuses a config's new evaluations while its timed-out ones still run (with a process-wide backstop); 20 optional built-in `core_types`, `redact_secrets` error scrubbing, and `Workspace` working copy (`pull` / `push`) |
-| `dern-agent` | `crates/dern-agent` | Unlock daemon (`AgentServer`/`AgentClient`, idle TTL, sleep-jump/OS lock auto-lock, `Zeroize`), OS `KeyProtector`s (macOS Keychain, Linux Secret Service/`keyctl`, Windows DPAPI, FIDO2 `hmac-secret`), `ConcealedClipboard`, OpenSSH `SSH_AUTH_SOCK` + Git `SSHSIG` (`ssh-key` 0.7 with `ssh-mldsa44-ed25519`, `ssh-ed25519`, `ecdsa-sha2-nistp256`, explicit `no-rsa` deferral; keys load from OpenSSH and PKCS#8, which is what 1Password exports), and `dern-nmh`; it opens no TCP listener, only local IPC sockets and Native Messaging over standard input and output |
+| `dern-agent` | `crates/dern-agent` | Unlock daemon (`AgentServer`/`AgentClient`, idle TTL, sleep-jump/OS lock auto-lock, `Zeroize`), OS `KeyProtector`s (macOS Keychain, Linux Secret Service, Windows DPAPI, FIDO2 `hmac-secret`), `ConcealedClipboard`, OpenSSH `SSH_AUTH_SOCK` + Git `SSHSIG` (`ssh-key` 0.7 with `ssh-mldsa44-ed25519`, `ssh-ed25519`, `ecdsa-sha2-nistp256`, explicit `no-rsa` deferral; keys load from OpenSSH and PKCS#8, which is what 1Password exports), and `dern-nmh`; it opens no TCP listener, only local IPC sockets and Native Messaging over standard input and output |
 | `dern-session` | `crates/dern-session` | Sans-IO security policy every client shares: boot-clock session deadlines and lock reasons, the lock generation, the wrong-secret limiter, clipboard policy, re-auth tickets, and the secret-field, file-name, website-icon and autofill rules and trusted browsers ([client conformance](docs/client-conformance.md)) |
 | `dern-watchtower` | `crates/dern-watchtower` | `WatchtowerEngine`: k-Anonymity HIBP `/range` (`Add-Padding: true`), local password strength scorer, ephemeral `HKDF`/`HMAC-SHA256` reuse detector, `http://` checks, offline `2fa.directory` / `passkeys.directory`, lifecycle alerts, and `WatchtowerDismissal`s |
 | `dern-import` | `crates/dern-import` | Importers (`.1pux`, 1P CSV, Bitwarden JSON/CSV, `keepass` `.kdbx` v3/v4 with pre-decryption `ImportLimits`, Apple/Chrome/Edge/Firefox CSV, `.env`, JSON secrets, FIDO CXF), dry-run `ImportPreview` & conflict policies, `.dern-backup` archives, and `ExportAuthorization`-gated plaintext CSV/JSON export (CSV is spreadsheet-safe by default: cells starting with `=`, `+`, `-`, `@`, tab or CR get a leading `'`; `dern export --format plaintext-csv --exact` or `exactCsv: true` on mobile writes exact values for migration) |
@@ -176,7 +176,11 @@ specs (see [docs/security-design.md](docs/security-design.md) for details):
 - **Authority-only membership log & crash-resumable rotation.** Only the
   vault authority's devices sign `MembershipLog` entries. `Rotation` persists
   plans encrypted in `TursoTrustStore` before each step and performs a
-  pre-`Activating` delta re-sync so earlier racing writes are carried over. When
+  pre-`Activating` delta re-sync so earlier racing writes are carried over. An
+  item saved between that sync and the new entry is written again under the
+  new key by the next of the writer's or owner's devices to open the vault,
+  and an item the host stops returning is carried over from the copy a device
+  keeps. When
   two of the authority's devices change a vault at once, one of them gets a
   conflict error and starts again. A
   non-owner's item that the owner re-encrypts keeps its `origin`, so it still
@@ -269,6 +273,7 @@ dern item get Personal github --field password
 dern item get Personal bank --field 'Security:Memorable word'  # a custom field, by label or Section:Label
 dern item edit Personal github --tag dev --favorite --url https://github.com
 dern item edit Personal github --editor         # 0600 zero-wiped $EDITOR session
+dern item edit Personal github --name GitHub    # same item: keeps its history and attachments
 dern item search github
 
 # TOTP & unified generator (password, passphrase, pin, token, ssh)
@@ -314,6 +319,10 @@ someone picks a branch with `dern item resolve`, Dern refuses ordinary edits,
 trash and favourite changes to that item on every client, so no edit can
 quietly bury the other branch. Writes from two devices of one account never
 conflict: the second lands on top of the first, and both stay in the history.
+A key rotation keeps an open conflict open.
+
+`dern vault compact` deletes old versions, but keeps a small record that an
+item was deleted, so an old copy in another member's repo cannot bring it back.
 
 ### 3. Secret References, Injection, `run`, Plugins & Completions
 
@@ -616,8 +625,10 @@ cannot retrieve a change that has only been saved locally.
 
 Dern retries while unlocked and resumes on unlock. Publication checks current
 membership, key rotation and the original item version. Conflicting drafts
-stay in the outbox. Shared links must be edited in the source vault. Opening
-a new vault, changing membership and registering passkeys still require the
+stay in the outbox. Shared links must be edited in the source vault. Saving an
+edit is refused when the item has changed since you opened it, and so is a
+name another item in the vault already has: neither replaces what is there.
+Opening a new vault, changing membership and registering passkeys still require the
 network.
 
 On a phone with a screen lock, set-up protects the keyring with a Keystore

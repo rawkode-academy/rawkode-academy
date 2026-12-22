@@ -24,6 +24,7 @@ import academy.rawkode.dern.core.UrlBindingEntry
 import academy.rawkode.dern.data.BoundedBytes
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.DocumentIo
+import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.SensitiveClipboard
 import android.net.Uri
@@ -203,7 +204,7 @@ class FakeItemDetailSource(var detail: ItemDetail = loginDetail()) : ItemDetailS
         calls += "deleteAttachment:$blobId"
     }
 
-    override suspend fun saveItem(vault: String, itemId: String, input: RichItemInput): ItemDetail {
+    override suspend fun saveItem(edited: EditedItem, input: RichItemInput): ItemDetail {
         calls += "save"
         saved += input
         return detail.copy(name = input.name)

@@ -41,7 +41,7 @@ public struct AddDeviceProgressState: Equatable, Sendable {
 }
 
 public enum SharingPromptState: Identifiable, Equatable {
-    case compareAccount(check: AccountCheck, joining: Bool, reference: String?, vaultRef: String?, role: String?, itemName: String?, expiresIn: UInt64?)
+    case compareAccount(check: AccountCheck, joining: Bool, reference: String?, vaultRef: String?, role: String?, nameOrId: String?, expiresIn: UInt64?)
     case showInvite(invite: ShareInvite, did: String)
 
     public var id: String {
@@ -90,6 +90,10 @@ public final class DernAppModel {
     public var itemFilter: ItemFilter = .active
 
     public var selectedItem: ItemDetail?
+    /// Where `selectedItem` was opened from: the vault, and the id of the item
+    /// there. For a shared item that is its link, so it differs from the
+    /// vault and id of the item itself.
+    public private(set) var openedItem: (vault: String, itemId: String)?
     public var itemTypes: [ItemTypeInfo] = []
     public var itemHistory: [ItemHistoryVersion] = []
     public var itemDiff: [ItemVersionDiffEntry] = []
@@ -441,16 +445,32 @@ public final class DernAppModel {
                 screen = .unlocked
                 await loadUnlockedWorkspace(syncNetwork: true)
             } catch is CancellationError {
-                staged?.rollback()
+                await keepOrRollBack(staged)
                 oauthController.dismissActiveSession()
                 setupProgress = SetupProgressState()
             } catch {
-                staged?.rollback()
+                await keepOrRollBack(staged)
                 oauthController.dismissActiveSession()
                 setupProgress = SetupProgressState()
                 errorMessage = DernBridge.message(of: error)
             }
             self.setupListener = nil
+        }
+    }
+
+    /// Ends a failed use of a new device key. The call can fail after the
+    /// keyring was sealed with that key, in a later step of a set-up. Then the
+    /// key stays, or nothing opens the keyring again.
+    private func keepOrRollBack(_ staged: StagedDeviceKey?) async {
+        guard let staged else { return }
+        if await client.keyringOpensWith(protection: .deviceKey(key: staged.keyData)) {
+            do {
+                try staged.commit()
+            } catch {
+                errorMessage = DernBridge.message(of: error)
+            }
+        } else {
+            staged.rollback()
         }
     }
 
@@ -558,7 +578,7 @@ public final class DernAppModel {
                     try staged.commit()
                     appliedBiometryCurrentSet = staged.biometryCurrentSetOnly
                 } catch {
-                    staged.rollback()
+                    await keepOrRollBack(staged)
                     throw error
                 }
             }
@@ -785,42 +805,56 @@ public final class DernAppModel {
     /// item on screen under this one's vault.
     @ObservationIgnored private var openItemGeneration = 0
 
-    public func openItem(vaultRef: String, name: String) async {
+    public func openItem(vaultRef: String, itemId: String) async {
         let lockGen = lockGeneration
         guard screen == .unlocked else { return }
         openItemGeneration += 1
         let generation = openItemGeneration
-        // Loaders match the selection by name alone; clear it so a previous
-        // item (perhaps from another vault) is never shown, or edited and
-        // saved, under this vault while the load runs or after it fails.
+        // Clear the selection so a previous item (perhaps from another vault)
+        // is never shown, or edited and saved, under this vault while the load
+        // runs or after it fails.
         selectedItem = nil
+        openedItem = (vaultRef, itemId)
         await performBusyAction {
             if let v = vaults.first(where: { $0.reference == vaultRef }) {
                 selectedVault = v
             }
-            let detail = try await client.item(vault: vaultRef, name: name)
+            let detail = try await client.item(vault: vaultRef, name: itemId)
             guard lockGen == lockGeneration, screen == .unlocked, generation == openItemGeneration else { return }
             selectedItem = detail
         }
     }
 
-    public func saveRichItem(vault: VaultSummary, originalName: String?, input: RichItemInput) async -> Bool {
+    /// The selected item, if it was opened as `itemId` in `vaultRef`. Names
+    /// can repeat, so they never decide which item a screen shows.
+    public func openedDetail(itemId: String, in vaultRef: String) -> ItemDetail? {
+        guard let openedItem, openedItem == (vaultRef, itemId) else { return nil }
+        return selectedItem
+    }
+
+    /// What finds `detail` in `vault`: its id, or its link's id when it is
+    /// shared from another vault.
+    public func itemId(of detail: ItemDetail, in vault: VaultSummary) -> String {
+        if detail.vault != vault.reference, let openedItem, openedItem.vault == vault.reference {
+            return openedItem.itemId
+        }
+        return detail.itemId
+    }
+
+    public func saveRichItem(vault: VaultSummary, edited: ItemDetail?, input: RichItemInput) async -> Bool {
         recordUserActivity()
         busy = true
         defer { busy = false }
-        let existingId = selectedItem?.itemId.isEmpty == false ? selectedItem?.itemId : nil
         do {
-            let renamedFrom = originalName.flatMap { $0 != input.name ? $0 : nil }
-            // A rename saves from the item under its old name, so passkey
-            // private keys the editor never saw are kept.
+            // An edit, a rename included, changes the item in place, so its
+            // history, attachments and passkey private keys are kept. An item
+            // that changed since it was opened is refused, not overwritten.
             let saved: ItemDetail
-            if let renamedFrom {
-                saved = try await client.putRenamedRichItem(vault: vault.reference, originalName: renamedFrom, input: input)
+            if let edited {
+                saved = try await client.updateRichItem(vault: edited.vault, itemId: edited.itemId, version: edited.version, input: input)
             } else {
                 saved = try await client.putRichItem(vault: vault.reference, input: input)
-            }
-            if let renamedFrom {
-                try await client.deleteItem(vault: vault.reference, name: renamedFrom)
+                openedItem = (saved.vault, saved.itemId)
             }
             selectedItem = saved
             await loadVaultContents(vault)
@@ -831,9 +865,10 @@ public final class DernAppModel {
             if DernBridge.isOfflineNetworkError(error) {
                 do {
                     _ = try await client.queueOfflineWrite(
-                        vault: vault.reference,
-                        itemId: existingId,
-                        opKind: "upsert",
+                        vault: edited?.vault ?? vault.reference,
+                        itemId: edited?.itemId,
+                        itemVersion: edited?.version,
+                        opKind: "save",
                         item: input
                     )
                     await refreshOutboxAndConflicts()
@@ -854,7 +889,7 @@ public final class DernAppModel {
             let next = !detail.favorite
             let idOrName = detail.itemId.isEmpty ? detail.name : detail.itemId
             try await client.setItemFavorite(vault: vault.reference, nameOrId: idOrName, favorite: next)
-            selectedItem = try await client.item(vault: vault.reference, name: detail.name)
+            selectedItem = try await client.item(vault: vault.reference, name: idOrName)
             await loadVaultContents(vault)
         }
     }
@@ -864,7 +899,7 @@ public final class DernAppModel {
             let next = !detail.archived
             let idOrName = detail.itemId.isEmpty ? detail.name : detail.itemId
             try await client.setItemArchived(vault: vault.reference, nameOrId: idOrName, archived: next)
-            selectedItem = try await client.item(vault: vault.reference, name: detail.name)
+            selectedItem = try await client.item(vault: vault.reference, name: idOrName)
             await loadVaultContents(vault)
             noticeMessage = next ? "Moved to Archive" : "Restored from Archive"
         }
@@ -873,7 +908,7 @@ public final class DernAppModel {
     public func trashOrUnlinkItem(vault: VaultSummary, detail: ItemDetail) async {
         await performBusyAction {
             if detail.vault != vault.reference {
-                try await client.deleteItem(vault: vault.reference, name: detail.name)
+                try await client.deleteItem(vault: vault.reference, nameOrId: itemId(of: detail, in: vault))
                 selectedItem = nil
                 await loadVaultContents(vault)
                 await refreshAutofillAndPasskeyCaches()
@@ -892,6 +927,7 @@ public final class DernAppModel {
                     _ = try await client.queueOfflineWrite(
                         vault: vault.reference,
                         itemId: idOrName,
+                        itemVersion: nil,
                         opKind: "trash",
                         item: nil
                     )
@@ -1056,7 +1092,7 @@ public final class DernAppModel {
                     reference: clean,
                     vaultRef: nil,
                     role: nil,
-                    itemName: nil,
+                    nameOrId: nil,
                     expiresIn: nil
                 )
             }
@@ -1095,7 +1131,7 @@ public final class DernAppModel {
                     reference: nil,
                     vaultRef: vault.reference,
                     role: role,
-                    itemName: nil,
+                    nameOrId: nil,
                     expiresIn: expiresIn
                 )
             }
@@ -1104,7 +1140,7 @@ public final class DernAppModel {
 
     public func startShareItem(
         vault: VaultSummary,
-        itemName: String,
+        nameOrId: String,
         accountHandleOrDid: String,
         role: String,
         expiresIn: UInt64?,
@@ -1118,7 +1154,7 @@ public final class DernAppModel {
             if check.confirmed {
                 let invite = try await shareItemAuthorized(
                     vaultRef: vault.reference,
-                    name: itemName,
+                    name: nameOrId,
                     did: check.did,
                     role: role,
                     expiresIn: expiresIn,
@@ -1136,7 +1172,7 @@ public final class DernAppModel {
                     reference: nil,
                     vaultRef: vault.reference,
                     role: role,
-                    itemName: itemName,
+                    nameOrId: nameOrId,
                     expiresIn: expiresIn
                 )
             }
@@ -1144,7 +1180,7 @@ public final class DernAppModel {
     }
 
     public func confirmSharingFingerprintMatch(_ prompt: SharingPromptState, reauthPassphrase: String? = nil) async {
-        guard case let .compareAccount(check, joining, reference, vaultRef, role, itemName, expiresIn) = prompt else {
+        guard case let .compareAccount(check, joining, reference, vaultRef, role, nameOrId, expiresIn) = prompt else {
             return
         }
         let lockGen = lockGeneration
@@ -1166,10 +1202,10 @@ public final class DernAppModel {
             try await confirmAccountAuthorized(did: check.did, fingerprint: check.fingerprint, passphrase: reauthPassphrase)
             guard lockGen == lockGeneration, screen == .unlocked else { return }
             if let vaultRef, let role {
-                if let itemName {
+                if let nameOrId {
                     let invite = try await shareItemAuthorized(
                         vaultRef: vaultRef,
-                        name: itemName,
+                        name: nameOrId,
                         did: check.did,
                         role: role,
                         expiresIn: expiresIn,
@@ -1587,7 +1623,7 @@ public final class DernAppModel {
 
     /// Requires a fresh Secure Enclave unwrap or the current passphrase
     /// before exporting: whoever asks also chooses the backup's password.
-    public func exportDernBackup(password: String, passphrase: String? = nil) async -> Data? {
+    public func exportDernBackup(password: String, passphrase: String? = nil) async -> DernBackupExport? {
         recordUserActivity()
         busy = true
         defer { busy = false }

@@ -32,12 +32,14 @@ data class BackupSelection(val displayName: String, val header: BackupHeaderSumm
  * The backup screen.
  *
  * @property saved the header of the backup just written to a file.
+ * @property savedWarnings why that backup may be missing items.
  * @property selection the backup file chosen for a restore.
  * @property restored what the last restore wrote.
  */
 data class BackupUiState(
     val creating: Boolean = false,
     val saved: BackupHeaderSummary? = null,
+    val savedWarnings: List<String> = emptyList(),
     val selection: BackupSelection? = null,
     val duplicatePolicy: ImportDuplicatePolicy = DEFAULT_DUPLICATE_POLICY,
     val restoring: Boolean = false,
@@ -113,9 +115,10 @@ class BackupViewModel(
             mutableState.update { it.copy(errorMessage = BACKUP_PASSWORD_MISMATCH_TEXT) }
             return
         }
-        mutableState.update { it.copy(creating = true, saved = null, restored = null, errorMessage = null) }
+        mutableState.update { it.copy(creating = true, saved = null, savedWarnings = emptyList(), restored = null, errorMessage = null) }
         job = viewModelScope.launch {
             var header: BackupHeaderSummary? = null
+            var warnings = emptyList<String>()
             try {
                 val document = dependencies.documents.exportToDocument(
                     lock = dependencies.lock,
@@ -126,9 +129,11 @@ class BackupViewModel(
                     val scope = ReauthenticationScope.ExportBackup
                     val passphraseRequired = dependencies.reauthenticator.method() == ReauthenticationMethod.Passphrase
                     val passphrase = prompts.reauthenticate(scope, passphraseRequired)
-                    val bytes = dependencies.reauthenticator.withReauthentication(scope, passphrase, false) { ticket ->
+                    val backup = dependencies.reauthenticator.withReauthentication(scope, passphrase, false) { ticket ->
                         dependencies.operations.exportDernBackup(ticket, backupPassword.text())
                     }
+                    val bytes = backup.contents
+                    warnings = backup.warnings
                     // The header is unencrypted and authenticated; reading it
                     // checks the bytes before they are written.
                     header = try {
@@ -142,7 +147,13 @@ class BackupViewModel(
                     }
                     bytes
                 }
-                mutableState.update { it.copy(creating = false, saved = header.takeIf { document != null }) }
+                mutableState.update {
+                    if (document == null) {
+                        it.copy(creating = false)
+                    } else {
+                        it.copy(creating = false, saved = header, savedWarnings = warnings)
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: PromptDismissed) {

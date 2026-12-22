@@ -11,6 +11,7 @@ import academy.rawkode.dern.core.UrlBindingEntry
 import academy.rawkode.dern.data.BoundedBytes
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.DocumentContent
+import academy.rawkode.dern.data.edited
 import academy.rawkode.dern.data.exportToDocument
 import academy.rawkode.dern.security.SecretInput
 import android.webkit.MimeTypeMap
@@ -338,7 +339,7 @@ class ItemDetailViewModel(
                 ?.getOrNull() ?: return@busy
             val saved = guarded(lockEpoch, ::fail) {
                 val existing = source.item(vault, itemId)
-                source.saveItem(vault, itemId, ContactCards.input(contact, existing))
+                source.saveItem(existing.edited(), ContactCards.input(contact, existing))
             }?.getOrNull() ?: return@busy
             dependencies.contactCardLinks.save(
                 ContactCardLink(
@@ -385,7 +386,7 @@ class ItemDetailViewModel(
                 val existing = source.item(vault, itemId)
                 val publicKey = existing.fields.firstOrNull { it.key == PUBLIC_KEY_FIELD }?.value.orEmpty()
                 val generated = source.generateSshKey(SshKeys.algorithmOf(publicKey), SshKeys.commentOf(publicKey))
-                source.saveItem(vault, itemId, SshKeys.replaced(existing, generated))
+                source.saveItem(existing.edited(), SshKeys.replaced(existing, generated))
             }?.getOrNull() ?: return@busy
             effects.trySend(ItemDetailEffect.Message(ItemDetailTexts.NEW_SSH_KEY_SAVED))
             reload()

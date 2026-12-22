@@ -6,7 +6,7 @@
 //!   detection, OS sleep/screen-lock watchers, and immediate secret zeroization
 //!   on lock.
 //! * [`protectors`]: macOS Keychain (`MacOsKeychainProtector`), Linux
-//!   Secret Service / `keyctl` (`LinuxSecretServiceProtector`), Windows DPAPI
+//!   Secret Service (`LinuxSecretServiceProtector`), Windows DPAPI
 //!   (`WindowsDpapiProtector`), FIDO2 `hmac-secret` (`Fido2HmacSecretProtector`),
 //!   and multi-account [`AgentKeyringStore`].
 //! * [`clipboard`]: [`ConcealedClipboard`] with timed auto-clear and immediate
@@ -53,12 +53,12 @@ pub use nmh::{
 pub use protectors::{
     AgentKeyringStore, AnyAgentProtector, BoundKeychain, CommandOutput, CommandRunner, Fido2Driver,
     Fido2HmacSecretProtector, Fido2TokenCliDriver, InMemoryFido2Driver, KeychainStore,
-    LinuxKeyringBackend, LinuxSecretServiceProtector, MacOsKeychainProtector, SystemCommandRunner,
-    SystemKeychain, WindowsDpapiProtector,
+    LinuxSecretServiceProtector, MacOsKeychainProtector, SystemCommandRunner, SystemKeychain,
+    WindowsDpapiProtector,
 };
 pub use protocol::{
     ActionApproval, ActionKind, AgentRequest, AgentResponse, AgentStatus, EnvResult, ForwardedPeer,
-    ItemDetail, ItemSearchResult, LockReason, NmhWireMessage, PairingCodeAction,
+    ItemDetail, ItemRevision, ItemSearchResult, LockReason, NmhWireMessage, PairingCodeAction,
     PasskeyAssertionPayload, PasskeyAssertionResult, PasskeyCreatePayload, PasskeyCreatedResult,
     PendingPairing, ProfileInfo, PutItemPayload, SshSignPayload, SshSignResult, TotpResult,
     UnlockMethod, VaultSummary,

@@ -146,7 +146,7 @@ async fn a_presence_signed_ticket_exports_once() {
         .export_dern_backup_with_reauth(t, "backup password".into())
         .await
         .unwrap();
-    let header = dern_mobile::inspect_dern_backup(backup).unwrap();
+    let header = dern_mobile::inspect_dern_backup(backup.contents).unwrap();
     assert_eq!(header.account_did.as_deref(), Some(DID));
 }
 

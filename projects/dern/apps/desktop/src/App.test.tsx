@@ -3,6 +3,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { createPreviewHost } from './api/previewHost';
 
+async function unlock(api: ReturnType<typeof createPreviewHost>) {
+  render(<App api={api} />);
+  const input = await screen.findByLabelText('Master Passphrase');
+  fireEvent.change(input, { target: { value: 'test-passphrase' } });
+  fireEvent.click(screen.getByRole('button', { name: /Unlock with Passphrase/i }));
+}
+
 describe('Dern Desktop UI', () => {
   it('unlocks via passphrase, inspects masked item, reveals single field, switches profiles, and locks cleanly', async () => {
     const api = createPreviewHost();
@@ -91,6 +98,64 @@ describe('Dern Desktop UI', () => {
     expect(screen.queryByText('correct-horse-battery-staple-99!')).not.toBeInTheDocument();
   });
 
+  it('says when an action on an item fails', async () => {
+    const api = createPreviewHost();
+    vi.spyOn(api, 'trashItem').mockRejectedValue(new Error('the server is unreachable'));
+    await unlock(api);
+    fireEvent.click(await screen.findByText('GitHub'));
+    await screen.findByText('One-Time Password (TOTP)');
+    const trash = screen.getAllByRole('button', { name: /^Trash$/ }).at(-1)!;
+    fireEvent.click(trash);
+
+    expect(await screen.findByText('the server is unreachable')).toBeInTheDocument();
+    expect(screen.queryByText('Moved item to Trash')).not.toBeInTheDocument();
+  });
+
+  it('never shows a value revealed for one item on another', async () => {
+    const api = createPreviewHost();
+    let answer: (value: { value: string }) => void = () => {};
+    vi.spyOn(api, 'revealField').mockImplementation(
+      () => new Promise((resolve) => (answer = resolve as typeof answer)),
+    );
+    await unlock(api);
+    fireEvent.click(await screen.findByText('GitHub'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Reveal password' }));
+    fireEvent.click(screen.getByText('Analytics Postgres'));
+    await screen.findByRole('heading', { name: 'Analytics Postgres' });
+    await act(async () => answer({ value: 'the password of GitHub' }));
+
+    expect(screen.queryByText('the password of GitHub')).not.toBeInTheDocument();
+  });
+
+  it('runs the audit once and keeps a CUE draft while the countdown renders', async () => {
+    const api = createPreviewHost();
+    const audit = vi.spyOn(api, 'runWatchtower');
+    const load = vi.spyOn(api, 'getCueConfig');
+    await unlock(api);
+    await screen.findByText('GitHub');
+    fireEvent.click(screen.getByRole('button', { name: /^Watchtower$/i }));
+    await screen.findByText('Watchtower Security Audit');
+    await act(() => new Promise((resolve) => setTimeout(resolve, 1300)));
+    expect(audit).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: /CUE Studio/i }));
+    await screen.findByText('CUE Schema Studio');
+    await act(() => new Promise((resolve) => setTimeout(resolve, 1300)));
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it('says when a member could not be removed or a key not rotated', async () => {
+    const api = createPreviewHost();
+    vi.spyOn(api, 'rotateVault').mockRejectedValue(new Error('rotation refused'));
+    await unlock(api);
+    await screen.findByText('GitHub');
+    fireEvent.click(screen.getByRole('button', { name: /Devices & Team/i }));
+    await screen.findByText('MacBook Pro (M4 Max)');
+    fireEvent.click(screen.getByRole('button', { name: /^Rotate Key$/i }));
+
+    expect(await screen.findByText('rotation refused')).toBeInTheDocument();
+  });
+
   it('supports conflict resolution and trash restore/purge workflows', async () => {
     const api = createPreviewHost();
     render(<App api={api} />);
@@ -166,6 +231,11 @@ describe('Dern Desktop UI', () => {
     expect(await screen.findByText('MacBook Pro (M4 Max)')).toBeInTheDocument();
     expect(screen.getByText('Pixel 9 Pro')).toBeInTheDocument();
 
+    // This desktop is already a device: it can add one, never enrol again.
+    expect(screen.queryByRole('button', { name: /Enroll This Device/i })).toBeNull();
+    fireEvent.change(screen.getByPlaceholderText(/Keyring passphrase/i), {
+      target: { value: 'test-passphrase' },
+    });
     fireEvent.click(screen.getByRole('button', { name: /Start Pairing/i }));
     expect(await screen.findByText('4829 1037')).toBeInTheDocument();
     expect(screen.getByLabelText('Pairing QR Code')).toBeInTheDocument();
@@ -175,9 +245,14 @@ describe('Dern Desktop UI', () => {
     // Authorization Host view: 6-digit SAS browser pairing, Passkey UV=1, SSH sign
     fireEvent.click(screen.getByRole('button', { name: /Auth Host/i }));
     expect(await screen.findByText(/Pair Chrome Browser Extension/i)).toBeInTheDocument();
-    expect(screen.getByText('482910')).toBeInTheDocument();
-
+    // The code is the browser's to show: the user types it here, and nothing
+    // is paired without it.
+    expect(screen.queryByText('482910')).not.toBeInTheDocument();
     const approveButtons = screen.getAllByRole('button', { name: /^Approve$/i });
+    fireEvent.click(approveButtons[0]);
+    expect(await screen.findByText(/code mismatch/i)).toBeInTheDocument();
+    expect(screen.queryByText('approved')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/Type the 6-digit code/i), { target: { value: '482 910' } });
     fireEvent.click(approveButtons[0]);
     await waitFor(() => {
       expect(screen.getAllByText('approved').length).toBeGreaterThanOrEqual(1);
@@ -312,8 +387,18 @@ describe('Dern Desktop UI', () => {
     expect(screen.queryByText('bw-secret-no-leak')).not.toBeInTheDocument();
     expect(screen.queryByText('bw-proton-secret')).not.toBeInTheDocument();
 
+    const commit = api.commitImport.bind(api);
+    vi.spyOn(api, 'commitImport').mockImplementation(async (...args) => ({
+      ...(await commit(...args)),
+      warnings: [
+        { vaultName: 'Personal', itemName: 'Proton', code: 'refused', message: 'saved as a note' },
+      ],
+    }));
     fireEvent.click(screen.getByRole('button', { name: /Commit Import/i }));
-    expect(await screen.findByText(/Import Committed Cleanly/i)).toBeInTheDocument();
+    // What an import left out or changed is said, never called clean.
+    expect(await screen.findByText(/Import Committed With Warnings/i)).toBeInTheDocument();
+    expect(screen.getByText(/Personal \/ Proton: saved as a note/)).toBeInTheDocument();
+    expect(screen.queryByText(/Import Committed Cleanly/i)).not.toBeInTheDocument();
 
     // Export encrypted .dern-backup
     fireEvent.change(screen.getByLabelText(/Backup Encryption Password/i), {

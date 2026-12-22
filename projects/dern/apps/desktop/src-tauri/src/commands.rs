@@ -384,18 +384,6 @@ pub mod tauri_commands {
     }
 
     #[tauri::command]
-    pub async fn start_pairing_joiner(
-        state: State<'_, AppState>,
-        device_name: String,
-        kind: String,
-        ticket: Option<String>,
-    ) -> std::result::Result<PairingSessionView, String> {
-        dispatch_start_pairing_joiner(&state.backend, device_name, kind, ticket)
-            .await
-            .map(PairingSessionView::from)
-    }
-
-    #[tauri::command]
     pub async fn pairing_status(
         state: State<'_, AppState>,
         session_id: String,

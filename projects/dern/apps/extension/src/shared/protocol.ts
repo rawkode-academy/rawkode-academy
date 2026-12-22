@@ -16,6 +16,7 @@ export type AgentErrorCode =
   | "unsupported"
   | "pairingRequired"
   | "actionDenied"
+  | "conflict"
   | "protocol"
   | "internal";
 
@@ -123,6 +124,8 @@ export interface ItemDetail {
 }
 
 export interface PutItemPayload {
+  /** The item to update and the version it was read at; absent for a new item. */
+  replaces?: { itemId: string; version: number } | null;
   name: string;
   kind: string;
   fields: Record<string, string>;
@@ -255,6 +258,7 @@ export type AgentRequest =
   | { op: "getItem"; vault: string; name_or_id: string }
   | { op: "putItem"; vault: string; item: PutItemPayload }
   | { op: "getTotp"; vault: string; name_or_id: string }
+  | { op: "copySecret"; text: string }
   | { op: "createPasskey"; vault: string; request: PasskeyCreatePayload }
   | { op: "getPasskeyAssertion"; vault?: string | null; request: PasskeyAssertionPayload };
 
@@ -344,6 +348,7 @@ export type BgRequest =
   | { kind: "bg.searchItems"; query: string; vault?: string | null }
   | { kind: "bg.getItem"; vault: string; nameOrId: string }
   | { kind: "bg.getTotp"; vault: string; nameOrId: string }
+  | { kind: "bg.copySecret"; text: string }
   | { kind: "bg.getPrefs" }
   | { kind: "bg.setPrefs"; prefs: Partial<{ autoCopyTotp: boolean; showInlineIcons: boolean; defaultVault: string | null }> }
   | { kind: "bg.getFrameMatches"; pageUrl: string; includeCardsAndIdentities?: boolean }
@@ -366,6 +371,7 @@ export type BgRequest =
   | { kind: "bg.getFillConfirmation"; token: string }
   | { kind: "bg.answerFillConfirmation"; token: string; approved: boolean }
   | { kind: "bg.getTotpForFill"; vault: string; itemId: string; pageUrl: string }
+  | { kind: "bg.copyTotpForFill"; vault: string; itemId: string; pageUrl: string }
   | {
       kind: "bg.stageCredentialSave";
       pageUrl: string;

@@ -10,6 +10,7 @@ import academy.rawkode.dern.core.VaultItemSummary
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.DernRepository
+import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.data.PendingApproval
 import academy.rawkode.dern.data.ProtectionProvider
 import academy.rawkode.dern.data.ReauthenticationMethod
@@ -102,9 +103,9 @@ interface VaultsSource {
 
     /**
      * Saves an item through the offline outbox and reads it back. With
-     * [itemId] the save replaces that item, else the item named as [input] is.
+     * [edited] the save replaces that version of the item, else it creates one.
      */
-    suspend fun saveItem(vault: String, itemId: String?, input: RichItemInput): ItemDetail
+    suspend fun saveItem(vault: String, edited: EditedItem?, input: RichItemInput): ItemDetail
 }
 
 internal const val CODE_UNAVAILABLE_TEXT = "Confirming with a code is not available here."
@@ -166,8 +167,8 @@ class RepositoryVaultsSource(
 
     override suspend fun item(vault: String, itemId: String): ItemDetail = repository.item(vault, itemId)
 
-    override suspend fun saveItem(vault: String, itemId: String?, input: RichItemInput): ItemDetail {
-        repository.queueOfflineWrite(vault, itemId, "save", input)
-        return repository.item(vault, itemId ?: input.name.trim())
+    override suspend fun saveItem(vault: String, edited: EditedItem?, input: RichItemInput): ItemDetail {
+        repository.saveItem(vault, edited, input)
+        return repository.item(edited?.vault ?: vault, edited?.itemId ?: input.name.trim())
     }
 }

@@ -1322,10 +1322,9 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
         return { vault, itemId: it.itemId, scope, key, value: val };
       }
       if (scope.startsWith('section:')) {
-        const title = scope.slice('section:'.length);
-        const sec = it.sections.find((s) => s.title === title);
-        const f = sec?.fields.find((x) => x.label === key);
-        if (!f) throw new Error(`field ${key} not found`);
+        const [section, field] = scope.slice('section:'.length).split(':').map(Number);
+        const f = it.sections[section]?.fields[field];
+        if (f?.label !== key) throw new Error(`field ${key} not found`);
         return { vault, itemId: it.itemId, scope, key, value: f.value };
       }
       throw new Error('invalid reveal scope');
@@ -1355,7 +1354,14 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
 
     async putItem(input: PutItemInput) {
       requireUnlocked();
-      const existing = items.find((i) => i.vault === input.vault && i.name === input.name.trim());
+      const base = input.replaces;
+      const existing = base ? items.find((i) => i.vault === input.vault && i.itemId === base.itemId) : undefined;
+      if (base && existing?.version !== base.version) {
+        throw new Error(`"${input.name}" was changed since it was opened. Open it again, then edit it`);
+      }
+      if (items.some((i) => i !== existing && !i.trashed && i.vault === input.vault && i.name === input.name.trim())) {
+        throw new Error(`an item named "${input.name.trim()}" already exists in this vault`);
+      }
       const vObj = (vaultsByDid[activeDid] ?? []).find((v) => v.vault === input.vault);
       const nowSec = Math.floor(Date.now() / 1000);
       if (existing) {
@@ -1368,7 +1374,19 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
           }
         }
         existing.version += 1;
+        existing.name = input.name.trim();
         existing.fields = nextFields;
+        const shown = existing.sections;
+        existing.sections = input.sections.map((s) => ({
+          title: s.title,
+          fields: s.fields.map((f) => ({
+            label: f.label,
+            value: f.preservedFrom
+              ? (shown[f.preservedFrom.section]?.fields[f.preservedFrom.field]?.value ?? '')
+              : f.value,
+            kind: f.kind,
+          })),
+        }));
         existing.notes = input.notes;
         existing.tags = input.tags;
         existing.favorite = input.favorite;
@@ -1788,25 +1806,6 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       return session;
     },
 
-    async startPairingJoiner(deviceName: string, kind: string, ticket?: string) {
-      requireUnlocked();
-      const sessionId = randomPreviewId('pair-jn');
-      const session: PairingSession = {
-        sessionId,
-        mode: 'joiner',
-        state: 'AwaitingApproval',
-        ticket: ticket ? null : `dernpair:joiner-${sessionId}`,
-        qrSvg: ticket ? null : SAMPLE_QR_SVG,
-        sasCode: '4829 1037',
-        peerDeviceName: deviceName,
-        peerDeviceKind: kind,
-        peerDeviceId: null,
-        error: null,
-      };
-      pairingSessions[sessionId] = session;
-      return session;
-    },
-
     async pairingStatus(sessionId: string) {
       const s = pairingSessions[sessionId];
       if (!s) throw new Error('pairing session not found');
@@ -1926,7 +1925,7 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
     async resolveApproval(id: string, approved: boolean, confirmCode?: string) {
       const req = approvals.find((a) => a.id === id);
       if (!req) throw new Error('approval request not found');
-      if (approved && req.kind === 'nmhPairing' && req.sasCode && confirmCode && confirmCode.trim() !== req.sasCode) {
+      if (approved && req.kind === 'nmhPairing' && confirmCode?.trim() !== req.sasCode) {
         throw new Error('6-digit SAS pairing confirmation code mismatch');
       }
       req.status = approved ? 'approved' : 'denied';

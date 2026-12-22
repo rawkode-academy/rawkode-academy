@@ -5,6 +5,7 @@ import academy.rawkode.dern.core.AccountInfo
 import academy.rawkode.dern.core.AccountProfileSummary
 import academy.rawkode.dern.core.AttachmentSummary
 import academy.rawkode.dern.core.ClipboardStatus
+import academy.rawkode.dern.core.DernBackupExport
 import academy.rawkode.dern.core.DernBackupHeaderInfo
 import academy.rawkode.dern.core.DernClientInterface
 import academy.rawkode.dern.core.DeviceStatus
@@ -217,6 +218,10 @@ class DernRepository(
 
     /** How the stored keyring is sealed, or `null` when none is stored. */
     override suspend fun unlockMethod(): UnlockMethod? = call(CallKind.Read) { it.unlockMethod() }
+
+    /** Whether [protection] opens the stored keyring. */
+    override suspend fun keyringOpensWith(protection: Protection): Boolean =
+        call(CallKind.Read) { it.keyringOpensWith(protection) }
 
     /**
      * Opens the keyring from the main app. With [presencePublicKey], Rust
@@ -643,13 +648,13 @@ class DernRepository(
         function(CallKind.Read) { it.isSecretField(kind, key) }
 
     /**
-     * Saves an item through the offline outbox, then reads it back. The
-     * write is queued locally and published in the background.
+     * Saves an item through the offline outbox: the write is queued locally
+     * and published in the background. With [edited] it replaces the version
+     * the user edited, and Rust refuses an item that changed since; without,
+     * it creates an item in [vault], and Rust refuses a name already in use.
      */
-    suspend fun saveItem(vault: String, input: RichItemInput): ItemDetail {
-        queueOfflineWrite(vault, itemId = null, opKind = "save", item = input)
-        return item(vault, input.name.trim())
-    }
+    suspend fun saveItem(vault: String, edited: EditedItem?, input: RichItemInput): PendingWriteSummary =
+        queueOfflineWrite(edited?.vault ?: vault, edited?.itemId, edited?.version, "save", input)
 
     /** Deletes an item outright (the app's UI uses Trash instead). */
     suspend fun deleteItem(vault: String, name: String) =
@@ -723,10 +728,11 @@ class DernRepository(
     suspend fun queueOfflineWrite(
         vault: String,
         itemId: String?,
+        itemVersion: ULong?,
         opKind: String,
         item: RichItemInput?,
     ): PendingWriteSummary = call(CallKind.change(PostOperation.ClearLoginIndex, PostOperation.ScheduleSync)) {
-        it.queueOfflineWrite(vault, itemId, opKind, item)
+        it.queueOfflineWrite(vault, itemId, itemVersion, opKind, item)
     }
 
     /** Publishes the outbox now ("Sync now"). */
@@ -956,7 +962,7 @@ class DernRepository(
      * An encrypted `.dern-backup`, authorised by [reauthentication], an
      * [ReauthScope.EXPORT] ticket; written straight to a file.
      */
-    suspend fun exportDernBackup(reauthentication: ReauthTicket, backupPassword: String): ByteArray =
+    suspend fun exportDernBackup(reauthentication: ReauthTicket, backupPassword: String): DernBackupExport =
         call(CallKind.Secret) { it.exportDernBackupWithReauth(reauthentication, backupPassword) }
 
     /** A backup's unencrypted header. Errors never quote the input. */

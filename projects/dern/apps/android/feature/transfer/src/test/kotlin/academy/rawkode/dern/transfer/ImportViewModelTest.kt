@@ -49,6 +49,14 @@ class ImportViewModelTest {
     }
 
     @Test
+    fun warningsThatAreNotListedAreCounted() {
+        assertEquals(listOf("one", "two"), shownWarnings(listOf("one", "two")))
+        val shown = shownWarnings(List(SHOWN_WARNINGS + 3) { "warning $it" })
+        assertEquals(SHOWN_WARNINGS + 1, shown.size)
+        assertEquals("And 3 more, not listed here.", shown.last())
+    }
+
+    @Test
     fun aPickedFileIsDetectedPreviewedAndOnlyThenApplied() {
         val file = csv.copyOf()
         harness.documents.opened = BoundedBytes("passwords.csv", file)

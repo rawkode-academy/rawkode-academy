@@ -17,8 +17,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
 use dern_agent::protectors::{
-    Fido2HmacSecretProtector, Fido2TokenCliDriver, LinuxKeyringBackend,
-    LinuxSecretServiceProtector, MacOsKeychainProtector, WindowsDpapiProtector,
+    Fido2HmacSecretProtector, Fido2TokenCliDriver, LinuxSecretServiceProtector,
+    MacOsKeychainProtector, WindowsDpapiProtector,
 };
 use dern_agent::{
     AgentKeyringStore, AnyAgentProtector, ClipboardBackend, ClockSource, DefaultOsLockWatcher,
@@ -141,6 +141,12 @@ const SYMBOLS: &str = "!#$%&()*+,-./:;<=>?@[]^_{|}~";
 /// Largest file read from another password manager.
 const MAX_IMPORT_FILE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Stands for a masked field the editor left untouched.
+const PRESERVED_FIELD: &str = "__DERN_PRESERVE__";
+
+/// Builds an item's new content from its current one.
+pub type RichItemEdit = Box<dyn FnOnce(&ItemPlaintext) -> dern_core::Result<RichItemInput> + Send>;
+
 /// Object-safe engine boundary abstracting `Engine<N, T, C>` for both live
 /// PDS/Turso production runtime and deterministic in-memory cryptographic tests.
 #[async_trait]
@@ -171,8 +177,16 @@ pub trait EnginePort: Send + Sync {
     ) -> Result<Vec<IndexedItemMeta>>;
     /// Reads and evaluates an item.
     async fn read_item(&self, vault: &VaultRef, name: &str) -> Result<ResolvedItem>;
-    /// Writes a rich item version.
-    async fn put_rich_item(&self, vault: &VaultRef, input: RichItemInput) -> Result<ItemRecord>;
+    /// Creates an item, refusing a name already in use.
+    async fn create_rich_item(&self, vault: &VaultRef, input: RichItemInput) -> Result<ItemRecord>;
+    /// Edits an item in place, refusing if it changed since `version`.
+    async fn update_rich_item(
+        &self,
+        vault: &VaultRef,
+        item_id: &str,
+        version: u64,
+        edit: RichItemEdit,
+    ) -> Result<ItemRecord>;
     /// Soft-deletes an item into Trash.
     async fn trash_item(&self, vault: &VaultRef, name_or_id: &str) -> Result<ItemRecord>;
     /// Restores a trashed item.
@@ -397,8 +411,18 @@ where
         Ok(Engine::read_item(self, vault, name).await?)
     }
 
-    async fn put_rich_item(&self, vault: &VaultRef, input: RichItemInput) -> Result<ItemRecord> {
-        Ok(Engine::put_rich_item(self, vault, input).await?)
+    async fn create_rich_item(&self, vault: &VaultRef, input: RichItemInput) -> Result<ItemRecord> {
+        Ok(Engine::create_rich_item(self, vault, input).await?)
+    }
+
+    async fn update_rich_item(
+        &self,
+        vault: &VaultRef,
+        item_id: &str,
+        version: u64,
+        edit: RichItemEdit,
+    ) -> Result<ItemRecord> {
+        Ok(Engine::update_rich_item(self, vault, item_id, version, edit).await?)
     }
 
     async fn trash_item(&self, vault: &VaultRef, name_or_id: &str) -> Result<ItemRecord> {
@@ -926,17 +950,6 @@ pub trait DesktopFactory: Send + Sync {
             "passphrase re-authentication is not supported by this backend factory".into(),
         ))
     }
-    /// Joins a new device into an account via `JoinerHooks` persistence.
-    async fn join_enroll(
-        &self,
-        _identity: &LocalIdentity,
-        _root: &RootRecord,
-        _label: &str,
-    ) -> Result<()> {
-        Err(DesktopError::Unsupported(
-            "joiner enrollment requires an unlocked or initialized keyring".into(),
-        ))
-    }
     /// Starts an interactive `ATProto` OAuth loopback sign-in session.
     async fn start_oauth_sign_in(
         &self,
@@ -1143,6 +1156,103 @@ async fn build_live_engine(
     Ok(Arc::new(engine))
 }
 
+/// Builds the content to save from an editor's input. `current` is the item
+/// being edited, which holds the values the editor only showed masked.
+fn edited_item(
+    input: &PutItemInput,
+    current: Option<&ItemPlaintext>,
+) -> dern_core::Result<RichItemInput> {
+    let missing =
+        || dern_core::Error::Protocol("the edit keeps a value the item does not have".into());
+    let mut fields = BTreeMap::new();
+    for (key, value) in &input.fields {
+        let key = key.trim();
+        if key.is_empty() || value.is_empty() {
+            continue;
+        }
+        let value = if value == PRESERVED_FIELD {
+            current
+                .and_then(|item| item.fields.get(key))
+                .ok_or_else(missing)?
+        } else {
+            value
+        };
+        fields.insert(key.to_owned(), value.clone());
+    }
+
+    let (mut sections, shown): (Vec<CustomSection>, Vec<CustomSection>) = current
+        .map_or_else(Vec::new, |item| item.sections.clone())
+        .into_iter()
+        .partition(|section| section.title == dern_core::item::PASSKEY_SECTION_TITLE);
+    for section in &input.sections {
+        if section.title == dern_core::item::PASSKEY_SECTION_TITLE {
+            continue;
+        }
+        let mut fields = Vec::with_capacity(section.fields.len());
+        for field in &section.fields {
+            let value = match field.preserved_from {
+                Some(at) => shown
+                    .get(at.section)
+                    .and_then(|section| section.fields.get(at.field))
+                    .map(|field| &field.value)
+                    .ok_or_else(missing)?,
+                None => &field.value,
+            };
+            let label = field.label.trim();
+            if label.is_empty() && value.is_empty() {
+                continue;
+            }
+            fields.push(CustomField {
+                label: label.to_owned(),
+                value: value.clone(),
+                kind: field.kind,
+            });
+        }
+        sections.push(CustomSection {
+            title: section.title.trim().to_owned(),
+            fields,
+        });
+    }
+
+    Ok(RichItemInput {
+        name: input.name.trim().to_owned(),
+        kind: ItemType::parse(input.kind.trim())?,
+        fields,
+        notes: input.notes.clone().filter(|n| !n.trim().is_empty()),
+        tags: input.tags.clone(),
+        favorite: input.favorite,
+        archived: input.archived,
+        urls: input.urls.clone(),
+        sections,
+        attachments: current.map_or_else(Vec::new, |item| item.attachments.clone()),
+    })
+}
+
+/// The custom field at `position`, written `<section>:<field>` and counted as
+/// the item view lists them, which leaves passkeys out. Titles and labels can
+/// repeat, as they do in items imported from other password managers, so
+/// neither names one field. `label` must still be the one shown there, so an
+/// item that changed since never gives another field's value.
+fn custom_field_at<'a>(
+    item: &'a ItemPlaintext,
+    position: &str,
+    label: &str,
+) -> Result<&'a CustomField> {
+    position
+        .split_once(':')
+        .and_then(|(section, field)| {
+            let (section, field): (usize, usize) = (section.parse().ok()?, field.parse().ok()?);
+            item.sections
+                .iter()
+                .filter(|s| s.title != dern_core::item::PASSKEY_SECTION_TITLE)
+                .nth(section)?
+                .fields
+                .get(field)
+        })
+        .filter(|field| field.label == label)
+        .ok_or_else(|| DesktopError::NotFound(format!("custom field {label}")))
+}
+
 fn protector_for_input(input: &UnlockInput) -> Result<Arc<AnyAgentProtector>> {
     match input {
         UnlockInput::Passphrase { passphrase } => {
@@ -1158,11 +1268,7 @@ fn protector_for_input(input: &UnlockInput) -> Result<Arc<AnyAgentProtector>> {
                 Ok(Arc::new(AnyAgentProtector::MacOsKeychain(p)))
             }
             ProtectorKind::SecretService => {
-                let p = LinuxSecretServiceProtector::new(
-                    "academy.rawkode.dern",
-                    "keyring",
-                    LinuxKeyringBackend::Auto,
-                )?;
+                let p = LinuxSecretServiceProtector::new("academy.rawkode.dern", "keyring")?;
                 Ok(Arc::new(AnyAgentProtector::LinuxSecretService(p)))
             }
             ProtectorKind::WindowsDpapi => {
@@ -1287,22 +1393,52 @@ impl LiveDesktopFactory {
     ) -> Result<UnlockedSession> {
         let did = identity.did.clone();
         let label = default_profile_label(Some(&session_cfg), is_first);
-        contents.add_profile(AccountProfile::new(
+        let profile = AccountProfile::new(
             label,
             did.clone(),
             Some(identity.clone()),
             device_state,
             Some(session_cfg.clone()),
-        ))?;
-        contents.switch_profile(&did)?;
-        contents.sync_active_profile();
+        );
+        let add = move |contents: &mut KeyringContents| {
+            let did = profile.did.clone();
+            if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
+                return Err(dern_core::Error::Protocol(
+                    "this account is already set up on this device".into(),
+                ));
+            }
+            contents.add_profile(profile)?;
+            contents.switch_profile(&did)?;
+            contents.sync_active_profile();
+            Ok(contents.clone())
+        };
 
         let store_save = store.clone();
         let prot_save = Arc::clone(&protector);
-        let contents_save = contents.clone();
-        tokio::task::spawn_blocking(move || store_save.save(prot_save.as_ref(), &contents_save))
-            .await
-            .map_err(|e| DesktopError::Internal(format!("keyring save task failed: {e}")))??;
+        let contents = tokio::task::spawn_blocking(move || -> Result<KeyringContents> {
+            // The hardware key and the network took their time since the
+            // keyring was read. Another process may have written a newer
+            // sign-in for another account, so add to what is there now.
+            if store_save.sealed_scheme()?.is_some() {
+                let db_key = contents.db_key.clone();
+                return Ok(store_save.update(prot_save.as_ref(), |stored| {
+                    stored.sync_active_profile();
+                    if stored.profiles().is_empty() && stored.identity.is_none() {
+                        stored.db_key = db_key;
+                    } else if is_first {
+                        return Err(dern_core::Error::Protocol(
+                            "another account was set up here meanwhile; try again".into(),
+                        ));
+                    }
+                    add(stored)
+                })?);
+            }
+            let contents = add(&mut contents)?;
+            store_save.save(prot_save.as_ref(), &contents)?;
+            Ok(contents)
+        })
+        .await
+        .map_err(|e| DesktopError::Internal(format!("keyring save task failed: {e}")))??;
 
         let db_path = self.db_path();
         let engine = build_live_engine(
@@ -1929,95 +2065,19 @@ impl SponsorHooks for DesktopSponsorHooks {
     }
 }
 
-enum JoinerPersistTarget {
-    Unlocked {
-        factory: Arc<dyn DesktopFactory>,
-        session: Arc<Mutex<Option<UnlockedSession>>>,
-        device_name: String,
-        generation: Arc<Generation>,
-        guard: Guard,
-    },
-    Onboarding {
-        auth: Box<AuthenticatedSignIn>,
-        passphrase: Zeroizing<String>,
-        factory: Arc<dyn DesktopFactory>,
-        session_out: Arc<Mutex<Option<UnlockedSession>>>,
-        generation: Arc<Generation>,
-        guard: Guard,
-    },
-}
-
+/// Enrols this desktop during onboarding. Pairing never runs on a device
+/// that already has the account: it would replace the device's own keys.
 struct DesktopJoinerHooks {
     state: Arc<std::sync::Mutex<PairingSessionDto>>,
     approval_tx: Arc<std::sync::Mutex<Option<oneshot::Sender<bool>>>>,
     cancelled: watch::Receiver<bool>,
     commit_started: Arc<AtomicBool>,
-    persist: JoinerPersistTarget,
-}
-
-impl DesktopJoinerHooks {
-    async fn persist_unlocked_live(
-        session: &Mutex<Option<UnlockedSession>>,
-        identity: &LocalIdentity,
-        root: &RootRecord,
-        device_name: &str,
-    ) -> Result<bool> {
-        let (db_path, db_key, store, protector, mut contents) = {
-            let guard = session.lock().await;
-            let Some(s) = guard.as_ref() else {
-                return Err(DesktopError::Locked);
-            };
-            let (Some(db), Some(st), Some(prot)) = (
-                s.live_db_path.clone(),
-                s.keyring_store.clone(),
-                s.protector.clone(),
-            ) else {
-                return Ok(false);
-            };
-            (
-                db,
-                s.contents.0.db_key.clone(),
-                st,
-                prot,
-                s.contents.0.clone(),
-            )
-        };
-        let trust = TursoTrustStore::open(&db_path, &db_key).await?;
-        trust
-            .pin_root(&identity.did, &VerifyingKey::from_bytes(&root.root_key)?)
-            .await?;
-        drop(trust);
-
-        let (state, _) = DeviceState::Fresh
-            .handle(DeviceEvent::BeginPairing)?
-            .0
-            .handle(DeviceEvent::Paired {
-                did: identity.did.clone(),
-                device: identity.device.id(),
-            })?;
-        let profile_label = if device_name.trim().is_empty() {
-            identity.name.clone()
-        } else {
-            device_name.to_owned()
-        };
-        contents.add_profile(AccountProfile::new(
-            profile_label,
-            identity.did.clone(),
-            Some(identity.clone()),
-            state,
-            None,
-        ))?;
-        let contents_save = contents.clone();
-        tokio::task::spawn_blocking(move || store.save(protector.as_ref(), &contents_save))
-            .await
-            .map_err(|e| DesktopError::Internal(format!("keyring save task failed: {e}")))??;
-
-        let mut guard = session.lock().await;
-        if let Some(s) = guard.as_mut() {
-            s.contents = ZeroizingKeyringWrapper(contents);
-        }
-        Ok(true)
-    }
+    auth: AuthenticatedSignIn,
+    passphrase: Zeroizing<String>,
+    factory: Arc<dyn DesktopFactory>,
+    session_out: Arc<Mutex<Option<UnlockedSession>>>,
+    generation: Arc<Generation>,
+    guard: Guard,
 }
 
 #[async_trait]
@@ -2046,53 +2106,21 @@ impl JoinerHooks for DesktopJoinerHooks {
             return Err(dern_core::Error::port("pairing", DesktopError::Locked));
         }
         self.commit_started.store(true, AtomicOrdering::SeqCst);
-        match &self.persist {
-            JoinerPersistTarget::Unlocked {
-                factory,
-                session,
-                device_name,
-                generation,
-                guard,
-            } => {
-                if !generation.still_valid(*guard) || session.lock().await.is_none() {
-                    return Err(dern_core::Error::port("pairing", DesktopError::Locked));
-                }
-                let persisted_live =
-                    Self::persist_unlocked_live(session, identity, root, device_name)
-                        .await
-                        .map_err(|e| dern_core::Error::port("pairing", e))?;
-                if !persisted_live {
-                    factory
-                        .join_enroll(identity, root, device_name)
-                        .await
-                        .map_err(|e| dern_core::Error::port("pairing", e))?;
-                }
-                Ok(())
-            }
-            JoinerPersistTarget::Onboarding {
-                auth,
-                passphrase,
-                factory,
-                session_out,
-                generation,
-                guard,
-            } => {
-                if !generation.still_valid(*guard) {
-                    return Err(dern_core::Error::port("pairing", DesktopError::Locked));
-                }
-                let unlocked = factory
-                    .finish_onboarding_pairing(
-                        auth,
-                        (*passphrase).clone(),
-                        identity.clone(),
-                        root.clone(),
-                    )
-                    .await
-                    .map_err(|e| dern_core::Error::port("pairing", e))?;
-                *session_out.lock().await = Some(unlocked);
-                Ok(())
-            }
+        if !self.generation.still_valid(self.guard) {
+            return Err(dern_core::Error::port("pairing", DesktopError::Locked));
         }
+        let unlocked = self
+            .factory
+            .finish_onboarding_pairing(
+                &self.auth,
+                self.passphrase.clone(),
+                identity.clone(),
+                root.clone(),
+            )
+            .await
+            .map_err(|e| dern_core::Error::port("pairing", e))?;
+        *self.session_out.lock().await = Some(unlocked);
+        Ok(())
     }
 }
 
@@ -3149,7 +3177,7 @@ impl DesktopBackend {
 
         let evaluated = if cur.plaintext.is_active() {
             engine
-                .read_item(&vref, &cur.plaintext.name)
+                .read_item(&vref, &cur.record.item_id)
                 .await
                 .map_or_else(|_| serde_json::json!(&cur.plaintext.fields), |r| r.value)
         } else {
@@ -3366,21 +3394,10 @@ impl DesktopBackend {
             // carry secrets.
             self.reveal_derived_value(engine.as_ref(), &vref, cur, key)
                 .await?
-        } else if let Some(section_title) = scope.strip_prefix("section:") {
-            if section_title == dern_core::item::PASSKEY_SECTION_TITLE {
-                return Err(DesktopError::Unauthorized(
-                    "passkey private keys cannot cross the WebView IPC boundary".into(),
-                ));
-            }
-            cur.plaintext
-                .sections
-                .iter()
-                .find(|s| s.title == section_title)
-                .and_then(|s| s.fields.iter().find(|f| f.label == key))
-                .map(|f| f.value.clone())
-                .ok_or_else(|| {
-                    DesktopError::NotFound(format!("custom field {section_title}.{key}"))
-                })?
+        } else if let Some(position) = scope.strip_prefix("section:") {
+            custom_field_at(&cur.plaintext, position, key)?
+                .value
+                .clone()
         } else {
             return Err(DesktopError::InvalidInput(format!(
                 "unknown reveal scope {scope:?}"
@@ -3419,7 +3436,7 @@ impl DesktopBackend {
         if item.plaintext.fields.contains_key(key) || !item.plaintext.is_active() {
             return Err(not_found());
         }
-        let resolved = engine.read_item(vault, &item.plaintext.name).await?;
+        let resolved = engine.read_item(vault, &item.record.item_id).await?;
         if is_unrevealable_field(resolved.plaintext.kind.as_str(), key) {
             return Err(DesktopError::Unauthorized(
                 "passkey private keys cannot cross the WebView IPC boundary".into(),
@@ -3431,6 +3448,11 @@ impl DesktopBackend {
             .ok_or_else(not_found)?;
         dern_core::schema::validate_module(&config.module)?;
         let view = engine.read_vault(&resolved.vault).await?;
+        // The config sees items by name. One that shows under another item's
+        // name has no derived value of its own.
+        if view.item(&resolved.plaintext.name)?.record.item_id != resolved.item_id {
+            return Err(not_found());
+        }
 
         let mut unrevealable = Vec::new();
         let mut items: BTreeMap<String, ItemData> = BTreeMap::new();
@@ -3530,21 +3552,8 @@ impl DesktopBackend {
                 Zeroizing::new(v),
                 item_field_is_secret(&cur.plaintext.kind, key, cfg.as_ref()),
             )
-        } else if let Some(section_title) = scope.strip_prefix("section:") {
-            if section_title == dern_core::item::PASSKEY_SECTION_TITLE {
-                return Err(DesktopError::Unauthorized(
-                    "passkey private keys cannot be copied".into(),
-                ));
-            }
-            let field = cur
-                .plaintext
-                .sections
-                .iter()
-                .find(|s| s.title == section_title)
-                .and_then(|s| s.fields.iter().find(|f| f.label == key))
-                .ok_or_else(|| {
-                    DesktopError::NotFound(format!("custom field {section_title}.{key}"))
-                })?;
+        } else if let Some(position) = scope.strip_prefix("section:") {
+            let field = custom_field_at(&cur.plaintext, position, key)?;
             (
                 Zeroizing::new(field.value.clone()),
                 fields::is_secret_field(
@@ -3585,100 +3594,26 @@ impl DesktopBackend {
         self.release(guard, code).await
     }
 
-    /// Creates or updates a rich item, preserving masked secret fields when
-    /// untouched (`__DERN_PRESERVE__` or empty on existing secret).
+    /// Creates an item, or updates the one the editor was opened on. An update
+    /// carries over what the editor never saw: masked values left untouched,
+    /// passkeys and attachments.
     pub async fn put_item(&self, input: PutItemInput) -> Result<ItemDetailDto> {
         let engine = self.active_engine().await?;
         let vref = resolve_vault_ref(engine.as_ref(), &input.vault).await?;
-        let view = engine.read_vault(&vref).await?;
-        let existing = view.items().get(input.name.trim()).copied();
-
-        let kind = ItemType::parse(input.kind.trim())?;
-        let mut fields = BTreeMap::new();
-        for (k, v) in &input.fields {
-            let trimmed_k = k.trim();
-            if trimmed_k.is_empty() {
-                continue;
+        let rec = match input.replaces.clone() {
+            Some(base) => {
+                let edit: RichItemEdit =
+                    Box::new(move |current| edited_item(&input, Some(current)));
+                engine
+                    .update_rich_item(&vref, &base.item_id, base.version, edit)
+                    .await?
             }
-            if v == "__DERN_PRESERVE__" {
-                if let Some(prev) = existing.and_then(|e| e.plaintext.fields.get(trimmed_k)) {
-                    fields.insert(trimmed_k.to_owned(), prev.clone());
-                }
-            } else if !v.is_empty() {
-                fields.insert(trimmed_k.to_owned(), v.clone());
+            None => {
+                engine
+                    .create_rich_item(&vref, edited_item(&input, None)?)
+                    .await?
             }
-        }
-
-        let mut sections: Vec<CustomSection> = Vec::new();
-        // Preserve attached passkey sections automatically when updating.
-        if let Some(prev) = existing {
-            for sec in &prev.plaintext.sections {
-                if sec.title == dern_core::item::PASSKEY_SECTION_TITLE {
-                    sections.push(sec.clone());
-                }
-            }
-        }
-        for sec_in in &input.sections {
-            if sec_in.title == dern_core::item::PASSKEY_SECTION_TITLE {
-                continue;
-            }
-            let prev_sec = existing.and_then(|e| {
-                e.plaintext
-                    .sections
-                    .iter()
-                    .find(|s| s.title == sec_in.title)
-            });
-            let mut cf_out = Vec::new();
-            for f in &sec_in.fields {
-                let value = if f.preserve_if_empty && f.value.is_empty() {
-                    prev_sec
-                        .and_then(|ps| ps.fields.iter().find(|pf| pf.label == f.label))
-                        .map_or_default(|pf| pf.value.clone())
-                } else {
-                    f.value.clone()
-                };
-                if !f.label.trim().is_empty() {
-                    cf_out.push(CustomField {
-                        label: f.label.trim().to_owned(),
-                        value,
-                        kind: f.kind,
-                    });
-                }
-            }
-            sections.push(CustomSection {
-                title: sec_in.title.trim().to_owned(),
-                fields: cf_out,
-            });
-        }
-
-        let attachments = if let Some(prev) = existing {
-            if input.keep_attachment_blob_ids.is_empty() {
-                prev.plaintext.attachments.clone()
-            } else {
-                prev.plaintext
-                    .attachments
-                    .iter()
-                    .filter(|a| input.keep_attachment_blob_ids.contains(&a.blob_id))
-                    .cloned()
-                    .collect()
-            }
-        } else {
-            Vec::new()
         };
-
-        let rich = RichItemInput {
-            name: input.name.trim().to_owned(),
-            kind,
-            fields,
-            notes: input.notes.clone().filter(|n| !n.trim().is_empty()),
-            tags: input.tags.clone(),
-            favorite: input.favorite,
-            archived: input.archived,
-            urls: input.urls.clone(),
-            sections,
-            attachments,
-        };
-        let rec = engine.put_rich_item(&vref, rich).await?;
         self.get_item(&rec.vault, &rec.item_id).await
     }
 
@@ -4284,107 +4219,6 @@ impl DesktopBackend {
                     st.peer_device_name = Some(dev.name);
                     st.peer_device_kind = Some(dev.kind.as_str().to_owned());
                     st.peer_device_id = Some(dev.public.id.0);
-                }
-                Err(e) => {
-                    "Failed".clone_into(&mut st.state);
-                    st.error = Some(e.to_string());
-                }
-            }
-        });
-
-        self.release(guard, dto).await
-    }
-
-    /// Starts Joiner-side QR device pairing against an active account or ticket.
-    pub async fn start_pairing_joiner(
-        &self,
-        device_name: String,
-        kind: &str,
-        ticket_str: Option<String>,
-    ) -> Result<PairingSessionDto> {
-        let guard = self.generation.start();
-        let engine = self.active_engine().await?;
-        let my_did = engine.did().to_owned();
-        let device_kind = match kind.trim().to_ascii_lowercase().as_str() {
-            "machine" => DeviceKind::Machine,
-            _ => DeviceKind::Full,
-        };
-        let (ticket, generated_text, qr) =
-            decode_or_generate_pairing_ticket(ticket_str.as_deref(), &my_did)?;
-
-        let session_id = format!("joiner:{}", ticket.secret.session_id());
-        let dto = PairingSessionDto {
-            session_id: session_id.clone(),
-            mode: "joiner".to_owned(),
-            state: "AwaitingChallenge".to_owned(),
-            ticket: generated_text,
-            qr,
-            sas_code: None,
-            peer_device_name: Some(device_name.clone()),
-            peer_device_kind: Some(device_kind.as_str().to_owned()),
-            peer_device_id: None,
-            error: None,
-        };
-        let state = Arc::new(std::sync::Mutex::new(dto.clone()));
-        let approval_tx = Arc::new(std::sync::Mutex::new(None));
-        let (pairing_handle, cancelled) = ActivePairingHandle::new(&state, &approval_tx);
-
-        let machine = Joiner::new(JoinerContext {
-            secret: ticket.secret.clone(),
-            expected_did: my_did,
-            keys: DeviceKeys::generate(),
-            name: device_name.clone(),
-            kind: device_kind,
-        });
-        let mut channel = engine
-            .open_pairing_channel(&ticket.secret, PairingRole::Joiner)
-            .await?;
-
-        {
-            let sess_guard = self.session.lock().await;
-            if sess_guard.is_none() || !self.generation.still_valid(guard) {
-                return Err(DesktopError::Locked);
-            }
-            self.pairing_sessions
-                .lock()
-                .await
-                .insert(session_id.clone(), pairing_handle);
-        }
-
-        let st_clone = Arc::clone(&state);
-        let tx_clone = Arc::clone(&approval_tx);
-        let factory = Arc::clone(&self.factory);
-        let session_clone = Arc::clone(&self.session);
-        let gen_clone = Arc::clone(&self.generation);
-        tokio::spawn(async move {
-            let commit_started = Arc::new(AtomicBool::new(false));
-            let hooks = DesktopJoinerHooks {
-                state: Arc::clone(&st_clone),
-                approval_tx: tx_clone,
-                cancelled: cancelled.clone(),
-                commit_started: Arc::clone(&commit_started),
-                persist: JoinerPersistTarget::Unlocked {
-                    factory,
-                    session: session_clone,
-                    device_name,
-                    generation: gen_clone,
-                    guard,
-                },
-            };
-            let Some(res) = unless_cancelled_before_commit(
-                drive_joiner(machine, &mut channel, &hooks),
-                cancelled,
-                &commit_started,
-            )
-            .await
-            else {
-                return;
-            };
-            let mut st = st_clone.lock().expect("lock");
-            match res {
-                Ok(id) => {
-                    "Done".clone_into(&mut st.state);
-                    st.peer_device_id = Some(id.device.id().0);
                 }
                 Err(e) => {
                     "Failed".clone_into(&mut st.state);
@@ -5359,30 +5193,6 @@ impl DesktopFactory for InMemoryDesktopFactory {
             self.account_keys.clone(),
         ))
     }
-
-    async fn join_enroll(
-        &self,
-        identity: &LocalIdentity,
-        _root: &RootRecord,
-        label: &str,
-    ) -> Result<()> {
-        let mut contents = self.contents.lock().await;
-        let (state, _) = DeviceState::Fresh
-            .handle(DeviceEvent::BeginPairing)?
-            .0
-            .handle(DeviceEvent::Paired {
-                did: identity.did.clone(),
-                device: identity.device.id(),
-            })?;
-        let _ = contents.add_profile(AccountProfile::new(
-            label,
-            identity.did.clone(),
-            Some(identity.clone()),
-            state,
-            None,
-        ));
-        Ok(())
-    }
 }
 
 /// Default `ClipboardBackend` factory helper exposed for tests.
@@ -6215,14 +6025,12 @@ fn spawn_onboarding_joiner_task(mut p: OnboardingJoinerTaskParams) {
             approval_tx: p.approval_tx,
             cancelled: p.cancelled.clone(),
             commit_started: Arc::clone(&commit_started),
-            persist: JoinerPersistTarget::Onboarding {
-                auth: Box::new(p.auth),
-                passphrase: p.passphrase,
-                factory: Arc::clone(&p.factory),
-                session_out: Arc::clone(&session_out),
-                generation: Arc::clone(&p.generation_arc),
-                guard: p.guard,
-            },
+            auth: p.auth,
+            passphrase: p.passphrase,
+            factory: p.factory,
+            session_out: Arc::clone(&session_out),
+            generation: Arc::clone(&p.generation_arc),
+            guard: p.guard,
         };
         let Some(res) = unless_cancelled_before_commit(
             drive_joiner(p.machine, &mut p.channel, &hooks),
@@ -7271,7 +7079,44 @@ fn map_backup_header(header: &BackupHeader) -> BackupHeaderDto {
 
 #[cfg(test)]
 mod tests {
-    use super::{attachment_file_name, write_new_private_file};
+    use dern_core::item::{
+        CustomField, CustomFieldKind, CustomSection, ItemPlaintext, ItemType, PASSKEY_SECTION_TITLE,
+    };
+
+    use super::{attachment_file_name, custom_field_at, write_new_private_file};
+
+    /// Imported items repeat section titles and labels, so a field is found
+    /// by its position, and only while it still has the label shown there.
+    #[test]
+    fn a_custom_field_is_found_by_position() {
+        let field = |label: &str, value: &str| CustomField {
+            label: label.into(),
+            value: value.into(),
+            kind: CustomFieldKind::Concealed,
+        };
+        let section = |title: &str, fields: Vec<CustomField>| CustomSection {
+            title: title.into(),
+            fields,
+        };
+        let mut item = ItemPlaintext::new("Bank", ItemType::parse("#Login").unwrap());
+        item.sections = vec![
+            section("", vec![field("code", "first"), field("code", "second")]),
+            section(PASSKEY_SECTION_TITLE, vec![field("privateKey", "never")]),
+            section("", vec![field("code", "third")]),
+        ];
+        let value = |position, label| {
+            custom_field_at(&item, position, label)
+                .ok()
+                .map(|f| f.value.as_str())
+        };
+        assert_eq!(value("0:0", "code"), Some("first"));
+        assert_eq!(value("0:1", "code"), Some("second"));
+        assert_eq!(value("1:0", "code"), Some("third"));
+        assert_eq!(value("1:0", "privateKey"), None);
+        assert_eq!(value("2:0", "privateKey"), None);
+        assert_eq!(value("0:0", "changed"), None);
+        assert_eq!(value("", "code"), None);
+    }
 
     #[test]
     fn attachment_file_name_keeps_one_safe_component() {

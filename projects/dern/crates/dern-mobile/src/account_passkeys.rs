@@ -13,8 +13,8 @@ use zeroize::Zeroizing;
 
 use crate::{
     AccountInfo, AccountProfile, DernClient, DernError, DeviceEvent, DeviceState, Keyring,
-    MobileEngine, PERSONAL_SKEY, Protection, Result, SetupListener, default_profile_label, nsid,
-    session_config,
+    MobileEngine, PERSONAL_SKEY, Protection, Result, SetupListener, add_new_profile,
+    default_profile_label, nsid, session_config,
 };
 use dern_core::engine::RecoveryRotation;
 use dern_core::fsm::StateMachine as _;
@@ -372,7 +372,7 @@ impl DernClient {
     ) -> Result<PasskeySetupResult> {
         let generation = self.lock_generation();
         let protection = Zeroizing::new(protection);
-        let (_, mut contents) = self.fresh_keyring(&protection).await?;
+        let (_, contents) = self.fresh_keyring(&protection).await?;
         let fresh = contents.profiles().is_empty() && contents.identity.is_none();
         let net = self.sign_in(&handle, listener.as_ref()).await?;
         let did = net.did().to_owned();
@@ -433,20 +433,16 @@ impl DernClient {
             })?
             .0;
         let label = default_profile_label(Some(&session), fresh);
-        contents.add_profile(AccountProfile::new(
-            label,
-            did.clone(),
-            Some(me),
-            state,
-            Some(session),
-        ))?;
-        contents.switch_profile(&did)?;
+        let profile = AccountProfile::new(label, did.clone(), Some(me), state, Some(session));
         let path = self.keyring_path();
         let protector = protection.protector()?;
-        let saved = contents.clone();
-        tokio::task::spawn_blocking(move || Keyring::new(&path, protector).save(&saved))
-            .await
-            .map_err(|_| DernError::new("keyring save failed"))??;
+        let db_key = contents.db_key.clone();
+        let contents = tokio::task::spawn_blocking(move || {
+            Keyring::new(&path, protector)
+                .update(|stored| add_new_profile(stored, profile, fresh, db_key))
+        })
+        .await
+        .map_err(|_| DernError::new("keyring save failed"))??;
         if matches!(mode, PasskeySetup::Create { .. }) {
             let personal = VaultRef::parse(&format!(
                 "at:space/{did}/{}/{PERSONAL_SKEY}",

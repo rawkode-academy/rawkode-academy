@@ -369,11 +369,11 @@ pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
             let retention_secs = parse_duration(&retention)?;
             let report = engine.compact_vault(&vault, retention_secs).await?;
             println!(
-                "Compacted {}: {} envelope(s), {} old item version(s), {} expired tombstone(s), {} blob(s) pruned; {} writer tombstone(s) adopted.",
+                "Compacted {}: {} envelope(s), {} old item version(s), {} version(s) of deleted items, {} blob(s) pruned; {} deletion(s) by other members taken over.",
                 sanitize_terminal(vault.as_str()),
                 report.deleted_envelopes,
                 report.deleted_item_versions,
-                report.purged_tombstones,
+                report.purged_deleted_versions,
                 report.deleted_blobs,
                 report.adopted_tombstones,
             );

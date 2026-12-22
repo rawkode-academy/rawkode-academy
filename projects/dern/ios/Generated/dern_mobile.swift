@@ -1073,6 +1073,14 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func items(vault: String) async throws  -> [ItemSummary]
     
     /**
+     * Whether `protection` opens the stored keyring. An app that made a new
+     * device key asks this after a set-up or a change of protection failed:
+     * the keyring may already be sealed with that key, and then the app must
+     * keep it, or nothing opens the keyring again.
+     */
+    func keyringOpensWith(protection: Protection) async  -> Bool
+    
+    /**
      * Lists all account profiles enrolled in this device's keyring.
      */
     func listAccounts() async throws  -> [AccountProfileSummary]
@@ -1452,13 +1460,13 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * the same secrets as a plaintext or CXF export. It needs the same fresh
      * re-authentication: `protection` must open the local keyring.
      */
-    func exportDernBackup(protection: Protection, backupPassword: String) async throws  -> Data
+    func exportDernBackup(protection: Protection, backupPassword: String) async throws  -> DernBackupExport
     
     /**
      * [`Self::export_dern_backup`] authorised by `reauth`, an
      * [`crate::ReauthScope::Export`] ticket, instead of the unlock secret.
      */
-    func exportDernBackupWithReauth(reauth: ReauthTicket, backupPassword: String) async throws  -> Data
+    func exportDernBackupWithReauth(reauth: ReauthTicket, backupPassword: String) async throws  -> DernBackupExport
     
     /**
      * Exports all readable items as unencrypted `csv` or `json`, requiring
@@ -1533,7 +1541,7 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * Deletes an item immediately. Deleting a shared item's link deletes only
      * the link.
      */
-    func deleteItem(vault: String, name: String) async throws 
+    func deleteItem(vault: String, nameOrId: String) async throws 
     
     /**
      * Downloads, verifies, and decrypts an item's attachment bytes.
@@ -1569,20 +1577,8 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func purgeTrashedItem(vault: String, nameOrId: String) async throws 
     
     /**
-     * Creates or updates an item. The vault's config must accept it.
-     */
-    func putItem(vault: String, input: ItemInput) async throws  -> ItemDetail
-    
-    /**
-     * Saves `input` as the new version of the item called `original_name`
-     * under a new name, keeping its stored passkey private keys. The caller
-     * deletes the item under its old name once this succeeds.
-     */
-    func putRenamedRichItem(vault: String, originalName: String, input: RichItemInput) async throws  -> ItemDetail
-    
-    /**
-     * Creates or updates a full rich item (tags, multi-URLs, favourite,
-     * archived, custom sections), preserving existing attachments.
+     * Creates a full rich item (tags, multi-URLs, favourite, archived,
+     * custom sections). A name already in use is refused.
      */
     func putRichItem(vault: String, input: RichItemInput) async throws  -> ItemDetail
     
@@ -1625,6 +1621,16 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func trashedItems(vault: String) async throws  -> [ItemSummary]
     
     /**
+     * Saves `input` as the next version of the item `item_id`, which may
+     * give it a new name. It stays the same item, so it keeps its history,
+     * attachments and passkey private keys. `vault`, `item_id` and `version`
+     * are those of the [`ItemDetail`] the edit was made from: an item that
+     * changed since is not overwritten but refused, as is a name already in
+     * use.
+     */
+    func updateRichItem(vault: String, itemId: String, version: UInt64, input: RichItemInput) async throws  -> ItemDetail
+    
+    /**
      * Encrypts and uploads a file attachment onto an item.
      */
     func uploadAttachment(vault: String, nameOrId: String, filename: String, mimeType: String, data: Data) async throws  -> AttachmentSummary
@@ -1647,8 +1653,13 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     
     /**
      * Queues an item mutation in the encrypted offline outbox for `vault`.
+     *
+     * The operation `save` creates an item, or, with `item_id` and
+     * `item_version`, replaces the version of it that the user edited: an
+     * item that changed since is refused rather than overwritten. The other
+     * operations need no version.
      */
-    func queueOfflineWrite(vault: String, itemId: String?, opKind: String, item: RichItemInput?) async throws  -> PendingWriteSummary
+    func queueOfflineWrite(vault: String, itemId: String?, itemVersion: UInt64?, opKind: String, item: RichItemInput?) async throws  -> PendingWriteSummary
     
     /**
      * Resolves a conflicting outbox entry by either applying the local change
@@ -2371,6 +2382,29 @@ open func items(vault: String)async throws  -> [ItemSummary]  {
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypeItemSummary.lift,
             errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Whether `protection` opens the stored keyring. An app that made a new
+     * device key asks this after a set-up or a change of protection failed:
+     * the keyring may already be sealed with that key, and then the app must
+     * keep it, or nothing opens the keyring again.
+     */
+open func keyringOpensWith(protection: Protection)async  -> Bool  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_keyring_opens_with(
+                        self.uniffiCloneHandle(),FfiConverterTypeProtection_lower(protection)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_i8,
+            completeFunc: ffi_dern_mobile_rust_future_complete_i8,
+            freeFunc: ffi_dern_mobile_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: nil
+            
         )
 }
     
@@ -3438,7 +3472,7 @@ open func applyImport(data: Data, source: ImportSourceFormat, password: String?,
      * the same secrets as a plaintext or CXF export. It needs the same fresh
      * re-authentication: `protection` must open the local keyring.
      */
-open func exportDernBackup(protection: Protection, backupPassword: String)async throws  -> Data  {
+open func exportDernBackup(protection: Protection, backupPassword: String)async throws  -> DernBackupExport  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -3449,7 +3483,7 @@ open func exportDernBackup(protection: Protection, backupPassword: String)async 
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
             completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterData.lift,
+            liftFunc: FfiConverterTypeDernBackupExport_lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -3458,7 +3492,7 @@ open func exportDernBackup(protection: Protection, backupPassword: String)async 
      * [`Self::export_dern_backup`] authorised by `reauth`, an
      * [`crate::ReauthScope::Export`] ticket, instead of the unlock secret.
      */
-open func exportDernBackupWithReauth(reauth: ReauthTicket, backupPassword: String)async throws  -> Data  {
+open func exportDernBackupWithReauth(reauth: ReauthTicket, backupPassword: String)async throws  -> DernBackupExport  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -3469,7 +3503,7 @@ open func exportDernBackupWithReauth(reauth: ReauthTicket, backupPassword: Strin
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
             completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterData.lift,
+            liftFunc: FfiConverterTypeDernBackupExport_lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -3687,12 +3721,12 @@ open func deleteAttachment(vault: String, nameOrId: String, blobId: String)async
      * Deletes an item immediately. Deleting a shared item's link deletes only
      * the link.
      */
-open func deleteItem(vault: String, name: String)async throws   {
+open func deleteItem(vault: String, nameOrId: String)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_delete_item(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(name)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(nameOrId)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_void,
@@ -3816,48 +3850,8 @@ open func purgeTrashedItem(vault: String, nameOrId: String)async throws   {
 }
     
     /**
-     * Creates or updates an item. The vault's config must accept it.
-     */
-open func putItem(vault: String, input: ItemInput)async throws  -> ItemDetail  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_dern_mobile_fn_method_dernclient_put_item(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterTypeItemInput_lower(input)
-                )
-            },
-            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeItemDetail_lift,
-            errorHandler: FfiConverterTypeDernError_lift
-        )
-}
-    
-    /**
-     * Saves `input` as the new version of the item called `original_name`
-     * under a new name, keeping its stored passkey private keys. The caller
-     * deletes the item under its old name once this succeeds.
-     */
-open func putRenamedRichItem(vault: String, originalName: String, input: RichItemInput)async throws  -> ItemDetail  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_dern_mobile_fn_method_dernclient_put_renamed_rich_item(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(originalName),FfiConverterTypeRichItemInput_lower(input)
-                )
-            },
-            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeItemDetail_lift,
-            errorHandler: FfiConverterTypeDernError_lift
-        )
-}
-    
-    /**
-     * Creates or updates a full rich item (tags, multi-URLs, favourite,
-     * archived, custom sections), preserving existing attachments.
+     * Creates a full rich item (tags, multi-URLs, favourite, archived,
+     * custom sections). A name already in use is refused.
      */
 open func putRichItem(vault: String, input: RichItemInput)async throws  -> ItemDetail  {
     return
@@ -4012,6 +4006,30 @@ open func trashedItems(vault: String)async throws  -> [ItemSummary]  {
 }
     
     /**
+     * Saves `input` as the next version of the item `item_id`, which may
+     * give it a new name. It stays the same item, so it keeps its history,
+     * attachments and passkey private keys. `vault`, `item_id` and `version`
+     * are those of the [`ItemDetail`] the edit was made from: an item that
+     * changed since is not overwritten but refused, as is a name already in
+     * use.
+     */
+open func updateRichItem(vault: String, itemId: String, version: UInt64, input: RichItemInput)async throws  -> ItemDetail  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_update_rich_item(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(itemId),FfiConverterUInt64.lower(version),FfiConverterTypeRichItemInput_lower(input)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeItemDetail_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Encrypts and uploads a file attachment onto an item.
      */
 open func uploadAttachment(vault: String, nameOrId: String, filename: String, mimeType: String, data: Data)async throws  -> AttachmentSummary  {
@@ -4090,13 +4108,18 @@ open func pendingWrites(vault: String?)async throws  -> [PendingWriteSummary]  {
     
     /**
      * Queues an item mutation in the encrypted offline outbox for `vault`.
+     *
+     * The operation `save` creates an item, or, with `item_id` and
+     * `item_version`, replaces the version of it that the user edited: an
+     * item that changed since is refused rather than overwritten. The other
+     * operations need no version.
      */
-open func queueOfflineWrite(vault: String, itemId: String?, opKind: String, item: RichItemInput?)async throws  -> PendingWriteSummary  {
+open func queueOfflineWrite(vault: String, itemId: String?, itemVersion: UInt64?, opKind: String, item: RichItemInput?)async throws  -> PendingWriteSummary  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_queue_offline_write(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterOptionString.lower(itemId),FfiConverterString.lower(opKind),FfiConverterOptionTypeRichItemInput.lower(item)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterOptionString.lower(itemId),FfiConverterOptionUInt64.lower(itemVersion),FfiConverterString.lower(opKind),FfiConverterOptionTypeRichItemInput.lower(item)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -8293,6 +8316,77 @@ public func FfiConverterTypeCustomSectionEntry_lift(_ buf: RustBuffer) throws ->
 #endif
 @Sendable public func FfiConverterTypeCustomSectionEntry_lower(_ value: CustomSectionEntry) -> RustBuffer {
     return FfiConverterTypeCustomSectionEntry.lower(value)
+}
+
+
+/**
+ * A new `.dern-backup` and what it may lack.
+ */
+public struct DernBackupExport: Equatable, Hashable {
+    /**
+     * The encrypted archive.
+     */
+    public var contents: Data
+    /**
+     * Why the backup may be missing items, or hold old ones; empty if
+     * every vault was read in full. Show these to the user.
+     */
+    public var warnings: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The encrypted archive.
+         */contents: Data, 
+        /**
+         * Why the backup may be missing items, or hold old ones; empty if
+         * every vault was read in full. Show these to the user.
+         */warnings: [String]) {
+        self.contents = contents
+        self.warnings = warnings
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension DernBackupExport: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDernBackupExport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DernBackupExport {
+        return
+            try DernBackupExport(
+                contents: FfiConverterData.read(from: &buf), 
+                warnings: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DernBackupExport, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.contents, into: &buf)
+        FfiConverterSequenceString.write(value.warnings, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDernBackupExport_lift(_ buf: RustBuffer) throws -> DernBackupExport {
+    return try FfiConverterTypeDernBackupExport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeDernBackupExport_lower(_ value: DernBackupExport) -> RustBuffer {
+    return FfiConverterTypeDernBackupExport.lower(value)
 }
 
 
@@ -19992,6 +20086,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_items() != 10417) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_keyring_opens_with() != 30459) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_list_accounts() != 43797) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -20142,10 +20239,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_apply_import() != 18468) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup() != 7526) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup() != 36692) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup_with_reauth() != 60233) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup_with_reauth() != 23159) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_export_plaintext_reauth() != 29256) {
@@ -20178,7 +20275,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_delete_attachment() != 44355) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_delete_item() != 51098) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_delete_item() != 15778) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_download_attachment() != 34865) {
@@ -20199,13 +20296,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_purge_trashed_item() != 9852) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_put_item() != 36711) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_dern_mobile_checksum_method_dernclient_put_renamed_rich_item() != 53720) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_dern_mobile_checksum_method_dernclient_put_rich_item() != 36051) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_put_rich_item() != 43734) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_restore_item_version() != 34148) {
@@ -20229,6 +20320,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_trashed_items() != 3226) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_update_rich_item() != 49903) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_upload_attachment() != 33174) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -20241,7 +20335,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_pending_writes() != 33152) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_queue_offline_write() != 41022) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_queue_offline_write() != 48209) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_resolve_outbox_conflict() != 20208) {

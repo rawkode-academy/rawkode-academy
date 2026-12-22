@@ -172,8 +172,22 @@ export async function mountPopup(deps: PopupDeps = {}): Promise<PopupController>
     }
   }
 
+  /** Copies a secret through the agent, which wipes it; see `bg.copySecret`. */
+  async function copySecret(text: string, label: string): Promise<void> {
+    try {
+      await sendBg({ kind: "bg.copySecret", text });
+      showCopied(label);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async function copyText(text: string, label: string): Promise<void> {
     await writeClipboard(text);
+    showCopied(label);
+  }
+
+  function showCopied(label: string): void {
     profileSub.textContent = `Copied ${label}`;
     setTimeout(() => {
       if (currentState?.agentStatus?.activeLabel) {
@@ -394,7 +408,7 @@ export async function mountPopup(deps: PopupDeps = {}): Promise<PopupController>
             vault: item.vault,
             nameOrId: item.itemId
           })
-            .then((d) => copyText(d.fields.password ?? "", "password"))
+            .then((d) => copySecret(d.fields.password ?? "", "password"))
             .catch((err) => showError(err instanceof Error ? err.message : String(err)));
         });
         actions.appendChild(copyPwBtn);
@@ -654,7 +668,7 @@ export async function mountPopup(deps: PopupDeps = {}): Promise<PopupController>
     });
     el<HTMLButtonElement>("totp-copy-btn").addEventListener("click", () => {
       if (activeTotp?.code) {
-        void copyText(activeTotp.code, "TOTP code");
+        void copySecret(activeTotp.code, "TOTP code");
       }
     });
 
@@ -679,7 +693,7 @@ export async function mountPopup(deps: PopupDeps = {}): Promise<PopupController>
 
     el<HTMLButtonElement>("gen-regen-btn").addEventListener("click", updateGeneratorOutput);
     el<HTMLButtonElement>("gen-copy-btn").addEventListener("click", () => {
-      void copyText(currentGenerated, "generated secret");
+      void copySecret(currentGenerated, "generated secret");
     });
     el<HTMLButtonElement>("gen-fill-btn").addEventListener("click", () => {
       if (!currentGenerated) return;

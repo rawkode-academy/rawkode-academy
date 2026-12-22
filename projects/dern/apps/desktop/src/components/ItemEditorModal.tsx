@@ -67,13 +67,13 @@ export const ItemEditorModal: React.FC<ItemEditorModalProps> = ({
   const [favorite, setFavorite] = useState(editingItem?.favorite ?? false);
   const [urls, setUrls] = useState<UrlBinding[]>(editingItem?.urls ?? []);
   const [sections, setSections] = useState<PutSectionInput[]>(() =>
-    (editingItem?.sections ?? []).map((sec) => ({
+    (editingItem?.sections ?? []).map((sec, section) => ({
       title: sec.title,
-      fields: sec.fields.map((f) => ({
+      fields: sec.fields.map((f, field) => ({
         label: f.label,
         value: f.secret ? '' : f.value || '',
         kind: f.kind,
-        preserveIfEmpty: f.secret && f.hasValue,
+        preservedFrom: f.secret && f.hasValue ? { section, field } : undefined,
       })),
     })),
   );
@@ -112,6 +112,7 @@ export const ItemEditorModal: React.FC<ItemEditorModalProps> = ({
         .map((t) => t.trim())
         .filter(Boolean);
       await onSave({
+        replaces: editingItem ? { itemId: editingItem.itemId, version: editingItem.version } : undefined,
         vault,
         name: name.trim(),
         kind,
@@ -121,7 +122,7 @@ export const ItemEditorModal: React.FC<ItemEditorModalProps> = ({
         favorite,
         archived: editingItem?.archived ?? false,
         urls: urls.filter((u) => u.url.trim().length > 0),
-        sections: sections.filter((s) => s.title.trim().length > 0),
+        sections: sections.filter((s) => s.title.trim().length > 0 || s.fields.length > 0),
       });
       // Wipe sensitive draft fields from memory on close.
       setFields({});
@@ -366,7 +367,7 @@ export const ItemEditorModal: React.FC<ItemEditorModalProps> = ({
                       ...prev,
                       {
                         title: `Section ${prev.length + 1}`,
-                        fields: [{ label: 'Field', value: '', kind: 'text', preserveIfEmpty: false }],
+                        fields: [{ label: 'Field', value: '', kind: 'text' }],
                       },
                     ])
                   }
@@ -406,7 +407,7 @@ export const ItemEditorModal: React.FC<ItemEditorModalProps> = ({
                           ...sec,
                           fields: [
                             ...sec.fields,
-                            { label: '', value: '', kind: 'text', preserveIfEmpty: false },
+                            { label: '', value: '', kind: 'text' },
                           ],
                         };
                         setSections(next);
@@ -459,12 +460,12 @@ export const ItemEditorModal: React.FC<ItemEditorModalProps> = ({
                       <input
                         type={cf.kind === 'concealed' || cf.kind === 'totp' ? 'password' : 'text'}
                         className="input mono"
-                        placeholder={cf.preserveIfEmpty ? '•••••••• (unchanged)' : 'Value'}
+                        placeholder={cf.preservedFrom ? '•••••••• (unchanged)' : 'Value'}
                         value={cf.value}
                         onChange={(e) => {
                           const next = [...sections];
                           const flds = [...sec.fields];
-                          flds[fIdx] = { ...cf, value: e.target.value, preserveIfEmpty: false };
+                          flds[fIdx] = { ...cf, value: e.target.value, preservedFrom: undefined };
                           next[sIdx] = { ...sec, fields: flds };
                           setSections(next);
                         }}

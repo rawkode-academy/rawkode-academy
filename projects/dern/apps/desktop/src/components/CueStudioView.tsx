@@ -61,9 +61,16 @@ export const CueStudioView: React.FC<CueStudioViewProps> = ({
 
   useEffect(() => {
     if (!selectedVault) return;
+    // Another vault's files must never be on screen, or be pushed, for this one.
+    let current = true;
     setError(null);
+    setStatusMsg(null);
+    setPreview(null);
+    setConfig(null);
+    setDraftFiles({});
     void onGetConfig(selectedVault)
       .then((cfg) => {
+        if (!current) return;
         setConfig(cfg);
         setDraftFiles(cfg.files);
         const first = Object.keys(cfg.files).includes('vault.cue')
@@ -71,7 +78,12 @@ export const CueStudioView: React.FC<CueStudioViewProps> = ({
           : Object.keys(cfg.files)[0] || '';
         setActiveFile(first);
       })
-      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+      .catch((err) => {
+        if (current) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      current = false;
+    };
   }, [selectedVault, onGetConfig]);
 
   async function runPreview() {
@@ -117,11 +129,11 @@ export const CueStudioView: React.FC<CueStudioViewProps> = ({
   }
 
   async function handlePush() {
-    if (!selectedVault) return;
+    if (!selectedVault || !config) return;
     setBusy(true);
     setError(null);
     try {
-      const cfg = await onPushConfig(selectedVault, draftFiles, config?.remoteVersion);
+      const cfg = await onPushConfig(selectedVault, draftFiles, config.remoteVersion);
       setConfig(cfg);
       setDraftFiles(cfg.files);
       setStatusMsg(`Pushed config v${cfg.remoteVersion} cleanly`);
@@ -176,6 +188,7 @@ export const CueStudioView: React.FC<CueStudioViewProps> = ({
             className="select"
             style={{ width: 220 }}
             value={selectedVault}
+            disabled={busy}
             onChange={(e) => setSelectedVault(e.target.value)}
           >
             {vaults.map((v) => (
@@ -196,7 +209,7 @@ export const CueStudioView: React.FC<CueStudioViewProps> = ({
             type="button"
             className="btn btn-primary btn-sm"
             onClick={() => void handlePush()}
-            disabled={busy}
+            disabled={busy || !config}
           >
             <UploadCloud size={13} />
             Push Config {config ? `(base v${config.remoteVersion})` : ''}

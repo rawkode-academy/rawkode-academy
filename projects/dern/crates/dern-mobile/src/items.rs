@@ -109,68 +109,40 @@ fn restore_passkey_private_keys(
     }
 }
 
-/// Which stored item an edit replaces, so its passkey private keys can be
-/// put back before the edit is written.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum EditedItem<'a> {
-    /// The item with this id, written in place (an outbox upsert).
-    Id(&'a str),
-    /// The active or archived item with this name in the vault itself (an
-    /// outbox draft, which never follows shared links).
-    Name(&'a str),
-    /// The item with this name, following a shared link to its source as a
-    /// direct write does.
-    NameFollowingLinks(&'a str),
-}
-
-/// Puts back the passkey private keys of the stored item `edited` into
-/// `input`, which the app built from an [`ItemDetail`] without them. Every
-/// path that saves an app-edited item calls this before writing, so an edit,
-/// a rename, a tag change or an offline save never drops a stored key.
+/// Puts back the passkey private keys of the stored item `item_id` into
+/// `input`, which the app built from an [`ItemDetail`] without them, so an
+/// edit, a rename or a tag change never drops a stored key.
 pub(crate) async fn restore_stored_passkey_keys(
     engine: &MobileEngine,
     vault: &VaultRef,
-    edited: EditedItem<'_>,
+    item_id: &str,
     input: &mut CoreRichItemInput,
-) {
-    let stored = stored_plaintext(engine, vault, edited).await;
+) -> Result<()> {
+    let view = engine.local_items(vault).await?;
     restore_passkey_private_keys(
-        stored.as_ref(),
+        view.latest.get(item_id).map(|i| &i.plaintext),
         &input.kind,
         &mut input.fields,
         &mut input.sections,
     );
+    Ok(())
 }
 
-async fn stored_plaintext(
-    engine: &MobileEngine,
-    vault: &VaultRef,
-    edited: EditedItem<'_>,
-) -> Option<dern_core::item::ItemPlaintext> {
-    let view = engine.local_items(vault).await.ok()?;
-    let by_name = |name: &str| {
-        view.items().get(name).copied().or_else(|| {
-            view.archived_items()
-                .into_iter()
-                .find(|i| i.plaintext.name == name)
-        })
-    };
-    match edited {
-        EditedItem::Id(id) => view.latest.get(id).map(|i| i.plaintext.clone()),
-        EditedItem::Name(name) => by_name(name).map(|i| i.plaintext.clone()),
-        EditedItem::NameFollowingLinks(name) => {
-            let item = by_name(name)?;
-            if item.plaintext.kind.as_str() == ItemType::LINK {
-                engine
-                    .local_item(vault, name)
-                    .await
-                    .ok()
-                    .map(|resolved| resolved.plaintext)
-            } else {
-                Some(item.plaintext.clone())
-            }
-        }
-    }
+/// `input`, which the app built from an [`ItemDetail`], as the next version of
+/// `stored`: with the attachments and passkey private keys the app cannot
+/// send back.
+pub(crate) fn edited_item(
+    stored: &dern_core::item::ItemPlaintext,
+    mut input: CoreRichItemInput,
+) -> CoreRichItemInput {
+    restore_passkey_private_keys(
+        Some(stored),
+        &input.kind,
+        &mut input.fields,
+        &mut input.sections,
+    );
+    input.attachments.clone_from(&stored.attachments);
+    input
 }
 
 /// Display priority tier for a field within an item type.
@@ -406,61 +378,55 @@ impl DernClient {
             return Err(DernError::new("expected login"));
         }
         engine
-            .stage_item(&VaultRef::parse(&vault)?, input.into(), None, true, false)
+            .stage_item(&VaultRef::parse(&vault)?, input.into(), None, false)
             .await?;
         Ok(())
     }
 
-    /// Creates or updates an item. The vault's config must accept it.
-    pub async fn put_item(&self, vault: String, input: ItemInput) -> Result<ItemDetail> {
+    /// Creates a full rich item (tags, multi-URLs, favourite, archived,
+    /// custom sections). A name already in use is refused.
+    pub async fn put_rich_item(&self, vault: String, input: RichItemInput) -> Result<ItemDetail> {
         let engine = self.engine().await?;
-        let vref = VaultRef::parse(&vault)?;
         let name = input.name.trim().to_owned();
-        let input = to_core(input)?;
-        let mut rich: CoreRichItemInput = input.into();
-        restore_stored_passkey_keys(
-            &engine,
-            &vref,
-            EditedItem::NameFollowingLinks(&name),
-            &mut rich,
-        )
-        .await;
-        let input = CoreItemInput {
-            name: rich.name,
-            kind: rich.kind,
-            fields: rich.fields,
-            notes: rich.notes,
-        };
-        engine.put_item(&vref, input).await?;
+        engine
+            .create_rich_item(&VaultRef::parse(&vault)?, to_core_rich(input)?)
+            .await?;
         drop(engine);
         self.item(vault, name).await
     }
 
-    /// Creates or updates a full rich item (tags, multi-URLs, favourite,
-    /// archived, custom sections), preserving existing attachments.
-    pub async fn put_rich_item(&self, vault: String, input: RichItemInput) -> Result<ItemDetail> {
-        let name = input.name.trim().to_owned();
-        self.save_rich_item(vault, &name, input).await
-    }
-
-    /// Saves `input` as the new version of the item called `original_name`
-    /// under a new name, keeping its stored passkey private keys. The caller
-    /// deletes the item under its old name once this succeeds.
-    pub async fn put_renamed_rich_item(
+    /// Saves `input` as the next version of the item `item_id`, which may
+    /// give it a new name. It stays the same item, so it keeps its history,
+    /// attachments and passkey private keys. `vault`, `item_id` and `version`
+    /// are those of the [`ItemDetail`] the edit was made from: an item that
+    /// changed since is not overwritten but refused, as is a name already in
+    /// use.
+    pub async fn update_rich_item(
         &self,
         vault: String,
-        original_name: String,
+        item_id: String,
+        version: u64,
         input: RichItemInput,
     ) -> Result<ItemDetail> {
-        self.save_rich_item(vault, original_name.trim(), input)
-            .await
+        let engine = self.engine().await?;
+        let name = input.name.trim().to_owned();
+        let input = to_core_rich(input)?;
+        engine
+            .update_rich_item(&VaultRef::parse(&vault)?, &item_id, version, |stored| {
+                Ok(edited_item(stored, input))
+            })
+            .await?;
+        drop(engine);
+        self.item(vault, name).await
     }
 
     /// Deletes an item immediately. Deleting a shared item's link deletes only
     /// the link.
-    pub async fn delete_item(&self, vault: String, name: String) -> Result<()> {
+    pub async fn delete_item(&self, vault: String, name_or_id: String) -> Result<()> {
         let engine = self.engine().await?;
-        engine.delete_item(&VaultRef::parse(&vault)?, &name).await?;
+        engine
+            .delete_item(&VaultRef::parse(&vault)?, &name_or_id)
+            .await?;
         Ok(())
     }
 
@@ -653,11 +619,13 @@ impl DernClient {
         let vref = VaultRef::parse(&vault)?;
         let rec = engine.restore_version(&vref, &name_or_id, version).await?;
         let view = engine.read_vault(&vref).await?;
-        let resolved_name = view
+        // The restored version may bring back an old name, so find the item by
+        // id. A shared item's own id is in another vault: follow the link.
+        let restored = view
             .item_by_id(&rec.item_id)
-            .map_or_else(|_| name_or_id.clone(), |i| i.plaintext.name.clone());
+            .map_or(name_or_id, |i| i.record.item_id.clone());
         drop(engine);
-        self.item(vault, resolved_name).await
+        self.item(vault, restored).await
     }
 
     /// Encrypts and uploads a file attachment onto an item.
@@ -728,32 +696,6 @@ impl DernClient {
     #[must_use]
     pub fn generate_password(&self, length: u32, symbols: bool) -> String {
         generate_password(length, symbols)
-    }
-}
-
-impl DernClient {
-    /// Saves an app-edited rich item, restoring the passkey private keys of
-    /// the stored item called `stored_name` first.
-    async fn save_rich_item(
-        &self,
-        vault: String,
-        stored_name: &str,
-        input: RichItemInput,
-    ) -> Result<ItemDetail> {
-        let engine = self.engine().await?;
-        let vref = VaultRef::parse(&vault)?;
-        let name = input.name.trim().to_owned();
-        let mut input = to_core_rich(input)?;
-        restore_stored_passkey_keys(
-            &engine,
-            &vref,
-            EditedItem::NameFollowingLinks(stored_name),
-            &mut input,
-        )
-        .await;
-        engine.edit_rich_item(&vref, input).await?;
-        drop(engine);
-        self.item(vault, name).await
     }
 }
 
@@ -1181,8 +1123,11 @@ pub(crate) fn to_core_rich(input: RichItemInput) -> Result<CoreRichItemInput> {
     let mut fields = BTreeMap::new();
     for f in input.fields {
         let key = f.key.trim();
-        if key.is_empty() || f.value.is_empty() {
+        if f.value.is_empty() {
             continue;
+        }
+        if key.is_empty() {
+            return Err(DernError::new("give every field a name"));
         }
         if fields.insert(key.to_owned(), f.value).is_some() {
             return Err(DernError::new(format!("the field {key:?} is given twice")));
@@ -1213,14 +1158,18 @@ pub(crate) fn to_core_rich(input: RichItemInput) -> Result<CoreRichItemInput> {
     let mut sections = Vec::new();
     for s in input.sections {
         let title = s.title.trim().to_owned();
-        if title.is_empty() {
-            continue;
-        }
         let mut sfields = Vec::new();
         for cf in s.fields {
-            let label = cf.label.trim().to_owned();
-            if label.is_empty() || cf.value.is_empty() {
+            if cf.value.is_empty() {
                 continue;
+            }
+            // Leaving either out would drop the value without a word.
+            let label = cf.label.trim().to_owned();
+            if label.is_empty() {
+                return Err(DernError::new("give every custom field a label"));
+            }
+            if title.is_empty() {
+                return Err(DernError::new("give every custom section a title"));
             }
             sfields.push(CustomField {
                 label,
@@ -1257,8 +1206,11 @@ fn to_core(input: ItemInput) -> Result<CoreItemInput> {
     let mut fields = BTreeMap::new();
     for f in input.fields {
         let key = f.key.trim();
-        if key.is_empty() || f.value.is_empty() {
+        if f.value.is_empty() {
             continue;
+        }
+        if key.is_empty() {
+            return Err(DernError::new("give every field a name"));
         }
         if fields.insert(key.to_owned(), f.value).is_some() {
             return Err(DernError::new(format!("the field {key:?} is given twice")));
@@ -1793,6 +1745,46 @@ mod tests {
             "{} is stale; rerun with DERN_WRITE_FIXTURES=1 and update FieldSecrecy.swift",
             path.display()
         );
+    }
+
+    /// A custom value whose label or title was cleared is refused. Left out,
+    /// it would be lost without a word.
+    #[test]
+    fn a_value_with_no_label_or_title_is_refused_rather_than_dropped() {
+        let input = |key: &str, title: &str, label: &str, value: &str| RichItemInput {
+            name: "Bank".into(),
+            kind: "#Login".into(),
+            fields: vec![ItemField {
+                key: key.into(),
+                value: value.into(),
+                derived: false,
+            }],
+            notes: None,
+            tags: Vec::new(),
+            favorite: false,
+            archived: false,
+            urls: Vec::new(),
+            sections: vec![CustomSectionEntry {
+                title: title.into(),
+                fields: vec![CustomFieldEntry {
+                    label: label.into(),
+                    value: value.into(),
+                    kind: "text".into(),
+                }],
+            }],
+        };
+        let kept = to_core_rich(input("password", "Extra", "PIN", "1234")).unwrap();
+        assert_eq!(kept.sections[0].fields[0].value, "1234");
+        for (key, title, label) in [
+            ("password", " ", "PIN"),
+            ("password", "Extra", ""),
+            ("", "Extra", "PIN"),
+        ] {
+            assert!(to_core_rich(input(key, title, label, "1234")).is_err());
+            // With no value there is nothing to lose.
+            let empty = to_core_rich(input(key, title, label, "")).unwrap();
+            assert!(empty.sections.is_empty() && empty.fields.is_empty());
+        }
     }
 
     /// The diff the history sheet shows: `kind` with `fields`, and one

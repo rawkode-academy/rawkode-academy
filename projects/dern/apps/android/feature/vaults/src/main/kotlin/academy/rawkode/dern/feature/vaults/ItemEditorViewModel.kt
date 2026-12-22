@@ -9,6 +9,8 @@ import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.core.UrlBindingEntry
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.EditedItem
+import academy.rawkode.dern.data.edited
 import academy.rawkode.dern.ui.text.SecretFieldState
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -104,6 +106,7 @@ class ItemEditorViewModel(
     private var nextId = 0L
     private var locked = false
     private var loaded = false
+    private var edited: EditedItem? = null
 
     /** What the screen shows. Holds no secret value. */
     val state: StateFlow<ItemEditorUiState> = mutableState.asStateFlow()
@@ -282,7 +285,7 @@ class ItemEditorViewModel(
         mutableState.update { it.copy(saving = true) }
         viewModelScope.launch {
             val name = current.name.trim()
-            val saved = guarded(lockEpoch, ::fail) { source.save(vault, itemId, input(current)) }
+            val saved = guarded(lockEpoch, ::fail) { source.save(vault, edited, input(current)) }
             if (locked) return@launch
             if (saved?.isSuccess != true) {
                 mutableState.update { it.copy(saving = false) }
@@ -315,6 +318,7 @@ class ItemEditorViewModel(
             emptyList()
         }
         val item = itemId?.let { source.item(vault, it) }
+        edited = item?.edited()
         val kind = item?.kind ?: (types.firstOrNull { it.kind == DEFAULT_KIND } ?: types.firstOrNull())?.kind
             ?: throw DernFailure.Failed("This vault defines no item types.")
         val type = types.firstOrNull { it.kind == kind }
@@ -483,7 +487,7 @@ class ItemEditorViewModel(
             current.envVariables.mapNotNull { variable ->
                 val key = variable.key.trim()
                 val value = readString(SecretSlot.EnvValue(variable.id))
-                if (key.isEmpty() || value.isEmpty()) null else ItemField(key, value, false)
+                if (value.isEmpty()) null else ItemField(key, value, false)
             }
         } else {
             current.fields.filter { it.key in allowed }.mapNotNull { field ->
@@ -491,15 +495,17 @@ class ItemEditorViewModel(
                 if (value.isEmpty()) null else ItemField(field.key, value, false)
             }
         }
-        val sections = current.sections.filter { it.title.isNotBlank() }.map { section ->
+        // A value without a name, label or title goes to Rust, which refuses
+        // it: dropping it here would lose it without a word.
+        val sections = current.sections.map { section ->
             CustomSectionEntry(
                 title = section.title.trim(),
                 fields = section.fields.mapNotNull { field ->
                     val value = readString(SecretSlot.SectionValue(field.id))
-                    if (field.label.isBlank() || value.isEmpty()) null else CustomFieldEntry(field.label.trim(), value, field.kind)
+                    if (value.isEmpty()) null else CustomFieldEntry(field.label.trim(), value, field.kind)
                 },
             )
-        }
+        }.filter { it.title.isNotEmpty() || it.fields.isNotEmpty() }
         return RichItemInput(
             name = current.name.trim(),
             kind = current.kind,

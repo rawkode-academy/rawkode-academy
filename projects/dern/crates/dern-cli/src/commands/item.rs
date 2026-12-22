@@ -24,7 +24,7 @@ use dern_core::membership::Role;
 use dern_core::ports::{Clock, GeneratorHistoryEntry, Network, SystemClock, TrustStore};
 use dern_core::totp::{totp_at, validate_totp_secret};
 use dern_core::vault::VaultRef;
-use dern_core::view::VaultView;
+use dern_core::view::{VaultView, ViewItem};
 use dern_store::sealed_scheme;
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -759,6 +759,7 @@ pub async fn run(ctx: &Ctx, cmd: ItemCommand) -> Result<i32> {
                 let _ = ItemType::parse(&kind)?;
                 validate_item_totp_fields(&mut parsed_fields, &mut [])?;
                 let payload = dern_agent::PutItemPayload {
+                    replaces: None,
                     name: name.clone(),
                     kind: kind.clone(),
                     fields: parsed_fields,
@@ -1631,8 +1632,26 @@ async fn share_item(
 struct ResolvedItemTarget {
     vault: VaultRef,
     vault_name: String,
+    item_id: String,
+    version: u64,
     item_name: String,
     plaintext: ItemPlaintext,
+    /// Reached through a shared link, which finds the item by its name.
+    linked: bool,
+}
+
+impl ResolvedItemTarget {
+    fn new(view: &VaultView, item: &ViewItem) -> Self {
+        Self {
+            vault: view.vault.clone(),
+            vault_name: view.name.clone(),
+            item_id: item.record.item_id.clone(),
+            version: item.record.version,
+            item_name: item.plaintext.name.clone(),
+            plaintext: item.plaintext.clone(),
+            linked: false,
+        }
+    }
 }
 
 async fn resolve_target_in_engine<N: Network, T: TrustStore, C: Clock>(
@@ -1716,32 +1735,17 @@ fn find_editable_item(view: &VaultView, name_or_id: &str) -> Result<ResolvedItem
     if let Some(by_id) = view.latest.get(name_or_id).filter(|i| {
         !i.plaintext.deleted && !i.plaintext.is_trashed() && !i.plaintext.kind.is_internal()
     }) {
-        return Ok(ResolvedItemTarget {
-            vault: view.vault.clone(),
-            vault_name: view.name.clone(),
-            item_name: by_id.plaintext.name.clone(),
-            plaintext: by_id.plaintext.clone(),
-        });
+        return Ok(ResolvedItemTarget::new(view, by_id));
     }
     if let Some(&active) = view.items().get(name_or_id) {
-        return Ok(ResolvedItemTarget {
-            vault: view.vault.clone(),
-            vault_name: view.name.clone(),
-            item_name: active.plaintext.name.clone(),
-            plaintext: active.plaintext.clone(),
-        });
+        return Ok(ResolvedItemTarget::new(view, active));
     }
     if let Some(arch) = view
         .archived_items()
         .into_iter()
         .find(|i| i.plaintext.name == name_or_id)
     {
-        return Ok(ResolvedItemTarget {
-            vault: view.vault.clone(),
-            vault_name: view.name.clone(),
-            item_name: arch.plaintext.name.clone(),
-            plaintext: arch.plaintext.clone(),
-        });
+        return Ok(ResolvedItemTarget::new(view, arch));
     }
     bail!(
         "item {:?} not found in vault {:?}",
@@ -2065,7 +2069,7 @@ async fn run_generate(ctx: &Ctx, args: GenerateArgs) -> Result<i32> {
         }
         let vref = resolve_vault(&engine, &args.vault).await?;
         let rich = build_generated_rich_item(save_name, &generated, &args)?;
-        let rec = engine.put_rich_item(&vref, rich).await?;
+        let rec = engine.create_rich_item(&vref, rich).await?;
         saved_vault_str = Some(rec.vault);
         saved_item_name = Some(save_name.clone());
         saved_version = Some(rec.version);
@@ -2571,7 +2575,7 @@ fn spawn_configured_editor(path: &Path) -> Result<()> {
 async fn resolve_edit_target<N: Network, T: TrustStore, C: Clock>(
     engine: &Engine<N, T, C>,
     args: &EditArgs,
-) -> Result<(VaultRef, String, ItemPlaintext)> {
+) -> Result<ResolvedItemTarget> {
     let (resolved, _, _) = resolve_target_in_engine(
         engine,
         &args.target,
@@ -2585,10 +2589,15 @@ async fn resolve_edit_target<N: Network, T: TrustStore, C: Clock>(
             .trusted_link_target(&resolved.vault, &resolved.item_name)
             .await?
             .context("malformed link missing its target")?;
-        let got = engine.get_item(&target_vault, &target_item).await?;
-        Ok((got.vault, got.plaintext.name.clone(), got.plaintext))
+        let view = engine.open_vault(&target_vault).await?;
+        let mut found = find_editable_item(&view, &target_item)?;
+        found.linked = true;
+        if found.plaintext.kind.as_str() == ItemType::LINK {
+            bail!("links do not chain");
+        }
+        Ok(found)
     } else {
-        Ok((resolved.vault, resolved.item_name, resolved.plaintext))
+        Ok(resolved)
     }
 }
 
@@ -2600,10 +2609,10 @@ async fn run_edit(ctx: &Ctx, args: EditArgs) -> Result<i32> {
     }
 
     let (engine, _) = ctx.engine().await?;
-    let (target_vault, original_name, original_pt) = resolve_edit_target(&engine, &args).await?;
+    let target = resolve_edit_target(&engine, &args).await?;
 
     let mut parsed_fields = parse_fields(&args.fields)?;
-    let mut updated_pt = apply_partial_edit(&original_pt, &args, &parsed_fields)?;
+    let mut updated_pt = apply_partial_edit(&target.plaintext, &args, &parsed_fields)?;
     for v in parsed_fields.values_mut() {
         v.zeroize();
     }
@@ -2619,8 +2628,8 @@ async fn run_edit(ctx: &Ctx, args: EditArgs) -> Result<i32> {
             None if !has_partial_edit_flags(&args) => {
                 if ctx.is_json() {
                     print_json(&serde_json::json!({
-                        "vault": target_vault.as_str(),
-                        "name": original_name,
+                        "vault": target.vault.as_str(),
+                        "name": target.item_name,
                         "changed": false,
                     }))?;
                 } else {
@@ -2634,40 +2643,25 @@ async fn run_edit(ctx: &Ctx, args: EditArgs) -> Result<i32> {
 
     validate_item_totp_fields(&mut updated_pt.fields, &mut updated_pt.sections)?;
 
-    let renamed = updated_pt.name != original_name;
-    if renamed {
-        let view = engine.open_vault(&target_vault).await?;
-        if view.items().contains_key(updated_pt.name.as_str())
-            || view
-                .archived_items()
-                .iter()
-                .any(|i| i.plaintext.name == updated_pt.name)
-        {
-            bail!(
-                "cannot rename {:?} to {:?}: an item with that name already exists in vault {:?}",
-                sanitize_terminal(&original_name),
-                sanitize_terminal(&updated_pt.name),
-                sanitize_terminal(&view.name)
-            );
-        }
+    if target.linked && updated_pt.name != target.item_name {
+        bail!("a shared item cannot be renamed; stop sharing it first");
     }
-
-    let rich = RichItemInput {
-        name: updated_pt.name.clone(),
-        kind: updated_pt.kind.clone(),
-        fields: updated_pt.fields.clone(),
-        notes: updated_pt.notes.clone(),
-        tags: updated_pt.tags.clone(),
-        favorite: updated_pt.favorite,
-        archived: updated_pt.archived,
-        urls: updated_pt.urls.clone(),
-        sections: updated_pt.sections.clone(),
-        attachments: updated_pt.attachments.clone(),
-    };
-    let rec = engine.put_rich_item(&target_vault, rich).await?;
-    if renamed {
-        engine.delete_item(&target_vault, &original_name).await?;
-    }
+    let rec = engine
+        .update_rich_item(&target.vault, &target.item_id, target.version, |_| {
+            Ok(RichItemInput {
+                name: updated_pt.name.clone(),
+                kind: updated_pt.kind.clone(),
+                fields: updated_pt.fields.clone(),
+                notes: updated_pt.notes.clone(),
+                tags: updated_pt.tags.clone(),
+                favorite: updated_pt.favorite,
+                archived: updated_pt.archived,
+                urls: updated_pt.urls.clone(),
+                sections: updated_pt.sections.clone(),
+                attachments: updated_pt.attachments.clone(),
+            })
+        })
+        .await?;
 
     if ctx.is_json() {
         print_json(&serde_json::json!({
@@ -3432,24 +3426,23 @@ mod tests {
             .share_item(&personal, "netflix", "did:plc:bob", Role::Writer, None)
             .await
             .unwrap();
-        let (vault, name, plaintext) =
-            resolve_edit_target(&alice, &edit_args("netflix", Some("Personal")))
-                .await
-                .unwrap();
-        assert_eq!(vault, share);
-        assert_eq!(name, "netflix");
-        assert_eq!(plaintext.fields["password"], "pw");
+        let found = resolve_edit_target(&alice, &edit_args("netflix", Some("Personal")))
+            .await
+            .unwrap();
+        assert_eq!(found.vault, share);
+        assert_eq!(found.item_name, "netflix");
+        assert_eq!(found.plaintext.fields["password"], "pw");
 
         // So is that link once archived.
         alice
             .set_item_archived(&personal, "netflix", true)
             .await
             .unwrap();
-        let (vault, name, _) = resolve_edit_target(&alice, &edit_args("netflix", Some("Personal")))
+        let found = resolve_edit_target(&alice, &edit_args("netflix", Some("Personal")))
             .await
             .unwrap();
-        assert_eq!(vault, share);
-        assert_eq!(name, "netflix");
+        assert_eq!(found.vault, share);
+        assert_eq!(found.item_name, "netflix");
     }
 
     /// An item search across vaults must not pass over a vault that fails to

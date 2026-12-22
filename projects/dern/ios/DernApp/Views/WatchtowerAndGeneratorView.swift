@@ -99,9 +99,9 @@ struct WatchtowerView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 HStack {
-                                    if let vRef = finding.vault, let iName = finding.itemName {
+                                    if let vRef = finding.vault, let iId = finding.itemId {
                                         NavigationLink("Open Item") {
-                                            WatchtowerItemLoaderView(model: model, vaultRef: vRef, itemName: iName)
+                                            WatchtowerItemLoaderView(model: model, vaultRef: vRef, itemId: iId, itemName: finding.itemName ?? "item")
                                         }
                                         .buttonStyle(.bordered)
                                     }
@@ -167,20 +167,20 @@ struct WatchtowerView: View {
 private struct WatchtowerItemLoaderView: View {
     @Bindable var model: DernAppModel
     let vaultRef: String
+    let itemId: String
     let itemName: String
 
     var body: some View {
         Group {
-            if let detail = model.selectedItem,
-               detail.name == itemName,
+            if let detail = model.openedDetail(itemId: itemId, in: vaultRef),
                let vault = model.vaults.first(where: { $0.reference == vaultRef }) {
                 ItemDetailView(model: model, vault: vault, detail: detail)
             } else {
                 ProgressView("Loading \(itemName)...")
             }
         }
-        .task(id: vaultRef + itemName) {
-            await model.openItem(vaultRef: vaultRef, name: itemName)
+        .task(id: vaultRef + itemId) {
+            await model.openItem(vaultRef: vaultRef, itemId: itemId)
         }
     }
 }

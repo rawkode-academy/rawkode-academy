@@ -219,8 +219,11 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
     setSpotlightOpen(false);
     setGeneratorOpen(false);
     setEditorOpen(false);
+    setEditingItem(null);
     setSelectedItem(null);
     setAllItems([]);
+    setVaults([]);
+    setConflicts([]);
     setSpotlightItems([]);
     setApprovals([]);
     setMode((prev) => (prev === 'authHost' ? 'vaults' : prev));
@@ -344,6 +347,21 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
       setError(err instanceof Error ? err.message : String(err));
     }
   }
+
+  // The countdown renders this component every second. These callbacks start
+  // work in the views they go to, so they must stay the same between renders:
+  // a new one reloads the CUE draft over the user's edits, and runs the audit
+  // (with its online breach check) again.
+  const getCueConfig = useCallback((vault: string) => api.getCueConfig(vault), [api]);
+  const runWatchtower = useCallback(
+    (checkBreaches: boolean, includeArchived: boolean) =>
+      api.runWatchtower(checkBreaches, includeArchived),
+    [api],
+  );
+  const pairingStatus = useCallback((sessionId: string) => api.pairingStatus(sessionId), [api]);
+  const openVault = selectedItem?.vault ?? '';
+  const openItemId = selectedItem?.itemId ?? '';
+  const getTotp = useCallback(() => api.getTotp(openVault, openItemId), [api, openVault, openItemId]);
 
   const allTags = useMemo(() => {
     const map = new Map<string, number>();
@@ -816,6 +834,9 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
             <main className="detail-pane">
               {selectedItem ? (
                 <ItemWorkspace
+                  // A new instance for each item and version, so an answer
+                  // that arrives late never shows another one's value.
+                  key={`${selectedItem.vault}:${selectedItem.itemId}:${selectedItem.version}`}
                   item={selectedItem}
                   conflicts={conflicts.filter((c) => c.vault === selectedItem.vault)}
                   onRefreshItem={async () => {
@@ -860,7 +881,7 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
                   onCopyField={(scope, key) =>
                     handleCopyField(selectedItem.vault, selectedItem.itemId, scope, key)
                   }
-                  onGetTotp={() => api.getTotp(selectedItem.vault, selectedItem.itemId)}
+                  onGetTotp={getTotp}
                   onLaunchUrl={handleLaunchUrl}
                   onLoadHistory={() => api.itemHistory(selectedItem.vault, selectedItem.itemId)}
                   onRestoreVersion={async (ver) => {
@@ -916,7 +937,7 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
           <CueStudioView
             vaults={vaults}
             initialVault={selectedVault ?? vaults[0]?.vault ?? ''}
-            onGetConfig={(v) => api.getCueConfig(v)}
+            onGetConfig={getCueConfig}
             onPullConfig={(v) => api.pullCueConfig(v)}
             onPreviewConfig={(v, files, sample) => api.previewCueConfig(v, files, sample)}
             onPushConfig={(v, files, base) => api.pushCueConfig(v, files, base)}
@@ -930,8 +951,7 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
             onGetDeviceTree={() => api.getDeviceTree()}
             onRevokeDevice={(id, auth) => api.revokeDevice(id, auth)}
             onStartPairingSponsor={(t, auth, reauth) => api.startPairingSponsor(t, auth, reauth)}
-            onStartPairingJoiner={(name, kind, t) => api.startPairingJoiner(name, kind, t)}
-            onPairingStatus={(sid) => api.pairingStatus(sid)}
+            onPairingStatus={pairingStatus}
             onRespondPairing={(sid, ok) => api.respondPairing(sid, ok)}
             onListMembers={(v) => api.listMembers(v)}
             onCheckAccount={(h) => api.checkAccount(h)}
@@ -945,9 +965,7 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
 
         {mode === 'watchtower' && (
           <WatchtowerView
-            onRunWatchtower={(checkBreaches, includeArchived) =>
-              api.runWatchtower(checkBreaches, includeArchived)
-            }
+            onRunWatchtower={runWatchtower}
             onDismissAlert={(id, dismiss) => api.dismissWatchtowerAlert(id, dismiss)}
             onJumpToItem={openItemDetail}
           />

@@ -12,7 +12,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -24,6 +24,7 @@ use dern_atproto::{
     resolve_identity,
 };
 use dern_core::cert::VerifiedAccount;
+use dern_core::crypto::SymmetricKey;
 use dern_core::crypto::VerifyingKey;
 use dern_core::device::{DeviceEvent, DeviceState};
 use dern_core::engine::{Engine, PERSONAL_SKEY};
@@ -696,6 +697,23 @@ impl DernClient {
         })
     }
 
+    /// Whether `protection` opens the stored keyring. An app that made a new
+    /// device key asks this after a set-up or a change of protection failed:
+    /// the keyring may already be sealed with that key, and then the app must
+    /// keep it, or nothing opens the keyring again.
+    pub async fn keyring_opens_with(&self, protection: Protection) -> bool {
+        let protection = Zeroizing::new(protection);
+        let path = self.keyring_path();
+        let Ok(protector) = protection.protector() else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || {
+            path.exists() && Keyring::new(&path, protector).load().is_ok()
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// Opens the keyring with `protection` and resumes the PDS session
     /// locally without requiring network access. On a client made with
     /// [`DernClient::with_session`] this is an unlock in the main app, or in
@@ -912,7 +930,7 @@ impl DernClient {
         let generation = self.lock_generation();
         let protection = Zeroizing::new(protection);
         let ticket = ticket.as_deref().map(PairingTicket::decode).transpose()?;
-        let (_, mut contents) = self.fresh_keyring(&protection).await?;
+        let (_, contents) = self.fresh_keyring(&protection).await?;
         let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
         let net = self.sign_in(&handle, listener.as_ref()).await?;
         let did = net.did().to_owned();
@@ -932,16 +950,6 @@ impl DernClient {
         let store = self.store(&contents).await?;
         let session = session_config(&net, &handle).await;
 
-        if fresh_device {
-            contents.state = contents.state.handle(DeviceEvent::BeginPairing)?.0;
-            let path = self.keyring_path();
-            let protector = protection.protector()?;
-            let to_save = contents.clone();
-            tokio::task::spawn_blocking(move || Keyring::new(&path, protector).save(&to_save))
-                .await
-                .map_err(|e| DernError::new(format!("keyring save task failed: {e}")))??;
-        }
-
         let hooks = JoinerUi {
             client: self,
             store: &store,
@@ -950,7 +958,8 @@ impl DernClient {
             session: &session,
             expected_did: &did,
             listener: Arc::clone(&listener),
-            committed: AtomicBool::new(false),
+            fresh_device,
+            db_key: &contents.db_key,
         };
 
         let outcome = async {
@@ -987,21 +996,7 @@ impl DernClient {
                 let generation = (!fresh_device).then_some(generation);
                 self.activate(loaded, protection, generation).await
             }
-            Err(e) => {
-                if fresh_device && !hooks.committed.load(Ordering::Acquire) {
-                    let path = self.keyring_path();
-                    if let Ok(protector) = protection.protector()
-                        && let Ok(next_state) = contents.state.handle(DeviceEvent::PairingFailed)
-                    {
-                        contents.state = next_state.0;
-                        let _ = tokio::task::spawn_blocking(move || {
-                            Keyring::new(&path, protector).save(&contents)
-                        })
-                        .await;
-                    }
-                }
-                Err(e.into())
-            }
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -1447,14 +1442,20 @@ impl DernClient {
     async fn item_detail_in(engine: &MobileEngine, vault: &str, name: &str) -> Result<ItemDetail> {
         let vref = VaultRef::parse(vault)?;
         let view = engine.local_items(&vref).await?;
-        if let Ok(vi) = view.item(name) {
-            if vi.plaintext.kind.as_str() == dern_core::item::ItemType::LINK {
-                let resolved = engine.local_item(&vref, name).await?;
+        // An id finds its own item, never another that shows under its name.
+        let link = dern_core::item::ItemType::LINK;
+        let by_id = view.latest.get(name).filter(|item| {
+            let kind = &item.plaintext.kind;
+            item.plaintext.is_active() && (!kind.is_internal() || kind.as_str() == link)
+        });
+        if let Some(vi) = by_id.or_else(|| view.item(name).ok()) {
+            if vi.plaintext.kind.as_str() == link {
+                let resolved = engine.local_item(&vref, &vi.record.item_id).await?;
                 let target_view = engine.local_items(&resolved.vault).await?;
-                let target_vi = target_view.item(&resolved.plaintext.name)?;
-                return item_detail_from_sanitized(&resolved.vault, &target_view, target_vi);
+                let target = target_view.item_by_id(&resolved.item_id)?;
+                return active_item_detail(&resolved.vault, &target_view, target);
             }
-            return item_detail_from_sanitized(&view.vault, &view, vi);
+            return active_item_detail(&view.vault, &view, vi);
         }
         let vi = items::find_item_including_archived_trashed(&view, name)
             .ok_or_else(|| DernError::new(format!("item {name:?} not found")))?;
@@ -2211,6 +2212,17 @@ impl DernClient {
 
 const UNREVEALABLE_PLACEHOLDER: &str = "unrevealable";
 
+/// The detail of an active item. The vault's config sees items by name, so one
+/// that another of the same name hides has no derived fields of its own.
+fn active_item_detail(vault: &VaultRef, view: &VaultView, item: &ViewItem) -> Result<ItemDetail> {
+    let shown = view.item(&item.plaintext.name)?;
+    if shown.record.item_id == item.record.item_id {
+        item_detail_from_sanitized(vault, view, item)
+    } else {
+        Ok(detail_of_view_item(vault, item, &serde_json::Value::Null))
+    }
+}
+
 fn item_detail_from_sanitized(
     vault: &VaultRef,
     view: &VaultView,
@@ -2587,6 +2599,35 @@ async fn session_config(net: &AtprotoNetwork, handle: &str) -> SessionConfig {
     }
 }
 
+/// Adds a newly set-up account to the keyring as it is on disk now. The
+/// sign-in and the prompts took their time since it was first read, and a newer
+/// sign-in or setting may have been stored meanwhile. On a `fresh` device
+/// `db_key` is the key its new trust store was opened with.
+fn add_new_profile(
+    stored: &mut KeyringContents,
+    profile: AccountProfile,
+    fresh: bool,
+    db_key: SymmetricKey,
+) -> dern_core::Result<KeyringContents> {
+    stored.sync_active_profile();
+    if stored.profiles().is_empty() && stored.identity.is_none() {
+        stored.db_key = db_key;
+    } else if fresh {
+        return Err(dern_core::Error::Protocol(
+            "another account was set up here meanwhile; try again".into(),
+        ));
+    }
+    let did = profile.did.clone();
+    if stored.profile(&did).is_some_and(|p| p.identity.is_some()) {
+        return Err(dern_core::Error::Protocol(
+            "this account is already set up on this device".into(),
+        ));
+    }
+    stored.add_profile(profile)?;
+    stored.switch_profile(&did)?;
+    Ok(stored.clone())
+}
+
 struct JoinerUi<'a> {
     client: &'a DernClient,
     store: &'a TursoTrustStore,
@@ -2595,7 +2636,11 @@ struct JoinerUi<'a> {
     session: &'a SessionConfig,
     expected_did: &'a str,
     listener: Arc<dyn SetupListener>,
-    committed: AtomicBool,
+    fresh_device: bool,
+    /// The key `store` was opened with, for a fresh device's keyring. The
+    /// keyring is only written once the device is enrolled, so a set-up that
+    /// fails leaves none behind.
+    db_key: &'a SymmetricKey,
 }
 
 #[async_trait]
@@ -2632,43 +2677,28 @@ impl JoinerHooks for JoinerUi<'_> {
             .protection
             .protector()
             .map_err(|e| dern_core::Error::port("keyring", e.to_string()))?;
-        let id = identity.clone();
-        let session = self.session.clone();
+        let next_state = DeviceState::Fresh
+            .handle(DeviceEvent::BeginPairing)?
+            .0
+            .handle(DeviceEvent::Paired {
+                did: identity.did.clone(),
+                device: identity.device.id(),
+            })?
+            .0;
+        let profile = AccountProfile::new(
+            default_profile_label(Some(self.session), self.fresh_device),
+            identity.did.clone(),
+            Some(identity.clone()),
+            next_state,
+            Some(self.session.clone()),
+        );
+        let (fresh, db_key) = (self.fresh_device, self.db_key.clone());
         tokio::task::spawn_blocking(move || {
-            Keyring::new(&path, protector).update(|contents| {
-                contents.sync_active_profile();
-                if contents
-                    .profile(&id.did)
-                    .is_some_and(|p| p.identity.is_some())
-                {
-                    return Err(dern_core::Error::Protocol(
-                        "this account is already set up on this device".into(),
-                    ));
-                }
-                let next_state = DeviceState::Fresh
-                    .handle(DeviceEvent::BeginPairing)?
-                    .0
-                    .handle(DeviceEvent::Paired {
-                        did: id.did.clone(),
-                        device: id.device.id(),
-                    })?
-                    .0;
-                let did = id.did.clone();
-                let label = default_profile_label(Some(&session), contents.profiles().is_empty());
-                contents.add_profile(AccountProfile::new(
-                    label,
-                    did.clone(),
-                    Some(id),
-                    next_state,
-                    Some(session),
-                ))?;
-                contents.switch_profile(&did)?;
-                Ok(())
-            })
+            Keyring::new(&path, protector)
+                .update(|stored| add_new_profile(stored, profile, fresh, db_key).map(|_| ()))
         })
         .await
         .map_err(|e| dern_core::Error::port("keyring", format!("task failed: {e}")))??;
-        self.committed.store(true, Ordering::Release);
         Ok(())
     }
 }
@@ -2705,8 +2735,9 @@ fn from_grant(g: &OAuthGrant) -> OAuthSession {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
-    use dern_core::crypto::SymmetricKey;
     use dern_core::ports::VaultTransport as _;
 
     #[tokio::test]
@@ -2834,6 +2865,77 @@ mod tests {
         );
         let (_, contents) = client.fresh_keyring(&pass("pass")).await.unwrap();
         assert!(client.store(&contents).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_keyring_says_which_protection_opens_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let key = |byte| Protection::DeviceKey {
+            key: vec![byte; 32],
+        };
+        assert!(!client.keyring_opens_with(key(9)).await, "no keyring yet");
+        let ring = client.keyring(&key(9)).unwrap();
+        ring.save(&ring.load().unwrap()).unwrap();
+        assert!(client.keyring_opens_with(key(9)).await);
+        assert!(!client.keyring_opens_with(key(8)).await);
+        assert!(!client.keyring_opens_with(pass("pass")).await);
+    }
+
+    /// A set-up can outlast a sign-in renewal of another account: adding the
+    /// new one must not write back what the keyring held before.
+    #[test]
+    fn a_new_account_joins_the_keyring_as_it_is_now() {
+        let profile = |did: &str, pds: &str| {
+            let identity = LocalIdentity {
+                did: did.into(),
+                device: DeviceKeys::generate(),
+                kind: DeviceKind::Full,
+                name: "phone".into(),
+                account: None,
+            };
+            AccountProfile::new(
+                did,
+                did,
+                Some(identity),
+                DeviceState::Fresh,
+                Some(SessionConfig {
+                    pds: pds.into(),
+                    identifier: did.into(),
+                    password: String::new(),
+                    plc: PLC.into(),
+                    oauth: None,
+                }),
+            )
+        };
+        let store_key = SymmetricKey::generate();
+        let mut stored = KeyringContents::fresh();
+        let first = profile("did:plc:a", "https://new.example");
+        add_new_profile(&mut stored, first.clone(), true, store_key.clone()).unwrap();
+        assert_eq!(
+            stored.db_key, store_key,
+            "a fresh keyring takes the store's key"
+        );
+
+        let other_key = SymmetricKey::generate();
+        let second = profile("did:plc:b", "https://b.example");
+        assert!(
+            add_new_profile(&mut stored, second.clone(), true, other_key.clone()).is_err(),
+            "a device set up meanwhile is not replaced"
+        );
+        add_new_profile(&mut stored, second, false, other_key.clone()).unwrap();
+        assert_eq!(stored.db_key, store_key, "an existing store keeps its key");
+        assert_eq!(
+            stored
+                .profile("did:plc:a")
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap()
+                .pds,
+            "https://new.example"
+        );
+        assert!(add_new_profile(&mut stored, first, false, other_key).is_err());
     }
 
     #[tokio::test]
@@ -3514,6 +3616,7 @@ mod tests {
             .queue_offline_write(
                 vref.to_string(),
                 Some(detail.item_id.clone()),
+                None,
                 "trash".into(),
                 None,
             )
@@ -3549,8 +3652,8 @@ mod tests {
     }
 
     /// The private keys an edit of a passkey item, or of a login with a
-    /// passkey section, keeps on every save path the apps use: the Android
-    /// outbox draft, the iOS offline upsert and a rename.
+    /// passkey section, keeps on every save path the apps use: the outbox
+    /// draft and the direct edit.
     async fn saves_keep_passkey_private_keys(client: &DernClient, vref: &VaultRef) {
         use dern_core::ports::OfflineWriteOp;
 
@@ -3574,11 +3677,29 @@ mod tests {
             );
         }
 
-        // Android saves every edit as an outbox draft, found by name.
+        // Android saves every edit as an outbox draft. A new item never
+        // replaces one that has its name, and an edit never replaces a
+        // version the user has not seen.
+        for edited in [None, Some((passkey.item_id.clone(), passkey.version - 1))] {
+            let (item_id, item_version) = edited.unzip();
+            assert!(
+                client
+                    .queue_offline_write(
+                        vault.clone(),
+                        item_id,
+                        item_version,
+                        "save".into(),
+                        Some(edited_input(&passkey, "Example passkey", "tagged")),
+                    )
+                    .await
+                    .is_err()
+            );
+        }
         client
             .queue_offline_write(
                 vault.clone(),
-                None,
+                Some(passkey.item_id.clone()),
+                Some(passkey.version),
                 "save".into(),
                 Some(edited_input(&passkey, "Example passkey", "tagged")),
             )
@@ -3589,12 +3710,13 @@ mod tests {
         assert_eq!(staged.plaintext.tags, vec!["tagged"]);
         assert_eq!(staged.plaintext.fields["privateKey"], "item-private-key");
 
-        // iOS queues an offline upsert by id, here also renaming the item.
+        // An edit may rename the item.
         client
             .queue_offline_write(
                 vault.clone(),
                 Some(login.item_id.clone()),
-                "upsert".into(),
+                Some(login.version),
+                "save".into(),
                 Some(edited_input(&login, "Forge login renamed", "offline")),
             )
             .await
@@ -3617,16 +3739,26 @@ mod tests {
                 .any(|f| f.label == "privateKey" && f.value == "section-private-key")
         );
 
-        // A rename finds the stored item by its original name.
-        let mut renamed =
-            items::to_core_rich(edited_input(&passkey, "Renamed passkey", "renamed")).unwrap();
-        items::restore_stored_passkey_keys(
-            &engine,
-            vref,
-            items::EditedItem::NameFollowingLinks("Example passkey"),
-            &mut renamed,
-        )
-        .await;
+        // A direct edit, here a rename, keeps what the app was never sent.
+        let mut stored = engine
+            .local_item(vref, "Example passkey")
+            .await
+            .unwrap()
+            .plaintext;
+        stored.attachments = vec![dern_core::item::AttachmentRef {
+            blob_id: "blob-1".into(),
+            filename: "codes.txt".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 5,
+            sha256_ciphertext: dern_core::encoding::Bytes(vec![1; 32]),
+            blob_key: dern_core::encoding::Bytes(vec![2; 32]),
+        }];
+        let renamed = items::edited_item(
+            &stored,
+            items::to_core_rich(edited_input(&passkey, "Renamed passkey", "renamed")).unwrap(),
+        );
+        assert_eq!(renamed.name, "Renamed passkey");
+        assert_eq!(renamed.attachments, stored.attachments);
         assert_eq!(renamed.fields["privateKey"], "item-private-key");
     }
 
@@ -4556,7 +4688,8 @@ mod tests {
             session: &session,
             expected_did: SETUP_DID,
             listener: screen,
-            committed: AtomicBool::new(false),
+            fresh_device: true,
+            db_key: &contents.db_key,
         };
         let secret = dern_core::pairing::PairingSecret::generate();
         let account = dern_core::keys::AccountKeys::generate();
@@ -4639,6 +4772,8 @@ mod tests {
             asked: AtomicU64::new(0),
         });
         assert_eq!(set_up_by_pairing(&client, refused).await, (false, false));
+        // Nothing is left behind that a next attempt could not open.
+        assert_eq!(client.status().await, DeviceStatus::NotSetUp);
     }
 
     /// The legacy client's lock fan-out leaves a sign-in waiting in the

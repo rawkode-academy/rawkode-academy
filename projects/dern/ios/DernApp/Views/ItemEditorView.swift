@@ -417,21 +417,20 @@ struct ItemEditorView: View {
     }
 
     private func rebuildFieldsForSelectedType(initialExisting: ItemDetail? = nil) {
-        var typed: [String: String] = Dictionary(
-            uniqueKeysWithValues: fields.map { ($0.key, $0.value) }
-        )
-        if fields.isEmpty, let initialExisting {
-            for f in initialExisting.fields where !f.derived {
-                typed[f.key] = f.value
-            }
+        // Keys can repeat or be blank while they are being typed, so keep
+        // the list rather than a dictionary.
+        var typed = fields.map { (key: $0.key, value: $0.value) }
+        if typed.isEmpty, let initialExisting {
+            typed = initialExisting.fields.filter { !$0.derived }.map { (key: $0.key, value: $0.value) }
         }
         let specs = activeType?.fields ?? []
         var next: [EditableFieldModel] = specs.map { spec in
-            let val = typed.removeValue(forKey: spec.key) ?? ""
+            let index = typed.firstIndex { $0.key == spec.key }
+            let val = index.map { typed.remove(at: $0).value } ?? ""
             return EditableFieldModel(key: spec.key, value: val, spec: spec)
         }
-        for (k, v) in typed.sorted(by: { $0.key < $1.key }) where !k.isEmpty || !v.isEmpty {
-            next.append(EditableFieldModel(key: k, value: v, spec: nil))
+        for field in typed.sorted(by: { $0.key < $1.key }) where !field.key.isEmpty || !field.value.isEmpty {
+            next.append(EditableFieldModel(key: field.key, value: field.value, spec: nil))
         }
         fields = next
     }
@@ -446,7 +445,9 @@ struct ItemEditorView: View {
             kind: selectedKind,
             fields: fields.compactMap { f in
                 let k = f.key.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !k.isEmpty, !f.value.isEmpty else { return nil }
+                // A value without a name, label or title goes to Rust, which
+                // refuses it: dropping it here would lose it without a word.
+                guard !f.value.isEmpty else { return nil }
                 return ItemField(key: k, value: f.value, derived: false)
             },
             notes: notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : notes,
@@ -461,15 +462,15 @@ struct ItemEditorView: View {
             },
             sections: sections.compactMap { sec in
                 let title = sec.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !title.isEmpty else { return nil }
                 let cf = sec.fields.compactMap { field -> CustomFieldEntry? in
                     let label = field.label.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !label.isEmpty, !field.value.isEmpty else { return nil }
+                    guard !field.value.isEmpty else { return nil }
                     return CustomFieldEntry(label: label, value: field.value, kind: field.kind)
                 }
+                guard !title.isEmpty || !cf.isEmpty else { return nil }
                 return CustomSectionEntry(title: title, fields: cf)
             }
         )
-        return await model.saveRichItem(vault: vault, originalName: existing?.name, input: input)
+        return await model.saveRichItem(vault: vault, edited: existing, input: input)
     }
 }

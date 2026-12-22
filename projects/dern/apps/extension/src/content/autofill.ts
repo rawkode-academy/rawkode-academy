@@ -88,7 +88,8 @@ export interface AutofillBridge {
     customName?: string
   ): Promise<void>;
   dismissPendingSave(): Promise<void>;
-  copyToClipboard?(text: string): Promise<void>;
+  /** Copies the item's one-time code through the agent, which wipes it. */
+  copyTotpForFill(vault: string, itemId: string, pageUrl: string): Promise<void>;
 }
 
 /** Field kinds a card fills. */
@@ -951,11 +952,7 @@ export class AutofillController {
       const prefs = await this.bridge.getPrefs().catch(() => ({ autoCopyTotp: true, showInlineIcons: true }));
       if (prefs.autoCopyTotp) {
         try {
-          if (this.bridge.copyToClipboard) {
-            await this.bridge.copyToClipboard(liveTotp.code);
-          } else if (this.win.navigator?.clipboard?.writeText) {
-            await this.win.navigator.clipboard.writeText(liveTotp.code);
-          }
+          await this.bridge.copyTotpForFill(item.vault, item.itemId, pageUrl);
           totpCopied = true;
           this.ui.showToast(`TOTP copied (${liveTotp.remaining}s remaining)`);
         } catch {

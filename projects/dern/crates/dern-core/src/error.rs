@@ -48,6 +48,12 @@ pub enum Error {
         /// How many branches compete with the winner.
         branches: usize,
     },
+    /// A new or renamed item would take the name of another item.
+    #[error("an item named {0:?} already exists in this vault")]
+    NameTaken(String),
+    /// An item has a newer version than the one an edit was made from.
+    #[error("{0:?} was changed since it was opened. Open it again, then edit it")]
+    ItemChanged(String),
     /// A requested object does not exist.
     #[error("not found: {0}")]
     NotFound(String),

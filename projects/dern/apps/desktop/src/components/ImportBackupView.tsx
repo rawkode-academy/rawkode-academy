@@ -20,6 +20,7 @@ import type {
   ImportOverrideInput,
   ImportPreview,
   ImportPreviewInput,
+  ImportWarning,
   ReauthInput,
 } from '../types';
 import { formatBytes, formatRelativeTime } from '../utils/format';
@@ -71,6 +72,23 @@ function arrayBufferToBase64(buf: ArrayBuffer): string {
   }
   return btoa(bin);
 }
+
+/** Everything an import or a restore changed or left out, in full. */
+const ReportWarnings: React.FC<{ warnings: ImportWarning[] }> = ({ warnings }) =>
+  warnings.length === 0 ? null : (
+    <div role="alert" style={{ marginTop: 8, fontSize: 12, color: '#fcd34d' }}>
+      <strong>Check these before you delete the original ({warnings.length}):</strong>
+      <ul style={{ margin: '4px 0 0', paddingLeft: 18, maxHeight: 220, overflowY: 'auto' }}>
+        {warnings.map((w, idx) => (
+          <li key={idx}>
+            {[w.vaultName, w.itemName].filter(Boolean).join(' / ')}
+            {w.vaultName || w.itemName ? ': ' : ''}
+            {w.message}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
 
 export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
   onPreviewImport,
@@ -166,8 +184,8 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
     setError(null);
     try {
       const ovList: ImportOverrideInput[] = Object.entries(overrides).map(([k, policy]) => {
-        const [vn, ...rest] = k.split('::');
-        return { vaultName: vn ?? '', itemName: rest.join('::'), policy };
+        const [vaultName, itemName] = JSON.parse(k) as [string, string];
+        return { vaultName, itemName, policy };
       });
       const report = await onCommitImport(
         preview.previewId,
@@ -496,7 +514,7 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
                     Detected Conflicts ({preview.conflicts.length})
                   </div>
                   {preview.conflicts.map((c) => {
-                    const key = `${c.vaultName}::${c.importedName}`;
+                    const key = JSON.stringify([c.vaultName, c.importedName]);
                     const policy = overrides[key] ?? defaultPolicy;
                     return (
                       <div key={key} className="field-row">
@@ -602,7 +620,9 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
               }}
             >
               <div style={{ fontWeight: 700, color: '#34d399', marginBottom: 4 }}>
-                Import Committed Cleanly
+                {importReport.warnings.length === 0
+                  ? 'Import Committed Cleanly'
+                  : 'Import Committed With Warnings'}
               </div>
               <div style={{ fontSize: 12 }}>
                 Written: <strong>{importReport.writtenItems}</strong> · Merged:{' '}
@@ -616,6 +636,7 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
                   Created vaults: {importReport.createdVaults.join(', ')}
                 </div>
               )}
+              <ReportWarnings warnings={importReport.warnings} />
             </div>
           )}
         </div>
@@ -854,6 +875,7 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
               >
                 Restored <strong>{restoreReport.writtenItems}</strong> items (
                 {restoreReport.mergedItems} merged, {restoreReport.skippedItems} skipped).
+                <ReportWarnings warnings={restoreReport.warnings} />
               </div>
             )}
           </div>

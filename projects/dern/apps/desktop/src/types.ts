@@ -265,7 +265,8 @@ export interface PutCustomFieldInput {
   label: string;
   value: string;
   kind: CustomFieldKind;
-  preserveIfEmpty?: boolean;
+  /** The masked field left untouched, by its place in the edited version. */
+  preservedFrom?: { section: number; field: number };
 }
 
 export interface PutSectionInput {
@@ -274,6 +275,8 @@ export interface PutSectionInput {
 }
 
 export interface PutItemInput {
+  /** The item being edited and the version shown; absent for a new item. */
+  replaces?: { itemId: string; version: number };
   vault: string;
   name: string;
   kind: string;
@@ -284,7 +287,6 @@ export interface PutItemInput {
   archived: boolean;
   urls: UrlBinding[];
   sections: PutSectionInput[];
-  keepAttachmentBlobIds?: string[];
 }
 
 export interface ConfigFileDiff {

@@ -104,8 +104,7 @@ private struct ArchivedItemLoaderView: View {
 
     var body: some View {
         Group {
-            if let detail = model.selectedItem,
-               detail.itemId == entry.item.itemId,
+            if let detail = model.openedDetail(itemId: entry.item.itemId, in: entry.vault),
                let vault = model.vaults.first(where: { $0.reference == entry.vault }) {
                 ItemDetailView(model: model, vault: vault, detail: detail)
             } else {
@@ -113,7 +112,7 @@ private struct ArchivedItemLoaderView: View {
             }
         }
         .task(id: entry.item.itemId) {
-            await model.openItem(vaultRef: entry.vault, name: entry.item.name)
+            await model.openItem(vaultRef: entry.vault, itemId: entry.item.itemId)
         }
     }
 }

@@ -29,7 +29,7 @@ had an external audit.
 | **A former vault member** | Kept every key they ever held | Cannot read anything written after the rotation that removed them. Can read what they could read before. |
 | **A current vault member** (reader, writer or co-owner) | Holds the current epoch key and a valid device | A reader cannot write. A writer cannot change membership, inject code through item types or environment values, or hide an edit by another member. Only the authority signs membership changes. |
 | **A web page** | Runs any script in its own origin and frames | Cannot read Dern's storage, click Dern's UI for the user, or get a login for another origin. Runs no Dern code at all unless the user opted in to all-site autofill. |
-| **Another app or user on the same machine** | Runs as a different OS user, or as an unprivileged app | Cannot reach the agent socket (same-UID check), the keyring (0600, sealed) or the clipboard after expiry. |
+| **Another app or user on the same machine** | Runs as a different OS user, or as an unprivileged app | Cannot reach the agent socket (same-UID check), the keyring (0600, sealed) or the clipboard after expiry. Copies made in the browser extension expire too: the agent makes them. |
 | **Someone with the device while it is locked** (theft, seizure, border search) | Has the disk and backups | Cannot open the keyring without the passphrase or hardware key. Travel Mode removes chosen vaults from the device. |
 | **A pairing eavesdropper** | Sees or relays the pairing ticket and mailbox | Cannot join unless both screens show the same code and the user confirms it. |
 | **A malicious import file or vault config** | Crafted 1Password, Bitwarden, KeePass, CSV or CUE input | Bounded memory and time; no disk or network access during evaluation. |
@@ -75,13 +75,16 @@ had an external audit.
   integrity, only to reach the PDS.
 - **Same-account races:** two devices of one account writing the same item at
   once both keep their versions in history; the later one wins.
-- **Edits during a key rotation:** an item written by another device in the
-  moment between a rotation's last sync and its new membership entry stays in
-  the old epoch, so it is in history but not in the vault. Do not rotate a
-  vault while importing into it.
-- **Hidden items:** a host can withhold records. Dern warns when an item it
-  has seen is missing, on opening a vault and on exporting one from the
-  command line or the desktop app, but a rotation still goes ahead.
+- **Edits during a key rotation:** an item saved in the moment between a
+  rotation's last sync and its new membership entry is under the old key.
+  The writer's client notices and saves it again under the new key; if that
+  client stopped first, the next of the writer's or the vault owner's devices
+  to open the vault does it. If someone edited the item in between, that edit
+  stands, the other stays in history, and Dern says so.
+- **Hidden items:** a host can withhold records. A device that has seen an
+  item keeps its copy, warns that the server no longer returns it, and
+  carries it through a key rotation. A device that has never seen the item,
+  or no longer has the copy, cannot know what it says; the second still warns.
 - **No external audit yet** ([rawkode/dern#29](https://github.com/rawkode/dern/issues/29)),
   and the post-quantum crates are pre-1.0 (pinned, with known-answer tests).
 

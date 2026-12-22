@@ -10,6 +10,7 @@ import academy.rawkode.dern.core.VaultItemSummary
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.data.ContactPicker
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.data.SystemContact
 import academy.rawkode.dern.data.VaultList
 import academy.rawkode.dern.security.SecretInput
@@ -219,10 +220,10 @@ class FakeVaultsSource(
         return details.getValue(itemId)
     }
 
-    override suspend fun saveItem(vault: String, itemId: String?, input: RichItemInput): ItemDetail {
+    override suspend fun saveItem(vault: String, edited: EditedItem?, input: RichItemInput): ItemDetail {
         calls += "saveItem"
-        saved += Triple(vault, itemId, input)
-        return itemDetail(input, vault, itemId ?: "new-card")
+        saved += Triple(vault, edited?.itemId, input)
+        return itemDetail(input, vault, edited?.itemId ?: "new-card")
     }
 }
 

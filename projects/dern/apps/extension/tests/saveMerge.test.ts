@@ -1,4 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { ExtensionBackgroundRouter, type AgentRpcClient } from "../src/background/router.js";
+import { NonSecretPrefsStore } from "../src/shared/prefs.js";
+import { AgentProtocolError, type AgentRequest, type PutItemPayload } from "../src/shared/protocol.js";
 import type { ItemDetail } from "../src/shared/protocol.js";
 import { buildPutPayloadForSave, findMatchingExistingLogin } from "../src/shared/saveMerge.js";
 
@@ -130,5 +133,85 @@ describe("Non-Destructive Save / Update Merge", () => {
     expect(findMatchingExistingLogin([alice, bob], "https://github.com", "bob", false)).toBeNull();
     // With one login for the site there is no choice to make.
     expect(findMatchingExistingLogin([alice], "https://github.com", "alice", false)?.itemId).toBe("item-123");
+  });
+});
+
+describe("Saving a captured login", () => {
+  const frame = { isExtensionPage: false, senderUrl: "https://github.com/login", tabId: 1, frameId: 0 };
+  const pageUrl = "https://github.com/login";
+
+  function saveRouter(stored: ItemDetail[], staleReads = 0) {
+    const saved: PutItemPayload[] = [];
+    const state = { connected: true, paired: true, pairingRequired: false, agentStatus: { unlocked: true } };
+    const client = {
+      connect: async () => state,
+      disconnect: () => undefined,
+      getState: () => state,
+      syncStatus: async () => state,
+      confirmPairingOnWire: async () => true,
+      onStateChange: () => () => undefined,
+      call: async (req: AgentRequest) => {
+        switch (req.op) {
+          case "listVaults":
+            return { status: "vaults", vaults: [{ vault: "v1", name: "Personal", role: "owner" }] };
+          case "searchItems":
+            return {
+              status: "searchResults",
+              items: stored
+                .filter((item) => req.include_archived || !item.archived)
+                .map((item) => ({ ...item, urls: item.urls.map((u) => u.url), trashed: false }))
+            };
+          case "getItem": {
+            const item = stored.find((i) => i.itemId === req.name_or_id)!;
+            return { status: "item", ...item, version: staleReads > 0 ? item.version - 1 : item.version };
+          }
+          case "putItem": {
+            const current = stored.find((i) => i.itemId === req.item.replaces?.itemId);
+            if (current && current.version !== req.item.replaces!.version) {
+              staleReads -= 1;
+              throw new AgentProtocolError("conflict", "changed since it was opened");
+            }
+            saved.push(req.item);
+            return { status: "itemSaved", vault: req.vault, item_id: "saved", version: 1 };
+          }
+          default:
+            throw new Error(`unexpected ${req.op}`);
+        }
+      }
+    } as unknown as AgentRpcClient;
+    const storage = { get: async () => ({}), set: async () => undefined, remove: async () => undefined };
+    return { saved, router: new ExtensionBackgroundRouter({ client, prefsStore: new NonSecretPrefsStore(storage) }) };
+  }
+
+  async function save(router: ExtensionBackgroundRouter, mode: "create" | "update", customName?: string) {
+    await router.handleMessage(
+      { kind: "bg.stageCredentialSave", pageUrl, username: "alice", password: "new-pw", usernameFromUser: true },
+      frame
+    );
+    return router.handleMessage({ kind: "bg.commitPendingSave", pageUrl, targetVault: "v1", mode, customName }, frame);
+  }
+
+  it("gives a new login a name no other item has, archived ones included", async () => {
+    const existing = { ...sampleExistingLogin(), vault: "v1", name: "github.com (alice)" };
+    const archived = { ...existing, itemId: "old", name: "github.com (alice) (2)", archived: true };
+    const { router, saved } = saveRouter([existing, archived]);
+    await save(router, "create");
+    await save(router, "create", "github.com (alice)");
+    expect(saved.map((item) => [item.name, item.replaces])).toEqual([
+      ["github.com (alice) (3)", undefined],
+      ["github.com (alice) (3)", undefined]
+    ]);
+  });
+
+  it("updates the item it read, and reads it again once if it changed meanwhile", async () => {
+    const existing = { ...sampleExistingLogin(), vault: "v1", version: 5 };
+    const { router, saved } = saveRouter([existing], 1);
+    await save(router, "update");
+    expect(saved).toHaveLength(1);
+    expect(saved[0]!.replaces).toEqual({ itemId: existing.itemId, version: 5 });
+    expect(saved[0]!.fields.password).toBe("new-pw");
+
+    const { router: busy } = saveRouter([existing], 5);
+    await expect(save(busy, "update")).rejects.toThrow(/changed/);
   });
 });

@@ -48,6 +48,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({
   const [pwSymbols, setPwSymbols] = useState(true);
   const [generatedPw, setGeneratedPw] = useState('');
   const [pwCopied, setPwCopied] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const { results, elapsedMs } = useMemo(
     () => runSpotlightFilter(items, query, 30),
@@ -63,6 +64,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({
       setQuery('');
       setGeneratedPw('');
       setPwCopied(false);
+      setError(null);
       return;
     }
     if (tab === 'generator' && !generatedPw) {
@@ -74,7 +76,13 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({
 
   async function handleCopyQuick(e: React.MouseEvent, item: ItemSummary, scope: string, key: string) {
     e.stopPropagation();
-    await onCopyField(item.vault, item.itemId, scope, key);
+    setError(null);
+    try {
+      await onCopyField(item.vault, item.itemId, scope, key);
+    } catch (err) {
+      setError(`Nothing was copied: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
     setCopiedId(`${item.itemId}:${key}`);
     setTimeout(() => setCopiedId(null), 1500);
   }
@@ -145,6 +153,12 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({
             </button>
           </div>
         </div>
+
+        {error && (
+          <div role="alert" style={{ padding: '8px 16px', color: '#fca5a5', background: 'var(--danger-dim)' }}>
+            {error}
+          </div>
+        )}
 
         {tab === 'search' ? (
           <>

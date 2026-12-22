@@ -47,6 +47,8 @@ struct ImportBackupView: View {
     @State private var backupReauthPassphrase = ""
     @State private var exportedBackupData: Data?
     @State private var exportingBackupFile = false
+    /// Why the last backup may be missing items.
+    @State private var backupWarnings: [String] = []
 
     /// The backup password is chosen here, so exporting needs the current
     /// unlock secret: this passphrase, or Face ID for a Secure Enclave key.
@@ -148,6 +150,13 @@ struct ImportBackupView: View {
                         }
                     }
 
+                    // Each may be something the import would leave out.
+                    ForEach(Array(preview.warnings.enumerated()), id: \.offset) { _, w in
+                        Label(w.message, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+
                     if !preview.conflicts.isEmpty {
                         Text("\(preview.conflicts.count) duplicate conflict(s) detected:")
                             .font(.caption.weight(.semibold))
@@ -192,7 +201,7 @@ struct ImportBackupView: View {
                     Text("Written: \(result.writtenItems), Merged: \(result.mergedItems), Skipped: \(result.skippedItems), Passkeys: \(result.importedPasskeys), Attachments: \(result.uploadedAttachments)")
                         .font(.subheadline)
                     if !result.warnings.isEmpty {
-                        ForEach(Array(result.warnings.prefix(10).enumerated()), id: \.offset) { _, w in
+                        ForEach(Array(result.warnings.enumerated()), id: \.offset) { _, w in
                             Text("• \(w.message)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -214,8 +223,10 @@ struct ImportBackupView: View {
                     let reauth = backupNeedsPassphrase ? backupReauthPassphrase : nil
                     backupReauthPassphrase = ""
                     Task {
-                        if let bytes = await model.exportDernBackup(password: backupExportPassword, passphrase: reauth) {
-                            exportedBackupData = bytes
+                        backupWarnings = []
+                        if let backup = await model.exportDernBackup(password: backupExportPassword, passphrase: reauth) {
+                            exportedBackupData = backup.contents
+                            backupWarnings = backup.warnings
                             exportingBackupFile = true
                             backupExportPassword = ""
                             backupExportConfirm = ""
@@ -230,6 +241,15 @@ struct ImportBackupView: View {
                         || (backupNeedsPassphrase && backupReauthPassphrase.isEmpty)
                         || model.busy
                 )
+                if !backupWarnings.isEmpty {
+                    Label("This backup may be missing items", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    ForEach(Array(backupWarnings.enumerated()), id: \.offset) { _, warning in
+                        Text("• \(warning)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
 
             Section("Unencrypted Plaintext & Passkey Export (Dangerous)") {

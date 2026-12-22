@@ -120,7 +120,7 @@ pub enum ProtectorKind {
     /// `windowsHello`, which is still accepted.
     #[serde(alias = "windowsHello")]
     WindowsDpapi,
-    /// Linux Freedesktop Secret Service / keyctl.
+    /// Linux Freedesktop Secret Service.
     SecretService,
     /// Hardware FIDO2 `hmac-secret` token.
     Fido2,
@@ -546,7 +546,8 @@ pub struct RevealedFieldDto {
     pub vault: String,
     /// Item identifier.
     pub item_id: String,
-    /// Field scope (`"field"` or `"section:<title>"`).
+    /// Field scope (`"field"`, `"derived"` or `"section:<section>:<field>"`, by
+    /// position).
     pub scope: String,
     /// Field key or label.
     pub key: String,
@@ -688,10 +689,23 @@ pub struct ItemTypeSpecDto {
     pub open: bool,
 }
 
+/// The item, and the version of it, that an edit was made from.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemRevisionInput {
+    /// Stable item identifier.
+    pub item_id: String,
+    /// Version shown in the editor.
+    pub version: u64,
+}
+
 /// Input payload for creating or updating an item.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PutItemInput {
+    /// The item being edited, or `None` for a new item.
+    #[serde(default)]
+    pub replaces: Option<ItemRevisionInput>,
     /// Vault reference or name.
     pub vault: String,
     /// Item display name.
@@ -717,9 +731,6 @@ pub struct PutItemInput {
     /// Custom sections.
     #[serde(default)]
     pub sections: Vec<PutSectionInput>,
-    /// Existing attachments to preserve by blob ID.
-    #[serde(default)]
-    pub keep_attachment_blob_ids: Vec<String>,
 }
 
 impl Zeroize for PutItemInput {
@@ -737,7 +748,6 @@ impl Zeroize for PutItemInput {
         }
         self.tags.clear();
         self.sections.clear();
-        self.keep_attachment_blob_ids.clear();
     }
 }
 
@@ -759,26 +769,37 @@ pub struct PutSectionInput {
     pub fields: Vec<PutCustomFieldInput>,
 }
 
+/// Where a custom field stands in [`ItemDetailDto::sections`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomFieldPosition {
+    /// Index of the section.
+    pub section: usize,
+    /// Index of the field in the section.
+    pub field: usize,
+}
+
 /// Input payload for one custom field on save.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PutCustomFieldInput {
     /// Field label.
     pub label: String,
-    /// Field value. Empty secret values preserve existing value if `preserve_if_empty` is true.
+    /// Field value, unused when `preserved_from` is set.
     pub value: String,
     /// Display kind.
     pub kind: CustomFieldKind,
-    /// Keep existing secret value when user leaves masked field untouched.
+    /// The masked field left untouched, by its place in the edited version:
+    /// neither its label nor its section's title has to be unique or stay
+    /// the same.
     #[serde(default)]
-    pub preserve_if_empty: bool,
+    pub preserved_from: Option<CustomFieldPosition>,
 }
 
 impl Zeroize for PutCustomFieldInput {
     fn zeroize(&mut self) {
         self.label.zeroize();
         self.value.zeroize();
-        self.preserve_if_empty.zeroize();
     }
 }
 
@@ -1178,15 +1199,21 @@ impl ApprovalCoordinator {
                 guard.requests[idx].status
             )));
         }
-        if approved
-            && guard.requests[idx].kind == ApprovalKindDto::NmhPairing
-            && let Some(expected) = guard.requests[idx].sas_code.as_deref()
-            && let Some(given) = confirm_code
-            && expected.trim() != given.trim()
-        {
-            return Err(DesktopError::Unauthorized(
-                "6-digit SAS pairing confirmation code mismatch".into(),
-            ));
+        if approved && guard.requests[idx].kind == ApprovalKindDto::NmhPairing {
+            // The code the browser shows proves that this request is that
+            // browser's, so an approval without it is refused.
+            let expected = guard.requests[idx].sas_code.as_deref().map(str::trim);
+            let given = confirm_code.map_or("", str::trim);
+            if given.is_empty() {
+                return Err(DesktopError::Unauthorized(
+                    "type the 6-digit code the browser extension shows".into(),
+                ));
+            }
+            if expected != Some(given) {
+                return Err(DesktopError::Unauthorized(
+                    "6-digit SAS pairing confirmation code mismatch".into(),
+                ));
+            }
         }
         guard.requests[idx].status = if approved {
             "approved".to_owned()

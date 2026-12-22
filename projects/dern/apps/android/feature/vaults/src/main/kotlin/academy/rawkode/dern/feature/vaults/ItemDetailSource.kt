@@ -12,6 +12,7 @@ import academy.rawkode.dern.core.SshKeyCheck
 import academy.rawkode.dern.core.TotpCode
 import academy.rawkode.dern.data.ContactPicker
 import academy.rawkode.dern.data.DernRepository
+import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.data.DocumentIo
 import academy.rawkode.dern.data.FieldSecrecy
 import academy.rawkode.dern.data.LockController
@@ -63,8 +64,11 @@ interface ItemDetailSource {
     /** Removes an attachment. */
     suspend fun deleteAttachment(vault: String, itemId: String, blobId: String)
 
-    /** Saves the item through the offline outbox and reads it back (the contact card sync). */
-    suspend fun saveItem(vault: String, itemId: String, input: RichItemInput): ItemDetail
+    /**
+     * Saves over the version of the item in [edited] through the offline
+     * outbox and reads it back. Fails if the item changed since.
+     */
+    suspend fun saveItem(edited: EditedItem, input: RichItemInput): ItemDetail
 
     /** Whether the `#SshKey` item holds a usable keypair, as Rust judges it; no key material in the answer. */
     suspend fun checkSshKey(vault: String, itemId: String): SshKeyCheck
@@ -129,9 +133,9 @@ class RepositoryItemDetailSource(private val repository: DernRepository) : ItemD
         repository.deleteAttachment(vault, itemId, blobId)
     }
 
-    override suspend fun saveItem(vault: String, itemId: String, input: RichItemInput): ItemDetail {
-        repository.queueOfflineWrite(vault, itemId, "save", input)
-        return repository.item(vault, itemId)
+    override suspend fun saveItem(edited: EditedItem, input: RichItemInput): ItemDetail {
+        repository.saveItem(edited.vault, edited, input)
+        return repository.item(edited.vault, edited.itemId)
     }
 
     override suspend fun checkSshKey(vault: String, itemId: String): SshKeyCheck = repository.checkSshKey(vault, itemId)

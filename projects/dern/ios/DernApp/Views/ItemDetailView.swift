@@ -276,7 +276,7 @@ struct ItemDetailView: View {
 
             Section {
                 NavigationLink {
-                    ItemHistoryView(model: model, vault: vault, itemName: detail.name)
+                    ItemHistoryView(model: model, vault: vault, itemName: detail.name, nameOrId: model.itemId(of: detail, in: vault))
                 } label: {
                     Label("Version History", systemImage: "clock.arrow.circlepath")
                 }
@@ -333,7 +333,7 @@ struct ItemDetailView: View {
                 Task {
                     await model.startShareItem(
                         vault: vault,
-                        itemName: detail.name,
+                        nameOrId: model.itemId(of: detail, in: vault),
                         accountHandleOrDid: account,
                         role: role,
                         expiresIn: expiresIn,

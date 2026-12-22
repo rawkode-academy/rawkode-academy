@@ -405,7 +405,7 @@ pub fn resolve_item_field(
     // 3. Fall back to custom sections if unique across all non-passkey sections.
     let mut matches: Vec<(&str, &CustomField)> = Vec::new();
     for sec in item.sections {
-        if let Some(cf) = sec.fields.iter().find(|f| f.label == field_name) {
+        for cf in sec.fields.iter().filter(|f| f.label == field_name) {
             matches.push((sec.title.as_str(), cf));
         }
     }
@@ -432,7 +432,7 @@ pub fn resolve_item_field(
                 .map(|(title, _)| format!("#{}", sanitize_terminal(title)))
                 .collect();
             Err(ResolveError::Ambiguous(format!(
-                "field {:?} in item {:?} appears in multiple sections ({}); specify `#<section>`",
+                "field {:?} in item {:?} appears more than once (in {}); specify `#<section>`",
                 sanitize_terminal(field_name),
                 sanitize_terminal(item.name),
                 secs.join(", ")
@@ -697,13 +697,11 @@ fn extract_raw_totp_secret_for_ref(
         }
         let mut sec_matches = Vec::new();
         for sec in item.sections {
-            if let Some(cf) = sec
-                .fields
-                .iter()
-                .find(|f| f.label.eq_ignore_ascii_case(field) && !f.value.trim().is_empty())
-            {
-                sec_matches.push((sec.title.as_str(), cf));
-            }
+            sec_matches.extend(
+                sec.fields
+                    .iter()
+                    .filter(|f| f.label.eq_ignore_ascii_case(field) && !f.value.trim().is_empty()),
+            );
         }
         return match sec_matches.len() {
             0 => Err(ResolveError::NotFound(format!(
@@ -711,9 +709,9 @@ fn extract_raw_totp_secret_for_ref(
                 sanitize_terminal(item.name),
                 sanitize_terminal(field)
             ))),
-            1 => Ok(Zeroizing::new(sec_matches[0].1.value.clone())),
+            1 => Ok(Zeroizing::new(sec_matches[0].value.clone())),
             _ => Err(ResolveError::Ambiguous(format!(
-                "TOTP field {:?} on item {:?} appears in multiple sections; specify `#<section>`",
+                "TOTP field {:?} on item {:?} appears more than once; specify `#<section>`",
                 sanitize_terminal(field),
                 sanitize_terminal(item.name)
             ))),
@@ -1390,6 +1388,44 @@ mod tests {
             .unwrap_err();
         assert!(matches!(missing, ResolveError::NotFound(_)));
         assert!(!missing.to_string().contains("gh-secret-pw"));
+    }
+
+    /// Items imported from other password managers can repeat a label in one
+    /// section. Such a reference must fail, not take the first value.
+    #[test]
+    fn a_label_repeated_in_one_section_is_ambiguous() {
+        let field = |value: &str| CustomField {
+            label: "code".into(),
+            value: value.into(),
+            kind: CustomFieldKind::Totp,
+        };
+        let snapshot = super::ItemSnapshot {
+            vault_label: "Personal",
+            name: "Bank",
+            fields: &BTreeMap::new(),
+            evaluated: &serde_json::json!({}),
+            notes: None,
+            sections: &[CustomSection {
+                title: "Codes".into(),
+                fields: vec![field("JBSWY3DPEHPK3PXP"), field("GEZDGNBVGY3TQOJQ")],
+            }],
+        };
+        for reference in [
+            "dern://Personal/Bank/code",
+            "dern://Personal/Bank/code#Codes",
+            "dern://Personal/Bank/code?attribute=totp",
+            "dern://Personal/Bank/code#Codes?attribute=totp",
+        ] {
+            let resolved = super::resolve_item_field(
+                &snapshot,
+                &SecretRef::parse(reference).unwrap(),
+                1_700_000_000,
+            );
+            assert!(
+                matches!(resolved, Err(ResolveError::Ambiguous(_))),
+                "{reference}"
+            );
+        }
     }
 
     #[tokio::test]

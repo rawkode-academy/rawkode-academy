@@ -159,8 +159,7 @@ private struct SearchHitDestinationView: View {
 
     var body: some View {
         Group {
-            if let detail = model.selectedItem,
-               detail.itemId == hit.itemId || detail.name == hit.name,
+            if let detail = model.openedDetail(itemId: hit.itemId, in: hit.vault),
                let vault = model.vaults.first(where: { $0.reference == hit.vault }) {
                 ItemDetailView(model: model, vault: vault, detail: detail)
             } else {
@@ -168,7 +167,7 @@ private struct SearchHitDestinationView: View {
             }
         }
         .task(id: hit.itemId) {
-            await model.openItem(vaultRef: hit.vault, name: hit.name)
+            await model.openItem(vaultRef: hit.vault, itemId: hit.itemId)
         }
     }
 }

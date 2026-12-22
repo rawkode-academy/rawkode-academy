@@ -1,5 +1,6 @@
 package academy.rawkode.dern.transfer
 
+import academy.rawkode.dern.core.DernBackupExport
 import academy.rawkode.dern.core.DernBackupHeaderInfo
 import academy.rawkode.dern.core.ImportApplyResult
 import academy.rawkode.dern.core.ImportDuplicatePolicy
@@ -32,7 +33,7 @@ interface TransferOperations {
     ): ImportApplyResult
 
     /** An encrypted `.dern-backup` sealed with [backupPassword], authorised by an export ticket. */
-    suspend fun exportDernBackup(reauthentication: ReauthTicket, backupPassword: String): ByteArray
+    suspend fun exportDernBackup(reauthentication: ReauthTicket, backupPassword: String): DernBackupExport
 
     /** A backup's unencrypted, authenticated header. */
     suspend fun inspectDernBackup(backupBytes: ByteArray): DernBackupHeaderInfo

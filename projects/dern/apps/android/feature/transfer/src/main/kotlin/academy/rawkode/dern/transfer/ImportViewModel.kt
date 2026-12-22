@@ -273,7 +273,7 @@ internal fun ImportPreviewInfo.toSummary() = ImportPreviewSummary(
     plannedVaults = plannedVaults.map { "${it.name}: ${it.itemCount} items" },
     conflictCount = conflicts.size,
     conflicts = conflicts.take(SHOWN_CONFLICTS).map { "${it.importedName} matches “${it.existingName}”" },
-    warnings = warnings.take(SHOWN_WARNINGS).map { it.message.capped() },
+    warnings = shownWarnings(warnings.map { it.message }),
     securityReminder = securityReminder,
     plaintextSource = isPlaintextSource,
 )

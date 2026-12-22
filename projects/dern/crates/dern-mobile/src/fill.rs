@@ -707,8 +707,14 @@ impl DernClient {
             urls,
             sections: detail.sections.clone(),
         };
-        self.queue_offline_write(detail.vault.clone(), None, "save".into(), Some(input))
-            .await?;
+        self.queue_offline_write(
+            detail.vault.clone(),
+            Some(detail.item_id.clone()),
+            Some(detail.version),
+            "save".into(),
+            Some(input),
+        )
+        .await?;
         Ok(())
     }
 
@@ -784,6 +790,7 @@ impl DernClient {
         self.queue_offline_write(
             detail.vault.clone(),
             Some(detail.item_id.clone()),
+            Some(detail.version),
             "save".into(),
             Some(input),
         )

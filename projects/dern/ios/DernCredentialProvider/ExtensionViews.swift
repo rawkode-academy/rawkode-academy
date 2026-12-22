@@ -491,25 +491,18 @@ struct ExtensionRootView: View {
         guard let identity = req.credentialIdentity as? ASPasswordCredentialIdentity else {
             throw DernError.Failed(reason: "Missing password credential identity.")
         }
-        if let loc = CredentialRecordLocator.decode(identity.recordIdentifier) {
-            let detail = try await coordinator.client.item(vault: loc.vault, name: loc.item)
-            guard lockGen == session.lockGeneration, session.unlocked else { return }
-            let user = detail.fields.first { ["username", "email", "user"].contains($0.key) }?.value ?? identity.user
-            let password = detail.fields.first { $0.key == "password" }?.value ?? ""
-            guard !password.isEmpty else {
-                throw DernError.Failed(reason: "Stored password is empty.")
-            }
-            onSelectPassword(user, password)
-            return
-        }
+        // The suggestion was registered when the app last ran, so its item may
+        // have a new name or address since. Fill only a login that still
+        // matches the site.
         let logins = try await coordinator.client.logins()
         guard lockGen == session.lockGeneration, session.unlocked else { return }
         let matches = CredentialIdentitySync.matchingLogins(for: [identity.serviceIdentifier], entries: logins)
-        if let first = matches.first(where: { $0.username == identity.user }) ?? matches.first {
-            await selectLogin(first)
-        } else {
+        let loc = CredentialRecordLocator.decode(identity.recordIdentifier)
+        guard let login = matches.first(where: { $0.vault == loc?.vault && $0.name == loc?.item })
+            ?? matches.first(where: { $0.username == identity.user }) else {
             throw DernError.Failed(reason: "Matching login could not be found.")
         }
+        await selectLogin(login)
     }
 
     private func selectOneTimeCode(vault: String, itemName: String) async {
@@ -545,21 +538,17 @@ struct ExtensionRootView: View {
     ) async throws {
         let lockGen = session.lockGeneration
         guard session.unlocked else { return }
-        if let loc = CredentialRecordLocator.decode(recordId) {
-            let detail = try await coordinator.client.item(vault: loc.vault, name: loc.item)
-            guard lockGen == session.lockGeneration, session.unlocked else { return }
-            if let secret = extractTotpSecret(from: detail) {
-                let code = try totpNow(totp: secret)
-                onCompleteOneTimeCode(code.code)
-                return
-            }
-        }
+        // As for passwords, the item must still match the site. A code from
+        // another item is offered only when it is the only one.
         if let identifier {
             let entries = try await coordinator.client.totpEntries()
             guard lockGen == session.lockGeneration, session.unlocked else { return }
             let matches = CredentialIdentitySync.matchingTotpEntries(for: [identifier], entries: entries)
-            if let first = matches.first {
-                await selectOneTimeCode(vault: first.vault, itemName: first.name)
+            let loc = CredentialRecordLocator.decode(recordId)
+            let entry = matches.first(where: { $0.vault == loc?.vault && $0.name == loc?.item })
+                ?? (matches.count == 1 ? matches.first : nil)
+            if let entry {
+                await selectOneTimeCode(vault: entry.vault, itemName: entry.name)
                 return
             }
         }

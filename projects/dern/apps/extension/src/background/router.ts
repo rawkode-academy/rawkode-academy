@@ -15,10 +15,12 @@ import {
   type ItemSearchResult,
   type PasskeyOptionSummary,
   type PendingSavePreview,
+  type PutItemPayload,
   type SessionConnectionState,
+  type TotpResult,
   type VaultSummary
 } from "../shared/protocol.js";
-import { buildPutPayloadForSave, findMatchingExistingLogin } from "../shared/saveMerge.js";
+import { buildPutPayloadForSave, findMatchingExistingLogin, unusedItemName } from "../shared/saveMerge.js";
 import {
   summarizeTabWatchtowerRisks,
   type TabWatchtowerRiskSummary
@@ -296,6 +298,43 @@ export class ExtensionBackgroundRouter {
     return this.frameSender(tabId, frameId, message);
   }
 
+  /**
+   * Copies a secret through the agent, which keeps it out of clipboard
+   * histories and wipes it after a short time and on every lock. The browser's
+   * own clipboard API can do neither, so it is never used for a secret.
+   */
+  private async copySecret(text: string): Promise<void> {
+    const resp = await this.client.call({ op: "copySecret", text });
+    if (resp.status !== "ok") {
+      throw new AgentProtocolError("protocol", `unexpected response to copySecret: ${resp.status}`);
+    }
+  }
+
+  /** The live code of a login that matches the calling frame's origin. */
+  private async getTotpForFrame(
+    msg: { vault: string; itemId: string; pageUrl: string },
+    sender: TrustedSenderContext
+  ): Promise<TotpResult> {
+    const iso = resolveIsolatedFrameOrigin(sender.senderUrl, msg.pageUrl);
+    if (!iso.ok) {
+      throw new AgentProtocolError("unauthorized", iso.reason);
+    }
+    await this.ensureUnlockedAndPaired();
+    const detail = await this.getItemDetailForFrame(msg.vault, msg.itemId);
+    if (!detail || !matchesItemForOrigin(iso.page.hrefWithoutHash, detail)) {
+      throw new AgentProtocolError("unauthorized", ITEM_UNAVAILABLE_FOR_ORIGIN);
+    }
+    const resp = await this.client.call({
+      op: "getTotp",
+      vault: msg.vault,
+      name_or_id: msg.itemId
+    });
+    if (resp.status !== "totp") {
+      throw new AgentProtocolError("protocol", `unexpected response to getTotp: ${resp.status}`);
+    }
+    return resp;
+  }
+
   private requireExtensionPage(sender: TrustedSenderContext): void {
     if (!sender.isExtensionPage) {
       throw new AgentProtocolError(
@@ -365,6 +404,48 @@ export class ExtensionBackgroundRouter {
       }
       throw new AgentProtocolError(code, `Dern could not read the item to fill (${code})`);
     }
+  }
+
+  /** The readable logins saved for `pageUrl`. */
+  private async loginsForPage(pageUrl: string): Promise<ItemDetail[]> {
+    const logins: ItemDetail[] = [];
+    for (const hit of await this.searchActiveItems("")) {
+      if (
+        hit.kind !== "#Login" ||
+        !matchesItemForOrigin(pageUrl, { urls: hit.urls, archived: hit.archived, trashed: hit.trashed })
+      ) {
+        continue;
+      }
+      try {
+        logins.push(await this.getItemDetail(hit.vault, hit.itemId));
+      } catch {
+        // Ignore unreadable items
+      }
+    }
+    return logins;
+  }
+
+  /** Every item name in use in `vault`, archived items included. */
+  private async itemNames(vault: string): Promise<string[]> {
+    const resp = await this.client.call({
+      op: "searchItems",
+      vault,
+      query: "",
+      include_archived: true,
+      include_trashed: false
+    });
+    if (resp.status !== "searchResults") {
+      throw new AgentProtocolError("protocol", `unexpected response to searchItems: ${resp.status}`);
+    }
+    return resp.items.map((item) => item.name);
+  }
+
+  private async putItem(vault: string, item: PutItemPayload): Promise<AgentResponse> {
+    const resp = await this.client.call({ op: "putItem", vault, item });
+    if (resp.status !== "itemSaved") {
+      throw new AgentProtocolError("protocol", `unexpected putItem response: ${resp.status}`);
+    }
+    return resp;
   }
 
   private async listVaultsInternal(): Promise<VaultSummary[]> {
@@ -532,6 +613,12 @@ export class ExtensionBackgroundRouter {
           throw new AgentProtocolError("protocol", `unexpected response: ${resp.status}`);
         }
         return resp;
+      }
+      case "bg.copySecret": {
+        this.requireExtensionPage(sender);
+        await this.ensureUnlockedAndPaired();
+        await this.copySecret(msg.text);
+        return { copied: true };
       }
       case "bg.getPrefs": {
         return await this.prefsStore.loadPrefs();
@@ -827,24 +914,14 @@ export class ExtensionBackgroundRouter {
         return { answered: true };
       }
       case "bg.getTotpForFill": {
-        const iso = resolveIsolatedFrameOrigin(sender.senderUrl, msg.pageUrl);
-        if (!iso.ok) {
-          throw new AgentProtocolError("unauthorized", iso.reason);
-        }
-        await this.ensureUnlockedAndPaired();
-        const detail = await this.getItemDetailForFrame(msg.vault, msg.itemId);
-        if (!detail || !matchesItemForOrigin(iso.page.hrefWithoutHash, detail)) {
-          throw new AgentProtocolError("unauthorized", ITEM_UNAVAILABLE_FOR_ORIGIN);
-        }
-        const resp = await this.client.call({
-          op: "getTotp",
-          vault: msg.vault,
-          name_or_id: msg.itemId
-        });
-        if (resp.status !== "totp") {
-          throw new AgentProtocolError("protocol", `unexpected response to getTotp: ${resp.status}`);
-        }
-        return resp;
+        return await this.getTotpForFrame(msg, sender);
+      }
+      case "bg.copyTotpForFill": {
+        // The frame names the item, not the text, so a page script that
+        // reached the content script could not choose what is copied.
+        const totp = await this.getTotpForFrame(msg, sender);
+        await this.copySecret(totp.code);
+        return { copied: true };
       }
       case "bg.stageCredentialSave": {
         const iso = resolveIsolatedFrameOrigin(sender.senderUrl, msg.pageUrl);
@@ -882,24 +959,7 @@ export class ExtensionBackgroundRouter {
         }
         const vaults = await this.listVaultsInternal();
         const writableVaults = vaults.filter((v) => v.role === "owner" || v.role === "writer");
-        const hits = await this.searchActiveItems("");
-        const candidates: ItemDetail[] = [];
-        for (const h of hits) {
-          if (
-            h.kind === "#Login" &&
-            matchesItemForOrigin(iso.page.hrefWithoutHash, {
-              urls: h.urls,
-              archived: h.archived,
-              trashed: h.trashed
-            })
-          ) {
-            try {
-              candidates.push(await this.getItemDetail(h.vault, h.itemId));
-            } catch {
-              // Ignore unreadable items
-            }
-          }
-        }
+        const candidates = await this.loginsForPage(iso.page.hrefWithoutHash);
         const existing = findMatchingExistingLogin(
           candidates,
           iso.page.origin,
@@ -939,61 +999,37 @@ export class ExtensionBackgroundRouter {
           throw new AgentProtocolError("notFound", "no pending save for this frame");
         }
 
+        const capture = {
+          origin: entry.origin,
+          url: entry.url,
+          username: entry.username,
+          password: entry.password
+        };
         try {
-          let existing: ItemDetail | null = null;
-          let vaultRef = await this.resolveWritableVault(msg.targetVault);
-
           if (msg.mode === "update") {
-            const hits = await this.searchActiveItems("");
-            const candidates: ItemDetail[] = [];
-            for (const h of hits) {
-              if (
-                h.kind === "#Login" &&
-                matchesItemForOrigin(iso.page.hrefWithoutHash, {
-                  urls: h.urls,
-                  archived: h.archived,
-                  trashed: h.trashed
-                })
-              ) {
-                try {
-                  candidates.push(await this.getItemDetail(h.vault, h.itemId));
-                } catch {
-                  // Skip
-                }
+            for (let attempt = 0; ; attempt += 1) {
+              const existing = findMatchingExistingLogin(
+                await this.loginsForPage(iso.page.hrefWithoutHash),
+                iso.page.origin,
+                entry.username,
+                entry.usernameFromUser
+              );
+              if (!existing) break;
+              try {
+                return await this.putItem(existing.vault, buildPutPayloadForSave({ existing, capture }));
+              } catch (err) {
+                // The agent's copy was older than the item. The refusal
+                // brought it up to date, so merge into the item as it is now.
+                if (attempt > 0 || !(err instanceof AgentProtocolError && err.code === "conflict")) throw err;
               }
             }
-            existing = findMatchingExistingLogin(
-              candidates,
-              iso.page.origin,
-              entry.username,
-              entry.usernameFromUser
-            );
-            if (existing) {
-              vaultRef = existing.vault;
-            }
           }
-
-          const payload = buildPutPayloadForSave({
-            existing,
-            capture: {
-              origin: entry.origin,
-              url: entry.url,
-              username: entry.username,
-              password: entry.password
-            },
-            customName: msg.customName
-          });
-
-          const resp = await this.client.call({
-            op: "putItem",
-            vault: vaultRef,
-            item: payload
-          });
-          if (resp.status !== "itemSaved") {
-            throw new AgentProtocolError("protocol", `unexpected putItem response: ${resp.status}`);
-          }
-          return resp;
+          const vaultRef = await this.resolveWritableVault(msg.targetVault);
+          const payload = buildPutPayloadForSave({ existing: null, capture, customName: msg.customName });
+          payload.name = unusedItemName(payload.name, await this.itemNames(vaultRef));
+          return await this.putItem(vaultRef, payload);
         } finally {
+          capture.password = "";
           entry.password = "";
           entry.username = "";
           this.pendingSaves.delete(key);

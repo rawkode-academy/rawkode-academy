@@ -781,17 +781,20 @@ pub async fn run_export(ctx: &Ctx, args: &ExportArgs) -> Result<i32> {
                 .export_passkeys_cxf_authorized(vref.as_ref(), &auth)
                 .await?;
             write_private_atomic(&args.out_file, cxf.as_bytes())?;
+            let warnings = passkey_export_warnings(&engine, vref.as_ref()).await?;
             if ctx.is_json() {
                 print_json(&serde_json::json!({
                     "format": "cxf",
                     "outFile": args.out_file.display().to_string(),
                     "bytes": cxf.len(),
+                    "warnings": warnings,
                 }))?;
             } else {
                 println!(
                     "Exported passkeys (FIDO CXF) to {} (0600).",
                     args.out_file.display()
                 );
+                warn_incomplete_export(&warnings);
             }
         }
         ExportFormatArg::PlaintextCsv | ExportFormatArg::PlaintextJson => {
@@ -862,8 +865,25 @@ async fn export_plaintext_to_file<N: Network, T: TrustStore, C: Clock>(
     Ok(())
 }
 
+/// What a passkey export of every vault may lack. An export of one vault
+/// fails when that vault cannot be read.
+pub(crate) async fn passkey_export_warnings<N: Network, T: TrustStore, C: Clock>(
+    engine: &Engine<N, T, C>,
+    vault: Option<&VaultRef>,
+) -> Result<Vec<String>> {
+    if vault.is_some() {
+        return Ok(Vec::new());
+    }
+    Ok(engine
+        .passkeys_left_out()
+        .await?
+        .iter()
+        .map(|w| sanitize_terminal(w))
+        .collect())
+}
+
 /// Says which problems the vaults had when they were read for an export.
-fn warn_incomplete_export(warnings: &[String]) {
+pub(crate) fn warn_incomplete_export(warnings: &[String]) {
     if warnings.is_empty() {
         return;
     }

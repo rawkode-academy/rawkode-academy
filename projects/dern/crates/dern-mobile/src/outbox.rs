@@ -4,13 +4,12 @@ use std::collections::BTreeMap;
 
 use dern_core::encoding::hex;
 use dern_core::engine::{ItemConflict, RichItemInput as CoreRichItemInput};
-use dern_core::item::ItemPlaintext;
 use dern_core::ports::{OfflineWriteOp, PendingWrite};
 use dern_core::vault::VaultRef;
 use dern_core::view::ViewItem;
 use zeroize::Zeroizing;
 
-use crate::items::{EditedItem, restore_stored_passkey_keys, to_core_rich};
+use crate::items::{restore_stored_passkey_keys, to_core_rich};
 use crate::{DernClient, DernError, ItemField, Result, RichItemInput};
 
 /// Summary of one queued offline mutation in the encrypted outbox.
@@ -105,10 +104,16 @@ pub struct VaultConflictEntry {
 #[uniffi::export(async_runtime = "tokio")]
 impl DernClient {
     /// Queues an item mutation in the encrypted offline outbox for `vault`.
+    ///
+    /// The operation `save` creates an item, or, with `item_id` and
+    /// `item_version`, replaces the version of it that the user edited: an
+    /// item that changed since is refused rather than overwritten. The other
+    /// operations need no version.
     pub async fn queue_offline_write(
         &self,
         vault: String,
         item_id: Option<String>,
+        item_version: Option<u64>,
         op_kind: String,
         item: Option<RichItemInput>,
     ) -> Result<PendingWriteSummary> {
@@ -120,57 +125,24 @@ impl DernClient {
             // already publishing draft must wait for its acknowledgement.
             let publication = self.publishing.try_lock().ok();
             let mut input = to_core_rich(item.ok_or_else(|| DernError::new("missing item"))?)?;
-            // stage_item replaces the item this id names, or else the item
-            // with this name; restore the passkey keys from that one.
-            let name = input.name.clone();
-            let edited = item_id
-                .as_deref()
-                .map_or(EditedItem::Name(&name), EditedItem::Id);
-            restore_stored_passkey_keys(&engine, &vref, edited, &mut input).await;
+            let edited = match (item_id.as_deref(), item_version) {
+                (Some(id), Some(version)) => Some((id, version)),
+                (None, None) => None,
+                _ => {
+                    return Err(DernError::new(
+                        "an edit needs both the item and the version it was made from",
+                    ));
+                }
+            };
+            if let Some((id, _)) = edited {
+                restore_stored_passkey_keys(&engine, &vref, id, &mut input).await?;
+            }
             let entry = engine
-                .stage_item(
-                    &vref,
-                    input,
-                    item_id.as_deref(),
-                    false,
-                    publication.is_some(),
-                )
+                .stage_item(&vref, input, edited, publication.is_some())
                 .await?;
             return Ok(summarize_write(&entry, vault, None));
         }
         let op = match op_kind.trim().to_ascii_lowercase().as_str() {
-            "upsert" => {
-                let rich = item.ok_or_else(|| {
-                    DernError::new("upsert offline write requires an item payload")
-                })?;
-                let mut core = to_core_rich(rich)?;
-                // An upsert with an id replaces that item in place; without
-                // one it creates a new item, which has no stored keys.
-                if let Some(ref existing_id) = item_id {
-                    restore_stored_passkey_keys(
-                        &engine,
-                        &vref,
-                        EditedItem::Id(existing_id),
-                        &mut core,
-                    )
-                    .await;
-                }
-                let mut pt = ItemPlaintext::new(core.name, core.kind);
-                pt.fields = core.fields;
-                pt.notes = core.notes;
-                pt.tags = core.tags;
-                pt.favorite = core.favorite;
-                pt.archived = core.archived;
-                pt.urls = core.urls;
-                pt.sections = core.sections;
-                if let Some(ref existing_id) = item_id
-                    && let Ok(Some(cached)) = engine.open_cached(&vref).await
-                    && let Some(existing) = cached.latest.get(existing_id)
-                {
-                    pt.attachments = existing.plaintext.attachments.clone();
-                }
-                OfflineWriteOp::Upsert(pt)
-            }
             "trash" => OfflineWriteOp::Trash,
             "restore" => OfflineWriteOp::Restore,
             "delete" => OfflineWriteOp::Delete,
@@ -322,7 +294,7 @@ impl DernClient {
             OfflineWriteOp::Delete => {
                 if let Some(cur) = view.latest.get(&entry.item_id) {
                     engine
-                        .delete_item(&entry.vault, &cur.plaintext.name)
+                        .delete_item(&entry.vault, &cur.record.item_id)
                         .await?;
                 }
             }

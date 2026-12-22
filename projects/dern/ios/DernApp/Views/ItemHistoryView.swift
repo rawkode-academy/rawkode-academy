@@ -5,6 +5,8 @@ struct ItemHistoryView: View {
     @Bindable var model: DernAppModel
     let vault: VaultSummary
     let itemName: String
+    /// What the history is looked up by.
+    let nameOrId: String
 
     @State private var fromVersion: UInt64?
     @State private var toVersion: UInt64?
@@ -93,8 +95,8 @@ struct ItemHistoryView: View {
             }
         }
         .navigationTitle("Version History")
-        .task(id: itemName) {
-            await model.loadItemHistory(vaultRef: vault.reference, name: itemName)
+        .task(id: nameOrId) {
+            await model.loadItemHistory(vaultRef: vault.reference, name: nameOrId)
             fromVersion = model.itemHistory.dropFirst().first?.version
             toVersion = model.itemHistory.first?.version
         }
@@ -108,7 +110,7 @@ struct ItemHistoryView: View {
             Button("Restore") {
                 if let target = restoreTarget {
                     restoreTarget = nil
-                    Task { await model.restoreItemVersion(vault: vault, name: itemName, version: target.version) }
+                    Task { await model.restoreItemVersion(vault: vault, name: nameOrId, version: target.version) }
                 }
             }
         } message: {
@@ -118,6 +120,6 @@ struct ItemHistoryView: View {
 
     private func refreshDiff() {
         guard let from = fromVersion, let to = toVersion, from != to else { return }
-        Task { await model.loadVersionDiff(vaultRef: vault.reference, name: itemName, from: from, to: to) }
+        Task { await model.loadVersionDiff(vaultRef: vault.reference, name: nameOrId, from: from, to: to) }
     }
 }

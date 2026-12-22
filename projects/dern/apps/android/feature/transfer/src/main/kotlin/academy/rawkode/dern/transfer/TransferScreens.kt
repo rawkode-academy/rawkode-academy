@@ -253,6 +253,12 @@ fun BackupScreen(viewModel: BackupViewModel) {
             state.saved?.let { header ->
                 TransferNotice("Backup saved. Created ${header.createdAt}${header.accountDid?.let { " for $it" } ?: ""}.")
             }
+            if (state.savedWarnings.isNotEmpty()) {
+                TransferNotice(
+                    "This backup may be missing items. " + shownWarnings(state.savedWarnings).joinToString("\n"),
+                    tone = NoticeTone.Warning,
+                )
+            }
         }
 
         TransferSection(
