@@ -67,7 +67,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
     };
     # When apps/desktop/package-lock.json changes, set this to lib.fakeHash,
     # run `nix build .#dern-desktop` and copy the hash Nix reports.
-    hash = "sha256-vnv36xAlKOXPWDNwMPouGkfZsOxBl3ZF3sKHfSfdjCQ=";
+    hash = "sha256-nnyw6sDz41dnDkaHdR7oothGB2GFqwjp1KEdgAGBCwU=";
   };
 
   nativeBuildInputs = [
