@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
-import { MAX_INCLUDES, renderAsciidoc } from "./asciidoc.ts";
+import { MAX_INCLUDES } from "./asciidoc-convert.ts";
+import { renderAsciidoc } from "./asciidoc.ts";
 import { readmeOf, resolveRepoPath, type TreeEntry, type TreeListing } from "./code.ts";
 
 const render = async (source: string, files: Record<string, string> = {}, path = "docs/index.adoc") => {
@@ -91,6 +92,18 @@ test("a document runs no scripts", async () => {
 	const { page } = await render("++++\n<p>ok</p><script>alert(1)</script>\n++++\n");
 	expect(page.querySelector("script")).toBeNull();
 	expect(page.textContent).toContain("ok");
+});
+
+test("attributes built from each other stop growing", async () => {
+	const names = "abcdefghijklmnopqrstuvwxyz".split("");
+	const source = [":a: xxxxxxxxxx", ...names.slice(1).map((name, i) => `:${name}: {${names[i]}}{${names[i]}}`), "", "{z}"].join("\n");
+	expect((await render(source)).text.length).toBeLessThan(5000);
+});
+
+test("only pictures may come from other sites", async () => {
+	const { page } = await render("video::https://example.com/v.mp4[]\n\nvideo::v.mp4[]\n\nimage::https://example.com/i.png[]\n");
+	expect([...page.querySelectorAll("video")].map((video) => video.getAttribute("src"))).toEqual([null, "/raw/docs/v.mp4?raw"]);
+	expect(page.querySelector("img")?.getAttribute("referrerpolicy")).toBe("no-referrer");
 });
 
 test("a code block keeps its language", async () => {

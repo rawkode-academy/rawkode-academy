@@ -2,6 +2,8 @@
 import { css } from "styled-system/css";
 
 export const prose = css({
+	// Keeps whatever a document positions inside the document.
+	contain: "layout",
 	lineHeight: "relaxed",
 	wordBreak: "break-word",
 	"& > * + *": { mt: "3" },

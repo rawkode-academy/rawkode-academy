@@ -13,6 +13,12 @@ import { createSandboxFetch } from "./lib/sandbox.ts";
 
 enableAutoUnmount(afterEach);
 
+// happy-dom has no workers, so tests convert AsciiDoc in place.
+vi.mock("./lib/asciidoc-worker.ts", async () => {
+	const { convertAsciidoc } = await import("./lib/asciidoc-convert.ts");
+	return { convertInWorker: convertAsciidoc };
+});
+
 beforeEach(() => {
 	vi.unstubAllGlobals();
 	vi.stubGlobal("fetch", createSandboxFetch());
