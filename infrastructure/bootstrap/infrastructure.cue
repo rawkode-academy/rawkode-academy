@@ -27,7 +27,7 @@ import (
 //
 // - github-read-write, the Infisical identity infrastructure applies log in
 //   as. Its login only works from an apply workflow on main, in the
-//   `infrastructure` GitHub environment, so only a reviewed merge applies.
+//   `infrastructure` GitHub environment, so only a merge applies.
 //   It reads the github-read-write Cloudflare token (CLOUDFLARE_ROOT_TOKEN)
 //   and the state bucket credentials.
 // - github-read-only, the identity infrastructure plans on pull requests log
@@ -39,8 +39,8 @@ import (
 //   `production` GitHub environment. It reads project secrets only.
 //
 // Every other pull request job gets no identity and no secrets. Only main can
-// enter the `infrastructure` environment, and the rulesets below make every
-// change to main a reviewed pull request with passing checks.
+// enter the `infrastructure` environment, and the ruleset below lets only
+// Tartan's mirror move main. Tartan's own main takes pull requests only.
 //
 // The DNSimple delegations live here too. DNSimple has no read-only tokens,
 // so its token stays in 1Password and only this project, run by hand, holds
@@ -101,10 +101,6 @@ _github: {
 	infrastructureEnvironment: "infrastructure"
 	// The one infrastructure plans on pull requests run in.
 	planEnvironment: "infrastructure-plan"
-	// The check every pull request must pass: .github/workflows/pull-request.yml.
-	requiredCheck: "validate"
-	// GitHub Actions, as the app that reports the required check.
-	actionsAppId: 15368
 }
 
 // Cloudflare API token permission groups, looked up by name so no ID is
@@ -408,48 +404,26 @@ infrastructure: {
 			}
 		}
 
-		// Two rulesets, because a bypass lifts everything in its ruleset. Nobody
-		// can bypass this one: main can't be deleted or force-pushed, and its
-		// history stays linear.
-		main_history_requirements: github_repository_ruleset.#Resource & {
+		// GitHub's main follows Tartan's: changes merge on Tartan, and its push
+		// mirror moves this branch with the repository's deploy key. Nobody else
+		// can, administrators included, because a merge here splits the two and
+		// stops the mirror. When Tartan is down and a fix has to deploy, disable
+		// this ruleset, push, and bring the commit into Tartan's main afterwards.
+		main_follows_tartan: github_repository_ruleset.#Resource & {
 			configuration: {
 				repository:  _github.repository
-				name:        "main: history requirements"
-				target:      "branch"
-				enforcement: "active"
-				conditions: [{ref_name: [{include: ["~DEFAULT_BRANCH"], exclude: []}]}]
-				rules: [{
-					deletion:                true
-					non_fast_forward:        true
-					required_linear_history: true
-				}]
-			}
-		}
-
-		// Every change to main is a pull request whose checks pass; no
-		// approving review is required. Organisation admins (only rawkode) may
-		// bypass this and push to main directly.
-		main_merge_requirements: github_repository_ruleset.#Resource & {
-			configuration: {
-				repository:  _github.repository
-				name:        "main: merge requirements"
+				name:        "main: follows Tartan"
 				target:      "branch"
 				enforcement: "active"
 				conditions: [{ref_name: [{include: ["~DEFAULT_BRANCH"], exclude: []}]}]
 				bypass_actors: [{
-					actor_id:    1
-					actor_type:  "OrganizationAdmin"
+					actor_type:  "DeployKey"
 					bypass_mode: "always"
 				}]
 				rules: [{
-					pull_request: [{required_approving_review_count: 0}]
-					required_status_checks: [{
-						strict_required_status_checks_policy: false
-						required_check: [{
-							context:        _github.requiredCheck
-							integration_id: _github.actionsAppId
-						}]
-					}]
+					update:           true
+					deletion:         true
+					non_fast_forward: true
 				}]
 			}
 		}
