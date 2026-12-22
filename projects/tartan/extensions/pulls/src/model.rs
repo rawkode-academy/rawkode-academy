@@ -415,6 +415,21 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_from_core_keeps_its_number_and_time() {
+        let drafted: Drafted = tartan_ext::serde_json::from_value(tartan_ext::serde_json::json!({
+            "number": 9, "author": "acct_1", "title": "Add letters", "body": "",
+            "base": "main", "head": "topic", "opened_ms": 5,
+            "base_sha": "a".repeat(40), "head_sha": "b".repeat(40),
+        }))
+        .expect("the event's data");
+        let pull = drafted.pull(8);
+        assert_eq!(
+            (pull.number, pull.state, pull.created_ms),
+            (9, State::Draft, 5)
+        );
+    }
+
+    #[test]
     fn text_is_trimmed_and_checked() {
         let mut pull = pull(State::Open);
         assert_eq!(pull.squash_message(), "Add letters (#7)\n\nBoth.");

@@ -31,7 +31,7 @@ use crate::{
     auth::percent_encode,
     code_routes::is_full_sha,
     mcp_oauth::{self, GitCredentialGrant, McpSession},
-    pull_routes::{Opened, is_valid_branch},
+    pull_routes::{Opened, Proposal, is_valid_branch},
 };
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -45,6 +45,8 @@ const ERR_INVALID_REQUEST: &str = "INVALID_REQUEST: Check the arguments.";
 const ERR_UNAUTHENTICATED: &str = "UNAUTHENTICATED: Reconnect using Tartan OAuth.";
 const ERR_FORBIDDEN: &str = "FORBIDDEN: Check repository permission and OAuth scopes.";
 const ERR_NOT_FOUND: &str = "NOT_FOUND: Check repository path and visibility.";
+const ERR_NO_PULLS: &str =
+    "NOT_FOUND: Install the Pull requests extension in the repository's tartan.cue.";
 const ERR_CONFLICT_DRAFT: &str = "CONFLICT: A different draft already exists for these branches.";
 const ERR_CONFLICT_EVENTS: &str = "CONFLICT: The event source changed. Start again with latest.";
 const ERR_RATE_LIMITED: &str = "RATE_LIMITED: Retry later.";
@@ -78,14 +80,7 @@ pub(crate) trait McpBackend: Send + Sync {
         push: bool,
     ) -> Result<GitCredentialGrant, ApiError>;
 
-    async fn open_draft(
-        &self,
-        repo: &NodeInfo,
-        base: String,
-        head: String,
-        title: String,
-        body: String,
-    ) -> Result<Opened, ApiError>;
+    async fn open_draft(&self, repo: &NodeInfo, proposal: Proposal) -> Result<Opened, ApiError>;
 
     /// Queues a new attempt of a CI run; the caller needs write access to the repository.
     async fn rerun_ci_run(&self, repo: &NodeInfo, run_id: &str) -> Result<Value, ApiError>;
@@ -171,24 +166,8 @@ impl McpBackend for GatewayBackend<'_> {
         )
     }
 
-    async fn open_draft(
-        &self,
-        repo: &NodeInfo,
-        base: String,
-        head: String,
-        title: String,
-        body: String,
-    ) -> Result<Opened, ApiError> {
-        crate::pull_routes::propose(
-            self.state,
-            repo,
-            &self.session.principal,
-            base,
-            head,
-            title,
-            body,
-        )
-        .await
+    async fn open_draft(&self, repo: &NodeInfo, proposal: Proposal) -> Result<Opened, ApiError> {
+        crate::pull_routes::propose(self.state, repo, &self.session.principal, proposal).await
     }
 
     async fn rerun_ci_run(&self, repo: &NodeInfo, run_id: &str) -> Result<Value, ApiError> {
@@ -710,7 +689,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "open_draft_pull_request",
-            "description": "Open a same-repository draft after pushing a feature branch. Retry identical input to retrieve the same draft.",
+            "description": "Open a same-repository draft after pushing a feature branch, in the Pull requests extension. Retry identical input to retrieve the same draft. The extension's own tools edit, ready and merge it.",
             "_meta": write_meta,
             "inputSchema": {
                 "type": "object",
@@ -1230,23 +1209,19 @@ async fn call_open_draft_pull_request(
         Ok(v) => v,
         Err(err) => return err,
     };
-    let Opened {
-        number,
-        draft,
-        page,
-    } = match backend
-        .open_draft(
-            &repo,
-            base.to_owned(),
-            head.to_owned(),
-            title.to_owned(),
-            body.unwrap_or_default().to_owned(),
-        )
-        .await
-    {
+    let proposal = Proposal {
+        base: base.to_owned(),
+        head: head.to_owned(),
+        title: title.to_owned(),
+        body: body.unwrap_or_default().to_owned(),
+    };
+    let draft = match backend.open_draft(&repo, proposal).await {
         Ok(v) => v,
+        // The repository was found, so this is the extension.
+        Err(ApiError::NotFound(_)) => return tool_fail(ERR_NO_PULLS),
         Err(err) => return tool_fail(map_write_error(&err)),
     };
+    let number = draft.number;
     if number <= 0
         || draft.base != base
         || draft.head != head
@@ -1266,7 +1241,7 @@ async fn call_open_draft_pull_request(
             "base_sha": draft.base_sha,
             "head_sha": draft.head_sha,
             "repository": repo_str,
-            "url": format!("{}/{repo_str}/-/{page}", backend.origin()),
+            "url": format!("{}/{repo_str}/-/{}", backend.origin(), draft.page()),
         }),
         false,
     )
@@ -2179,30 +2154,20 @@ mod tests {
         async fn open_draft(
             &self,
             _repo: &NodeInfo,
-            base: String,
-            head: String,
-            title: String,
-            _body: String,
+            proposal: Proposal,
         ) -> Result<Opened, ApiError> {
             self.state
                 .lock()
                 .expect("lock")
                 .calls
-                .push(format!("open_draft:{base}->{head}"));
+                .push(format!("open_draft:{}->{}", proposal.base, proposal.head));
             self.maybe_err()?;
             Ok(Opened {
                 number: 5,
-                draft: tartan_forge::Draft {
-                    author: "acct_alice".into(),
-                    base,
-                    head,
-                    title,
-                    // Intentionally put the caller token into Draft.body to prove it is never echoed.
-                    body: test_token(),
-                    base_sha: "a".repeat(40),
-                    head_sha: "b".repeat(40),
-                },
-                page: "x/pulls.example.com/5".into(),
+                base: proposal.base,
+                head: proposal.head,
+                base_sha: "a".repeat(40),
+                head_sha: "b".repeat(40),
             })
         }
 
@@ -2577,7 +2542,7 @@ mod tests {
         assert_eq!(pull["isError"], false);
         assert_eq!(
             pull["structuredContent"]["url"],
-            format!("{TEST_ORIGIN}/{TEST_REPO}/-/x/pulls.example.com/5")
+            format!("{TEST_ORIGIN}/{TEST_REPO}/-/x/pulls.tartan.rawkode.academy/5")
         );
         assert!(!pull.to_string().contains(&token));
         assert!(pull["structuredContent"].get("body").is_none());

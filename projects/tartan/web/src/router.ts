@@ -67,12 +67,18 @@ export const routes: RouteRecordRaw[] = [
 			{ path: "search", name: "code-search", component: () => import("./views/SearchView.vue") },
 			{ path: "activity", name: "activity", component: () => import("./views/ActivityView.vue") },
 			{ path: "changes", name: "changes", component: () => import("./views/ChangesView.vue") },
-			{ path: "pulls", name: "pulls", component: () => import("./views/PullsView.vue") },
+			// Pull requests had these addresses before they were an extension.
 			{
-				path: "pulls/:number(\\d+)",
-				name: "pull",
-				component: () => import("./views/PullView.vue"),
-				props: true,
+				path: "pulls/:number(\\d+)?",
+				redirect: ({ params }) => ({
+					name: "extension",
+					params: {
+						org: params.org,
+						repo: params.repo,
+						ext: "pulls.tartan.rawkode.academy",
+						rest: params.number ? [params.number as string] : [],
+					},
+				}),
 			},
 			{ path: "settings", name: "repo-settings", component: () => import("./views/RepoSettingsView.vue") },
 			{

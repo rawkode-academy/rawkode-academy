@@ -3,9 +3,6 @@
 //!
 //! [`GitHost`]: crate::GitHost
 
-mod pulls;
-pub use pulls::{DRAFTS_PAGE_MAX, Draft, ListDrafts, OpenDraft, ReadDraft};
-
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -69,13 +66,6 @@ const SCHEMA: &str = "
         path TEXT NOT NULL,
         git_owner TEXT NOT NULL,
         git_name TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS draft_pulls (
-        number INTEGER PRIMARY KEY,
-        base TEXT NOT NULL,
-        head TEXT NOT NULL,
-        draft TEXT NOT NULL,
-        UNIQUE(base, head)
     );
     CREATE TABLE IF NOT EXISTS host_pushes (
         seq INTEGER PRIMARY KEY
@@ -262,9 +252,6 @@ crate::actors::action_set!(
         Init,
         Adopt,
         RecordRefEvents,
-        OpenDraft,
-        ReadDraft,
-        ListDrafts,
         RepoStatusQuery,
         RepoImageQuery,
         RepoMirrorsQuery,
@@ -326,7 +313,6 @@ impl Actor for Repo {
             crate::actors::add_column(ctx.sql(), "projects", column, "TEXT").await?;
         }
         crate::actors::add_column(ctx.sql(), "repo_image", "sha", "TEXT").await?;
-        crate::actors::add_column(ctx.sql(), "draft_pulls", "announced", "INTEGER").await?;
         for column in ["checked_sha", "report"] {
             crate::actors::add_column(ctx.sql(), "project_discovery", column, "TEXT").await?;
         }
@@ -348,10 +334,6 @@ impl Actor for Repo {
     }
 
     async fn on_start(self: Arc<Self>, ctx: Ctx<Self>) -> Result<()> {
-        if let Err(error) = self.announce_drafts(&ctx).await {
-            // The next draft or start announces them again.
-            tracing::warn!(repo = %self.id, %error, "could not announce drafts");
-        }
         self.outbox.flush_later(&ctx, SubscriberSource::Forge);
         // Queued signature checks are scheduled first; a schedule lost to a crash is recovered
         // and a surviving one is not duplicated.

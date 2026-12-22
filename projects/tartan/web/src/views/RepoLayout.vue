@@ -346,13 +346,6 @@ const styles = {
 						<Icon name="history" :size="15" :class="styles.tabIcon" /> Changes
 					</RouterLink>
 					<RouterLink
-						:to="{ name: 'pulls', params: { ...repoParams(props.org, props.repo) } }"
-						:class="tabStyles.tab"
-						:aria-current="route.name === 'pulls' || route.name === 'pull' ? 'page' : undefined"
-					>
-						<Icon name="pull" :size="15" :class="styles.tabIcon" /> Pull requests
-					</RouterLink>
-					<RouterLink
 						:to="{ name: 'activity', params: { ...repoParams(props.org, props.repo) } }"
 						:class="tabStyles.tab"
 						:aria-current="route.name === 'activity' ? 'page' : undefined"

@@ -40,4 +40,4 @@ Core announces every draft with its whole content in `pull.drafted`: those from 
 
 The numbers are free only while nobody opens a pull request in the moment between the installation and the last imported draft. An import whose number or branches are taken is skipped.
 
-`open_draft_pull_request` opens the draft in the extension where it is installed and in core elsewhere, until core's drafts are deleted.
+The two repositories with drafts installed the extension before core's code was deleted. `open_draft_pull_request` stays in core, because agents know it, and opens the draft in the extension.

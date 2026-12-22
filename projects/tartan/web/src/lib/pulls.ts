@@ -1,15 +1,13 @@
 /**
- * A draft pull request's commits, diff and state, built in the browser from the Git host's
- * reads. The draft records both branch tips as they were when it was opened; its commits are
- * the head's history down to the first commit the base's history holds (their merge base), and
- * its diff is every file those commits touched, at the merge base against the head.
+ * The commits and diff of a range, as a pull request shows them, built in the browser from the
+ * Git host's reads. The commits are the head's history down to the first commit the base's
+ * history holds (their merge base), and the diff is every file those commits touched, at the
+ * merge base against the head.
  */
 
-import { isNotFound } from "./api.ts";
 import { client } from "./client.ts";
 import { filePatch, type Commit } from "./code.ts";
 import { textAt } from "./interdiff.ts";
-import type { DraftPull } from "./types.ts";
 
 /** How far back either history is read looking for the merge base. */
 export const HISTORY_DEPTH = 200;
@@ -33,56 +31,13 @@ export const commitsBetween = (head: Commit[], base: Commit[]): PullCommits => {
 };
 
 /** Two commits, of which `head_sha` adds to `base_sha`. */
-export type Range = Pick<DraftPull, "base_sha" | "head_sha">;
-
-/** Where a pull stands now, from its branches' current tips. */
-export type PullState =
-	/** Its head commit is in the base branch's history. */
-	| "merged"
-	/** Open, and the head branch still points where it did. */
-	| "open"
-	/** Open, but the head branch has moved since the draft was opened. */
-	| "updated"
-	/** The head branch no longer exists and its commit was never merged. */
-	| "abandoned";
-
-export interface PullStatus {
-	state: PullState;
-	/** The head branch's tip now, null when the branch is gone. */
-	headTip: string | null;
-	/** The base branch's tip now, null when the branch is gone. */
-	baseTip: string | null;
+export interface Range {
+	base_sha: string;
+	head_sha: string;
 }
-
-/** A pull's state, from the current tips and the base's recent history. */
-export const stateOf = (pull: DraftPull, headTip: string | null, baseHistory: readonly Commit[]): PullState => {
-	if (baseHistory.some((commit) => commit.sha === pull.head_sha)) return "merged";
-	if (headTip === null) return "abandoned";
-	return headTip === pull.head_sha ? "open" : "updated";
-};
-
-const tipOf = async (org: string, repo: string, branch: string, signal?: AbortSignal) => {
-	try {
-		const resolved = await client.code.resolve(org, repo, branch, signal);
-		return resolved.kind === "branch" && resolved.ref === branch ? resolved.sha : null;
-	} catch (error) {
-		if (isNotFound(error)) return null;
-		throw error;
-	}
-};
 
 const history = async (org: string, repo: string, ref: string, signal?: AbortSignal) =>
 	(await client.code.commits(org, repo, { ref, n: HISTORY_DEPTH }, signal)).commits;
-
-/** Reads where a pull stands now. */
-export const pullStatus = async (org: string, repo: string, pull: DraftPull, signal?: AbortSignal): Promise<PullStatus> => {
-	const [headTip, baseTip] = await Promise.all([
-		tipOf(org, repo, pull.head, signal),
-		tipOf(org, repo, pull.base, signal),
-	]);
-	const baseHistory = baseTip ? await history(org, repo, baseTip, signal) : [];
-	return { state: stateOf(pull, headTip, baseHistory), headTip, baseTip };
-};
 
 /** Reads a pull's commits, as they were when it was opened. */
 export const pullCommits = async (org: string, repo: string, pull: Range, signal?: AbortSignal): Promise<PullCommits> => {

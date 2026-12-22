@@ -560,26 +560,6 @@ export interface PackageInfo {
 	manifest: Record<string, unknown>;
 }
 
-/** A same-repository draft pull request (`GET …/-/pulls/{number}`). */
-export interface DraftPull {
-	number: number;
-	draft: true;
-	author: string;
-	title: string;
-	body: string;
-	base: string;
-	head: string;
-	base_sha: string;
-	head_sha: string;
-}
-
-/** A page of draft pull requests, newest first (`GET …/-/pulls`). */
-export interface DraftPullPage {
-	pulls: DraftPull[];
-	/** The `before` cursor of the next page; null on the last. */
-	next_before: number | null;
-}
-
 /** Summary view of one CI run (`GET …/-/ci/runs`). */
 export interface CiRunSummary {
 	run_id: string;

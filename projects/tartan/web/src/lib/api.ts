@@ -27,8 +27,6 @@ import type {
 	CallKind,
 	CommitSignature,
 	ConfigStatus,
-	DraftPull,
-	DraftPullPage,
 	ImportJob,
 	ImportRequest,
 	ImportPreview,
@@ -519,12 +517,6 @@ export const createClient = (options: ClientOptions) => {
 			request<RefSignature[]>("GET", `${repoPath(org, repo)}/signatures`, undefined, signal),
 		configStatus: (org: string, repo: string, signal?: AbortSignal) =>
 			request<ConfigStatus>("GET", `${repoPath(org, repo)}/config/status`, undefined, signal),
-		/** A page of the repository's draft pull requests, newest first: those numbered below `before`. */
-		pulls: (org: string, repo: string, options: { before?: number; n?: number } = {}, signal?: AbortSignal) =>
-			request<DraftPullPage>("GET", `${repoPath(org, repo)}/pulls${query(options)}`, undefined, signal),
-		/** One draft pull request by its number. */
-		pull: (org: string, repo: string, number: number, signal?: AbortSignal) =>
-			request<DraftPull>("GET", `${repoPath(org, repo)}/pulls/${number}`, undefined, signal),
 		/** The repository's push mirrors, their deploy keys and how each last went. */
 		mirrors: (org: string, repo: string, signal?: AbortSignal) =>
 			request<MirrorStatus[]>("GET", `${repoPath(org, repo)}/mirrors`, undefined, signal),

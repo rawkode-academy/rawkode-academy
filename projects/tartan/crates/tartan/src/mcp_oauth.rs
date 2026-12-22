@@ -12,7 +12,6 @@ use crate::{
 };
 use axum::{
     Form, Json, Router,
-    body::Bytes,
     extract::{ConnectInfo, Extension, OriginalUri, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
@@ -680,7 +679,6 @@ pub(crate) fn routes() -> Router<GatewayState> {
         .route("/-/oauth/authorize", get(consent).post(approve))
         .route("/-/oauth/token", post(token))
         .route("/-/oauth/api/repo", get(repository))
-        .route("/-/oauth/api/pulls", post(open))
         .route("/-/oauth/api/git-credentials", post(git_credentials))
         .layer(axum::extract::DefaultBodyLimit::max(65536))
         .layer(axum::middleware::map_response(oauth_headers))
@@ -1290,15 +1288,6 @@ async fn repository(
 ) -> Result<Response, ApiError> {
     let (_, _, repo) = api(&state, &headers).await?;
     Ok(Json(crate::tree_routes::node_view(&repo)).into_response())
-}
-
-async fn open(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, ApiError> {
-    let (_, principal, repo) = api(&state, &headers).await?;
-    crate::pull_routes::open(&state, &repo, &principal, &body).await
 }
 
 #[derive(Deserialize)]
