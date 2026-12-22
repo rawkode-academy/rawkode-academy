@@ -329,7 +329,8 @@ const UiLink = defineComponent({
 						title: n.shortcut ? `${n.text} (${n.shortcut.toUpperCase()})` : undefined,
 						"aria-keyshortcuts": n.shortcut,
 						"aria-haspopup": n.dialog ? "dialog" : undefined,
-						onClick,
+						// Before the router link's own handler, which leaves a prevented click alone.
+						onClickCapture: onClick,
 					},
 					content,
 				);

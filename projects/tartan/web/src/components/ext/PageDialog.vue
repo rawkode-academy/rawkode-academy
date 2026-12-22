@@ -5,8 +5,8 @@
  * `dialog: true` so it can leave out what only a full page needs (a link back). Going
  * anywhere closes it, as an action result's `navigate` does once something is made.
  */
-import { computed, watch } from "vue";
-import { useRoute, useRouter } from "vue-router";
+import { computed, onBeforeUnmount, watch } from "vue";
+import { useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { registry } from "../../lib/client.ts";
 import { matchPage, resolveAlias } from "../../lib/contributions.ts";
@@ -16,7 +16,6 @@ import { Dialog } from "../ds";
 import ExtView from "./ExtView.vue";
 
 const router = useRouter();
-const route = useRoute();
 
 /** The page the dialog's path names, in the repository it names. */
 const target = computed(() => {
@@ -50,8 +49,8 @@ watch(
 		}
 	},
 );
-// Going anywhere closes it.
-watch(() => route.fullPath, () => closePageDialog());
+// Going anywhere closes it, also to the page behind it.
+onBeforeUnmount(router.afterEach(() => closePageDialog()));
 
 const open = computed({
 	get: () => !!target.value,
