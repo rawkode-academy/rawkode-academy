@@ -1451,8 +1451,18 @@ impl DernClient {
             if vi.plaintext.kind.as_str() == dern_core::item::ItemType::LINK {
                 let resolved = engine.local_item(&vref, name).await?;
                 let target_view = engine.local_items(&resolved.vault).await?;
-                let target_vi = target_view.item(&resolved.plaintext.name)?;
-                return item_detail_from_sanitized(&resolved.vault, &target_view, target_vi);
+                let target = target_view.item_by_id(&resolved.item_id)?;
+                let shown = target_view.item(&target.plaintext.name)?;
+                if shown.record.item_id != target.record.item_id {
+                    // The config sees items by name: this one has no derived
+                    // fields of its own.
+                    return Ok(detail_of_view_item(
+                        &resolved.vault,
+                        target,
+                        &serde_json::Value::Null,
+                    ));
+                }
+                return item_detail_from_sanitized(&resolved.vault, &target_view, target);
             }
             return item_detail_from_sanitized(&view.vault, &view, vi);
         }

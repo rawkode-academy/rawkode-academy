@@ -620,6 +620,33 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(doc)
     }
 
+    /// Why a passkey export of every vault may not hold every passkey: the
+    /// vaults that cannot be read, and the items whose passkeys cannot.
+    pub async fn passkeys_left_out(&self) -> Result<Vec<String>> {
+        let mut left_out = Vec::new();
+        for vref in self.list_vaults().await? {
+            match self.open_vault(&vref).await {
+                Err(why) => left_out.push(format!("{vref} could not be read: {why}")),
+                Ok(view) => left_out.extend(
+                    view.items()
+                        .into_values()
+                        .filter(|item| {
+                            item.plaintext.has_passkey()
+                                && passkey::item_passkeys(&item.plaintext).is_err()
+                        })
+                        .map(|item| {
+                            format!(
+                                "the passkeys of {:?} in {:?} could not be read",
+                                item.plaintext.name, view.name
+                            )
+                        })
+                        .chain(view.warnings.iter().map(|w| format!("{}: {w}", view.name))),
+                ),
+            }
+        }
+        Ok(left_out)
+    }
+
     /// Exports passkey credentials from `vault` (or all readable vaults when
     /// `None`) as a FIDO Alliance CXF JSON document, syncing with the network
     /// after verifying [`ExportAuthorization`] for [`ExportFormat::FidoCxf`].

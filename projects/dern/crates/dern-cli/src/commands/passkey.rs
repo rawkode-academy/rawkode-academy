@@ -11,7 +11,9 @@ use dern_core::export_auth::{ExportAuthorization, ExportFormat};
 use dern_core::ports::{Clock, Network, SystemClock, TrustStore};
 use zeroize::Zeroizing;
 
-use crate::commands::migrate::authorize_sensitive_export;
+use crate::commands::migrate::{
+    authorize_sensitive_export, passkey_export_warnings, warn_incomplete_export,
+};
 use crate::context::{
     Ctx, print_json, resolve_vault, sanitize_terminal, sanitize_terminal_keep_newlines,
     write_private_new,
@@ -235,6 +237,7 @@ async fn run_with_engine<N: Network, T: TrustStore, C: Clock>(
             } else {
                 println!("{}", cxf.as_str());
             }
+            warn_incomplete_export(&passkey_export_warnings(engine, vref.as_ref()).await?);
             Ok(0)
         }
         PasskeyCommand::ImportCxf { vault, file } => {

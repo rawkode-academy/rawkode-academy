@@ -851,7 +851,7 @@ public final class DernAppModel {
             let next = !detail.favorite
             let idOrName = detail.itemId.isEmpty ? detail.name : detail.itemId
             try await client.setItemFavorite(vault: vault.reference, nameOrId: idOrName, favorite: next)
-            selectedItem = try await client.item(vault: vault.reference, name: detail.name)
+            selectedItem = try await client.item(vault: vault.reference, name: idOrName)
             await loadVaultContents(vault)
         }
     }
@@ -861,7 +861,7 @@ public final class DernAppModel {
             let next = !detail.archived
             let idOrName = detail.itemId.isEmpty ? detail.name : detail.itemId
             try await client.setItemArchived(vault: vault.reference, nameOrId: idOrName, archived: next)
-            selectedItem = try await client.item(vault: vault.reference, name: detail.name)
+            selectedItem = try await client.item(vault: vault.reference, name: idOrName)
             await loadVaultContents(vault)
             noticeMessage = next ? "Moved to Archive" : "Restored from Archive"
         }

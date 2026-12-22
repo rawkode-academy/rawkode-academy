@@ -4365,6 +4365,12 @@ async fn passkey_lifecycle_attach_assertion_shared_rotation_and_cxf_round_trip()
     let team_pks = alice.list_passkeys(Some(&team), false).await.unwrap();
     assert_eq!(team_pks.len(), 2);
     assert!(team_pks.iter().all(|e| e.needs_rotation));
+    // An export of all Bob's passkeys lacks this vault's, and says so.
+    let left_out = bob.passkeys_left_out().await.unwrap();
+    assert!(
+        left_out.iter().any(|w| w.contains(team.as_str())),
+        "{left_out:?}"
+    );
     assert!(
         alice
             .get_item(&team, "Team AWS")
@@ -5554,6 +5560,34 @@ async fn offline_new_item_does_not_replace_concurrent_same_name() {
             .fields["password"],
         "bob"
     );
+}
+
+/// Two items that got one name on two devices at once: each id gives its own
+/// item, not the one that shows under the name.
+#[tokio::test]
+async fn an_item_read_by_id_is_never_another_with_its_name() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let hers = alice.put_item(&team, login("bank", "hers")).await.unwrap();
+    let his = bob.put_item(&team, login("shop", "his")).await.unwrap();
+    // Bob renames his to "bank", as a device that has not seen hers can.
+    let view = bob.open_vault(&team).await.unwrap();
+    let mut plaintext = view.item_by_id(&his.item_id).unwrap().plaintext.clone();
+    plaintext.name = "bank".into();
+    bob.write_version(&view, &his.item_id, &plaintext)
+        .await
+        .unwrap();
+
+    for engine in [&alice, &bob] {
+        engine.open_vault(&team).await.unwrap();
+        for (id, password) in [(&hers.item_id, "hers"), (&his.item_id, "his")] {
+            let read = engine.get_item(&team, id).await.unwrap();
+            assert_eq!(&read.item_id, id);
+            assert_eq!(read.plaintext.name, "bank");
+            assert_eq!(read.plaintext.fields["password"], password);
+            assert_eq!(read.value["password"], password);
+        }
+    }
 }
 
 /// Two devices of one account, each holding `bank` at v1 from its own sync.

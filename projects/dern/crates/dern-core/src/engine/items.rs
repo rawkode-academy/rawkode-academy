@@ -41,6 +41,8 @@ pub struct ResolvedItem {
     /// The vault the item actually lives in (differs from the one asked
     /// about when the item is a shared link).
     pub vault: VaultRef,
+    /// Its id in that vault.
+    pub item_id: String,
     /// The decrypted item.
     pub plaintext: ItemPlaintext,
     /// The item unified with its type, derived fields included.
@@ -1150,16 +1152,16 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(plaintext)
     }
 
-    /// Reads an item, following a shared link, evaluated against its config.
-    pub async fn get_item(&self, vault: &VaultRef, name: &str) -> Result<ResolvedItem> {
+    /// Reads an active item by name or id, following a shared link, evaluated
+    /// against its config.
+    pub async fn get_item(&self, vault: &VaultRef, name_or_id: &str) -> Result<ResolvedItem> {
         let view = self.open_vault(vault).await?;
-        let item = view.item(name)?;
+        let item = find_active_item(&view, name_or_id)?;
         if let Some((target, id)) = trusted_link(&view, item)? {
             let view = self.open_vault(&target).await?;
-            let item = linked_active_item(&view, &id)?;
-            return self.resolve(&view, &item.plaintext.name, item);
+            return self.resolve(&view, linked_active_item(&view, &id)?);
         }
-        self.resolve(&view, name, item)
+        self.resolve(&view, item)
     }
 
     /// The vault and item id the link `name_or_id` in `vault` points to, active
@@ -1177,34 +1179,36 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     /// Reads an item as [`Engine::get_item`] does, but from the copy this
     /// device holds when it has one: see [`Engine::read_vault`].
-    pub async fn read_item(&self, vault: &VaultRef, name: &str) -> Result<ResolvedItem> {
+    pub async fn read_item(&self, vault: &VaultRef, name_or_id: &str) -> Result<ResolvedItem> {
         let view = self.read_vault(vault).await?;
-        let item = view.item(name)?;
+        let item = find_active_item(&view, name_or_id)?;
         if let Some((target, id)) = trusted_link(&view, item)? {
             let view = self.read_vault(&target).await?;
-            let item = linked_active_item(&view, &id)?;
-            return self.resolve(&view, &item.plaintext.name, item);
+            return self.resolve(&view, linked_active_item(&view, &id)?);
         }
-        self.resolve(&view, name, item)
+        self.resolve(&view, item)
     }
 
     /// Resolve an item for mobile display, including encrypted local edits.
-    pub async fn local_item(&self, vault: &VaultRef, name: &str) -> Result<ResolvedItem> {
+    pub async fn local_item(&self, vault: &VaultRef, name_or_id: &str) -> Result<ResolvedItem> {
         let view = self.local_items(vault).await?;
-        let item = view.item(name)?;
+        let item = find_active_item(&view, name_or_id)?;
         if let Some((target, id)) = trusted_link(&view, item)? {
             let view = self.local_items(&target).await?;
-            let item = linked_active_item(&view, &id)?;
-            return self.resolve(&view, &item.plaintext.name, item);
+            return self.resolve(&view, linked_active_item(&view, &id)?);
         }
-        self.resolve(&view, name, item)
+        self.resolve(&view, item)
     }
 
-    fn resolve(&self, view: &VaultView, name: &str, item: &ViewItem) -> Result<ResolvedItem> {
-        let (evaluated, _warnings) =
-            self.evaluate_view_isolated(view, &Self::item_data(view), &[name])?;
+    fn resolve(&self, view: &VaultView, item: &ViewItem) -> Result<ResolvedItem> {
+        let name = item.plaintext.name.as_str();
+        let mut items = Self::item_data(view);
+        // Another item may show under this name: evaluate this one.
+        items.insert(name.to_owned(), item_data_of(&item.plaintext));
+        let (evaluated, _warnings) = self.evaluate_view_isolated(view, &items, &[name])?;
         Ok(ResolvedItem {
             vault: view.vault.clone(),
+            item_id: item.record.item_id.clone(),
             value: evaluated.items.get(name).cloned().unwrap_or_default(),
             plaintext: item.plaintext.clone(),
             version: item.record.version,
@@ -2748,6 +2752,27 @@ pub(super) fn find_active_or_archived_by_name<'a>(
     view.archived_items()
         .into_iter()
         .find(|i| i.plaintext.name == name)
+}
+
+/// The active item with this name or this id. Names can repeat, in items two
+/// devices made at once, so an id must find its own item and never the one
+/// that shows under the same name.
+fn find_active_item<'a>(view: &'a VaultView, name_or_id: &str) -> Result<&'a ViewItem> {
+    let by_name = view.items().get(name_or_id).copied();
+    let by_id = view.latest.get(name_or_id).filter(|item| {
+        item.plaintext.is_active()
+            && (!item.plaintext.kind.is_internal()
+                || item.plaintext.kind.as_str() == ItemType::LINK)
+    });
+    match (by_name, by_id) {
+        (Some(named), Some(item)) if named.record.item_id != item.record.item_id => {
+            Err(Error::Protocol(format!(
+                "{name_or_id} is the name of one item and the id of another"
+            )))
+        }
+        (Some(item), _) | (None, Some(item)) => Ok(item),
+        (None, None) => Err(Error::NotFound(format!("item {name_or_id}"))),
+    }
 }
 
 pub(super) fn find_user_item<'a>(view: &'a VaultView, name_or_id: &str) -> Result<&'a ViewItem> {
