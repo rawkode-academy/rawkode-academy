@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use tartan_ext::git;
 use tartan_ext::{Actor, Error, context};
 
+use crate::checks::Required;
+
 /// A merge that has not been answered for this long may be asked for again.
 const MERGE_STALE_MS: u64 = 60 * 60 * 1000;
 
@@ -90,6 +92,8 @@ pub struct Settings {
     pub strategies: Vec<Strategy>,
     pub delete_branch: bool,
     pub protected: Vec<String>,
+    /// What must pass before a pull request lands on a protected branch.
+    pub checks: Vec<Required>,
     pub admins_may_push: bool,
 }
 
@@ -134,6 +138,7 @@ impl Default for Settings {
             strategies: vec![Strategy::Rebase, Strategy::Squash],
             delete_branch: true,
             protected: Vec::new(),
+            checks: Vec::new(),
             admins_may_push: true,
         }
     }

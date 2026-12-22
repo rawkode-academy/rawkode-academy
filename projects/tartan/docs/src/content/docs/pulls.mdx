@@ -15,8 +15,11 @@ Add it to the repository's `tartan.cue`. The operator must publish the module an
 package tartan
 
 extensions: "pulls.tartan.rawkode.academy": {
-	version: "0.3.0"
-	settings: protected: ["main"]
+	version: "0.4.0"
+	settings: {
+		protected: ["main"]
+		checks: [{project: "web", pipeline: "test"}]
+	}
 }
 ```
 
@@ -26,6 +29,7 @@ extensions: "pulls.tartan.rawkode.academy": {
 | `strategies` | `rebase`, `squash` | the ways people may land one, the first being the usual one; `fast_forward` is the third |
 | `delete_branch` | `true` | deletes the branch once it has landed |
 | `protected` | none | branches that only a pull request moves |
+| `checks` | none | the CI pipelines that must pass before a pull request lands on a protected branch |
 | `admins_may_push` | `true` | lets people who administer the forge push to a protected branch anyway |
 
 ## Protect a branch
@@ -33,6 +37,16 @@ extensions: "pulls.tartan.rawkode.academy": {
 List a branch in `protected` and the forge refuses every push to it, whoever makes it. `git push` shows the reason. Creating and deleting the branch are refused too.
 
 People who administer the forge may still push, so that a mistake in the configuration on `main` can be fixed. Set `admins_may_push` to `false` to hold them to the rule as well. An agent signed in through MCP never counts as an administrator, even when it acts for one. A token without the `admin` scope doesn't either.
+
+## Require checks
+
+List pipelines in `checks`, each by its cuenv `project` and `pipeline`, and a pull request lands on a protected branch only once every one of them has passed on its newest commit. The pull request's page shows what each says, with a link to its [build](/cuenv-build/), and offers no way to land until they all pass. `merge` is refused with the names of those that have not.
+
+- The pipelines must run on [Tartan's CI](/ci/) for every branch. One that never runs holds every pull request.
+- A pipeline with nothing to do for the branch's changes counts as passed. CI compares the whole branch with `main`, so a later push that only edits a README doesn't clear an earlier failure.
+- Run a failed pipeline again, or push a fix. A run started by hand doesn't count, because whoever starts it chooses what it is compared with.
+- Checks run on the branch as it is, not on the result of a rebase or a squash. Allow only `fast_forward` if `main` must never hold a commit that CI has not seen.
+- If CI itself is broken, somebody who administers the forge can still push, unless `admins_may_push` is `false`.
 
 ## Open one
 
@@ -57,7 +71,7 @@ Anyone who can read the repository can read its pull requests. Opening, editing 
 
 ## From an agent
 
-`open_draft_pull_request` opens a draft here. The extension's own tools are `list`, `get`, `open`, `edit`, `ready`, `draft`, `close`, `reopen` and `merge`. `merge` answers before the branch has moved: call `get` until the state is `merged`, or `open` with a `problem`. Pass `expected_head`, the commit you reviewed, so that a later push does not land with it.
+`open_draft_pull_request` opens a draft here. The extension's own tools are `list`, `get`, `open`, `edit`, `ready`, `draft`, `close`, `reopen` and `merge`. `get` also lists the required `checks`, for those who may write. `merge` answers before the branch has moved: call `get` until the state is `merged`, or `open` with a `problem`. Pass `expected_head`, the commit you reviewed, so that a later push does not land with it.
 
 ## Events
 

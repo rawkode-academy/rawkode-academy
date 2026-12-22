@@ -4,8 +4,12 @@ use tartan_ext::serde_json::{Value, json};
 use tartan_ext::ui::{self, Tone};
 use tartan_ext::{Error, SlotContext, account, context, has_right, route_param};
 
+use crate::checks::{self, Check, Verdict};
 use crate::model::{Author, Pull, State, Strategy};
 use crate::store::{self, Entry, Filter};
+
+/// The extension with a page for each CI run.
+const BUILDS: &str = "cuenv-build.tartan.rawkode.academy";
 
 const TABS: [(&str, &str); 3] = [("open", "Open"), ("merged", "Merged"), ("closed", "Closed")];
 
@@ -232,7 +236,7 @@ fn moment(entry: Entry) -> ui::Moment {
 }
 
 /// The controls someone who may write has.
-fn controls(pull: &Pull) -> Vec<Value> {
+fn controls(pull: &Pull, checks: &[Check]) -> Vec<Value> {
     let step = |op: &str, confirm: Option<&str>| {
         ui::action(op, Some(json!({"number": pull.number})), confirm)
     };
@@ -246,11 +250,15 @@ fn controls(pull: &Pull) -> Vec<Value> {
             ),
         ],
         State::Open => {
-            let mut nodes: Vec<Value> = store::settings()
-                .strategies
-                .iter()
-                .map(|strategy| land(pull, *strategy))
-                .collect();
+            let mut nodes: Vec<Value> = if checks::refusal(checks).is_some() {
+                vec![]
+            } else {
+                store::settings()
+                    .strategies
+                    .iter()
+                    .map(|strategy| land(pull, *strategy))
+                    .collect()
+            };
             nodes.push(ui::button(
                 "Make a draft",
                 step("draft", None),
@@ -282,6 +290,29 @@ fn land(pull: &Pull, strategy: Strategy) -> Value {
         ),
         None,
     )
+}
+
+/// The required checks, each with its build.
+fn required(ctx: &SlotContext, checks: &[Check]) -> Value {
+    let base = context::base_path(ctx, false);
+    let mut nodes = vec![ui::heading("Required checks", 3)];
+    nodes.extend(checks.iter().map(|check| {
+        let (text, tone) = match check.verdict {
+            Verdict::Missing => ("Waiting", Tone::Muted),
+            Verdict::Running => ("Running", Tone::Warning),
+            Verdict::Passed => ("Passed", Tone::Success),
+            Verdict::Failed => ("Did not pass", Tone::Danger),
+        };
+        let name = format!("{} / {}", check.project, check.pipeline);
+        ui::row(vec![
+            ui::badge(text, tone),
+            match (&base, &check.run_id) {
+                (Some(base), Some(run)) => ui::link(name, format!("{base}/x/{BUILDS}/{run}")),
+                _ => ui::text(&name),
+            },
+        ])
+    }));
+    ui::stack(nodes)
 }
 
 fn commit(ctx: &SlotContext, sha: &str) -> Value {
@@ -336,7 +367,14 @@ fn detail(ctx: &SlotContext, number: u32) -> Result<Value, Error> {
             Some("Description"),
             edit,
         ));
-        let controls = controls(&pull);
+        let checks = match pull.state {
+            State::Draft | State::Open => checks::of(&pull, &store::settings())?,
+            _ => vec![],
+        };
+        if !checks.is_empty() {
+            main.push(required(ctx, &checks));
+        }
+        let controls = controls(&pull, &checks);
         if !controls.is_empty() {
             main.push(ui::row(controls));
         }
@@ -402,12 +440,12 @@ pub fn render(renderer: &str, ctx: &SlotContext) -> Result<String, Error> {
         "change" => change(ctx)?,
         _ => return Err(Error::not_found("renderer")),
     };
-    Ok(ui::doc_refreshing(
-        content,
-        &[
-            "x.pulls.tartan.rawkode.academy.pull.created",
-            "x.pulls.tartan.rawkode.academy.pull.updated",
-        ],
-    )
-    .to_string())
+    let mut events = vec![
+        "x.pulls.tartan.rawkode.academy.pull.created",
+        "x.pulls.tartan.rawkode.academy.pull.updated",
+    ];
+    if has_right(ctx, "write") {
+        events.push("ci.run.updated");
+    }
+    Ok(ui::doc_refreshing(content, &events).to_string())
 }

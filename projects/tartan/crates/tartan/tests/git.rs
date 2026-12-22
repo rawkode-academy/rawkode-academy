@@ -313,6 +313,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         tartan_extensions::ExtensionRuntime::new().expect("runtime"),
         store.clone(),
     ));
+    let runner = Arc::new(tartan_forge::ci::FakeRunnerBackend::new());
     let identity = common::IdentityWorld::start().await;
     let clock = Arc::new(common::TestClock::default());
     install_services(Services {
@@ -340,8 +341,15 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         branch_updater: Arc::new(tartan::branch_updates::GitBranchUpdater::new(
             &dir.join("state"),
         )),
-        ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
-        ci_config: None,
+        ci_runner: runner.clone(),
+        ci_config: Some(tartan_config::deployment::CiDeploymentConfig {
+            max_concurrent: 2,
+            default_deadline_secs: 300,
+            allowed_repos: vec!["acme/proposals".to_owned()],
+            runner_image: Some("ghcr.io/acme/runner:latest".to_owned()),
+            cuenv_pin: Some("v0.94.0".to_owned()),
+            backend: tartan_config::deployment::CiBackendConfig::Disabled,
+        }),
     })
     .expect("installed once");
     // The deployment lists no modules until a test syncs some.
@@ -1228,7 +1236,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         vec![TokenScope::Read, TokenScope::Write],
     )
     .await;
-    pulls::pulls(&http, &base, dir, &writer, async |modules| {
+    pulls::pulls(&http, &base, dir, &writer, &runner, async |modules| {
         common::sync(&modules.deployment(), &registry, &client, &extensions).await
     })
     .await;

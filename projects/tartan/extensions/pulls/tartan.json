@@ -3,14 +3,15 @@
 	"id": "pulls.tartan.rawkode.academy",
 	"name": "Pull requests",
 	"description": "Propose a branch, follow its pushes and land it by rebase, squash or fast-forward.",
-	"version": "0.3.0",
+	"version": "0.4.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
 	"storage": {
 		"scope": "repo",
 		"migrations": [
-			"migrations/0001_pulls.sql"
+			"migrations/0001_pulls.sql",
+			"migrations/0002_checks.sql"
 		]
 	},
 	"subscribe": [
@@ -19,6 +20,9 @@
 		},
 		{
 			"event": "pull.drafted"
+		},
+		{
+			"event": "ci.run.updated"
 		}
 	],
 	"gates": [
@@ -260,7 +264,7 @@
 			{
 				"id": "merge",
 				"right": "write",
-				"description": "Land a pull request. The forge does it in the background: call `get` until its state is `merged`, or `open` with a `problem` that says why it did not land. `expected_head` refuses if the branch has moved from the commit you looked at. `message` is a squash commit's message.",
+				"description": "Land a pull request. The forge does it in the background: call `get` until its state is `merged`, or `open` with a `problem` that says why it did not land. `expected_head` refuses if the branch has moved from the commit you looked at. It is refused while a required check has not passed. `message` is a squash commit's message.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -358,7 +362,7 @@
 			{
 				"name": "get",
 				"access": "read",
-				"description": "Get a pull request and its history, oldest first.",
+				"description": "Get a pull request and its history, oldest first. Those who may write also get `checks`: the CI pipelines it needs before it can land, each `missing`, `running`, `passed` or `failed`, with its `run_id`.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -379,6 +383,12 @@
 							"type": "object"
 						},
 						"history": {
+							"type": "array",
+							"items": {
+								"type": "object"
+							}
+						},
+						"checks": {
 							"type": "array",
 							"items": {
 								"type": "object"
@@ -593,7 +603,7 @@
 			{
 				"name": "merge",
 				"access": "write",
-				"description": "Land a pull request. The forge does it in the background: call `get` until its state is `merged`, or `open` with a `problem` that says why it did not land. `expected_head` refuses if the branch has moved from the commit you looked at. `message` is a squash commit's message.",
+				"description": "Land a pull request. The forge does it in the background: call `get` until its state is `merged`, or `open` with a `problem` that says why it did not land. `expected_head` refuses if the branch has moved from the commit you looked at. It is refused while a required check has not passed. `message` is a squash commit's message.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,

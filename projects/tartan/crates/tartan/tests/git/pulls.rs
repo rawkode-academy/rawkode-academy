@@ -7,6 +7,7 @@ use std::time::Instant;
 use reqwest::Client;
 use serde_json::{Value, json};
 use tartan::SyncReport;
+use tartan_forge::ci::{FakeRunnerBackend, FakeScript};
 
 use super::{DEADLINE, api, common, run, token};
 
@@ -14,8 +15,11 @@ const ID: &str = "pulls.tartan.rawkode.academy";
 const REPO: &str = "/-/api/tree/acme/proposals/-";
 const CONFIG: &str = r#"package tartan
 extensions: "pulls.tartan.rawkode.academy": {
-	version: "0.3.0"
-	settings: protected: ["main"]
+	version: "0.4.0"
+	settings: {
+		protected: ["main"]
+		checks: [{project: "default", pipeline: "default"}]
+	}
 }
 "#;
 
@@ -98,11 +102,24 @@ impl World<'_> {
         request.send().await.expect("answers").status().as_u16()
     }
 
+    /// Waits until the one required check says `verdict`.
+    async fn checked(&self, number: u64, verdict: &str) {
+        self.read_until(number, verdict, |read| {
+            read["checks"][0]["verdict"] == verdict
+        })
+        .await;
+    }
+
     async fn until(&self, number: u64, what: &str, found: impl Fn(&Value) -> bool) -> Value {
+        self.read_until(number, what, |read| found(&read["pull"]))
+            .await
+    }
+
+    async fn read_until(&self, number: u64, what: &str, found: impl Fn(&Value) -> bool) -> Value {
         let start = Instant::now();
         loop {
             let read = self.tool("get", json!({"number": number})).await;
-            if found(&read["pull"]) {
+            if found(&read) {
                 return read;
             }
             assert!(start.elapsed() < DEADLINE, "#{number} never {what}: {read}");
@@ -116,6 +133,7 @@ pub(super) async fn pulls(
     base: &str,
     dir: &Path,
     writer: &str,
+    runner: &FakeRunnerBackend,
     sync: impl AsyncFn(&common::ModuleSource) -> SyncReport,
 ) {
     let modules = common::ModuleSource::default();
@@ -124,7 +142,7 @@ pub(super) async fn pulls(
     modules.publish(&package, &package.manifest.raw, None).await;
     let report = sync(&modules).await;
     assert!(
-        report.registered.contains(&format!("{ID}@0.3.0")),
+        report.registered.contains(&format!("{ID}@0.4.0")),
         "{report:?}"
     );
 
@@ -155,6 +173,13 @@ pub(super) async fn pulls(
     // A draft follows its branch and cannot land.
     world.git(&["checkout", "--quiet", "-b", "topic"]).await;
     let one = world.commit("a.txt", "a\n", "add a").await;
+    runner.script_for_head(
+        &one,
+        FakeScript::TaskFailure {
+            exit_code: 1,
+            report_bytes: None,
+        },
+    );
     world.push("topic").await;
     let opened = world
         .tool(
@@ -174,12 +199,44 @@ pub(super) async fn pulls(
         world.refused("ready", json!({"number": 1}), false).await,
         401 | 403
     ));
+    world.checked(1, "failed").await;
     let two = world.commit("b.txt", "b\n", "add b").await;
+    runner.script_for_head(&two, FakeScript::Hanging);
     world.push("topic").await;
     world
         .until(1, "followed the push", |p| p["head_sha"] == two.as_str())
         .await;
     world.tool("ready", json!({"number": 1})).await;
+
+    // CI compares the branch with main, not with the push before, and nothing lands until it
+    // has passed.
+    world.checked(1, "running").await;
+    assert_eq!(
+        world.refused("merge", json!({"number": 1}), true).await,
+        409
+    );
+    let page = api(
+        http,
+        base,
+        &format!("{REPO}/extensions/{ID}/render/pull"),
+        json!({"route": "1"}),
+    )
+    .await
+    .to_string();
+    assert!(page.contains("Required checks"), "{page}");
+    assert!(!page.contains("Rebase and merge"), "{page}");
+    let start = Instant::now();
+    let attempt = loop {
+        let calls = runner.create_calls();
+        if let Some(call) = calls.iter().find(|call| call.head_sha == two) {
+            assert_eq!(call.base_sha.as_deref(), Some(first.as_str()));
+            break call.attempt_id.clone();
+        }
+        assert!(start.elapsed() < DEADLINE, "never started");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    assert!(runner.complete_attempt(&attempt, FakeScript::default()));
+    world.checked(1, "passed").await;
 
     // A second one is stacked on it.
     world.git(&["checkout", "--quiet", "-b", "stacked"]).await;
@@ -277,6 +334,7 @@ pub(super) async fn pulls(
     world
         .until(2, "was retargeted", |p| p["base"] == "main")
         .await;
+    world.checked(2, "passed").await;
     world.tool("merge", json!({"number": 2})).await;
     let failed = world
         .until(2, "answered", |p| p["state"] != "merging")

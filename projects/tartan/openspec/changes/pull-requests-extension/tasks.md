@@ -18,3 +18,9 @@
 - [x] 3.3 The hosted MCP opens pull requests through the extension
 - [x] 3.4 Delete core's draft routes, actor code and views
 - [x] 3.5 Install it on the Academy repository
+
+## 4. Required checks
+
+- [x] 4.1 The ledger compares a branch with `main`
+- [x] 4.2 `checks` in the settings, kept from `ci.run.updated`, shown on the page and enforced by `merge`
+- [ ] 4.3 Require them on the Academy repository

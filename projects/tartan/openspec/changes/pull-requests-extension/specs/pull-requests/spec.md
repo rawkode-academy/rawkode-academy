@@ -27,6 +27,20 @@ The extension SHALL refuse a push that creates, moves or deletes a branch listed
 - **WHEN** an agent signed in through MCP pushes to a protected `main`, acting for an administrator
 - **THEN** the push is refused with a message that asks for a pull request
 
+### Requirement: Required checks
+
+The extension SHALL refuse to land a pull request on a protected branch until each pipeline in its `checks` setting has passed, or had nothing to do, on the head commit. It SHALL count only runs that a push to the head branch started.
+
+#### Scenario: A failure is not cleared by an unrelated push
+
+- **WHEN** a branch's first push fails a required check and its second push changes nothing the pipeline reads
+- **THEN** the pipeline runs again, because the whole branch is compared with `main`
+
+#### Scenario: CI is still running
+
+- **WHEN** somebody asks to land a pull request whose required check is queued or running
+- **THEN** it is refused as a conflict that names the check
+
 ### Requirement: What was reviewed is what lands
 
 The extension SHALL refuse to land a pull request whose head is not the commit the caller names, or not the one the pull request shows when none is named.

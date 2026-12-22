@@ -41,3 +41,9 @@ Core announces every draft with its whole content in `pull.drafted`: those from 
 The numbers are free only while nobody opens a pull request in the moment between the installation and the last imported draft. An import whose number or branches are taken is skipped.
 
 The two repositories with drafts installed the extension before core's code was deleted. `open_draft_pull_request` stays in core, because agents know it, and opens the draft in the extension.
+
+### D9: Required checks are the extension's, from the ledger's own log
+
+The CI ledger already appends every run to its log, so the extension subscribes to `ci.run.updated` and keeps the newest run of each branch and pipeline. Core gains no notion of a required check. The ledger changed in one way: it compares a branch with `main` instead of with its previous push, which would let a later, unrelated push report "nothing to do" over a failure. Comparing with `main`'s tip needs no history; for a branch that is behind, it can only run more.
+
+A queue that lands a pull request once its checks pass is left out: events may not move branches (D5).

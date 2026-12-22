@@ -1,6 +1,7 @@
 //! Pull requests for Tartan: propose a branch, follow its pushes and land it. The host moves
 //! the branches; this extension decides when, how and for whom.
 
+mod checks;
 mod model;
 mod store;
 mod view;
@@ -65,7 +66,13 @@ impl Extension for Pulls {
             }
             "get" => {
                 let number = decode::<Number>(input)?.number;
-                json!({"pull": store::read(number)?, "history": store::history(number)?})
+                let pull = store::read(number)?;
+                let mut found = json!({"pull": pull, "history": store::history(number)?});
+                // Builds are for the people who work on the repository, and so is their outcome.
+                if has_right(&ctx, "write") {
+                    found["checks"] = json!(checks::of(&pull, &store::settings())?);
+                }
+                found
             }
             op => json!({"pull": mutate(op, input, &ctx)?}),
         };

@@ -6,6 +6,7 @@ use tartan_ext::serde_json::{self, Value, json};
 use tartan_ext::sql::{self, Row, params};
 use tartan_ext::{EntityRef, Error, Event, SlotContext, effects, host, parse_json};
 
+use crate::checks;
 use crate::model::{
     Author, Drafted, Edit, Merge, Open, Problem, Pull, Settings, State, Tips, heads,
 };
@@ -250,6 +251,10 @@ pub fn merge(input: Merge, ctx: &SlotContext) -> Result<Pull, Error> {
             &head[..10]
         )));
     }
+    pull.head_sha.clone_from(&head);
+    if let Some(message) = checks::refusal(&checks::of(&pull, &settings)?) {
+        return Err(Error::conflict(message));
+    }
     let base = tip(&pull.base)?;
     let job = format!("{}:{}", pull.number, host::ulid());
     git::update(&UpdateRequest {
@@ -257,7 +262,7 @@ pub fn merge(input: Merge, ctx: &SlotContext) -> Result<Pull, Error> {
         target: heads(&pull.base),
         expected_target: base,
         source: heads(&pull.head),
-        expected_source: head.clone(),
+        expected_source: head,
         strategy: strategy.of_host(),
         message: (strategy == crate::model::Strategy::Squash).then(|| {
             input
@@ -269,7 +274,6 @@ pub fn merge(input: Merge, ctx: &SlotContext) -> Result<Pull, Error> {
             && !settings.protects(&pull.head),
     })?;
     pull.state = State::Merging;
-    pull.head_sha = head;
     pull.job = Some(job);
     pull.problem = None;
     pull.merged_by = Some(author.clone());
@@ -364,6 +368,7 @@ pub fn on_event(event: &Event) -> Result<(), Error> {
     match event.kind.as_str() {
         "ref.updated" => branch_moved(event, &data),
         "git.updated" => answered(event, &data),
+        "ci.run.updated" => checks::on_run(event),
         "pull.drafted" => import(decode(data)?, event.time_ms),
         _ => Ok(()),
     }
@@ -426,6 +431,12 @@ fn branch_moved(event: &Event, data: &Value) -> Result<(), Error> {
     )?;
     if changed == 0 {
         return Ok(());
+    }
+    if gone {
+        sql::execute(
+            "DELETE FROM checks WHERE ref_name=?",
+            &params![heads(branch)],
+        )?;
     }
     for mut pull in active("head", branch)? {
         // While it lands, the host's answer says what became of the branch. An event from
