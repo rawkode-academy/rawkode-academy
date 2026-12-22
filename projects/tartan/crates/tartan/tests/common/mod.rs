@@ -755,6 +755,8 @@ pub struct FakeGitHost {
     /// `(owner/name, sha)` to the commit's files, by path.
     files: Mutex<HashMap<(String, String), BTreeMap<String, String>>>,
     objects: Mutex<HashMap<String, Arc<tartan_forge::MemoryObjects>>>,
+    /// `owner/name` to the commit its `main` is at, for tests that ask the host.
+    pub mains: Mutex<HashMap<String, String>>,
     /// While set, reading objects fails as an unreachable host does.
     pub failing: std::sync::atomic::AtomicBool,
     /// How many times objects were read.
@@ -892,6 +894,34 @@ impl GitHost for FakeGitHost {
         }
         self.objects(&self.key(owner, name))
             .read_new_objects(new, hidden, limit, skip)
+    }
+
+    async fn browse(
+        &self,
+        owner: &str,
+        name: &str,
+        rest: &str,
+        _query: Option<&str>,
+        _if_none_match: Option<&str>,
+    ) -> Result<tartan_forge::BrowseReply> {
+        anyhow::ensure!(rest == "resolve/main", "git.test does not serve {rest}");
+        let main = self
+            .mains
+            .lock()
+            .expect("never poisoned")
+            .get(&self.key(owner, name))
+            .cloned();
+        let body = main.as_ref().map_or(
+            json!({}),
+            |sha| json!({"kind": "branch", "ref": "main", "path": "", "sha": sha}),
+        );
+        Ok(tartan_forge::BrowseReply {
+            status: if main.is_some() { 200 } else { 404 },
+            content_type: None,
+            cache_control: None,
+            etag: None,
+            body: body.to_string().into_bytes(),
+        })
     }
 
     async fn is_ancestor(

@@ -23,7 +23,10 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tartan_forge::{InstallationInfo, NodeInfo, NodeKind, NodePath, ProjectInfo};
+use tartan_forge::{
+    InstallationInfo, NodeInfo, NodeKind, NodePath, ProjectInfo, RefreshMain, RefreshOutcome,
+    repo_handle,
+};
 use tracing::Instrument as _;
 
 use crate::{
@@ -47,6 +50,10 @@ const ERR_FORBIDDEN: &str = "FORBIDDEN: Check repository permission and OAuth sc
 const ERR_NOT_FOUND: &str = "NOT_FOUND: Check repository path and visibility.";
 const ERR_NO_PULLS: &str =
     "NOT_FOUND: Install the Pull requests extension in the repository's tartan.cue.";
+const ERR_NO_MAIN: &str = "NOT_FOUND: The repository has no main branch.";
+const ERR_MAIN_MOVED: &str =
+    "CONFLICT: main moved during the refresh, and that push applies its own configuration.";
+const ERR_UNCHECKED: &str = "CONFLICT: main is at a commit Tartan never checked against the signing rule. Push a signed commit instead.";
 const ERR_CONFLICT_DRAFT: &str = "CONFLICT: A different draft already exists for these branches.";
 const ERR_CONFLICT_EVENTS: &str = "CONFLICT: The event source changed. Start again with latest.";
 const ERR_RATE_LIMITED: &str = "RATE_LIMITED: Retry later.";
@@ -84,6 +91,9 @@ pub(crate) trait McpBackend: Send + Sync {
 
     /// Queues a new attempt of a CI run; the caller needs write access to the repository.
     async fn rerun_ci_run(&self, repo: &NodeInfo, run_id: &str) -> Result<Value, ApiError>;
+
+    /// Reads `main` again and applies its configuration; the caller needs write access.
+    async fn refresh_main(&self, repo: &NodeInfo) -> Result<RefreshOutcome, ApiError>;
 
     async fn code_refs(&self, repo: &NodeInfo) -> Result<Value, ApiError>;
 
@@ -180,6 +190,20 @@ impl McpBackend for GatewayBackend<'_> {
         let detail = crate::ci_routes::rerun(self.state, principal, repo, run_id).await?;
         serde_json::to_value(detail.0)
             .map_err(|_| ApiError::Upstream("invalid CI run response".into()))
+    }
+
+    async fn refresh_main(&self, repo: &NodeInfo) -> Result<RefreshOutcome, ApiError> {
+        let rights = &self.session.principal.rights;
+        if !rights.read || !rights.write {
+            return Err(ApiError::Forbidden(
+                "refreshing a repository requires write".into(),
+            ));
+        }
+        Ok(
+            repo_handle(&self.state.client, &repo.id, repo.pool.clone())?
+                .send(RefreshMain {})
+                .await?,
+        )
     }
 
     async fn code_refs(&self, repo: &NodeInfo) -> Result<Value, ApiError> {
@@ -466,6 +490,7 @@ fn canonical_mcp_tool(tool: &str) -> &'static str {
         "list_extension_tools" => "list_extension_tools",
         "call_extension_tool" => "call_extension_tool",
         "rerun_ci_run" => "rerun_ci_run",
+        "refresh_repository" => "refresh_repository",
         _ => "unknown",
     }
 }
@@ -727,6 +752,23 @@ fn tool_definitions() -> Vec<Value> {
                 "readOnlyHint": false,
                 "destructiveHint": false,
                 "idempotentHint": false,
+                "openWorldHint": true
+            }
+        }),
+        json!({
+            "name": "refresh_repository",
+            "description": "Make Tartan read main again and re-apply its configuration and projects, when a push seems missed or configuration stays pending or refused. It moves no branch and never fetches from GitHub. It returns once the work starts, so follow it with get_repository_context.",
+            "_meta": write_meta,
+            "inputSchema": {
+                "type": "object",
+                "properties": { "repository": repo_schema },
+                "required": ["repository"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
                 "openWorldHint": true
             }
         }),
@@ -1005,6 +1047,7 @@ async fn handle_tool_call(
         "list_extension_tools" => call_list_extension_tools(backend, args).await,
         "call_extension_tool" => call_call_extension_tool(backend, args).await,
         "rerun_ci_run" => call_rerun_ci_run(backend, args).await,
+        "refresh_repository" => call_refresh_repository(backend, args).await,
         _ => return Err(RpcError::new(-32602, "Unknown tool")),
     };
     Ok(result)
@@ -1290,6 +1333,34 @@ async fn call_rerun_ci_run(backend: &dyn McpBackend, args: Map<String, Value>) -
         }),
         false,
     )
+}
+
+async fn call_refresh_repository(backend: &dyn McpBackend, args: Map<String, Value>) -> Value {
+    if !check_allowed_keys(&args, &["repository"]) {
+        return tool_fail(ERR_INVALID_REQUEST);
+    }
+    let Some(repo_str) = required_string(&args, "repository") else {
+        return tool_fail(ERR_INVALID_REQUEST);
+    };
+    let repo = match resolve_read_repo(backend, repo_str).await {
+        Ok(repo) => repo,
+        Err(err) => return err,
+    };
+    match backend.refresh_main(&repo).await {
+        Ok(RefreshOutcome::Applying { commit, known }) => tool_result(
+            json!({
+                "repository": repo_str,
+                "state": "applying",
+                "commit": commit,
+                "missed_push": known.as_deref() != Some(commit.as_str()),
+            }),
+            false,
+        ),
+        Ok(RefreshOutcome::NoMain) => tool_fail(ERR_NO_MAIN),
+        Ok(RefreshOutcome::Moved) => tool_fail(ERR_MAIN_MOVED),
+        Ok(RefreshOutcome::Unchecked { .. }) => tool_fail(ERR_UNCHECKED),
+        Err(err) => tool_fail(map_read_error(&err)),
+    }
 }
 
 async fn call_get_repository_context(backend: &dyn McpBackend, args: Map<String, Value>) -> Value {
@@ -2029,6 +2100,7 @@ mod tests {
         force_error: Option<u16>,
         event_conflict: bool,
         now_ms: i64,
+        refresh: Option<RefreshOutcome>,
         last_tool_call: Option<(String, String, String, String, bool, Value)>,
     }
 
@@ -2169,6 +2241,16 @@ mod tests {
                 base_sha: "a".repeat(40),
                 head_sha: "b".repeat(40),
             })
+        }
+
+        async fn refresh_main(&self, repo: &NodeInfo) -> Result<RefreshOutcome, ApiError> {
+            let refresh = {
+                let mut state = self.state.lock().expect("lock");
+                state.calls.push(format!("refresh:{}", repo.path));
+                state.refresh.clone()
+            };
+            self.maybe_err()?;
+            Ok(refresh.expect("an outcome"))
         }
 
         async fn code_refs(&self, _repo: &NodeInfo) -> Result<Value, ApiError> {
@@ -2385,7 +2467,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_all_ten_tools_with_correct_hints_and_security_schemes() {
+    async fn lists_all_eleven_tools_with_correct_hints_and_security_schemes() {
         let (backend, _) = MockBackend::new(Some(TEST_REPO));
         let listed = dispatch_rpc(&backend, &test_token(), "tools/list", None)
             .await
@@ -2407,6 +2489,7 @@ mod tests {
                 ("get_git_credentials", false),
                 ("open_draft_pull_request", false),
                 ("rerun_ci_run", false),
+                ("refresh_repository", false),
                 ("get_repository_context", true),
                 ("find_projects", true),
                 ("get_commit_impact", true),
@@ -2471,6 +2554,60 @@ mod tests {
         .await;
         assert_eq!(missing["isError"], true);
         assert!(missing.to_string().contains("NOT_FOUND"));
+    }
+
+    #[tokio::test]
+    async fn refresh_repository_says_what_it_applies_and_why_it_could_not() {
+        let (backend, state) = MockBackend::new(Some(TEST_REPO));
+        let set = |outcome| state.lock().expect("lock").refresh = Some(outcome);
+        let arguments = || json!({ "repository": TEST_REPO });
+        let applying = |known: &str| RefreshOutcome::Applying {
+            commit: TEST_HEAD.into(),
+            known: Some(known.into()),
+        };
+        for (known, missed) in [(TEST_HEAD, false), ("old", true)] {
+            set(applying(known));
+            let refreshed = call_tool(&backend, "refresh_repository", arguments()).await;
+            assert_eq!(refreshed["isError"], false);
+            assert_eq!(
+                refreshed["structuredContent"],
+                json!({
+                    "repository": TEST_REPO, "state": "applying", "commit": TEST_HEAD,
+                    "missed_push": missed,
+                })
+            );
+        }
+        for (outcome, code) in [
+            (RefreshOutcome::NoMain, "NOT_FOUND"),
+            (RefreshOutcome::Moved, "CONFLICT"),
+            (
+                RefreshOutcome::Unchecked {
+                    commit: TEST_HEAD.into(),
+                },
+                "CONFLICT",
+            ),
+        ] {
+            set(outcome);
+            let failed = call_tool(&backend, "refresh_repository", arguments()).await;
+            assert_eq!(failed["isError"], true);
+            assert!(failed.to_string().contains(code), "{failed}");
+        }
+
+        let calls = || state.lock().expect("lock").calls.len();
+        let before = calls();
+        for bad in [
+            json!({}),
+            json!({ "repository": TEST_REPO, "source": "acme/evil" }),
+            json!({ "repository": "acme/other" }),
+        ] {
+            let failed = call_tool(&backend, "refresh_repository", bad).await;
+            assert_eq!(failed["isError"], true);
+        }
+        assert_eq!(calls(), before, "nothing is asked of the forge");
+
+        state.lock().expect("lock").force_error = Some(403);
+        let denied = call_tool(&backend, "refresh_repository", arguments()).await;
+        assert!(denied.to_string().contains("FORBIDDEN"), "{denied}");
     }
 
     #[tokio::test]

@@ -74,28 +74,7 @@ impl GitAccess for RepoGit {
         self.readable()?;
         let location = git_location(&self.client, &self.repo_id).await?;
         let (owner, name) = split(&location)?;
-        let (kind, short) = if let Some(short) = ref_name.strip_prefix("refs/heads/") {
-            ("branch", short)
-        } else if let Some(short) = ref_name.strip_prefix("refs/tags/") {
-            ("tag", short)
-        } else {
-            bail!("{ref_name:?} is not a branch or a tag");
-        };
-        let reply = services()?
-            .git_browser()
-            .browse(owner, name, &format!("resolve/{short}"), None, None)
-            .await?;
-        match reply.status {
-            404 => return Ok(None),
-            200 => {}
-            status => bail!("the Git host answered {status}"),
-        }
-        let found: Value = serde_json::from_slice(&reply.body)?;
-        // The host takes the longest ref that the path starts with, and a branch before a tag.
-        if found["kind"] != kind || found["ref"] != short || found["path"] != "" {
-            return Ok(None);
-        }
-        Ok(found["sha"].as_str().map(str::to_owned))
+        services()?.resolve_ref(owner, name, ref_name).await
     }
 
     async fn is_ancestor(&self, ancestor: &str, commit: &str) -> Result<bool> {

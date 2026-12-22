@@ -789,6 +789,38 @@ impl Services {
     pub fn git_browser(&self) -> &dyn GitBrowser {
         &self.git_host
     }
+
+    /// The commit (or tag object) the branch or tag `ref_name` of `owner/name` points at on the
+    /// Git host now, or `None` when there is none.
+    pub(crate) async fn resolve_ref(
+        &self,
+        owner: &str,
+        name: &str,
+        ref_name: &str,
+    ) -> Result<Option<String>> {
+        let (kind, short) = if let Some(short) = ref_name.strip_prefix("refs/heads/") {
+            ("branch", short)
+        } else if let Some(short) = ref_name.strip_prefix("refs/tags/") {
+            ("tag", short)
+        } else {
+            anyhow::bail!("{ref_name:?} is not a branch or a tag");
+        };
+        let reply = self
+            .git_browser()
+            .browse(owner, name, &format!("resolve/{short}"), None, None)
+            .await?;
+        match reply.status {
+            404 => return Ok(None),
+            200 => {}
+            status => anyhow::bail!("the Git host answered {status}"),
+        }
+        let found: serde_json::Value = serde_json::from_slice(&reply.body)?;
+        // The host takes the longest ref that the path starts with, and a branch before a tag.
+        if found["kind"] != kind || found["ref"] != short || found["path"] != "" {
+            return Ok(None);
+        }
+        Ok(found["sha"].as_str().map(str::to_owned))
+    }
 }
 
 // Actors are built by the Rivet runtime, which gives them no constructor arguments, so the

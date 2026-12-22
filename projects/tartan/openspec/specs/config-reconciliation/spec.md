@@ -48,6 +48,21 @@ A configuration that cannot be evaluated because the Git host or the forge's reg
 - **WHEN** a configuration depending on a newly listed module is pushed while the forge is still copying that module
 - **THEN** it is applied once the sync has finished, not refused
 
+### Requirement: A refresh applies main again
+The hosted MCP's `refresh_repository` tool SHALL read `refs/heads/main` from the Git host and apply the configuration at its commit, whether or not it was applied before, for a caller with `write`. It SHALL move no ref and fetch nothing from another forge. A push recorded during the refresh SHALL win. When a signing rule is in force and the forge never recorded an update of `main` to that commit, it SHALL refuse and apply nothing.
+
+#### Scenario: A missed push
+- **WHEN** `main` moved on the Git host, the forge never received the event, and an agent refreshes the repository
+- **THEN** the configuration at the new commit is applied without another push
+
+#### Scenario: Retries ran out
+- **WHEN** a configuration stayed unapplied after its retries and an agent refreshes the repository
+- **THEN** it is tried again, going on with the projects still to do
+
+#### Scenario: An unheard commit under a signing rule
+- **WHEN** a signing rule is in force and `main` is at a commit the forge never recorded
+- **THEN** the refresh is refused and the previous configuration stays applied
+
 ### Requirement: Configuration waits for the signing check
 When the signing rule covers `refs/heads/main`, the forge SHALL apply a configuration from `main` only after the update that set `main` to it has been checked, judged on that update's own result, and SHALL refuse it with `config.refused` naming the first object not verified by an allowed signer. Older `main` updates SHALL not delay it. Waiting SHALL NOT use the retry budget; completing the check SHALL apply or refuse it without another push.
 

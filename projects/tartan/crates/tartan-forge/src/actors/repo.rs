@@ -200,6 +200,41 @@ impl Action for RecordRefEvents {
     const NAME: &'static str = "recordRefEvents";
 }
 
+/// Reads `main` from the Git host again and applies the configuration at its commit, whether or
+/// not it was applied before: for a push the forge never heard of, and for a configuration that
+/// stayed unapplied after its retries. It moves no ref, and the signing rule holds as for a push.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RefreshMain {}
+
+/// What a [`RefreshMain`] did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum RefreshOutcome {
+    /// The configuration at `commit` is being applied.
+    Applying {
+        /// `main`'s commit on the Git host.
+        commit: String,
+        /// The commit the forge had last heard of, `None` when it had heard of none.
+        known: Option<String>,
+    },
+    /// The repository has no `main`.
+    NoMain,
+    /// `main` moved during the refresh, and that push applies its own configuration.
+    Moved,
+    /// `main` is at a commit the forge never heard of, and a signing rule is in force. Only a
+    /// push is checked against the rule, so nothing is applied.
+    Unchecked {
+        /// `main`'s commit on the Git host.
+        commit: String,
+    },
+}
+
+impl Action for RefreshMain {
+    type Output = RefreshOutcome;
+
+    const NAME: &'static str = "refreshMain";
+}
+
 /// Deletes what the repository holds outside its own actor (spec forge-tree, *Deleting*): its
 /// installations stop receiving events and are destroyed, and the Git host drops its storage.
 /// Sent by its parent group before it removes the child; repeating it changes nothing. The
@@ -282,6 +317,7 @@ crate::actors::action_set!(
         VerifySchedules,
         ChangeRevisions,
         ReconcileConfig,
+        RefreshMain,
         DeleteRepo,
         Destroy,
     ]
@@ -1184,6 +1220,76 @@ impl Handler<ReconcileConfig> for Repo {
             Ok(())
         })
         .await
+    }
+}
+
+impl Handler<RefreshMain> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        _action: RefreshMain,
+    ) -> Result<RefreshOutcome> {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", RefreshMain::NAME, async move {
+            self.refresh_main(&ctx).await
+        })
+        .await
+    }
+}
+
+impl Repo {
+    async fn refresh_main(self: &Arc<Self>, ctx: &Ctx<Self>) -> Result<RefreshOutcome> {
+        // Read before asking the host, so a push recorded meanwhile is never undone.
+        let known = ctx
+            .sql()
+            .query("SELECT sha FROM config_head WHERE id = 1", None)
+            .await?
+            .rows
+            .first()
+            .map(|row| text(row, 0))
+            .transpose()?;
+        let node = self.node(ctx).await?;
+        let Some(commit) = services()?
+            .resolve_ref(&node.git_owner, &node.git_name, CONFIG_BRANCH)
+            .await?
+        else {
+            return Ok(RefreshOutcome::NoMain);
+        };
+        if known.as_deref() != Some(commit.as_str()) {
+            let rule = ctx
+                .sql()
+                .query("SELECT 1 FROM signing_rule WHERE id = 1", None)
+                .await?;
+            if !rule.rows.is_empty() {
+                return Ok(RefreshOutcome::Unchecked { commit });
+            }
+        }
+        let changed = match &known {
+            Some(known) => {
+                ctx.sql()
+                    .execute(
+                        "UPDATE config_head SET sha = ?, applied = 0 WHERE id = 1 AND sha = ?",
+                        Some(vec![
+                            param_text(commit.as_str()),
+                            param_text(known.as_str()),
+                        ]),
+                    )
+                    .await?
+            }
+            None => {
+                ctx.sql()
+                    .execute(
+                        "INSERT OR IGNORE INTO config_head (id, sha, applied) VALUES (1, ?, 0)",
+                        Some(vec![param_text(commit.as_str())]),
+                    )
+                    .await?
+            }
+        };
+        if changed.changes == 0 {
+            return Ok(RefreshOutcome::Moved);
+        }
+        self.reconcile_later(ctx);
+        Ok(RefreshOutcome::Applying { commit, known })
     }
 }
 
