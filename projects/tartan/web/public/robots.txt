@@ -1,0 +1,5 @@
+# Every page with /-/ in its path is one view of a repository, of which there is one per file,
+# commit and comparison: far more than a crawler should ask for. Overviews stay open.
+User-agent: *
+Disallow: /-/
+Disallow: /*/-/

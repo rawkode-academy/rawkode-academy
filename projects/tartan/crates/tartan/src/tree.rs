@@ -10,7 +10,7 @@ use rivetkit::client::Client;
 use tartan_forge::{
     NodeInfo, NodeKind, NodePath, ResolveChild, RootGroup, forge_handle, group_handle,
 };
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 
 use crate::ApiError;
 
@@ -18,6 +18,12 @@ use crate::ApiError;
 const DEFAULT_TTL: Duration = Duration::from_secs(30);
 /// Default hard cap on cached tree paths in one gateway process.
 const DEFAULT_MAX_ENTRIES: usize = 10_000;
+/// How many requests of visitors who are not signed in are answered at once.
+const GUEST_REQUESTS: usize = 8;
+/// How long such a request waits for its turn before it is refused.
+const GUEST_WAIT: Duration = Duration::from_secs(5);
+/// When a refused visitor may try again, in seconds.
+const GUEST_RETRY_AFTER: u64 = 60;
 
 #[derive(Clone, Debug)]
 struct CachedNode {
@@ -32,11 +38,58 @@ struct NodeCache {
     seq: u64,
 }
 
+/// Values worked out not long ago, by group. One is worked out at a time, so requests that
+/// arrive together ask the actors once.
+#[derive(Debug)]
+pub(crate) struct Recent<V> {
+    values: tokio::sync::Mutex<HashMap<String, (Instant, V)>>,
+}
+
+impl<V> Default for Recent<V> {
+    fn default() -> Self {
+        Self {
+            values: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<V: Clone> Recent<V> {
+    /// The value for `group_id`, from `compute` when there is none younger than `ttl`.
+    pub(crate) async fn get<F>(
+        &self,
+        group_id: &str,
+        ttl: Duration,
+        compute: F,
+    ) -> Result<V, ApiError>
+    where
+        F: Future<Output = Result<V, ApiError>>,
+    {
+        let mut values = self.values.lock().await;
+        values.retain(|_, (at, _)| at.elapsed() < ttl);
+        if let Some((_, value)) = values.get(group_id) {
+            return Ok(value.clone());
+        }
+        let value = compute.await?;
+        values.insert(group_id.to_owned(), (Instant::now(), value.clone()));
+        Ok(value)
+    }
+
+    async fn clear(&self) {
+        self.values.lock().await.clear();
+    }
+}
+
 /// The gateway's cache of the tree.
 #[derive(Debug)]
 pub struct Tree {
     root: OnceCell<String>,
     nodes: Mutex<NodeCache>,
+    /// What visitors who are not signed in see in each group. It takes a question to every
+    /// repository below the group, and each page they open lists the tree.
+    pub(crate) guest_children: Recent<Vec<NodeInfo>>,
+    /// The same, as the API answers it.
+    pub(crate) guest_views: Recent<Vec<serde_json::Value>>,
+    guests: Semaphore,
     ttl: Duration,
     max_entries: usize,
 }
@@ -53,8 +106,34 @@ impl Tree {
         Self {
             root: OnceCell::new(),
             nodes: Mutex::new(NodeCache::default()),
+            guest_children: Recent::default(),
+            guest_views: Recent::default(),
+            guests: Semaphore::new(GUEST_REQUESTS),
             ttl,
             max_entries: max_entries.max(1),
+        }
+    }
+
+    /// How long what was found stays in use.
+    pub(crate) fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    /// Forgets what guests see, once the tree changes here.
+    pub(crate) async fn changed(&self) {
+        self.guest_children.clear().await;
+        self.guest_views.clear().await;
+    }
+
+    /// A turn for the request of a visitor who is not signed in. A crawler can ask for more
+    /// pages than the actors can answer; then it waits, not the people who are signed in.
+    pub(crate) async fn guest_turn(&self) -> Result<SemaphorePermit<'_>, ApiError> {
+        match tokio::time::timeout(GUEST_WAIT, self.guests.acquire()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            _ => Err(ApiError::TooManyRequests {
+                message: "too many visitors who are not signed in; try again later".to_owned(),
+                retry_after: GUEST_RETRY_AFTER,
+            }),
         }
     }
 
@@ -210,6 +289,38 @@ mod tests {
         assert!(tree.cached(&node.path).is_some());
         std::thread::sleep(Duration::from_millis(30));
         assert!(tree.cached(&node.path).is_none());
+    }
+
+    #[tokio::test]
+    async fn recent_values_are_worked_out_once_until_they_expire() {
+        let recent = Recent::default();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let get = |ttl| {
+            recent.get("group", ttl, async {
+                Ok(asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            })
+        };
+        let long = Duration::from_secs(60);
+        let (first, second) = tokio::join!(get(long), get(long));
+        assert_eq!((first.expect("first"), second.expect("second")), (0, 0));
+        assert_eq!(get(Duration::ZERO).await.expect("expired"), 1);
+        recent.clear().await;
+        assert_eq!(get(long).await.expect("cleared"), 2);
+    }
+
+    #[tokio::test]
+    async fn guests_wait_for_a_turn_and_are_then_refused() {
+        let tree = Tree::default();
+        let mut turns = Vec::new();
+        for _ in 0..GUEST_REQUESTS {
+            turns.push(tree.guest_turn().await.expect("a turn"));
+        }
+        assert!(matches!(
+            tree.guest_turn().await,
+            Err(ApiError::TooManyRequests { .. })
+        ));
+        turns.pop();
+        assert!(tree.guest_turn().await.is_ok());
     }
 
     #[test]

@@ -472,6 +472,14 @@ async fn dispatch(
         entries: Vec::new(),
     };
     let started = Instant::now();
+    let _turn = if matches!(principal.kind, PrincipalKind::Guest) {
+        match state.tree.guest_turn().await {
+            Ok(turn) => Some(turn),
+            Err(error) => return error.into_response(),
+        }
+    } else {
+        None
+    };
     let result = handle(
         &state,
         &principal,
@@ -829,7 +837,29 @@ async fn group_has_public_repo(
     Ok(false)
 }
 
+/// The children of a group that the caller may see. What a guest sees can be as old as the
+/// tree's cache; each repository still decides for itself whether a guest may read it.
 async fn children(
+    state: &GatewayState,
+    group_id: &str,
+    pool: Option<String>,
+    guest: bool,
+) -> Result<Vec<NodeInfo>, ApiError> {
+    if !guest {
+        return list_children(state, group_id, pool, guest).await;
+    }
+    state
+        .tree
+        .guest_children
+        .get(
+            group_id,
+            state.tree.ttl(),
+            list_children(state, group_id, pool, guest),
+        )
+        .await
+}
+
+async fn list_children(
     state: &GatewayState,
     group_id: &str,
     pool: Option<String>,
@@ -906,8 +936,28 @@ async fn images(state: &GatewayState, children: &[NodeInfo]) -> Vec<Option<Strin
         .await
 }
 
-/// The views of `children`, with their images.
+/// The views of `children`, the children of `group_id`, with their images.
 async fn child_views(
+    state: &GatewayState,
+    group_id: &str,
+    children: &[NodeInfo],
+    guest: bool,
+) -> Result<Vec<Value>, ApiError> {
+    if !guest {
+        return list_child_views(state, children, guest).await;
+    }
+    state
+        .tree
+        .guest_views
+        .get(
+            group_id,
+            state.tree.ttl(),
+            list_child_views(state, children, guest),
+        )
+        .await
+}
+
+async fn list_child_views(
     state: &GatewayState,
     children: &[NodeInfo],
     guest: bool,
@@ -929,7 +979,7 @@ async fn list_top_level(
     let root = state.tree.root_id(&state.client).await?;
     let top = children(state, &root, None, guest).await?;
     if !flat {
-        let listed = child_views(state, &top, guest).await?;
+        let listed = child_views(state, &root, &top, guest).await?;
         let mut view = json!({ "children": listed });
         if !guest {
             let status = group_handle(&state.client, &root, None)?
@@ -984,7 +1034,7 @@ async fn read_node(
             }
             view["children"] = Value::Array(
                 timing
-                    .stage("images", child_views(state, &visible, guest))
+                    .stage("images", child_views(state, &node.id, &visible, guest))
                     .await?,
             );
         }
@@ -1033,6 +1083,7 @@ async fn create(state: &GatewayState, path: &NodePath, body: &Bytes) -> Result<R
     };
     let node = create_child(state, parent.as_ref(), body.kind, slug).await?;
     state.tree.remember(&node);
+    state.tree.changed().await;
     Ok((StatusCode::CREATED, Json(node_view(&node))).into_response())
 }
 
@@ -1062,6 +1113,7 @@ async fn delete(state: &GatewayState, path: &NodePath) -> Result<Response, ApiEr
     match reply {
         DeleteChildReply::Deleted(_) => {
             state.tree.forget(path);
+            state.tree.changed().await;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         DeleteChildReply::NotFound => Err(ApiError::NotFound(format!("{path}"))),
