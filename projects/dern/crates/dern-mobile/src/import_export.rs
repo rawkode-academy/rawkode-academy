@@ -212,6 +212,25 @@ pub struct DernBackupHeaderInfo {
     pub cipher: String,
 }
 
+/// A new `.dern-backup` and what it may lack.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DernBackupExport {
+    /// The encrypted archive.
+    pub contents: Vec<u8>,
+    /// Why the backup may be missing items, or hold old ones; empty if
+    /// every vault was read in full. Show these to the user.
+    pub warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for DernBackupExport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DernBackupExport")
+            .field("contents", &format_args!("{} bytes", self.contents.len()))
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
 /// Output of an explicit re-authentication-gated plaintext export.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PlaintextExportResult {
@@ -341,7 +360,7 @@ impl DernClient {
         &self,
         protection: Protection,
         backup_password: String,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<DernBackupExport> {
         let protection = Zeroizing::new(protection);
         self.dern_backup_authorized_by(backup_password, self.reauthenticate(&protection))
             .await
@@ -353,7 +372,7 @@ impl DernClient {
         &self,
         reauth: ReauthTicket,
         backup_password: String,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<DernBackupExport> {
         self.dern_backup_authorized_by(
             backup_password,
             self.redeem_reauth(&reauth, dern_session::reauth::ReauthScope::Export),
@@ -449,18 +468,19 @@ impl DernClient {
         &self,
         backup_password: String,
         authorize: impl std::future::Future<Output = Result<std::sync::Arc<crate::MobileEngine>>>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<DernBackupExport> {
         let backup_password = Zeroizing::new(backup_password);
         let started = self.lock_generation.start();
         let backup = async {
             let engine = authorize.await?;
             let batch = collect_mobile_engine_batch(&engine).await?;
+            let warnings = completeness_warnings(&batch);
             let options = BackupOptions {
                 account_did: Some(engine.identity().did.clone()),
                 created_at: SystemClock.now(),
                 ..BackupOptions::default()
             };
-            tokio::task::spawn_blocking(move || {
+            let contents = tokio::task::spawn_blocking(move || {
                 let mut batch = batch;
                 let backup = export_backup(&batch, &backup_password, &options);
                 batch.zeroize();
@@ -468,7 +488,8 @@ impl DernClient {
             })
             .await
             .map_err(|e| DernError::new(format!("backup task failed: {e}")))?
-            .map_err(map_import_error)
+            .map_err(map_import_error)?;
+            Ok(DernBackupExport { contents, warnings })
         }
         .await;
         self.release(started, backup).await
@@ -492,6 +513,7 @@ impl DernClient {
         let exported = async {
             let (auth, now, engine) = authorize.await?;
             let mut batch = collect_mobile_engine_batch(&engine).await?;
+            let warnings = completeness_warnings(&batch);
             let exported = match export_format {
                 // Spreadsheet-safe unless the caller explicitly asks for
                 // exact values; the warning says which and why.
@@ -505,30 +527,82 @@ impl DernClient {
                 _ => unreachable!(),
             };
             batch.zeroize();
-            exported.map_err(map_import_error)
+            Ok((exported.map_err(map_import_error)?, warnings))
         }
         .await;
         // Copied out of its wiped buffer only once no lock ran meanwhile.
-        let exported = self.release(started, exported).await?;
+        let (exported, warnings) = self.release(started, exported).await?;
+        let mut security_warning = exported.security_warning.clone();
+        if !warnings.is_empty() {
+            security_warning.push_str(" This export may be missing items: ");
+            security_warning.push_str(&warnings.join("; "));
+            security_warning.push('.');
+        }
         Ok(PlaintextExportResult {
             format: match exported.format {
                 dern_import::PlaintextExportFormat::Csv => "csv".to_owned(),
                 dern_import::PlaintextExportFormat::Json => "json".to_owned(),
             },
             contents: (*exported.contents).clone(),
-            security_warning: exported.security_warning.clone(),
+            security_warning,
         })
     }
 }
 
+fn possibly_incomplete(vault: &str, message: &str) -> dern_import::ImportWarning {
+    dern_import::ImportWarning::new(
+        Some(vault),
+        None::<String>,
+        dern_import::WarningCode::PossiblyIncomplete,
+        message,
+    )
+}
+
+/// Why `batch` may lack items, as text for the user.
+fn completeness_warnings(batch: &ImportBatch) -> Vec<String> {
+    batch
+        .warnings
+        .iter()
+        .map(|w| match &w.vault_name {
+            Some(vault) => format!("{vault}: {}", w.message),
+            None => w.message.clone(),
+        })
+        .collect()
+}
+
 async fn collect_mobile_engine_batch(engine: &MobileEngine) -> Result<ImportBatch> {
     let mut batch = ImportBatch::new(ImportSource::DernBackup);
-    let vaults = crate::items::known_or_listed_vaults(engine).await?;
+    // Vaults this device has never opened belong in the export too, so ask
+    // the server rather than going by what is cached.
+    let vaults = match engine.list_vaults().await {
+        Ok(vaults) => vaults,
+        Err(e) => {
+            batch.warnings.push(dern_import::ImportWarning::new(
+                None::<String>,
+                None::<String>,
+                dern_import::WarningCode::PossiblyIncomplete,
+                format!("the server could not list your vaults, so only the ones already on this device are here: {e}"),
+            ));
+            engine.trust().known_vaults().await?
+        }
+    };
     for vref in vaults {
         let view = match engine.open_vault(&vref).await {
             Ok(v) => v,
-            Err(_) => engine.read_vault(&vref).await?,
+            Err(e) => {
+                let view = engine.read_vault(&vref).await?;
+                batch.warnings.push(possibly_incomplete(
+                    &view.name,
+                    &format!("could not be synced, so this is the copy on this device: {e}"),
+                ));
+                view
+            }
         };
+        batch.warnings.extend(
+            view.warnings
+                .iter()
+                .map(|w| possibly_incomplete(&view.name, w)),
+        );
         let mut vault = ImportedVault::new(view.name.clone());
         vault.config = MobileEngine::config_of(&view).map(|c| c.module);
         for view_item in view.latest.values() {
@@ -936,9 +1010,27 @@ mod tests {
             )
             .await
             .unwrap();
-        let header = inspect_dern_backup(backup.clone()).unwrap();
+        let header = inspect_dern_backup(backup.contents.clone()).unwrap();
         assert_eq!(header.format, "dern-backup");
         assert_eq!(header.account_did.as_deref(), Some(did));
+        // This client cannot reach its server, so the backup holds only what
+        // the device had cached, and has to say so.
+        assert!(
+            backup
+                .warnings
+                .iter()
+                .any(|w| w.contains("could not list your vaults")),
+            "{:?}",
+            backup.warnings
+        );
+        assert!(
+            backup
+                .warnings
+                .iter()
+                .any(|w| w.contains("the copy on this device")),
+            "{:?}",
+            backup.warnings
+        );
 
         // Plaintext export requires both real keyring reauthentication and risk acknowledgement.
         assert!(
@@ -1097,7 +1189,7 @@ mod tests {
         assert!(
             client
                 .restore_dern_backup(
-                    backup,
+                    backup.contents,
                     "wrong-backup-pass".into(),
                     ImportDuplicatePolicy::Merge,
                     false,

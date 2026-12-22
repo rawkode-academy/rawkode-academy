@@ -5,6 +5,7 @@ import academy.rawkode.dern.core.AccountInfo
 import academy.rawkode.dern.core.AccountProfileSummary
 import academy.rawkode.dern.core.AttachmentSummary
 import academy.rawkode.dern.core.ClipboardStatus
+import academy.rawkode.dern.core.DernBackupExport
 import academy.rawkode.dern.core.DernBackupHeaderInfo
 import academy.rawkode.dern.core.DernClientInterface
 import academy.rawkode.dern.core.DeviceStatus
@@ -956,7 +957,7 @@ class DernRepository(
      * An encrypted `.dern-backup`, authorised by [reauthentication], an
      * [ReauthScope.EXPORT] ticket; written straight to a file.
      */
-    suspend fun exportDernBackup(reauthentication: ReauthTicket, backupPassword: String): ByteArray =
+    suspend fun exportDernBackup(reauthentication: ReauthTicket, backupPassword: String): DernBackupExport =
         call(CallKind.Secret) { it.exportDernBackupWithReauth(reauthentication, backupPassword) }
 
     /** A backup's unencrypted header. Errors never quote the input. */

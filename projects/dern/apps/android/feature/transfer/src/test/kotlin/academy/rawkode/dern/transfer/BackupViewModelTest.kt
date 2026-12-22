@@ -88,6 +88,16 @@ class BackupViewModelTest {
     }
 
     @Test
+    fun aBackupThatMayBeMissingItemsSaysSo() {
+        harness.operations.backupWarnings = listOf("Personal: item x is missing from this copy of the vault")
+        viewModel.createBackup(secret("backup password"), secret("backup password"))
+        viewModel.answerPrompt(null)
+
+        assertNotNull(viewModel.state.value.saved)
+        assertEquals(harness.operations.backupWarnings, viewModel.state.value.savedWarnings)
+    }
+
+    @Test
     fun aPassphraseUserTypesTheirPassphraseAfterPicking() {
         harness.reauthenticator.method = ReauthenticationMethod.Passphrase
         viewModel.createBackup(secret("backup password"), secret("backup password"))

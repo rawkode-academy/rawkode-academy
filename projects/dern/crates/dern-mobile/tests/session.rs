@@ -493,7 +493,7 @@ async fn secrets_started_before_a_lock_are_refused() {
             client
                 .export_dern_backup(key(), "backup password".into())
                 .await
-                .map(|b| format!("{} bytes", b.len())),
+                .map(|b| format!("{} bytes", b.contents.len())),
         );
         client.unlock(key()).await.unwrap();
         refused(client.export_passkeys_cxf(None, key(), true).await);

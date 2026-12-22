@@ -75,13 +75,16 @@ had an external audit.
   integrity, only to reach the PDS.
 - **Same-account races:** two devices of one account writing the same item at
   once both keep their versions in history; the later one wins.
-- **Edits during a key rotation:** an item written by another device in the
-  moment between a rotation's last sync and its new membership entry stays in
-  the old epoch, so it is in history but not in the vault. Do not rotate a
-  vault while importing into it.
-- **Hidden items:** a host can withhold records. Dern warns when an item it
-  has seen is missing, on opening a vault and on exporting one from the
-  command line or the desktop app, but a rotation still goes ahead.
+- **Edits during a key rotation:** an item saved in the moment between a
+  rotation's last sync and its new membership entry is under the old key.
+  The writer's client notices and saves it again under the new key; if that
+  client stopped first, the next of the writer's or the vault owner's devices
+  to open the vault does it. If someone edited the item in between, that edit
+  stands, the other stays in history, and Dern says so.
+- **Hidden items:** a host can withhold records. A device that has seen an
+  item keeps its copy, warns that the server no longer returns it, and
+  carries it through a key rotation. A device that has never seen the item,
+  or no longer has the copy, cannot know what it says; the second still warns.
 - **No external audit yet** ([rawkode/dern#29](https://github.com/rawkode/dern/issues/29)),
   and the post-quantum crates are pre-1.0 (pinned, with known-answer tests).
 

@@ -79,6 +79,11 @@ run_fails membershiplog.qnt membershipLog witnessNoFailedRotation 10 8
 run_fails membershiplog.qnt membershipLog witnessNoStaleWrite 10 8
 run_fails membershiplog.qnt membershipLogOverwriting ownWritesNeverRollBack 10 8
 
+run_holds leftbehind.qnt leftBehind safety 16 8
+run_fails leftbehind.qnt leftBehindWithoutRestore nothingLeftBehind 16 8
+run_fails leftbehind.qnt leftBehindFromAnyone forgeriesStayOut 16 8
+run_fails leftbehind.qnt leftBehind witnessNoRestore 16 8
+
 run_holds pairing.qnt pairing safety 16 10
 run_fails pairing.qnt pairingCompletes notEnrolled 16 10
 run_fails pairing.qnt pairingCompletes notEnrolledViaDeviceChain 16 10

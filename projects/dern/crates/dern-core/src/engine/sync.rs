@@ -9,9 +9,9 @@ use crate::bundle::TrustAnchor;
 use crate::cert::VerifiedAccount;
 use crate::encoding::Bytes;
 use crate::fsm::StateMachine as _;
-use crate::item::{self, SealItem};
+use crate::item::{self, ItemPlaintext, SealItem};
 use crate::keys::{DeviceId, DeviceKind, DevicePublic};
-use crate::membership::{self, NewEntry, Role};
+use crate::membership::{self, MembershipLog, NewEntry, Role};
 use crate::nsid;
 use crate::passkey;
 use crate::ports::{
@@ -431,7 +431,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         rotating: bool,
         warnings: &mut Vec<String>,
     ) -> Result<(VaultSnapshot, bool, Vec<SyncCursor>, BTreeSet<String>)> {
-        let (snapshot, fresh, cursors, unsynced) = match self
+        let (mut snapshot, fresh, cursors, unsynced) = match self
             .sync_snapshot_incremental(vault, cached.as_ref(), rotating)
             .await
         {
@@ -447,6 +447,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         }
         for did in &unsynced {
             warnings.push(format!("cannot fetch the repository of {did}"));
+        }
+        if fresh && let Some(cached) = cached.as_ref() {
+            keep_withheld_items(cached, &mut snapshot, warnings);
         }
         Ok((snapshot, fresh, cursors, unsynced))
     }
@@ -600,6 +603,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         }
         if can_repair && !rotation_pending && !needs_rotation {
             self.repair_envelopes(&mut view, accounts).await;
+            self.restore_left_behind(&mut view).await;
         }
         self.keep_view(generation, &view);
         Ok(view)
@@ -872,6 +876,143 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             }
         }
         view.warnings.extend(warnings);
+    }
+
+    /// Writes every version a key rotation left behind (see
+    /// [`VaultView::left_behind`]) again under the current key. The writer
+    /// does so for its own versions and the authority for anyone's, so an
+    /// item comes back whichever of them opens the vault next. Failures
+    /// become warnings: the next sync tries again.
+    async fn restore_left_behind(&self, view: &mut VaultView) {
+        if view.left_behind.is_empty() || self.require_item_writer(view).is_err() {
+            return;
+        }
+        let authority = self.require_authority_owner(view).is_ok();
+        let full = self.me.kind == DeviceKind::Full;
+        for (id, item) in std::mem::take(&mut view.left_behind) {
+            let author = &item.record.author;
+            let mine = author.did == self.me.did && (full || author.device == self.me.device.id());
+            if !(mine || (authority && full)) {
+                view.left_behind.insert(id, item);
+                continue;
+            }
+            match self.restore_one_left_behind(view, &item).await {
+                Ok(restored) => {
+                    view.history
+                        .entry(id.clone())
+                        .or_default()
+                        .push(restored.clone());
+                    view.latest.insert(id, restored);
+                }
+                Err(e) => {
+                    view.warnings.push(format!(
+                        "item {id} was saved while the vault's key was being rotated and could \
+                         not be restored yet: {e}"
+                    ));
+                    view.left_behind.insert(id, item);
+                }
+            }
+        }
+    }
+
+    async fn restore_one_left_behind(&self, view: &VaultView, item: &ViewItem) -> Result<ViewItem> {
+        let mut plaintext = item.plaintext.clone();
+        mark_non_owner_origin(&view.log, item, &mut plaintext);
+        let members = view.log.members();
+        // As for the items the rotation did see: someone it removed knew the
+        // key this version was saved under.
+        let flag = view
+            .log
+            .entries()
+            .iter()
+            .filter(|e| e.epoch >= item.record.epoch)
+            .flat_map(|e| &e.members)
+            .any(|m| !members.contains_key(&m.did));
+        plaintext.needs_rotation |= flag && !plaintext.deleted && !plaintext.kind.is_internal();
+        if flag {
+            let _ = passkey::mark_passkey_needs_rotation(&mut plaintext);
+        }
+        // The new version builds on the one left behind, and goes after the
+        // rotation's own.
+        let below = view
+            .latest
+            .get(&item.record.item_id)
+            .filter(|cur| cur.record.version > item.record.version)
+            .unwrap_or(item);
+        let mut version = next_version(below.record.version)?;
+        let mut retried = false;
+        loop {
+            let record = item::seal(
+                &SealItem {
+                    vault: &view.vault,
+                    item_id: &item.record.item_id,
+                    epoch: view.epoch(),
+                    key: view.current_key()?,
+                    version,
+                    prev: Some(item.record.digest()),
+                    created_at: Some(self.clock.now()),
+                    author: &self.author(),
+                },
+                self.me.device.signer(),
+                &plaintext,
+            )?;
+            let rkey = ItemRecord::rkey_for(&record.item_id, version);
+            let raw = Self::record(nsid::ITEM, rkey, &record);
+            match self
+                .put_record_if_match(&view.vault, &raw, RecordPrecondition::MustNotExist)
+                .await
+            {
+                Ok(_) => return Ok(ViewItem { record, plaintext }),
+                Err(
+                    e @ Error::Port {
+                        port: "conflict", ..
+                    },
+                ) if !retried => {
+                    let own = self.own_records(&view.vault).await?;
+                    version = self
+                        .version_past_abandoned(view, &own, below)
+                        .await?
+                        .ok_or(e)?;
+                    retried = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Whether the authority has added a membership entry after the head of
+    /// `view`, judged by the record's name alone: only a hint to sync again.
+    /// `false` if the host cannot be asked.
+    pub(super) async fn membership_moved_on(&self, view: &VaultView) -> bool {
+        let head = view.log.head().seq;
+        // Another sync on this device may already have accepted a newer head.
+        if let Ok(Some((seen, _))) = self.trust.meta_high_water(&view.vault).await
+            && seen > head
+        {
+            return true;
+        }
+        let next = MetaRecord::rkey_for(head + 1);
+        let is_next = |r: &RawRecord| r.collection == nsid::META && r.rkey == next;
+        let authority = view.vault.authority();
+        let Ok(cursor) = self.trust.sync_cursor(&view.vault, authority).await else {
+            return false;
+        };
+        let Ok(mut revs) = self.net.space_writers(&view.vault).await else {
+            return false;
+        };
+        let rev = revs.remove(authority).flatten();
+        if rev.is_some() && cursor.as_ref().is_some_and(|c| c.rev == rev) {
+            return false;
+        }
+        match self
+            .net
+            .list_space_records_since(&view.vault, authority, rev.as_deref(), cursor.as_ref())
+            .await
+        {
+            Ok(RepoDelta::Full { records, .. }) => records.iter().any(is_next),
+            Ok(RepoDelta::Incremental { upserted, .. }) => upserted.iter().any(is_next),
+            Ok(RepoDelta::Unchanged { .. }) | Err(_) => false,
+        }
     }
 
     pub(super) async fn put_envelope(
@@ -1378,7 +1519,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let cached_latest = self.cached_latest_items(vault).await;
         let view = self.open_while_rotating(vault).await?;
         self.require_authority_owner(&view)?;
-        let merged = merge_latest_items(cached_latest.as_ref(), &view.latest);
+        let merged = merge_latest_items(cached_latest.as_ref(), &view.latest_to_carry_over());
         let epoch = self
             .drive_rotation(vault, saved, Some(&merged), &[])
             .await?;
@@ -1413,7 +1554,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     ) -> Result<u64> {
         if let Some(saved) = load_pending_rotation_in(&self.trust, &view.vault).await? {
             let cached_latest = self.cached_latest_items(&view.vault).await;
-            let base = merge_latest_items(cached_latest.as_ref(), &view.latest);
+            let base = merge_latest_items(cached_latest.as_ref(), &view.latest_to_carry_over());
             let done_epoch = self
                 .drive_rotation(&view.vault, saved, Some(&base), &removed)
                 .await?;
@@ -1494,8 +1635,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             removed,
             compromised,
         );
-        self.drive_rotation(&view.vault, machine, Some(&view.latest), &[])
-            .await
+        self.drive_rotation(
+            &view.vault,
+            machine,
+            Some(&view.latest_to_carry_over()),
+            &[],
+        )
+        .await
     }
 
     async fn cached_latest_items(&self, vault: &VaultRef) -> Option<BTreeMap<String, ViewItem>> {
@@ -1507,13 +1653,30 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             }
         }
         let (view, _) = self.build_view(&snapshot, &accounts).await.ok()?;
-        Some(view.latest)
+        Some(view.latest_to_carry_over())
     }
 
     /// Runs `machine` to completion. `departing` are members the caller is
     /// about to remove with a rotation of its own: a resumed rotation that
     /// still keeps them neither waits on their host nor wraps them its key.
     async fn drive_rotation(
+        &self,
+        vault: &VaultRef,
+        machine: Rotation,
+        initial_latest: Option<&BTreeMap<String, ViewItem>>,
+        departing: &[String],
+    ) -> Result<u64> {
+        let epoch = self
+            .run_rotation_steps(vault, machine, initial_latest, departing)
+            .await?;
+        // Someone may have saved between the last sync and the new epoch.
+        // Opening the vault writes that again under the new key. The
+        // rotation itself is done, so if this fails the next sync does it.
+        let _ = self.open_for_write(vault).await;
+        Ok(epoch)
+    }
+
+    async fn run_rotation_steps(
         &self,
         vault: &VaultRef,
         mut machine: Rotation,
@@ -1633,15 +1796,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     break;
                 }
                 let mut plaintext = cur.plaintext.clone();
-                // The new version is signed by this owner, but a non-owner
-                // chose its content: keep that, so owner-only rules (exported
-                // variables, links, name collisions) still refuse it.
-                if plaintext.origin.is_none()
-                    && log.role_during(&cur.record.author.did, cur.record.epoch)
-                        != Some(Role::Owner)
-                {
-                    plaintext.origin = Some(cur.record.author.did.clone());
-                }
+                mark_non_owner_origin(log, &cur, &mut plaintext);
                 plaintext.needs_rotation |=
                     flag_items && !plaintext.deleted && !plaintext.kind.is_internal();
                 if flag_items {
@@ -1689,7 +1844,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                             if view.epoch() >= epoch {
                                 return Ok(count);
                             }
-                            *items = merge_latest_items(Some(items), &view.latest);
+                            *items = merge_latest_items(Some(items), &view.latest_to_carry_over());
                             continue;
                         }
                     }
@@ -1829,7 +1984,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 {
                     return Ok(());
                 }
-                *preserved_latest = merge_latest_items(Some(preserved_latest), &view.latest);
+                *preserved_latest =
+                    merge_latest_items(Some(preserved_latest), &view.latest_to_carry_over());
                 self.reencrypt_delta_items(
                     &view,
                     preserved_latest,
@@ -1862,8 +2018,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     return Ok(());
                 }
                 for _ in 0..2 {
-                    *preserved_latest =
-                        merge_latest_items(Some(preserved_latest), &fresh_view.latest);
+                    *preserved_latest = merge_latest_items(
+                        Some(preserved_latest),
+                        &fresh_view.latest_to_carry_over(),
+                    );
                     let delta = self
                         .reencrypt_delta_items(
                             &fresh_view,
@@ -1913,6 +2071,19 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     }
 }
 
+/// Notes who wrote `item` in `plaintext`, before an owner signs it again,
+/// unless its author is an owner. A non-owner chose the content, so
+/// owner-only rules (exported variables, links, name collisions) must still
+/// refuse it. The author must be an owner in the current epoch too: a version
+/// a rotation left behind can be newer than its author's demotion.
+fn mark_non_owner_origin(log: &MembershipLog, item: &ViewItem, plaintext: &mut ItemPlaintext) {
+    let did = &item.record.author.did;
+    let owner = |epoch| log.role_during(did, epoch) == Some(Role::Owner);
+    if plaintext.origin.is_none() && !(owner(item.record.epoch) && owner(log.epoch())) {
+        plaintext.origin = Some(did.clone());
+    }
+}
+
 /// Every version of `item_id` among `records`, unverified.
 fn own_versions(records: &[RawRecord], item_id: &str) -> impl Iterator<Item = ItemRecord> {
     records
@@ -1920,6 +2091,57 @@ fn own_versions(records: &[RawRecord], item_id: &str) -> impl Iterator<Item = It
         .filter(|r| r.collection == nsid::ITEM)
         .filter_map(|r| r.parse::<ItemRecord>().ok())
         .filter(move |r| r.item_id == item_id)
+}
+
+/// Adds to `snapshot` every item `cached` holds that no repo lists any more.
+/// Dern never deletes an item's last record, not even a deleted item's, so a
+/// host stopped returning it. Keeping the copy means a host cannot make this
+/// device forget the item, or a key rotation leave it behind. The kept
+/// records stay apart from the repos, whose records follow the host's
+/// revisions, and are verified like any others.
+fn keep_withheld_items(
+    cached: &VaultSnapshot,
+    snapshot: &mut VaultSnapshot,
+    warnings: &mut Vec<String>,
+) {
+    let item_id = |r: &RawRecord| {
+        (r.collection == nsid::ITEM)
+            .then(|| r.parse::<ItemRecord>().ok())
+            .flatten()
+            .map(|rec| rec.item_id)
+    };
+    let listed: BTreeSet<String> = snapshot
+        .repos
+        .iter()
+        .flat_map(|repo| &repo.records)
+        .filter_map(item_id)
+        .collect();
+    let mut kept: BTreeMap<String, BTreeMap<String, RawRecord>> = BTreeMap::new();
+    let mut withheld = BTreeSet::new();
+    for repo in &cached.repos {
+        for record in &repo.records {
+            if let Some(id) = item_id(record)
+                && !listed.contains(&id)
+            {
+                kept.entry(repo.did.clone())
+                    .or_default()
+                    .insert(record.rkey.clone(), record.clone());
+                withheld.insert(id);
+            }
+        }
+    }
+    for id in withheld {
+        warnings.push(format!(
+            "the server no longer returns item {id}; using the copy on this device"
+        ));
+    }
+    snapshot
+        .repos
+        .extend(kept.into_iter().map(|(did, records)| RepoSnapshot {
+            did,
+            records: records.into_values().collect(),
+            rev: None,
+        }));
 }
 
 fn merge_latest_items(

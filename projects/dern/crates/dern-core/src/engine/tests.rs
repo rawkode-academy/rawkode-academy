@@ -4041,7 +4041,7 @@ async fn incremental_delta_sync_and_authority_compaction() {
     let report = alice.compact_vault(&team, 0).await.unwrap();
     assert!(report.deleted_envelopes > 0);
     assert!(report.deleted_item_versions > 0);
-    assert!(report.purged_tombstones > 0);
+    assert!(report.purged_deleted_versions > 0);
 
     // A newly joining member can still verify the full MetaRecord log and read live items.
     alice
@@ -4081,7 +4081,7 @@ async fn compaction_ignores_a_writer_tombstone_backdated_past_retention() {
     assert!(alice.open_vault(&team).await.unwrap().item("aws").is_err());
 
     let report = alice.compact_vault(&team, 30 * 24 * 3600).await.unwrap();
-    assert_eq!(report.purged_tombstones, 0);
+    assert_eq!(report.purged_deleted_versions, 0);
     let after = alice.open_vault(&team).await.unwrap();
     assert!(
         after.item_versions(&id).iter().any(|v| v
@@ -4100,10 +4100,10 @@ async fn compaction_ignores_a_writer_tombstone_backdated_past_retention() {
     assert!(latest.plaintext.deleted);
     assert_eq!(latest.record.author.did, "did:plc:alice");
     let report = alice.compact_vault(&team, 30 * 24 * 3600).await.unwrap();
-    assert_eq!(report.purged_tombstones, 0);
+    assert_eq!(report.purged_deleted_versions, 0);
     assert_eq!(report.adopted_tombstones, 0);
     let report = alice.compact_vault(&team, 0).await.unwrap();
-    assert!(report.purged_tombstones > 0);
+    assert!(report.purged_deleted_versions > 0);
 }
 
 #[tokio::test]
@@ -6933,4 +6933,278 @@ async fn edits_follow_the_item_and_never_replace_another() {
             .await
             .is_err()
     );
+}
+
+/// How many versions of `item_id` the host holds in Alice's and Bob's repos.
+fn item_records(net: &MemoryNetwork, v: &VaultRef, item_id: &str) -> usize {
+    let mut count = 0;
+    for did in ["did:plc:alice", "did:plc:bob"] {
+        net.tamper_quietly(v, did, |records| {
+            count += records
+                .values()
+                .filter_map(|r| serde_json::from_value::<ItemRecord>(r.clone()).ok())
+                .filter(|r| r.item_id == item_id)
+                .count();
+        });
+    }
+    count
+}
+
+#[tokio::test]
+async fn an_item_saved_as_the_key_rotates_is_not_left_behind() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let stale = bob.open_for_write(&team).await.unwrap();
+    let aws = stale.item("aws").unwrap().record.item_id.clone();
+
+    // Alice's rotation finishes after Bob synced and before he saves.
+    assert_eq!(alice.rotate(&team).await.unwrap(), 2);
+    let edit = with_password(&stale, &aws, "bobs-edit");
+    let edited = bob.write_version(&stale, &aws, &edit).await.unwrap();
+    let mut new = ItemPlaintext::new("new", ItemType::parse("#Login").unwrap());
+    new.fields.insert("password".into(), "bobs-new".into());
+    let added = bob.write_version(&stale, "new-item", &new).await.unwrap();
+
+    // Bob's own client notices and saves both under the new key.
+    assert_eq!((edited.epoch, added.epoch), (2, 2));
+    for engine in [&alice, &bob] {
+        let view = engine.open_vault(&team).await.unwrap();
+        assert!(view.left_behind.is_empty() && view.conflicts.is_empty());
+        for (name, password) in [("aws", "bobs-edit"), ("new", "bobs-new")] {
+            let item = view.item(name).unwrap();
+            assert_eq!(item.plaintext.fields["password"], password);
+            assert_eq!(item.record.epoch, 2);
+        }
+    }
+    // It is written again once, not on every sync.
+    let records = item_records(&net, &team, &aws);
+    alice.open_vault(&team).await.unwrap();
+    bob.open_vault(&team).await.unwrap();
+    assert_eq!(item_records(&net, &team, &aws), records);
+}
+
+#[tokio::test]
+async fn the_authority_restores_an_item_whose_writer_never_came_back() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let stale = bob.open_for_write(&team).await.unwrap();
+    let aws = stale.latest[&stale.item("aws").unwrap().record.item_id].clone();
+    alice.rotate(&team).await.unwrap();
+
+    // Bob's client stops right after its writes reached the host.
+    let edit = with_password(&stale, &aws.record.item_id, "bobs-edit");
+    forge_item(
+        &bob,
+        &stale,
+        &aws.record.item_id,
+        2,
+        Some(aws.record.digest()),
+        &edit,
+    )
+    .await;
+    let new = ItemPlaintext::new("new", ItemType::parse("#Login").unwrap());
+    forge_item(&bob, &stale, "new-item", 1, None, &new).await;
+
+    let view = alice.open_vault(&team).await.unwrap();
+    let restored = view.item("aws").unwrap();
+    assert_eq!(restored.plaintext.fields["password"], "bobs-edit");
+    // Bob chose the content, so owner-only rules must not take it as Alice's.
+    assert_eq!(restored.plaintext.origin.as_deref(), Some("did:plc:bob"));
+    assert_eq!(view.item("new").unwrap().record.epoch, 2);
+    let view = bob.open_vault(&team).await.unwrap();
+    assert_eq!(
+        view.item("aws").unwrap().plaintext.fields["password"],
+        "bobs-edit"
+    );
+    assert!(view.conflicts.is_empty());
+
+    // The next rotation has nothing left to restore.
+    alice.rotate(&team).await.unwrap();
+    let view = alice.open_vault(&team).await.unwrap();
+    assert!(view.left_behind.is_empty());
+    assert_eq!(
+        view.item("aws").unwrap().plaintext.fields["password"],
+        "bobs-edit"
+    );
+}
+
+#[tokio::test]
+async fn a_later_edit_is_not_undone_by_one_left_behind() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let stale = bob.open_for_write(&team).await.unwrap();
+    let aws = stale.item("aws").unwrap().record.clone();
+    alice.rotate(&team).await.unwrap();
+    alice.put_item(&team, login("aws", "newer")).await.unwrap();
+    let edit = with_password(&stale, &aws.item_id, "bobs-edit");
+    let lost = bob.write_version(&stale, &aws.item_id, &edit).await;
+    assert!(is_conflict(&lost), "{lost:?}");
+
+    let view = alice.open_vault(&team).await.unwrap();
+    assert_eq!(
+        view.item("aws").unwrap().plaintext.fields["password"],
+        "newer"
+    );
+    let told = |v: &VaultView| v.warnings.iter().any(|w| w.contains("only in the item's"));
+    assert!(told(&view), "{:?}", view.warnings);
+    // Restoring it from history settles the matter.
+    alice.restore_version(&team, "aws", 2).await.ok();
+    alice
+        .put_item(&team, login("aws", "bobs-edit"))
+        .await
+        .unwrap();
+    assert!(!told(&alice.open_vault(&team).await.unwrap()));
+}
+
+#[tokio::test]
+async fn someone_who_lost_write_access_cannot_leave_items_behind() {
+    for removed in [true, false] {
+        let net = MemoryNetwork::new();
+        let (alice, bob, team) = team_with_bob(&net).await;
+        alice
+            .share(&team, "did:plc:bob", Role::Owner, None)
+            .await
+            .unwrap();
+        let stale = bob.open_vault(&team).await.unwrap();
+        let aws = stale.item("aws").unwrap().record.clone();
+        if removed {
+            alice.unshare(&team, "did:plc:bob").await.unwrap();
+        } else {
+            alice
+                .share(&team, "did:plc:bob", Role::Writer, None)
+                .await
+                .unwrap();
+        }
+
+        // The host still takes Bob's writes under the key he kept.
+        net.set_leaky(true);
+        let edit = with_password(&stale, &aws.item_id, "forged");
+        forge_item(
+            &bob,
+            &stale,
+            &aws.item_id,
+            aws.version + 1,
+            Some(aws.digest()),
+            &edit,
+        )
+        .await;
+        // An owner's item, signed with the role he no longer has.
+        let config = ItemPlaintext::new(".config", ItemType::internal(ItemType::CONFIG));
+        forge_item(&bob, &stale, item::CONFIG_ITEM_ID, 1, None, &config).await;
+
+        let view = alice.open_vault(&team).await.unwrap();
+        assert!(view.config_item().is_none(), "removed: {removed}");
+        let item = view.item("aws").unwrap();
+        if removed {
+            assert_eq!(item.plaintext.fields["password"], "root-pw");
+        } else {
+            // Still a writer, so the edit counts, but as a writer's.
+            assert_eq!(item.plaintext.fields["password"], "forged");
+            assert_eq!(item.plaintext.origin.as_deref(), Some("did:plc:bob"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_host_that_hides_an_item_cannot_make_a_rotation_drop_it() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    bob.open_vault(&team).await.unwrap();
+    let id = alice
+        .open_vault(&team)
+        .await
+        .unwrap()
+        .item("aws")
+        .unwrap()
+        .record
+        .item_id
+        .clone();
+    net.tamper(&team, "did:plc:alice", |records| {
+        records.retain(|_, r| {
+            serde_json::from_value::<ItemRecord>(r.clone()).map_or(true, |r| r.item_id != id)
+        });
+    });
+
+    for _ in 0..2 {
+        let view = alice.open_vault(&team).await.unwrap();
+        assert!(view.item("aws").is_ok());
+        assert!(
+            view.warnings
+                .iter()
+                .any(|w| w.contains("no longer returns item")),
+            "{:?}",
+            view.warnings
+        );
+    }
+    alice.rotate(&team).await.unwrap();
+    for engine in [&alice, &bob] {
+        let view = engine.open_vault(&team).await.unwrap();
+        assert_eq!(
+            view.item("aws").unwrap().plaintext.fields["password"],
+            "root-pw"
+        );
+    }
+}
+
+#[tokio::test]
+async fn compaction_does_not_bring_back_an_item_another_member_still_holds() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    bob.put_item(&team, login("shared", "old-secret"))
+        .await
+        .unwrap();
+    alice.delete_item(&team, "shared").await.unwrap();
+    alice.compact_vault(&team, 0).await.unwrap();
+    alice.rotate(&team).await.unwrap();
+    alice.compact_vault(&team, 0).await.unwrap();
+    for engine in [&alice, &bob] {
+        let view = engine.open_vault(&team).await.unwrap();
+        assert!(view.item("shared").is_err());
+        assert!(
+            !view.warnings.iter().any(|w| w.contains("missing")),
+            "{:?}",
+            view.warnings
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_rotation_does_not_settle_a_conflict_unseen() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let alice_view = alice.open_for_write(&team).await.unwrap();
+    let bob_view = bob.open_for_write(&team).await.unwrap();
+    let id = alice_view.item("aws").unwrap().record.item_id.clone();
+    for (engine, view, password) in [(&alice, &alice_view, "alices"), (&bob, &bob_view, "bobs")] {
+        engine
+            .write_version(view, &id, &with_password(view, &id, password))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        alice.open_vault(&team).await.unwrap().conflicts[&id].len(),
+        1
+    );
+
+    // It stays open through two rotations, with both branches to pick from.
+    for _ in 0..2 {
+        alice.rotate(&team).await.unwrap();
+        let view = alice.open_vault(&team).await.unwrap();
+        let mut both: Vec<_> = std::iter::once(&view.latest[&id])
+            .chain(&view.conflicts[&id])
+            .map(|v| v.plaintext.fields["password"].as_str())
+            .collect();
+        both.sort_unstable();
+        assert_eq!(both, ["alices", "bobs"]);
+    }
+    let branch = alice.open_vault(&team).await.unwrap().conflicts[&id][0].clone();
+    alice
+        .resolve_conflict_with_branch(&team, &id, branch.record.digest())
+        .await
+        .unwrap();
+    for engine in [&alice, &bob] {
+        let view = engine.open_vault(&team).await.unwrap();
+        assert!(view.conflicts.is_empty());
+        assert_eq!(view.latest[&id].plaintext.fields, branch.plaintext.fields);
+    }
 }

@@ -3358,9 +3358,10 @@ fn onepux_never_url_is_not_copied_into_the_primary_url() {
     assert!(!item.plaintext.fields.contains_key("url"));
 }
 
-/// A host can hide an item. An export then lacks it, and must say so.
+/// A host can hide an item. An export then holds this device's copy, which may
+/// be old, and must say so.
 #[tokio::test]
-async fn an_export_says_when_an_item_is_missing() {
+async fn an_export_says_when_the_server_hides_an_item() {
     use dern_core::ports::VaultTransport as _;
     let (_net, engine, personal, batch) = seed_github_engine().await;
     apply_import(&engine, &batch, &ApplyOptions::default())
@@ -3395,7 +3396,7 @@ async fn an_export_says_when_an_item_is_missing() {
     let partial = dern_import::collect_vault_batch(&engine, &personal)
         .await
         .unwrap();
-    assert!(partial.total_items() < whole.total_items());
+    assert_eq!(partial.total_items(), whole.total_items());
     assert!(
         partial
             .warnings

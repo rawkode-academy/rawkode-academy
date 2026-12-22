@@ -176,7 +176,11 @@ specs (see [docs/security-design.md](docs/security-design.md) for details):
 - **Authority-only membership log & crash-resumable rotation.** Only the
   vault authority's devices sign `MembershipLog` entries. `Rotation` persists
   plans encrypted in `TursoTrustStore` before each step and performs a
-  pre-`Activating` delta re-sync so earlier racing writes are carried over. When
+  pre-`Activating` delta re-sync so earlier racing writes are carried over. An
+  item saved between that sync and the new entry is written again under the
+  new key by the next of the writer's or owner's devices to open the vault,
+  and an item the host stops returning is carried over from the copy a device
+  keeps. When
   two of the authority's devices change a vault at once, one of them gets a
   conflict error and starts again. A
   non-owner's item that the owner re-encrypts keeps its `origin`, so it still
@@ -315,6 +319,10 @@ someone picks a branch with `dern item resolve`, Dern refuses ordinary edits,
 trash and favourite changes to that item on every client, so no edit can
 quietly bury the other branch. Writes from two devices of one account never
 conflict: the second lands on top of the first, and both stay in the history.
+A key rotation keeps an open conflict open.
+
+`dern vault compact` deletes old versions, but keeps a small record that an
+item was deleted, so an old copy in another member's repo cannot bring it back.
 
 ### 3. Secret References, Injection, `run`, Plugins & Completions
 

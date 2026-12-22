@@ -1583,7 +1583,7 @@ public final class DernAppModel {
 
     /// Requires a fresh Secure Enclave unwrap or the current passphrase
     /// before exporting: whoever asks also chooses the backup's password.
-    public func exportDernBackup(password: String, passphrase: String? = nil) async -> Data? {
+    public func exportDernBackup(password: String, passphrase: String? = nil) async -> DernBackupExport? {
         recordUserActivity()
         busy = true
         defer { busy = false }

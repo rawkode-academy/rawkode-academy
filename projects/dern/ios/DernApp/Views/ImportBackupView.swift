@@ -47,6 +47,8 @@ struct ImportBackupView: View {
     @State private var backupReauthPassphrase = ""
     @State private var exportedBackupData: Data?
     @State private var exportingBackupFile = false
+    /// Why the last backup may be missing items.
+    @State private var backupWarnings: [String] = []
 
     /// The backup password is chosen here, so exporting needs the current
     /// unlock secret: this passphrase, or Face ID for a Secure Enclave key.
@@ -214,8 +216,10 @@ struct ImportBackupView: View {
                     let reauth = backupNeedsPassphrase ? backupReauthPassphrase : nil
                     backupReauthPassphrase = ""
                     Task {
-                        if let bytes = await model.exportDernBackup(password: backupExportPassword, passphrase: reauth) {
-                            exportedBackupData = bytes
+                        backupWarnings = []
+                        if let backup = await model.exportDernBackup(password: backupExportPassword, passphrase: reauth) {
+                            exportedBackupData = backup.contents
+                            backupWarnings = backup.warnings
                             exportingBackupFile = true
                             backupExportPassword = ""
                             backupExportConfirm = ""
@@ -230,6 +234,15 @@ struct ImportBackupView: View {
                         || (backupNeedsPassphrase && backupReauthPassphrase.isEmpty)
                         || model.busy
                 )
+                if !backupWarnings.isEmpty {
+                    Label("This backup may be missing items", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    ForEach(Array(backupWarnings.prefix(10).enumerated()), id: \.offset) { _, warning in
+                        Text("• \(warning)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
 
             Section("Unencrypted Plaintext & Passkey Export (Dangerous)") {

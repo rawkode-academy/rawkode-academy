@@ -22,6 +22,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cert::{VerifiedAccount, VerifiedDevice};
+use crate::encoding::Bytes;
 use crate::item::{self, CONFIG_ITEM_ID, CONTACTS_ITEM_ID, INDEX_ITEM_ID, ItemPlaintext, ItemType};
 use crate::keys::{DeviceId, DeviceKind, LocalIdentity};
 use crate::membership::{MembershipLog, Role};
@@ -75,6 +76,13 @@ pub struct VaultView {
     pub history: BTreeMap<String, Vec<ViewItem>>,
     /// Competing concurrent versions at the winning height per item id (excluding the winner in `latest`).
     pub conflicts: BTreeMap<String, Vec<ViewItem>>,
+    /// Item versions written under an earlier key that no version under the
+    /// current key takes into account, by item id: the writer saved while the
+    /// key was being rotated and the rotation did not see it. The engine
+    /// writes them again under the current key. Only versions whose author
+    /// can still write appear here, and only while nobody has edited the item
+    /// since the rotation.
+    pub left_behind: BTreeMap<String, ViewItem>,
     /// Verified envelopes, as `(epoch, recipient did, recipient device)`.
     pub envelopes: Vec<EnvelopeEntry>,
     /// Members whose time-limited grant has expired (`expires_at <= now`),
@@ -298,6 +306,22 @@ impl VaultView {
             .get(name)
             .copied()
             .ok_or_else(|| Error::NotFound(format!("item {name}")))
+    }
+
+    /// The newest version of every item, counting those a rotation left
+    /// behind: what a new epoch has to hold.
+    #[must_use]
+    pub fn latest_to_carry_over(&self) -> BTreeMap<String, ViewItem> {
+        let mut out = self.latest.clone();
+        for (id, item) in &self.left_behind {
+            if out
+                .get(id)
+                .is_none_or(|cur| cur.record.version <= item.record.version)
+            {
+                out.insert(id.clone(), item.clone());
+            }
+        }
+        out
     }
 
     /// High-water marks to persist after accepting this view: `previous`,
@@ -748,6 +772,99 @@ struct ItemResolution {
     latest: Option<ViewItem>,
     history: Vec<ViewItem>,
     conflicts: Vec<ViewItem>,
+    left_behind: Option<ViewItem>,
+}
+
+/// Whether two versions hold the same content, whoever wrote or re-encrypted
+/// them and whenever.
+fn same_content(a: &ItemPlaintext, b: &ItemPlaintext) -> bool {
+    let bare = |p: &ItemPlaintext| {
+        let mut p = p.clone();
+        p.origin = None;
+        p.needs_rotation = false;
+        p.updated_at = 0;
+        p
+    };
+    bare(a) == bare(b)
+}
+
+fn version_with_digest<'a>(history: &'a [ViewItem], digest: &Bytes) -> Option<&'a ViewItem> {
+    history
+        .iter()
+        .find(|v| v.record.digest().as_slice() == digest.as_slice())
+}
+
+/// The branches that compete with `winner`: concurrent versions at the same
+/// height, and those that competed with the version a key rotation
+/// re-encrypted into it. A rotation carries one branch into the new epoch,
+/// so without the latter it would settle the conflict unseen.
+fn competing_versions(history: &[ViewItem], winner: &ViewItem) -> Vec<ViewItem> {
+    let mut out: Vec<ViewItem> = Vec::new();
+    let mut at = winner;
+    loop {
+        for v in history {
+            if v.record.epoch == at.record.epoch
+                && v.record.version == at.record.version
+                && v.record.digest() != at.record.digest()
+                // Two devices restoring the same left-behind version.
+                && !(v.record.prev == at.record.prev && same_content(&v.plaintext, &at.plaintext))
+            {
+                out.push(v.clone());
+            }
+        }
+        match at
+            .record
+            .prev
+            .as_ref()
+            .and_then(|prev| version_with_digest(history, prev))
+        {
+            Some(source) if source.record.epoch < at.record.epoch => at = source,
+            _ => break,
+        }
+    }
+    out.sort_by_key(|v| Reverse((v.record.epoch, v.record.digest())));
+    out
+}
+
+/// The newest version under an earlier key that the current epoch does not
+/// take into account. A rotation re-encrypts the version it found newest, so
+/// that is a later version it did not see, or any version of an item with
+/// nothing in the current epoch. `writers_now` holds the versions whose
+/// author can still write.
+fn left_behind<'a>(
+    history: &'a [ViewItem],
+    log: &MembershipLog,
+    writers_now: &BTreeSet<[u8; 32]>,
+) -> Option<&'a ViewItem> {
+    let epoch = log.epoch();
+    let first = history.iter().find(|v| v.record.epoch == epoch);
+    let carried = first.map_or(0, |first| match &first.record.prev {
+        Some(prev) => version_with_digest(history, prev)
+            .map_or(first.record.version - 1, |source| source.record.version),
+        None => first.record.version,
+    });
+    let mut built_on: BTreeSet<&[u8]> = BTreeSet::new();
+    for v in history.iter().rev() {
+        if (v.record.epoch == epoch || built_on.contains(v.record.digest().as_slice()))
+            && let Some(prev) = &v.record.prev
+        {
+            built_on.insert(prev.as_slice());
+        }
+    }
+    history.iter().rfind(|v| {
+        let digest = v.record.digest();
+        v.record.epoch < epoch
+            && v.record.version > carried
+            && !built_on.contains(digest.as_slice())
+            && writers_now.contains(&digest)
+            // Internal items were checked against the role their author had
+            // in the earlier epoch, which may have been taken away since.
+            && (!(v.plaintext.kind.is_internal() || v.plaintext.name.starts_with('.'))
+                || log.role_during(&v.record.author.did, epoch) == Some(Role::Owner))
+            && !history
+                .iter()
+                .any(|c| c.record.epoch == epoch && same_content(&c.plaintext, &v.plaintext))
+    })
 }
 
 /// The digests of the chained versions that may enter history.
@@ -778,6 +895,33 @@ fn trusted_versions(chained: &[&Authentic<'_>], mark: Option<&ItemMark>) -> BTre
         }
     }
     trusted
+}
+
+/// Whether the left-behind version `left` can be written again under the
+/// current key. On top of an edit made since the rotation it would undo that
+/// edit, so it then stays in history, with a warning, for someone to restore.
+fn can_write_again(
+    left: &ViewItem,
+    history: &[ViewItem],
+    latest: Option<&ViewItem>,
+    conflicts: &[ViewItem],
+    warnings: &mut Vec<String>,
+) -> bool {
+    let edited_since = latest.is_some_and(|cur| {
+        history
+            .iter()
+            .find(|v| v.record.epoch == cur.record.epoch)
+            .is_some_and(|first| first.record.digest() != cur.record.digest())
+    });
+    let can = !edited_since && conflicts.is_empty();
+    if !can {
+        warnings.push(format!(
+            "item {} v{}: saved while the vault's key was being rotated, and only in the \
+             item's history",
+            left.record.item_id, left.record.version
+        ));
+    }
+    can
 }
 
 /// Resolves the live version, verified history, and any active concurrent write
@@ -841,6 +985,11 @@ fn resolve_item(
     }
 
     let trusted = trusted_versions(&chained, mark);
+    let writers_now: BTreeSet<[u8; 32]> = chained
+        .iter()
+        .filter(|a| !a.needs_endorsement)
+        .map(|a| a.digest)
+        .collect();
 
     let current_epoch = log.epoch();
     let mut history: Vec<ViewItem> = Vec::new();
@@ -873,23 +1022,19 @@ fn resolve_item(
         .iter()
         .rfind(|v| v.record.epoch == current_epoch)
         .cloned();
-    let mut conflicts = Vec::new();
-    if let Some(ref winner) = latest {
-        let winner_digest = winner.record.digest();
-        for candidate in history.iter().filter(|v| {
-            v.record.epoch == current_epoch
-                && v.record.version == winner.record.version
-                && v.record.digest() != winner_digest
-        }) {
-            conflicts.push(candidate.clone());
-        }
-        conflicts.sort_by_key(|v| Reverse(v.record.digest()));
-    }
+    let conflicts = latest
+        .as_ref()
+        .map_or_else(Vec::new, |winner| competing_versions(&history, winner));
+
+    let left_behind = left_behind(&history, log, &writers_now)
+        .cloned()
+        .filter(|v| can_write_again(v, &history, latest.as_ref(), &conflicts, warnings));
 
     ItemResolution {
         latest,
         history,
         conflicts,
+        left_behind,
     }
 }
 
@@ -1048,6 +1193,7 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
     let mut latest = BTreeMap::new();
     let mut history = BTreeMap::new();
     let mut conflicts = BTreeMap::new();
+    let mut left_behind = BTreeMap::new();
     for (id, versions) in &by_item {
         let mark = ctx.item_high_water.get(*id);
         let resolved = resolve_item(versions, &log, &keys, mark, &mut warnings);
@@ -1059,6 +1205,9 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
         }
         if !resolved.conflicts.is_empty() {
             conflicts.insert((*id).to_owned(), resolved.conflicts);
+        }
+        if let Some(item) = resolved.left_behind {
+            left_behind.insert((*id).to_owned(), item);
         }
     }
     check_collisions(&latest, &mut warnings);
@@ -1081,6 +1230,7 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
         latest,
         history,
         conflicts,
+        left_behind,
         envelopes,
         expired_grants,
         revocation_alerts,

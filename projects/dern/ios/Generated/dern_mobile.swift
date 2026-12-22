@@ -1452,13 +1452,13 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * the same secrets as a plaintext or CXF export. It needs the same fresh
      * re-authentication: `protection` must open the local keyring.
      */
-    func exportDernBackup(protection: Protection, backupPassword: String) async throws  -> Data
+    func exportDernBackup(protection: Protection, backupPassword: String) async throws  -> DernBackupExport
     
     /**
      * [`Self::export_dern_backup`] authorised by `reauth`, an
      * [`crate::ReauthScope::Export`] ticket, instead of the unlock secret.
      */
-    func exportDernBackupWithReauth(reauth: ReauthTicket, backupPassword: String) async throws  -> Data
+    func exportDernBackupWithReauth(reauth: ReauthTicket, backupPassword: String) async throws  -> DernBackupExport
     
     /**
      * Exports all readable items as unencrypted `csv` or `json`, requiring
@@ -3439,7 +3439,7 @@ open func applyImport(data: Data, source: ImportSourceFormat, password: String?,
      * the same secrets as a plaintext or CXF export. It needs the same fresh
      * re-authentication: `protection` must open the local keyring.
      */
-open func exportDernBackup(protection: Protection, backupPassword: String)async throws  -> Data  {
+open func exportDernBackup(protection: Protection, backupPassword: String)async throws  -> DernBackupExport  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -3450,7 +3450,7 @@ open func exportDernBackup(protection: Protection, backupPassword: String)async 
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
             completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterData.lift,
+            liftFunc: FfiConverterTypeDernBackupExport_lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -3459,7 +3459,7 @@ open func exportDernBackup(protection: Protection, backupPassword: String)async 
      * [`Self::export_dern_backup`] authorised by `reauth`, an
      * [`crate::ReauthScope::Export`] ticket, instead of the unlock secret.
      */
-open func exportDernBackupWithReauth(reauth: ReauthTicket, backupPassword: String)async throws  -> Data  {
+open func exportDernBackupWithReauth(reauth: ReauthTicket, backupPassword: String)async throws  -> DernBackupExport  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -3470,7 +3470,7 @@ open func exportDernBackupWithReauth(reauth: ReauthTicket, backupPassword: Strin
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
             completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterData.lift,
+            liftFunc: FfiConverterTypeDernBackupExport_lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -8295,6 +8295,77 @@ public func FfiConverterTypeCustomSectionEntry_lift(_ buf: RustBuffer) throws ->
 #endif
 @Sendable public func FfiConverterTypeCustomSectionEntry_lower(_ value: CustomSectionEntry) -> RustBuffer {
     return FfiConverterTypeCustomSectionEntry.lower(value)
+}
+
+
+/**
+ * A new `.dern-backup` and what it may lack.
+ */
+public struct DernBackupExport: Equatable, Hashable {
+    /**
+     * The encrypted archive.
+     */
+    public var contents: Data
+    /**
+     * Why the backup may be missing items, or hold old ones; empty if
+     * every vault was read in full. Show these to the user.
+     */
+    public var warnings: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The encrypted archive.
+         */contents: Data, 
+        /**
+         * Why the backup may be missing items, or hold old ones; empty if
+         * every vault was read in full. Show these to the user.
+         */warnings: [String]) {
+        self.contents = contents
+        self.warnings = warnings
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension DernBackupExport: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDernBackupExport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DernBackupExport {
+        return
+            try DernBackupExport(
+                contents: FfiConverterData.read(from: &buf), 
+                warnings: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DernBackupExport, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.contents, into: &buf)
+        FfiConverterSequenceString.write(value.warnings, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDernBackupExport_lift(_ buf: RustBuffer) throws -> DernBackupExport {
+    return try FfiConverterTypeDernBackupExport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeDernBackupExport_lower(_ value: DernBackupExport) -> RustBuffer {
+    return FfiConverterTypeDernBackupExport.lower(value)
 }
 
 
@@ -20144,10 +20215,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_apply_import() != 18468) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup() != 7526) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup() != 36692) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup_with_reauth() != 60233) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup_with_reauth() != 23159) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_export_plaintext_reauth() != 29256) {
@@ -20204,10 +20275,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_put_item() != 36711) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_put_renamed_rich_item() != 53720) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_put_renamed_rich_item() != 42451) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_put_rich_item() != 36051) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_put_rich_item() != 43734) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_restore_item_version() != 34148) {

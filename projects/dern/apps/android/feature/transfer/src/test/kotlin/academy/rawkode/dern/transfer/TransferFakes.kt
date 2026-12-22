@@ -1,6 +1,7 @@
 package academy.rawkode.dern.transfer
 
 import academy.rawkode.dern.LockStage
+import academy.rawkode.dern.core.DernBackupExport
 import academy.rawkode.dern.core.DernBackupHeaderInfo
 import academy.rawkode.dern.core.ImportApplyResult
 import academy.rawkode.dern.core.ImportConflictInfo
@@ -92,6 +93,7 @@ class FakeOperations(private val steps: Steps) : TransferOperations {
     var failure: Exception? = null
     var plaintextBody = "name,password\nmail,correct-horse-battery"
     var lastPlaintextResult: PlaintextExportResult? = null
+    var backupWarnings: List<String> = emptyList()
     var exactCsvSeen: Boolean? = null
     var formatSeen: String? = null
     var backupBytes = byteArrayOf(0x44, 0x45, 0x52, 0x4E, 9, 9, 9)
@@ -131,10 +133,10 @@ class FakeOperations(private val steps: Steps) : TransferOperations {
         return applied()
     }
 
-    override suspend fun exportDernBackup(reauthentication: ReauthTicket, backupPassword: String): ByteArray {
+    override suspend fun exportDernBackup(reauthentication: ReauthTicket, backupPassword: String): DernBackupExport {
         backupPasswordSeen = backupPassword
         record("backup")
-        return backupBytes.copyOf()
+        return DernBackupExport(backupBytes.copyOf(), backupWarnings)
     }
 
     override suspend fun inspectDernBackup(backupBytes: ByteArray): DernBackupHeaderInfo {

@@ -130,8 +130,8 @@ pub struct CompactionReport {
     pub deleted_envelopes: usize,
     /// Superseded old-epoch item versions deleted from own repo.
     pub deleted_item_versions: usize,
-    /// Expired tombstones pruned past retention.
-    pub purged_tombstones: usize,
+    /// Versions of items deleted longer ago than the retention period.
+    pub purged_deleted_versions: usize,
     /// Orphaned blob metadata records deleted from own repo.
     pub deleted_blobs: usize,
     /// Writers' tombstones rewritten as this owner's, so their retention
@@ -282,7 +282,7 @@ pub struct BatchWrite {
 impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     // ─── Items ──────────────────────────────────────────────────────────────
 
-    fn require_item_writer(&self, view: &VaultView) -> Result<()> {
+    pub(super) fn require_item_writer(&self, view: &VaultView) -> Result<()> {
         let now = self.clock.now();
         let my_role = view.log.members().get(&self.me.did).copied();
         if !my_role.is_some_and(Role::can_write) {
@@ -425,6 +425,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             {
                 Ok(_) => {
                     if index {
+                        // A batch checks once, after its last write.
+                        if self.membership_moved_on(current).await {
+                            return self.confirm_after_rotation(current, rec).await;
+                        }
                         self.update_item_index_after_write(current, &rec, plaintext)
                             .await?;
                     }
@@ -462,6 +466,45 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 }
                 Err(e) => return Err(e),
             }
+        }
+    }
+
+    /// The membership changed while `written` was being saved on top of
+    /// `view`. If the key was rotated too, the version may have missed the new
+    /// epoch; opening the vault writes it again under the new key. Returns
+    /// the version that now holds the edit, and the view it was found in.
+    async fn confirm_after_rotation(
+        &self,
+        view: &VaultView,
+        written: ItemRecord,
+    ) -> Result<(ItemRecord, Option<VaultView>)> {
+        let synced = match self.open_for_write(&view.vault).await {
+            Ok(synced) => synced,
+            // The version is saved, and the next sync restores it if need be.
+            Err(Error::Port { .. }) => return Ok((written, None)),
+            Err(e) => return Err(e),
+        };
+        let digest = written.digest();
+        let holds_edit = |v: &&ViewItem| {
+            v.record.epoch == synced.epoch()
+                && (v.record.digest() == digest
+                    || v.record
+                        .prev
+                        .as_ref()
+                        .is_some_and(|prev| prev.as_slice() == digest.as_slice()))
+        };
+        let found = synced
+            .item_versions(&written.item_id)
+            .iter()
+            .find(holds_edit)
+            .map(|v| v.record.clone());
+        match found {
+            Some(record) => Ok((record, Some(synced))),
+            None => Err(Error::port(
+                "conflict",
+                "the vault's key was rotated while this was being saved; it is in the item's \
+                 history, so check the item and save again",
+            )),
         }
     }
 
@@ -944,6 +987,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             }
         }
         if results.iter().any(Result::is_ok) {
+            if self.membership_moved_on(&view).await
+                && let Ok(synced) = self.open_for_write(vault).await
+            {
+                view = synced;
+            }
             self.sync_item_index_from_view(&view).await?;
         }
         Ok(results)
@@ -2229,9 +2277,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     let confirmed = self.open_for_write(&entry.vault).await;
                     match confirmed {
                         Ok(v)
-                            if v.latest
-                                .get(&entry.item_id)
-                                .is_some_and(|i| i.record.digest() == rec.digest()) => {}
+                            if v.latest.get(&entry.item_id).is_some_and(|i| {
+                                // Or written again under a new key.
+                                i.record.digest() == rec.digest()
+                                    || i.record.prev.as_ref().is_some_and(|prev| {
+                                        prev.as_slice() == rec.digest().as_slice()
+                                    })
+                            }) => {}
                         Ok(_) | Err(Error::Port { .. }) => {
                             report
                                 .deferred
@@ -2280,8 +2332,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         search_items_in(&self.trust, vault, query, include_archived, include_trashed).await
     }
 
-    /// Authority-only compaction of superseded old-epoch records and expired
-    /// tombstones beyond `retention_secs`. Only an owner's tombstone counts
+    /// Authority-only compaction of superseded old-epoch records and of the
+    /// versions under a tombstone older than `retention_secs`. The tombstone
+    /// itself is kept. Only an owner's tombstone counts
     /// as expired, since a tombstone's age comes from its author's clock;
     /// a writer's tombstone over this owner's versions is adopted instead.
     /// Never prunes `MetaRecord` logs, signed recovery sets, or chains still
@@ -2373,6 +2426,17 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 nsid::ITEM => {
                     if let Ok(rec) = raw.parse::<ItemRecord>() {
                         if expired_tombstones.contains(rec.item_id.as_str()) {
+                            // The tombstone itself stays: without it, a copy
+                            // of an older version in another member's repo
+                            // would bring the item back, and other devices
+                            // could not tell the item from a withheld one.
+                            if view
+                                .latest
+                                .get(&rec.item_id)
+                                .is_some_and(|cur| cur.record.digest() == rec.digest())
+                            {
+                                continue;
+                            }
                             to_delete.push((
                                 raw.collection.clone(),
                                 raw.rkey.clone(),
@@ -2411,12 +2475,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             match kind {
                 CompactionKind::Envelope => report.deleted_envelopes += 1,
                 CompactionKind::OldItemVersion => report.deleted_item_versions += 1,
-                CompactionKind::Tombstone => report.purged_tombstones += 1,
+                CompactionKind::Tombstone => report.purged_deleted_versions += 1,
                 CompactionKind::Blob => report.deleted_blobs += 1,
             }
-        }
-        for id in expired_tombstones {
-            let _ = self.trust.remove_item_index(vault, id).await;
         }
 
         // A writer's tombstone over versions this owner holds is rewritten as
