@@ -3466,7 +3466,7 @@ async fn standalone_ssh_agent_handle_and_real_openssh_git_interoperability() {
 fn openssh_rsa_pem_is_explicitly_rejected() {
     let rsa_pem = test_rsa_openssh_pem("alice-rsa@dern.example");
     assert!(matches!(
-        SshPrivateKey::from_openssh_pem(&rsa_pem),
+        SshPrivateKey::from_pem(&rsa_pem),
         Err(AgentError::Unsupported(ref msg)) if msg.contains("no-rsa")
     ));
 }
@@ -3680,7 +3680,7 @@ fn openssh_keygen_native_ed25519_p256_round_trip_and_rsa_rejection() {
         );
 
         let pem = zeroize::Zeroizing::new(std::fs::read_to_string(&key_path).unwrap());
-        let parsed = SshPrivateKey::from_openssh_pem(&pem).unwrap();
+        let parsed = SshPrivateKey::from_pem(&pem).unwrap();
         assert_eq!(parsed.algorithm(), *expected_alg);
         assert_eq!(parsed.comment(), comment);
 
@@ -3755,7 +3755,7 @@ fn verify_rsa_keygen_rejection(dir: &std::path::Path) {
     assert!(rsa_out.status.success());
     let rsa_pem = zeroize::Zeroizing::new(std::fs::read_to_string(&rsa_path).unwrap());
     assert!(matches!(
-        SshPrivateKey::from_openssh_pem(&rsa_pem),
+        SshPrivateKey::from_pem(&rsa_pem),
         Err(AgentError::Unsupported(ref msg)) if msg.contains("no-rsa")
     ));
 }

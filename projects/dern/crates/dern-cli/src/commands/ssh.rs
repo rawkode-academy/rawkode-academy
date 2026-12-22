@@ -410,7 +410,7 @@ where
             let Some(priv_pem) = item.plaintext.fields.get("privateKey") else {
                 continue;
             };
-            match SshPrivateKey::from_openssh_pem(priv_pem) {
+            match SshPrivateKey::from_pem(priv_pem) {
                 Ok(parsed) => {
                     if let Ok(public_key) = parsed.public_key_line(None) {
                         let comment = if parsed.comment().is_empty() {
@@ -485,7 +485,7 @@ async fn find_deferred_ssh_key_via_agent(
         }
         if let Ok(detail) = client.get_item(&hit.vault, &hit.item_id).await
             && let Some(priv_pem) = detail.fields.get("privateKey")
-            && let Err(err) = SshPrivateKey::from_openssh_pem(priv_pem)
+            && let Err(err) = SshPrivateKey::from_pem(priv_pem)
         {
             return Ok(Some(err.to_string()));
         }
@@ -798,7 +798,7 @@ where
         .fields
         .get("privateKey")
         .context("selected #SshKey item is missing privateKey")?;
-    let parsed_key = SshPrivateKey::from_openssh_pem(priv_pem)?;
+    let parsed_key = SshPrivateKey::from_pem(priv_pem)?;
     let signature = sign_sshsig_with_key(&parsed_key, namespace, hash_alg, payload)?;
     emit_signature_json(json, &signature, &chosen.fingerprint_sha256, namespace)
 }
@@ -926,7 +926,7 @@ mod tests {
             comment: "alice@dern".into(),
         }))
         .unwrap();
-        let priv_key = SshPrivateKey::from_openssh_pem(&gen_out.value).unwrap();
+        let priv_key = SshPrivateKey::from_pem(&gen_out.value).unwrap();
         let pub_line = priv_key.public_key_line(None).unwrap();
         let fp = priv_key.fingerprint_sha256();
 
@@ -1112,7 +1112,7 @@ mod tests {
             comment: "alice@dern".into(),
         }))
         .unwrap();
-        let priv_key = SshPrivateKey::from_openssh_pem(&gen_out.value).unwrap();
+        let priv_key = SshPrivateKey::from_pem(&gen_out.value).unwrap();
         let pub_line = priv_key.public_key_line(None).unwrap();
         let pub_blob = priv_key.ssh_public_blob().to_vec();
 
@@ -1601,7 +1601,7 @@ AAAAAQMAAAABBQAAAAEHAAAAAQsAAAANcnNhQGRlcm4udGVzdAEC
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let pqc_parsed = SshPrivateKey::from_openssh_pem(TEST_MLDSA44_ED25519_PEM).unwrap();
+        let pqc_parsed = SshPrivateKey::from_pem(TEST_MLDSA44_ED25519_PEM).unwrap();
         let pqc_pub = pqc_parsed.public_key_line(None).unwrap();
         let ed_gen = generate(&GeneratorRequest::SshKey(SshKeyOptions {
             comment: "ed@dern.test".into(),
