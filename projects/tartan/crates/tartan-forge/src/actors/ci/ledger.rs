@@ -36,10 +36,12 @@ use crate::sql::{
     param_text, text,
 };
 
-/// Default concurrency lease TTL (2 minutes), renewed while an attempt is running.
-const LEASE_TTL_MS: i64 = 120_000;
-/// Renew a running attempt's lease when fewer than 30 seconds remain.
-const LEASE_RENEW_MARGIN_MS: i64 = 30_000;
+/// Default concurrency lease TTL (5 minutes), renewed while an attempt is running. It also
+/// bounds how long a slot stays taken after a forge dies mid-attempt.
+const LEASE_TTL_MS: i64 = 300_000;
+/// Renew a running attempt's lease when fewer than 2 minutes remain, so a reconcile loop held
+/// up by a slow backend call or a busy actor still renews in time.
+const LEASE_RENEW_MARGIN_MS: i64 = 120_000;
 /// Reconciliation poll interval when active CI attempts exist (5 seconds).
 const RECONCILE_POLL_MS: i64 = 5_000;
 /// Maximum retry attempts for pending OCI image promotions before stopping automatic retries.

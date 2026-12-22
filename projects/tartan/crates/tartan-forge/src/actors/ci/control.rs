@@ -584,7 +584,11 @@ impl Handler<RenewCiSlot> for CiControl {
             let ttl = action.lease_ttl_ms.max(1_000);
             crate::sql::run_tx(ctx.sql(), "renew_ci_slot", move |tx| async move {
                 let now = now_ms();
-                Self::prune_expired(&tx, now).await?;
+                // Extend this lease before pruning, even if it has expired: while its row is
+                // still here no other attempt has taken the slot (acquiring prunes first), so
+                // keeping it cannot exceed `max_concurrent`. A ledger that stalled past the
+                // expiry keeps its running build; only a lease another attempt has displaced is
+                // lost.
                 let expires = now.saturating_add(ttl);
                 let updated = tx
                     .execute(
@@ -592,6 +596,7 @@ impl Handler<RenewCiSlot> for CiControl {
                         Some(vec![param_integer(expires), param_text(action.lease_token)]),
                     )
                     .await?;
+                Self::prune_expired(&tx, now).await?;
                 Ok(updated.changes == 1)
             })
             .await
