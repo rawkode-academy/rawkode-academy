@@ -1,0 +1,26 @@
+{
+  "entry": "program.tsx",
+  "inputs": [
+    {
+      "path": ".aps/crds/agent.ts",
+      "sha256": "a3e81c50317c1456fef4448236234b97ad8f78e9aa9a5e46cfadb541cd7b6eff"
+    },
+    {
+      "path": ".aps/crds/external-secret.ts",
+      "sha256": "edbdaea1b443d8be095064f32ad6966e20ef257f028f06af5676a778177a706e"
+    },
+    {
+      "path": ".aps/crds/model-config.ts",
+      "sha256": "ea0237ce39eb4f36c54a96edd3a6801d9425bbc21d19cfbe89069b1a5df3235d"
+    },
+    {
+      "path": "images.ts",
+      "sha256": "75500b513d076d28b2e579fbfac502bdfba364e2ce99b5582b2e2a5d210b0795"
+    },
+    {
+      "path": "program.tsx",
+      "sha256": "99d08b048dc31018037be21281be3489aacf3556546bbe72b6a9e2ba4fc203f5"
+    }
+  ],
+  "schemaVersion": "apsides.dev/source-lock/v1"
+}
