@@ -626,14 +626,17 @@ async fn sweep(engine: &DernEngine, vault: Option<String>, auto: bool) -> Result
         if v.authority() != me {
             if auto
                 && let Ok(view) = engine.open_vault(&v).await
-                && (!view.expired_grants.is_empty() || !view.revocation_alerts.is_empty())
+                && (!view.expired_grants.is_empty()
+                    || !view.revocation_alerts.is_empty()
+                    || !view.replaced_account_keys.is_empty())
             {
                 eprintln!(
-                    "alert: shared vault {} (owner {}) has {} expired grant(s) and {} revocation alert(s); ask the owner to run `dern vault sweep --auto`",
+                    "alert: shared vault {} (owner {}) has {} expired grant(s), {} revocation alert(s) and {} member(s) with a replaced account key; ask the owner to run `dern vault sweep --auto`",
                     sanitize_terminal(v.as_str()),
                     sanitize_terminal(v.authority()),
                     view.expired_grants.len(),
-                    view.revocation_alerts.len()
+                    view.revocation_alerts.len(),
+                    view.replaced_account_keys.len()
                 );
             }
             continue;
@@ -653,6 +656,13 @@ async fn sweep(engine: &DernEngine, vault: Option<String>, auto: bool) -> Result
                     if out.rotated_for_revocations {
                         println!(
                             "{}: rotated to epoch {} due to revoked member device alert(s)",
+                            sanitize_terminal(v.as_str()),
+                            out.new_epoch.unwrap_or_default()
+                        );
+                    }
+                    if out.rotated_for_replaced_keys {
+                        println!(
+                            "{}: rotated to epoch {} because a member replaced their account key",
                             sanitize_terminal(v.as_str()),
                             out.new_epoch.unwrap_or_default()
                         );

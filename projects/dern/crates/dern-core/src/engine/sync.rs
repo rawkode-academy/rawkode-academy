@@ -37,6 +37,9 @@ pub struct SweepOutcome {
     pub removed: Vec<String>,
     /// Whether rotation was also triggered by revoked member device alerts.
     pub rotated_for_revocations: bool,
+    /// Whether rotation was also triggered by members who replaced their
+    /// account key.
+    pub rotated_for_replaced_keys: bool,
     /// New epoch if the vault was rotated.
     pub new_epoch: Option<u64>,
 }
@@ -1449,14 +1452,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(expired)
     }
 
-    /// Removes expired grants AND rotates the vault key if any member has a
-    /// revoked device holding access to the current epoch.
+    /// Removes expired grants AND rotates the vault key if a revoked device
+    /// or a replaced account key of any member still opens the current epoch.
     pub async fn sweep_auto(&self, vault: &VaultRef) -> Result<SweepOutcome> {
         let _ = self.resume_rotation(vault).await?;
         let view = self.open_for_rotation(vault).await?;
         let expired = view.log.expired(self.clock.now());
         let has_revocations = !view.revocation_alerts.is_empty();
-        if expired.is_empty() && !has_revocations {
+        let has_replaced_keys = !view.replaced_account_keys.is_empty();
+        if expired.is_empty() && !has_revocations && !has_replaced_keys {
             return Ok(SweepOutcome::default());
         }
         self.require_authority_owner(&view)?;
@@ -1466,6 +1470,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(SweepOutcome {
             removed: expired,
             rotated_for_revocations: has_revocations,
+            rotated_for_replaced_keys: has_replaced_keys,
             new_epoch: Some(epoch),
         })
     }

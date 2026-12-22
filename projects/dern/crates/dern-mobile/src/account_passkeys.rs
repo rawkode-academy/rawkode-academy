@@ -19,14 +19,20 @@ use crate::{
 use dern_core::engine::RecoveryRotation;
 use dern_core::fsm::StateMachine as _;
 
-/// Owned vaults a recovery change could not rotate (`vault: reason`). The
+/// Vaults that still need a key rotation after a recovery change (`vault:
+/// reason`): owned ones it could not rotate, and those of other owners. The
 /// change itself has already taken effect, so these are reported with the
 /// success, not as an error: retrying the change would fail.
-fn unrotated_vaults(outcome: RecoveryRotation) -> Vec<String> {
+fn unrotated_vaults(outcome: &RecoveryRotation) -> Vec<String> {
+    let shared = outcome
+        .shared
+        .iter()
+        .map(|vault| format!("{vault}: ask its owner, {}", vault.authority()));
     outcome
         .failed
-        .into_iter()
+        .iter()
         .map(|(vault, reason)| format!("{vault}: {reason}"))
+        .chain(shared)
         .collect()
 }
 
@@ -79,8 +85,8 @@ pub struct RecoveryPasskeys {
 pub struct RecoveryPasskeyResult {
     /// The verified passkey's handle, for a test. Edits return none.
     pub handle: Option<String>,
-    /// Owned vaults whose keys could not be rotated after the change took
-    /// effect (`vault: reason`). Rotate them again.
+    /// Vaults whose keys still have to be rotated after the change took
+    /// effect (`vault: reason`), by this account or by their owner.
     pub failed_vaults: Vec<String>,
 }
 
@@ -278,7 +284,7 @@ impl DernClient {
             .await?;
         let failed_vaults = match (target, new) {
             (Some(id), replacement) => unrotated_vaults(
-                engine
+                &engine
                     .retire_recovery_passkey(edit, &id, replacement)
                     .await?,
             ),
@@ -357,7 +363,7 @@ impl DernClient {
                 &factors,
             )
             .await?;
-        Ok(unrotated_vaults(outcome))
+        Ok(unrotated_vaults(&outcome))
     }
 
     /// Use OAuth for transport and the platform's PRF-capable passkeys for account recovery.

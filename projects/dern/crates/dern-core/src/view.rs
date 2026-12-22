@@ -91,6 +91,10 @@ pub struct VaultView {
     /// Member devices revoked since current epoch creation that still hold a
     /// current-epoch envelope or authored a current-epoch record.
     pub revocation_alerts: Vec<RevocationAlert>,
+    /// Members who replaced their account key since the current epoch began:
+    /// the owner's envelope for their old key still opens it. Reading and
+    /// writing go on; the owner's next sweep rotates the key.
+    pub replaced_account_keys: BTreeSet<String>,
     /// Problems that were skipped rather than fatal.
     pub warnings: Vec<String>,
     /// Writers whose repository could not be fetched when the vault was
@@ -480,6 +484,13 @@ fn push_revocation_alert(
     }
 }
 
+/// What the verified envelopes of a vault give.
+struct OpenedEnvelopes {
+    keys: BTreeMap<u64, VaultKey>,
+    verified: Vec<EnvelopeEntry>,
+    replaced_account_keys: BTreeSet<String>,
+}
+
 fn open_envelopes(
     vault: &VaultRef,
     log: &MembershipLog,
@@ -488,13 +499,14 @@ fn open_envelopes(
     alerts: &mut Vec<RevocationAlert>,
     alert_seen: &mut BTreeSet<(String, DeviceId)>,
     warnings: &mut Vec<String>,
-) -> (BTreeMap<u64, VaultKey>, Vec<EnvelopeEntry>) {
+) -> OpenedEnvelopes {
     let me = ctx.me;
     let my_device = me.device.id();
     let current_epoch = log.epoch();
     let current_members = log.members();
     let mut keys = BTreeMap::new();
     let mut verified = Vec::new();
+    let mut replaced_account_keys = BTreeSet::new();
     for (repo, env) in envelopes {
         let active = match verify_envelope(vault, repo, env, log, ctx) {
             Ok(active) => active,
@@ -507,6 +519,15 @@ fn open_envelopes(
             }
         };
         if env.epoch == current_epoch {
+            // The owner wraps each epoch to the members' account keys. A
+            // member does so only after replacing theirs.
+            if env.recipient_device.is_none()
+                && env.author.did == env.recipient_did
+                && env.author.did != vault.authority()
+                && current_members.contains_key(&env.author.did)
+            {
+                replaced_account_keys.insert(env.author.did.clone());
+            }
             if !active && current_members.contains_key(&env.author.did) {
                 push_revocation_alert(
                     alerts,
@@ -570,7 +591,17 @@ fn open_envelopes(
             None => {}
         }
     }
-    (keys, verified)
+    for did in &replaced_account_keys {
+        warnings.push(format!(
+            "member {did} replaced their account key, and the old one still opens this vault; \
+             the owner should rotate the vault key (`dern vault sweep --auto`)"
+        ));
+    }
+    OpenedEnvelopes {
+        keys,
+        verified,
+        replaced_account_keys,
+    }
 }
 
 /// An item version whose signature and authorship check out.
@@ -1162,7 +1193,11 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
     )?;
     let mut revocation_alerts = Vec::new();
     let mut alert_seen = BTreeSet::new();
-    let (keys, envelopes) = open_envelopes(
+    let OpenedEnvelopes {
+        keys,
+        verified: envelopes,
+        replaced_account_keys,
+    } = open_envelopes(
         &vault,
         &log,
         &envelopes,
@@ -1234,6 +1269,7 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
         envelopes,
         expired_grants,
         revocation_alerts,
+        replaced_account_keys,
         warnings,
         unsynced: BTreeSet::new(),
     })

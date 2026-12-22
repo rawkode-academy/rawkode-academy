@@ -292,11 +292,12 @@ impl DernClient {
         Ok(engine.rotate(&VaultRef::parse(&vault)?).await?)
     }
 
-    /// Removes members whose time is up, rotating the key if anyone was
-    /// removed. Returns who was removed.
+    /// Removes members whose time is up. Rotates the key if anyone was
+    /// removed, or if a member's revoked device or replaced account key still
+    /// opens the vault. Returns who was removed.
     pub async fn sweep_vault(&self, vault: String) -> Result<Vec<String>> {
         let engine = self.engine().await?;
-        Ok(engine.sweep(&VaultRef::parse(&vault)?).await?)
+        Ok(engine.sweep_auto(&VaultRef::parse(&vault)?).await?.removed)
     }
 }
 
