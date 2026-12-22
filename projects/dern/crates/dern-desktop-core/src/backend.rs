@@ -17,8 +17,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
 use dern_agent::protectors::{
-    Fido2HmacSecretProtector, Fido2TokenCliDriver, LinuxKeyringBackend,
-    LinuxSecretServiceProtector, MacOsKeychainProtector, WindowsDpapiProtector,
+    Fido2HmacSecretProtector, Fido2TokenCliDriver, LinuxSecretServiceProtector,
+    MacOsKeychainProtector, WindowsDpapiProtector,
 };
 use dern_agent::{
     AgentKeyringStore, AnyAgentProtector, ClipboardBackend, ClockSource, DefaultOsLockWatcher,
@@ -1254,11 +1254,7 @@ fn protector_for_input(input: &UnlockInput) -> Result<Arc<AnyAgentProtector>> {
                 Ok(Arc::new(AnyAgentProtector::MacOsKeychain(p)))
             }
             ProtectorKind::SecretService => {
-                let p = LinuxSecretServiceProtector::new(
-                    "academy.rawkode.dern",
-                    "keyring",
-                    LinuxKeyringBackend::Auto,
-                )?;
+                let p = LinuxSecretServiceProtector::new("academy.rawkode.dern", "keyring")?;
                 Ok(Arc::new(AnyAgentProtector::LinuxSecretService(p)))
             }
             ProtectorKind::WindowsDpapi => {

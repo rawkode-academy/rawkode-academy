@@ -22,8 +22,8 @@ use dern_agent::nmh::{
 };
 use dern_agent::protectors::{
     AgentKeyringStore, BoundKeychain, CommandOutput, CommandRunner, Fido2HmacSecretProtector,
-    InMemoryFido2Driver, KeychainStore, LinuxKeyringBackend, LinuxSecretServiceProtector,
-    MacOsKeychainProtector, WindowsDpapiProtector,
+    InMemoryFido2Driver, KeychainStore, LinuxSecretServiceProtector, MacOsKeychainProtector,
+    WindowsDpapiProtector,
 };
 use dern_agent::server::{
     AgentBackend, AgentBackendFactory, AgentConfig, AgentServer, ApprovalHandler, EngineBackend,
@@ -345,63 +345,6 @@ impl MockRunner {
         }
     }
 
-    fn run_keyctl(&self, args: &[&str], stdin_str: Option<String>) -> CommandOutput {
-        match args.first().copied() {
-            Some("padd") => {
-                let desc = args[2].to_owned();
-                self.store
-                    .lock()
-                    .unwrap()
-                    .insert(("keyctl".into(), desc), stdin_str.unwrap_or_default());
-                CommandOutput {
-                    status_code: 0,
-                    stdout: zeroize::Zeroizing::new(b"4242\n".to_vec()),
-                    stderr: String::new(),
-                }
-            }
-            Some("search") => {
-                let desc = args[3].to_owned();
-                if self
-                    .store
-                    .lock()
-                    .unwrap()
-                    .contains_key(&("keyctl".into(), desc))
-                {
-                    CommandOutput {
-                        status_code: 0,
-                        stdout: zeroize::Zeroizing::new(b"4242\n".to_vec()),
-                        stderr: String::new(),
-                    }
-                } else {
-                    CommandOutput {
-                        status_code: 1,
-                        stdout: zeroize::Zeroizing::new(Vec::new()),
-                        stderr: "Required key not available".into(),
-                    }
-                }
-            }
-            Some("pipe") => {
-                let store = self.store.lock().unwrap();
-                let val = store
-                    .get(&("keyctl".into(), "academy.rawkode.dern:session".into()))
-                    .or_else(|| {
-                        store
-                            .iter()
-                            .find(|((k, _), _)| k == "keyctl")
-                            .map(|(_, v)| v)
-                    })
-                    .cloned()
-                    .unwrap_or_default();
-                CommandOutput {
-                    status_code: 0,
-                    stdout: zeroize::Zeroizing::new(val.into_bytes()),
-                    stderr: String::new(),
-                }
-            }
-            _ => unreachable!("unexpected keyctl args: {args:?}"),
-        }
-    }
-
     fn run_powershell(&self, args: &[&str], stdin_str: Option<String>) -> CommandOutput {
         let script = args.last().copied().unwrap_or_default();
         let req: serde_json::Value = serde_json::from_str(&stdin_str.unwrap_or_default()).unwrap();
@@ -476,7 +419,6 @@ impl CommandRunner for MockRunner {
         }
         Ok(match program {
             "secret-tool" => self.run_secret_tool(args, stdin_str),
-            "keyctl" => self.run_keyctl(args, stdin_str),
             "powershell.exe" => self.run_powershell(args, stdin_str),
             "fido2-assert" => Self::run_fido2_assert(stdin_str),
             other => panic!("unexpected mocked program: {other}"),
@@ -1722,12 +1664,11 @@ fn os_key_protectors_round_trip() {
         )]
     );
 
-    // 2. Linux Secret Service + Auto fallback to keyctl when secret-tool fails.
+    // 2. Linux Secret Service, which must not fall back when secret-tool fails.
     let linux_runner = Arc::new(MockRunner::new());
     let linux = LinuxSecretServiceProtector::with_runner(
         "academy.rawkode.dern",
         "personal",
-        LinuxKeyringBackend::Auto,
         Arc::clone(&linux_runner) as Arc<_>,
     )
     .unwrap();
@@ -1739,24 +1680,9 @@ fn os_key_protectors_round_trip() {
         contents.db_key.expose()
     );
     linux_runner.set_fail_program(Some("secret-tool"));
-    let fallback = linux_store.load(&linux);
-    assert!(fallback.is_err());
-    linux_runner.set_fail_program(None);
-
-    let keyctl_runner = Arc::new(MockRunner::new());
-    let keyctl = LinuxSecretServiceProtector::with_runner(
-        "academy.rawkode.dern",
-        "session",
-        LinuxKeyringBackend::Keyctl,
-        keyctl_runner,
-    )
-    .unwrap();
-    let sealed = keyctl.seal(b"session-key-payload").unwrap();
-    keyctl.clear_cached_key();
-    assert_eq!(
-        keyctl.open(&sealed).unwrap().as_slice(),
-        b"session-key-payload"
-    );
+    assert!(linux_store.load(&linux).is_err());
+    linux.clear_cached_key();
+    assert!(linux.seal(b"payload").is_err());
 
     // 3. Windows DPAPI protector.
     let win_runner = Arc::new(MockRunner::new());

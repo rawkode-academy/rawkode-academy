@@ -43,7 +43,7 @@ pub struct CommandOutput {
 }
 
 /// Abstraction over running OS helper CLIs (`secret-tool`,
-/// `keyctl`, `powershell`, `fido2-assert`) so tests can mock subprocess I/O
+/// `powershell`, `fido2-assert`) so tests can mock subprocess I/O
 /// deterministically on any host platform.
 pub trait CommandRunner: Send + Sync {
     /// Runs `program` with `args`, optionally feeding `stdin_data` on standard
@@ -801,8 +801,7 @@ pub mod macos {
     }
 }
 
-/// Linux Secret Service (`secret-tool`) and kernel session keyring (`keyctl`)
-/// protector (zero `libdbus` C linking).
+/// Linux Secret Service protector via `secret-tool` (zero `libdbus` C linking).
 pub mod linux {
     use super::{
         AgentError, Arc, CommandRunner, CoreError, CoreResult, KeyProtector, Mutex, Result,
@@ -813,42 +812,27 @@ pub mod linux {
     /// Keyring scheme identifier for [`LinuxSecretServiceProtector`].
     pub const SCHEME: &str = "linux-secret-service-xchacha20poly1305";
 
-    /// Which Linux credential backend to invoke.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    pub enum LinuxKeyringBackend {
-        /// Prefer `secret-tool` (Freedesktop Secret Service), falling back to `keyctl`.
-        #[default]
-        Auto,
-        /// Freedesktop Secret Service via `secret-tool`.
-        SecretTool,
-        /// Linux kernel session keyring via `keyctl`.
-        Keyctl,
-    }
-
-    /// Wraps a random 32-byte keyring key stored via `secret-tool` or `keyctl`.
+    /// Wraps a random 32-byte keyring key stored via `secret-tool`.
+    ///
+    /// There is no fallback to the kernel's session keyring: it is emptied at
+    /// logout, and the Dern keyring would then never open again.
     pub struct LinuxSecretServiceProtector {
         service: String,
         account: String,
-        backend: LinuxKeyringBackend,
         runner: Arc<dyn CommandRunner>,
         cached_key: Mutex<Option<SymmetricKey>>,
     }
 
     impl LinuxSecretServiceProtector {
-        /// Creates a new Linux Secret Service / keyctl protector.
-        pub fn new(
-            service: impl Into<String>,
-            account: impl Into<String>,
-            backend: LinuxKeyringBackend,
-        ) -> Result<Self> {
-            Self::with_runner(service, account, backend, Arc::new(SystemCommandRunner))
+        /// Creates a new Linux Secret Service protector.
+        pub fn new(service: impl Into<String>, account: impl Into<String>) -> Result<Self> {
+            Self::with_runner(service, account, Arc::new(SystemCommandRunner))
         }
 
         /// Creates a protector with a custom [`CommandRunner`] (for unit tests).
         pub fn with_runner(
             service: impl Into<String>,
             account: impl Into<String>,
-            backend: LinuxKeyringBackend,
             runner: Arc<dyn CommandRunner>,
         ) -> Result<Self> {
             let service = sanitize_identifier(&service.into(), "secret-service service")?;
@@ -856,7 +840,6 @@ pub mod linux {
             Ok(Self {
                 service,
                 account,
-                backend,
                 runner,
                 cached_key: Mutex::new(None),
             })
@@ -875,11 +858,7 @@ pub mod linux {
             format!("{}:{}", self.service, self.account)
         }
 
-        fn keyctl_desc(&self) -> String {
-            format!("{}:{}", self.service, self.account)
-        }
-
-        fn lookup_secret_tool(&self) -> Result<Option<SymmetricKey>> {
+        fn load_key(&self) -> Result<Option<SymmetricKey>> {
             let out = self.runner.run(
                 "secret-tool",
                 &["lookup", "service", &self.service, "account", &self.account],
@@ -908,7 +887,7 @@ pub mod linux {
             )))
         }
 
-        fn store_secret_tool(&self, key: &SymmetricKey) -> Result<()> {
+        fn store_key(&self, key: &SymmetricKey) -> Result<()> {
             let label = format!("Dern Keyring ({})", self.account);
             let hex_key = Zeroizing::new(hex(key.expose()));
             let out = self.runner.run(
@@ -933,86 +912,6 @@ pub mod linux {
             Ok(())
         }
 
-        fn lookup_keyctl(&self) -> Result<Option<SymmetricKey>> {
-            let desc = self.keyctl_desc();
-            let search = self
-                .runner
-                .run("keyctl", &["search", "@s", "user", &desc], None)?;
-            if search.status_code != 0 {
-                if search.stderr.contains("Key has been revoked")
-                    || search.stderr.contains("Required key not available")
-                    || search.status_code == 1
-                {
-                    return Ok(None);
-                }
-                return Err(AgentError::Protector(format!(
-                    "keyctl search failed ({}): {}",
-                    search.status_code, search.stderr
-                )));
-            }
-            let key_id = String::from_utf8_lossy(&search.stdout).trim().to_owned();
-            if key_id.is_empty()
-                || !key_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
-                return Err(AgentError::Protector("invalid keyctl key id".into()));
-            }
-            let piped = self.runner.run("keyctl", &["pipe", &key_id], None)?;
-            if piped.status_code != 0 {
-                if super::is_auth_failure_text(&piped.stderr) {
-                    return Err(AgentError::Unauthorized(format!(
-                        "keyctl pipe denied ({}): {}",
-                        piped.status_code, piped.stderr
-                    )));
-                }
-                return Err(AgentError::Protector(format!(
-                    "keyctl pipe failed ({}): {}",
-                    piped.status_code, piped.stderr
-                )));
-            }
-            Ok(Some(decode_hex_key_32(&piped.stdout)?))
-        }
-
-        fn store_keyctl(&self, key: &SymmetricKey) -> Result<()> {
-            let desc = self.keyctl_desc();
-            let hex_key = Zeroizing::new(hex(key.expose()));
-            let out = self.runner.run(
-                "keyctl",
-                &["padd", "user", &desc, "@s"],
-                Some(hex_key.as_bytes()),
-            )?;
-            if out.status_code != 0 {
-                return Err(AgentError::Protector(format!(
-                    "keyctl padd failed ({}): {}",
-                    out.status_code, out.stderr
-                )));
-            }
-            Ok(())
-        }
-
-        fn load_key(&self) -> Result<Option<SymmetricKey>> {
-            match self.backend {
-                LinuxKeyringBackend::SecretTool => self.lookup_secret_tool(),
-                LinuxKeyringBackend::Keyctl => self.lookup_keyctl(),
-                LinuxKeyringBackend::Auto => match self.lookup_secret_tool() {
-                    Ok(Some(k)) => Ok(Some(k)),
-                    Ok(None) => Ok(self.lookup_keyctl().unwrap_or(None)),
-                    Err(st_err) => self.lookup_keyctl().or(Err(st_err)),
-                },
-            }
-        }
-
-        fn store_key(&self, key: &SymmetricKey) -> Result<()> {
-            match self.backend {
-                LinuxKeyringBackend::SecretTool => self.store_secret_tool(key),
-                LinuxKeyringBackend::Keyctl => self.store_keyctl(key),
-                LinuxKeyringBackend::Auto => self
-                    .store_secret_tool(key)
-                    .or_else(|_| self.store_keyctl(key)),
-            }
-        }
-
         fn ensure_key(&self) -> Result<SymmetricKey> {
             if let Ok(guard) = self.cached_key.lock()
                 && let Some(k) = guard.as_ref()
@@ -1024,7 +923,16 @@ pub mod linux {
             } else {
                 let fresh = SymmetricKey::generate();
                 self.store_key(&fresh)?;
-                fresh
+                // Sealing under a key the store did not keep would lose the
+                // keyring.
+                match self.load_key()? {
+                    Some(kept) if kept.expose() == fresh.expose() => fresh,
+                    _ => {
+                        return Err(AgentError::Protector(
+                            "the Secret Service did not keep the new keyring key".into(),
+                        ));
+                    }
+                }
             };
             if let Ok(mut guard) = self.cached_key.lock() {
                 *guard = Some(key.clone());
@@ -1748,7 +1656,7 @@ pub mod fido2 {
 }
 
 pub use fido2::{Fido2Driver, Fido2HmacSecretProtector, Fido2TokenCliDriver, InMemoryFido2Driver};
-pub use linux::{LinuxKeyringBackend, LinuxSecretServiceProtector};
+pub use linux::LinuxSecretServiceProtector;
 pub use macos::{BoundKeychain, KeychainStore, MacOsKeychainProtector, SystemKeychain};
 pub use windows::WindowsDpapiProtector;
 
@@ -1760,7 +1668,7 @@ pub enum AnyAgentProtector {
     DeviceKey(DeviceKeyProtector),
     /// macOS Keychain protector.
     MacOsKeychain(MacOsKeychainProtector),
-    /// Linux Secret Service / keyctl protector.
+    /// Linux Secret Service protector.
     LinuxSecretService(LinuxSecretServiceProtector),
     /// Windows DPAPI protector.
     WindowsDpapi(WindowsDpapiProtector),
@@ -1980,7 +1888,7 @@ impl AgentKeyringStore {
 #[cfg(test)]
 mod auth_error_tests {
     use super::fido2::{Fido2Driver as _, Fido2TokenCliDriver};
-    use super::linux::{LinuxKeyringBackend, LinuxSecretServiceProtector};
+    use super::linux::LinuxSecretServiceProtector;
     use super::windows::WindowsDpapiProtector;
     use super::{AgentError, CommandOutput, CommandRunner, CoreError, KeyProtector as _, core_err};
     use std::sync::Arc;
@@ -2073,7 +1981,6 @@ mod auth_error_tests {
         let linux_denied = LinuxSecretServiceProtector::with_runner(
             "svc",
             "acct",
-            LinuxKeyringBackend::SecretTool,
             Arc::new(StubRunner(Ok(CommandOutput {
                 status_code: 1,
                 stdout: vec![].into(),
@@ -2085,5 +1992,31 @@ mod auth_error_tests {
             linux_denied.open(b"{}"),
             Err(CoreError::NotAuthorized(_))
         ));
+    }
+
+    /// `secret-tool` that takes a key and forgets it.
+    struct ForgetfulRunner;
+
+    impl CommandRunner for ForgetfulRunner {
+        fn run(
+            &self,
+            _program: &str,
+            args: &[&str],
+            _stdin: Option<&[u8]>,
+        ) -> super::Result<CommandOutput> {
+            Ok(CommandOutput {
+                status_code: i32::from(args.first() == Some(&"lookup")),
+                stdout: vec![].into(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_keyring_is_not_sealed_under_a_key_the_secret_service_lost() {
+        let linux =
+            LinuxSecretServiceProtector::with_runner("svc", "acct", Arc::new(ForgetfulRunner))
+                .unwrap();
+        assert!(linux.seal(b"keyring").is_err());
     }
 }

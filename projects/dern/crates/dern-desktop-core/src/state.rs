@@ -120,7 +120,7 @@ pub enum ProtectorKind {
     /// `windowsHello`, which is still accepted.
     #[serde(alias = "windowsHello")]
     WindowsDpapi,
-    /// Linux Freedesktop Secret Service / keyctl.
+    /// Linux Freedesktop Secret Service.
     SecretService,
     /// Hardware FIDO2 `hmac-secret` token.
     Fido2,

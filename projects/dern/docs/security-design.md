@@ -164,7 +164,7 @@ Do not treat replacement as complete after a partial failure.
 - **Keyring sealing:** Sealed with `PassphraseProtector` (`Argon2id` + `XChaCha20-Poly1305`, binding format version, scheme, and Argon2id parameters in `Transcript("dern/v2/keyring")`) or `DeviceKeyProtector` (hardware/Keystore/Secure Enclave 256-bit key).
 - **Desktop/CLI OS protectors (`dern-agent::protectors`):** Pure-Rust subprocess adapters (`SystemCommandRunner` with `DERN_*` scrubbed from child environments and secrets passed via stdin, zero C-library dependencies) implement:
   - `MacOsKeychainProtector` (`security`)
-  - `LinuxSecretServiceProtector` (`secret-tool` / kernel `keyctl`)
+  - `LinuxSecretServiceProtector` (`secret-tool`)
   - `WindowsDpapiProtector` (DPAPI `ProtectedData` via PowerShell)
   - `Fido2HmacSecretProtector` (`fido2-assert` `hmac-secret` extension, binding `dern/v3/fido2-hmac-kek` and `dern/v3/fido2-wrap`)
 
