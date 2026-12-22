@@ -1716,7 +1716,9 @@ impl CiLedger {
                         .await?;
                         self.release_slot(ctx, &attempt.lease_token).await;
                     } else {
-                        let req = self.build_create_request(ctx, &attempt).await;
+                        let Some(req) = self.build_create_request(ctx, &attempt).await else {
+                            continue;
+                        };
                         match backend.create(&req).await {
                             Ok(handle) => {
                                 self.mark_attempt_running(ctx, &attempt, &handle.instance_id)
@@ -1997,7 +1999,9 @@ impl CiLedger {
                 }
             }
 
-            let launch_req = self.build_create_request(ctx, &attempt).await;
+            let Some(launch_req) = self.build_create_request(ctx, &attempt).await else {
+                continue;
+            };
             match backend.observe(instance_id, Some(&launch_req)).await {
                 Ok(obs) => match obs.phase {
                     InstancePhase::Pending | InstancePhase::Running => {}
@@ -2175,6 +2179,10 @@ impl CiLedger {
                 .await?;
                 continue;
             }
+            // Before the slot, so that nothing is held while the repository can't answer.
+            let Some(req) = self.build_create_request(ctx, &attempt).await else {
+                break;
+            };
             let slot = control
                 .send(AcquireCiSlot {
                     repo_id: self.repo_id.clone(),
@@ -2205,7 +2213,6 @@ impl CiLedger {
             }
             dispatched += 1;
 
-            let req = self.build_create_request(ctx, &attempt).await;
             let creating = std::time::Instant::now();
             let created = backend.create(&req).await;
             let outcome = if created.is_ok() { "ok" } else { "error" };
@@ -2294,30 +2301,34 @@ impl CiLedger {
         })
     }
 
-    async fn resolve_clone_url(&self, ctx: &Ctx<Self>) -> String {
-        let Ok(svc) = services() else {
-            return format!("/{}.git", self.repo_id);
-        };
-        if let Ok(client) = ctx.client()
-            && let Ok(handle) = repo_handle(&client, &self.repo_id, self.pool(ctx))
-            && let Ok(status) = handle.send(RepoStatusQuery {}).await
-        {
-            return svc.clone_url(&status.path);
-        }
-        format!(
-            "{}/{}.git",
-            svc.public_url.trim_end_matches('/'),
-            self.repo_id
-        )
+    /// Where a runner clones the repository from. A repository has no address but its path, so
+    /// one that can't say its path now has to be asked again.
+    async fn resolve_clone_url(&self, ctx: &Ctx<Self>) -> Result<String> {
+        let repo = repo_handle(&ctx.client()?, &self.repo_id, self.pool(ctx))?;
+        let status = repo.send(RepoStatusQuery {}).await?;
+        Ok(services()?.clone_url(&status.path))
     }
 
+    /// What the runner backend needs to start or find `attempt`, or `None` when the repository
+    /// can't answer now: the next reconcile asks again.
     async fn build_create_request(
         &self,
         ctx: &Ctx<Self>,
         attempt: &ActiveAttemptRow,
-    ) -> CreateInstanceRequest {
-        let clone_url = self.resolve_clone_url(ctx).await;
-        CreateInstanceRequest {
+    ) -> Option<CreateInstanceRequest> {
+        let clone_url = self
+            .resolve_clone_url(ctx)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(
+                    repo_id = %self.repo_id,
+                    attempt_id = %attempt.attempt_id,
+                    error = %error,
+                    "the repository did not say its path; its CI waits for the next reconcile"
+                );
+            })
+            .ok()?;
+        Some(CreateInstanceRequest {
             repo_id: self.repo_id.clone(),
             run_id: attempt.run_id.clone(),
             attempt_id: attempt.attempt_id.clone(),
@@ -2338,7 +2349,7 @@ impl CiLedger {
             lease_token: attempt.lease_token.clone(),
             pool: self.pool(ctx),
             runner_result: attempt.runner_result.clone(),
-        }
+        })
     }
 
     async fn mark_attempt_dispatching(

@@ -76,7 +76,7 @@ The runner sends the events to `POST /-/ci/attempts/<attempt_id>/events` every t
 
 The runner reports its own steps on the same stream, shaped like cuenv's task events, from the moment the attempt starts:
 
-- `tartan:checkout`: fetching and checking out the commit, and restoring the pre-baked `cue.mod/gen`. A failure shows the error as the step's output.
+- `tartan:checkout`: fetching and checking out the commit, and restoring the pre-baked `cue.mod/gen`. A fetch that fails is tried again for up to two minutes, so a forge that is slow for a moment does not cost a build. After that, the error is the step's output.
 - `tartan:cuenv`: `cuenv ci` itself, with every line it prints on stdout and stderr, so evaluation, Nix activation and fetches are visible before the first task starts.
 - `tartan:runner-log`: published by the forge, not the runner. When an attempt reaches its deadline without reporting back, the forge reads the end of the runner's own log from the VM (`tartan-attempt-bootstrap --print-log`) before destroying it. It also reads it while the attempt runs, if the runner has sent nothing 3 minutes after dispatch and every 5 minutes after that while it stays silent, so a build never shows an empty page.
 
