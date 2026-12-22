@@ -64,6 +64,9 @@ _scaleway: {
 	clusterName: "scaleway"
 	apiHost:     "kubernetes.scaleway.rawkode.cloud"
 
+	// Add 03 only after the new API endpoint and three-member cluster are healthy.
+	apiDNSNodes: ["01", "02"]
+
 	// Fixed when the cluster was created: changing it regenerates the nodes' configuration.
 	bootTalosVersion: "v1.13.14"
 
@@ -295,14 +298,16 @@ infrastructure: environments: scaleway: {
 		for k, node in _scaleway.controlPlanes {
 			// Not proxied: Cloudflare would end the TLS connection that client
 			// certificates need. One record per node.
-			"api_dns_\(k)": cloudflare_dns_record.#Resource & {
-				configuration: {
-					zone_id: _zoneID
-					name:    _scaleway.apiHost
-					type:    "A"
-					content: node.publicIP
-					ttl:     300
-					proxied: false
+			if list.Contains(_scaleway.apiDNSNodes, k) {
+				"api_dns_\(k)": cloudflare_dns_record.#Resource & {
+					configuration: {
+						zone_id: _zoneID
+						name:    _scaleway.apiHost
+						type:    "A"
+						content: node.publicIP
+						ttl:     300
+						proxied: false
+					}
 				}
 			}
 
@@ -317,7 +322,7 @@ infrastructure: environments: scaleway: {
 			}
 
 			"talos_\(k)": talos_machine.#Resource & {
-				dependsOn: ["api_dns_\(k)", "netbird_policy", if node.after != _|_ {"talos_\(node.after)"}]
+				dependsOn: [if list.Contains(_scaleway.apiDNSNodes, k) {"api_dns_\(k)"}, "netbird_policy", if node.after != _|_ {"talos_\(node.after)"}]
 				configuration: {
 					node:                            _scaleway.controlPlanes[k].publicIP
 					endpoint:                        _scaleway.endpoints[k]
