@@ -12,8 +12,6 @@ It has two nodes until a third server is available. **With two, losing either on
 
 [warpgate/](warpgate) still holds the files for the earlier Warpgate server. Nothing here deploys them.
 
-[apsides/](apsides) holds the programs that are moving from Flux to Apsides. Nothing deploys them yet.
-
 ## Plan and apply
 
 Sign in to 1Password and connect NetBird. Add your computer to the NetBird group **Rawkode Cloud operators** in its dashboard.
