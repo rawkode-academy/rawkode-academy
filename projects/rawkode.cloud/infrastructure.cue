@@ -64,6 +64,9 @@ _scaleway: {
 	clusterName: "scaleway"
 	apiHost:     "kubernetes.scaleway.rawkode.cloud"
 
+	// Add 03 only after the new API endpoint and three-member cluster are healthy.
+	apiDNSNodes: ["01", "02"]
+
 	// Fixed when the cluster was created: changing it regenerates the nodes' configuration.
 	bootTalosVersion: "v1.13.14"
 
@@ -81,6 +84,8 @@ _scaleway: {
 		// EM-A610R-NVMe, server fd8fbd1e-e4bb-4dd0-bb4d-65d10f4d3c63 in fr-par-1
 		// `after` makes configuration changes and upgrades roll one node at a time.
 		"02": {name: "rawkode-cloud-control-plane-02", publicIP: "62.210.216.237", ip: "10.78.0.12", mac: "d8:5e:d3:49:91:5c", vlan: 2347, after: "01"}
+		// EM-A610R-NVMe, server d4aa99df-feab-49f7-b000-d8190334bd6c in fr-par-1
+		"03": {name: "rawkode-cloud-control-plane-03", publicIP: "62.210.172.131", ip: "10.78.0.13", mac: "d8:5e:d3:49:99:ec", vlan: 2347, after: "02"}
 	}
 
 	// The Talos API is reached over NetBird, or on the public address when
@@ -293,14 +298,16 @@ infrastructure: environments: scaleway: {
 		for k, node in _scaleway.controlPlanes {
 			// Not proxied: Cloudflare would end the TLS connection that client
 			// certificates need. One record per node.
-			"api_dns_\(k)": cloudflare_dns_record.#Resource & {
-				configuration: {
-					zone_id: _zoneID
-					name:    _scaleway.apiHost
-					type:    "A"
-					content: node.publicIP
-					ttl:     300
-					proxied: false
+			if list.Contains(_scaleway.apiDNSNodes, k) {
+				"api_dns_\(k)": cloudflare_dns_record.#Resource & {
+					configuration: {
+						zone_id: _zoneID
+						name:    _scaleway.apiHost
+						type:    "A"
+						content: node.publicIP
+						ttl:     300
+						proxied: false
+					}
 				}
 			}
 
@@ -315,7 +322,7 @@ infrastructure: environments: scaleway: {
 			}
 
 			"talos_\(k)": talos_machine.#Resource & {
-				dependsOn: ["api_dns_\(k)", "netbird_policy", if node.after != _|_ {"talos_\(node.after)"}]
+				dependsOn: [if list.Contains(_scaleway.apiDNSNodes, k) {"api_dns_\(k)"}, "netbird_policy", if node.after != _|_ {"talos_\(node.after)"}]
 				configuration: {
 					node:                            _scaleway.controlPlanes[k].publicIP
 					endpoint:                        _scaleway.endpoints[k]
