@@ -1,0 +1,16 @@
+BEGIN { printf("RECLAIM_PROBE_READY\n"); }
+tracepoint:vmscan:mm_vmscan_memcg_reclaim_begin
+/comm == "reclaim-base" || comm == "reclaim-high"/
+{
+  @begin[tid] = nsecs;
+}
+tracepoint:vmscan:mm_vmscan_memcg_reclaim_end
+/@begin[tid]/
+{
+  $elapsed = nsecs - @begin[tid];
+  @calls[comm] = count();
+  @total_us[comm] = sum($elapsed / 1000);
+  @latency_us[comm] = hist($elapsed / 1000);
+  delete(@begin[tid]);
+}
+END { clear(@begin); }

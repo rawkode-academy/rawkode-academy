@@ -1,0 +1,158 @@
+---
+title: "How memory.high Stalls a Pod: Tracing cgroup v2 Reclaim with eBPF"
+description: "See how cgroup v2 memory.high stalls a Pod without an OOM kill, and trace synchronous reclaim on the request thread with bpftrace."
+type: guide
+publishedAt: 2026-12-13
+authors:
+  - rawkode
+technologies:
+  - kubernetes
+---
+
+import Aside from "@/components/Aside.astro";
+
+Your Pod is `Running`, restarts are sitting at `0`, CPU looks fine, and request latency is climbing anyway. Most of us reach straight for CPU throttling or network jitter when nothing got OOM-killed. On cgroup v2, though, the kernel can slow a workload down long before it ever kills a process. Once a cgroup crosses `memory.high`, the kernel pushes memory reclaim directly onto the thread that asked for the page. Nothing crashes — from your application's side, a read or allocation just takes much longer than usual.
+
+This picks up from [cgroups: From Chaos to Control](/read/cgroups-from-chaos-to-control), zooming in on a narrower debugging question: when `memory.high` events and PSI numbers start ticking up during a latency spike, how do you prove the application's own thread actually entered direct reclaim?
+
+## Where `memory.high` fits (and when Kubernetes sets it)
+
+In cgroup v2, `memory.max` is the hard ceiling. If usage hits it and the kernel can't reclaim enough memory to get back underneath, the OOM killer steps in. `memory.high` sits below that as a soft throttle boundary: crossing it triggers synchronous direct reclaim and allocation backpressure on the cgroup so the kernel can shed cache or slow allocations down without killing anything.
+
+Out of the box, Kubernetes maps `resources.limits.memory` to `memory.max` and leaves `memory.high` unset (`max`). You run into `memory.high` on a node when something explicitly configures it — kubelet's opt-in `MemoryQoS` feature, a systemd slice unit, or node-level tuning — or when an ancestor cgroup above your container is constrained. A parent slice running tight on headroom can stall a container whose own limits look generous, so always read both the container's cgroup and its ancestors on the node instead of assuming what Kubernetes wrote.
+
+## Reproducing the stall on a real kernel
+
+<Aside variant="info">
+  **Lab environment:** Alpine's `6.12.121-0-virt` Linux kernel inside an isolated QEMU 10.0.13 TCG guest (2 vCPUs, 512 MiB RAM, `psi=1`, unified cgroup v2, read-only ext4 on `virtio-blk`). Because this runs a synthetic buffered-read workload on emulated I/O rather than HTTP traffic in a Kubernetes cluster, treat the microsecond figures as evidence of the kernel mechanism, not a production latency baseline.
+</Aside>
+
+To watch `memory.high` stall a thread in isolation, I ran a small single-threaded C program (`reclaim.c`) inside a fresh cgroup for each trial, with `memory.max` set to 160 MiB and `memory.swap.max` set to `0`. Every trial used its own untouched 96 MiB file on read-only ext4, opened with `POSIX_FADV_RANDOM` so kernel read-ahead wouldn't mask page faults.
+
+Each run did two things:
+1. Walk all 96 MiB sequentially to pull the file into the page cache.
+2. Time 12,000 deterministic, randomly ordered 4 KiB `pread` calls with `CLOCK_MONOTONIC`.
+
+Only one knob changed between runs: `memory.high` stayed at `max` for the uncapped runs and dropped to **40 MiB** for the capped runs — less than half the file size, forcing the page cache to churn continuously. I ran six trials interleaved (`uncapped`, `40 MiB`, `40 MiB`, `uncapped`, `uncapped`, `40 MiB`) so timing drift wouldn't favour one side. The cgroup counters and PSI totals below cover the whole process (warmup included), while `p50` and `p99` cover only the 12,000 timed reads.
+
+| Trial | `pread` p50 | `pread` p99 | `high` events | `pgscan_direct` | `workingset_refault_file` | Memory PSI `some` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Uncapped 1 | 11.5 µs | 157.3 µs | 0 | 0 | 0 | 0 ms |
+| `memory.high` 1 | 31.2 µs | 315.1 µs | 339 | 21,696 | 7,156 | 53.3 ms |
+| `memory.high` 2 | 35.3 µs | 368.7 µs | 338 | 21,632 | 7,138 | 115.8 ms |
+| Uncapped 2 | 11.2 µs | 171.8 µs | 0 | 0 | 0 | 0 ms |
+| Uncapped 3 | 11.2 µs | 197.1 µs | 0 | 0 | 0 | 0 ms |
+| `memory.high` 3 | 30.4 µs | 269.4 µs | 339 | 21,696 | 7,142 | 87.8 ms |
+
+In all six runs, `max`, `oom`, and `oom_kill` stayed at `0`. Nobody died. Even so, capping `memory.high` at 40 MiB nearly tripled median read latency (from ~11.2 µs to ~31.2 µs as evicted file pages had to be faulted back in over 7,100 times) and pushed the median p99 across the three repeats from **171.8 µs to 315.1 µs** (roughly **1.8×**), with every capped p99 sitting comfortably above every uncapped one.
+
+Divide `pgscan_direct` by `high` events and the pattern jumps out: `21,696 / 339 = 64` pages (and `21,632 / 338 = 64`). Every time usage crossed 40 MiB, the kernel scanned and reclaimed clean file cache in 64-page (256 KiB) batches.
+
+One honest quirk worth pointing out from the raw CSV: the single slowest read across all six runs (`22.8 ms`) actually landed in `Uncapped 1`, courtesy of QEMU scheduling jitter. That's a useful reminder of why repeated p99s tell a much cleaner story than chasing the single worst `max` outlier.
+
+## The tracepoint trap: why my first trace came back empty
+
+Counters rising at the same time as latency are easy to trust on a quiet VM, but on a shared Kubernetes node you want direct proof that *your* worker thread spent time inside reclaim.
+
+On the first run I enabled ftrace on `mm_vmscan_direct_reclaim_begin` and `mm_vmscan_direct_reclaim_end`. With `pgscan_direct` sitting above 21,000, I expected the trace buffer to fill up immediately. Instead, every single trial came back with **zero** matched events.
+
+Digging into the Linux 6.12 source cleared it up. `pgscan_direct` counts pages scanned in *any* direct-reclaim context — global or per-cgroup. Global direct reclaim (`try_to_free_pages()`) fires `mm_vmscan_direct_reclaim_begin/end`, whereas cgroup reclaim takes a different entry point. When a task pushes a cgroup past `memory.high`, Linux runs [`mem_cgroup_handle_over_high()` and `reclaim_high()`](https://github.com/torvalds/linux/blob/v6.12/mm/memcontrol.c#L1887-L1910) — including on the return-to-userspace path — enters PSI memory-stall accounting, and calls [`try_to_free_mem_cgroup_pages()`](https://github.com/torvalds/linux/blob/v6.12/mm/vmscan.c#L6563-L6601). That function emits **`mm_vmscan_memcg_reclaim_begin`** and **`mm_vmscan_memcg_reclaim_end`**.
+
+Because `mem_cgroup_handle_over_high()` can run before the kernel hands control back to userspace, any timer you wrap around `pread()` (or a request handler) absorbs the reclaim stall before the call even returns.
+
+Switching ftrace to the `memcg` pair and re-running the six trials lit the trace right up: **338, 339, and 339** matched reclaim pairs on the worker in the capped runs — lining up one-for-one with `memory.events.local` — and zero in all three uncapped runs.
+
+## Tracing the worker thread with bpftrace
+
+With the right tracepoints confirmed, I ran a separate two-trial pass (one uncapped, one capped at 40 MiB) under **bpftrace 0.23.5** to capture a live per-thread latency distribution. To keep the 96 MiB warmup out of the histogram, `reclaim-bpf.c` calls `prctl(PR_SET_NAME, ...)` to rename the thread to `reclaim-base` or `reclaim-high` right after warmup finishes, then flips it to `reclaim-off` once it prints the summary.
+
+``` title="reclaim.bt"
+tracepoint:vmscan:mm_vmscan_memcg_reclaim_begin
+/comm == "reclaim-base" || comm == "reclaim-high"/
+{
+  @begin[tid] = nsecs;
+}
+
+tracepoint:vmscan:mm_vmscan_memcg_reclaim_end
+/@begin[tid]/
+{
+  $elapsed = nsecs - @begin[tid];
+  @calls[comm] = count();
+  @total_us[comm] = sum($elapsed / 1000);
+  @latency_us[comm] = hist($elapsed / 1000);
+  delete(@begin[tid]);
+}
+
+END { clear(@begin); }
+```
+
+Here is the raw `bpftrace` output from that run:
+
+```
+@calls[reclaim-high]: 113
+@latency_us[reclaim-high]:
+[128, 256)            34 |@@@@@@@@@@@@@@@@@@@@@@@@@                           |
+[256, 512)            70 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[512, 1K)              8 |@@@@@                                               |
+[1K, 2K)               1 |                                                    |
+
+@total_us[reclaim-high]: 36703
+```
+
+`reclaim-base` didn't register a single event (its `pread` p99 was `153.3 µs`). Under the 40 MiB cap (`pread` p99 `380.6 µs`), `reclaim-high` entered synchronous memcg reclaim **113 times** after warmup, totalling **36.7 ms** inside `try_to_free_mem_cgroup_pages()`, with 70 of those 113 stalls landing between **256 and 512 µs**.
+
+If you noticed that `memory.events.local` still showed `high 339` in that pass while `bpftrace` only counted `113`, both numbers are right. `bpftrace` checks `comm` live at the moment each tracepoint fires, so it skipped the ~226 reclaims that happened while warming 96 MiB past the 40 MiB cap and captured only the post-warmup phase (the timed reads plus the brief sort and print). Ftrace resolves PID names lazily when dumping its buffer, which is why all 338–339 events from that PID printed under `reclaim-lab` earlier.
+
+A few practical details if you adapt this probe for a real Linux host:
+
+- **Key `@begin` by `tid`, never by `cpu`.** A thread can migrate cores mid-reclaim; keying by CPU will drop or scramble pairs.
+- **Filter by cgroup on shared nodes.** Thread names like `java`, `node`, or `worker` collide across containers. Match `cgroup == cgroupid("/sys/fs/cgroup/...")` instead of `comm`.
+- **Keep the scope of the interval in mind.** The `begin`-to-`end` delta is wall time inside `try_to_free_mem_cgroup_pages()`, including any time the thread spends descheduled while reclaiming. It won't capture extra `memory.high` throttling sleeps outside that function, or the disk I/O required to fault evicted pages back in — both of which also show up in application latency.
+
+All of the lab scripts, C workers, `bpftrace` probe, CSV, and raw serial logs are checked into [`content/examples/cgroup-v2-reclaim`](https://github.com/rawkode-academy/rawkode-academy/tree/main/content/examples/cgroup-v2-reclaim).
+
+## What to check on a Kubernetes node
+
+<Aside variant="caution">
+  Keep production node checks strictly read-only. Never lower `memory.high` or edit cgroup files on a live cluster to try to reproduce a stall.
+</Aside>
+
+When a Pod is sluggish with zero OOM kills, work from the container's cgroup outward before blaming the whole node:
+
+1. **Locate the container's cgroup and check its limits.** Start from the container process's host PID and read `/proc/<pid>/cgroup` in the node's cgroup namespace. On a unified v2 hierarchy, the `0::` line gives you the path under `/sys/fs/cgroup`:
+
+```bash
+CG=$(awk -F: '$1 == "0" { print $3 }' /proc/<pid>/cgroup)
+CGDIR="/sys/fs/cgroup${CG}"
+cat "$CGDIR/memory.high" "$CGDIR/memory.max"
+```
+
+Check the Pod slice and QoS slice above `$CGDIR` too (`dirname "$CGDIR"`), because an ancestor hitting its own limit will squeeze everything beneath it.
+
+2. **Check whether `memory.high` is firing.** Take two snapshots of `memory.events.local` a few seconds apart while latency is elevated:
+
+```bash
+cat "$CGDIR/memory.events.local"
+```
+
+Read `high`, `max`, `oom`, and `oom_kill` individually. Prefer `memory.events.local` when present — `memory.events` rolls up child cgroups, so a Pod-level counter won't tell you which container actually hit the boundary. Keep in mind `high` counts reclaim entries, which doesn't map 1-to-1 to slow requests.
+
+3. **Inspect what's being evicted and whether tasks are stalling.** Diff `memory.stat` and `memory.pressure` over the same window:
+
+```bash
+grep -E '^(anon|file|workingset_refault_file|pgscan_direct|pgsteal_direct) ' "$CGDIR/memory.stat"
+cat "$CGDIR/memory.pressure"
+```
+
+Climbing `pgscan_direct`, `pgsteal_direct`, and `workingset_refault_file` points straight at page-cache thrashing. Comparing `anon` against `file` shows whether heap growth is crowding cache out or the workload is simply cycling through more file data than its budget allows. In `memory.pressure`, `some` (with `total` in microseconds) measures time where at least one task was stalled on memory, while `full` measures time where all non-idle tasks in the cgroup were stalled at once.
+
+4. **Confirm on the request thread with eBPF.** Counters and PSI tell you the cgroup is under pressure, but they don't name the affected thread. Under your production tracing policy — or on a disposable node running the same kernel and workload — attach `bpftrace` to `mm_vmscan_memcg_reclaim_begin` and `mm_vmscan_memcg_reclaim_end` filtered to `$CGDIR` and line up the stalls against slow requests. If those tracepoints stay quiet while latency keeps spiking, you've ruled out synchronous memcg reclaim and can move on to CPU throttling (`cpu.stat`), disk I/O (`io.pressure`), or allocator and GC pauses instead of chasing a red herring.
+
+Watching OOM kills alone misses half of how Linux enforces memory limits. Long before Kubernetes flips a Pod's status or bumps a restart counter, the kernel can make your request threads pay the cost of staying under budget. Checking `memory.events.local`, `memory.pressure`, and the `mm_vmscan_memcg_reclaim` tracepoints lets you see that tax directly instead of guessing from a healthy-looking `kubectl get pods`.
+
+## References
+
+- [Linux cgroup v2 memory controller](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory)
+- [Linux pressure stall information](https://docs.kernel.org/accounting/psi.html)
+- [Upstream vmscan tracepoint definitions](https://github.com/torvalds/linux/blob/master/include/trace/events/vmscan.h)
+- [Kubernetes resource management](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)

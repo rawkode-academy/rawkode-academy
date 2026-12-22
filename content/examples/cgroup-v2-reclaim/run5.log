@@ -1,0 +1,174 @@
+Linux (none) 6.12.121-0-virt #1-Alpine SMP PREEMPT_DYNAMIC 2026-12-07 21:12:50 x86_64 GNU/Linux
+LAB cgroup controllers: cpuset cpu io memory hugetlb pids
+[    2.386772] /dev/sda: Can't lookup blockdev
+mount: mounting /dev/sda on /mnt failed: No such file or directory
+PHASE before base-1
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+CASE base-1 samples=12000 p50_us=11.508 p95_us=44.990 p99_us=157.272 max_us=22787.690 checksum=0
+TRACE base-1
+paired=0 total_ms=0.000 max_us=0.000
+PHASE after base-1
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+ENDPHASE base-1
+PHASE before high-1
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+CASE high-1 samples=12000 p50_us=31.172 p95_us=114.473 p99_us=315.075 max_us=3148.485 checksum=0
+TRACE high-1
+paired=0 total_ms=0.000 max_us=0.000
+PHASE after high-1
+low 0
+high 339
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.36 avg60=0.06 avg300=0.01 total=53344
+full avg10=0.36 avg60=0.06 avg300=0.01 total=53344
+workingset_refault_file 7156
+pgscan_direct 21696
+pgsteal_direct 21696
+ENDPHASE high-1
+PHASE before high-2
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+CASE high-2 samples=12000 p50_us=35.315 p95_us=111.777 p99_us=368.719 max_us=2457.682 checksum=0
+TRACE high-2
+paired=0 total_ms=0.000 max_us=0.000
+PHASE after high-2
+low 0
+high 338
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=115796
+full avg10=0.00 avg60=0.00 avg300=0.00 total=115796
+workingset_refault_file 7138
+pgscan_direct 21632
+pgsteal_direct 21632
+ENDPHASE high-2
+PHASE before base-2
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+CASE base-2 samples=12000 p50_us=11.170 p95_us=42.063 p99_us=171.780 max_us=3221.029 checksum=0
+TRACE base-2
+paired=0 total_ms=0.000 max_us=0.000
+PHASE after base-2
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+ENDPHASE base-2
+PHASE before base-3
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+CASE base-3 samples=12000 p50_us=11.234 p95_us=33.387 p99_us=197.086 max_us=2063.483 checksum=0
+TRACE base-3
+paired=0 total_ms=0.000 max_us=0.000
+PHASE after base-3
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+ENDPHASE base-3
+PHASE before high-3
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+CASE high-3 samples=12000 p50_us=30.367 p95_us=97.643 p99_us=269.425 max_us=6520.715 checksum=0
+TRACE high-3
+paired=0 total_ms=0.000 max_us=0.000
+PHASE after high-3
+low 0
+high 339
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=87762
+full avg10=0.00 avg60=0.00 avg300=0.00 total=87762
+workingset_refault_file 7142
+pgscan_direct 21696
+pgsteal_direct 21696
+ENDPHASE high-3
+LAB COMPLETE
+[   13.445844] reboot: Power down
