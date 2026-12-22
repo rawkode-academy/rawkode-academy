@@ -3,7 +3,7 @@
 	"id": "pulls.tartan.rawkode.academy",
 	"name": "Pull requests",
 	"description": "Propose a branch, here or in another repository, follow it and land it by rebase, squash or fast-forward.",
-	"version": "0.5.0",
+	"version": "0.5.1",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
@@ -19,10 +19,12 @@
 			"event": "ref.updated"
 		},
 		{
-			"event": "pull.drafted"
+			"event": "pull.drafted",
+			"history": true
 		},
 		{
-			"event": "ci.run.updated"
+			"event": "ci.run.updated",
+			"history": true
 		}
 	],
 	"gates": [

@@ -1,6 +1,6 @@
 [package]
 name = "cuenv-build"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 license = "MIT"
 description = "Every cuenv CI run of a repository, from queued to passed or failed, with each attempt"

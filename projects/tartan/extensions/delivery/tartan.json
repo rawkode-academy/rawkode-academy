@@ -3,7 +3,7 @@
 	"id": "delivery.tartan.rawkode.academy",
 	"name": "Delivery",
 	"description": "An event-driven queue for milestones, claims, blockers, commit reviews and reported CI and deployment outcomes.",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [
@@ -17,10 +17,12 @@
 	},
 	"subscribe": [
 		{
-			"event": "x.issues.tartan.rawkode.academy.issue.*"
+			"event": "x.issues.tartan.rawkode.academy.issue.*",
+			"history": true
 		},
 		{
-			"event": "x.reviews.tartan.rawkode.academy.review.*"
+			"event": "x.reviews.tartan.rawkode.academy.review.*",
+			"history": true
 		}
 	],
 	"permissions": {},
