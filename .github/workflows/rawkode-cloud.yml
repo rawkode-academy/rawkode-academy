@@ -121,6 +121,7 @@ jobs:
             --source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --revision="main@sha1:$GITHUB_SHA" --output json | jq -er '.digest')
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          mkdir "$RUNNER_TEMP/released"
           "$RUNNER_TEMP/flux" pull artifact "$REPOSITORY@$digest" --output "$RUNNER_TEMP/released"
           diff -r --no-dereference projects/rawkode.cloud/gitops "$RUNNER_TEMP/released"
           printf 'Verified %s at %s@%s\n' "$GITHUB_SHA" "$REPOSITORY" "$digest" >> "$GITHUB_STEP_SUMMARY"
