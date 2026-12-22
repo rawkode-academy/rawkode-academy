@@ -68,7 +68,7 @@ participants: "signed_in"
 // GitHub sources.
 // A blocked host is not refused but dropped, so a fetch from one hangs until the deadline.
 ci: {
-	max_concurrent:        1
+	max_concurrent:        2
 	default_deadline_secs: 2700
 	// "rawkode-academy" is the monorepo itself: "<group>/*" only matches paths below the group.
 	allowed_repos: ["rawkode-academy", "rawkode-academy/*"]

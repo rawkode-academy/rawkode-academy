@@ -84,6 +84,12 @@ ci: pipelines: {
 		providers: ["tartan"]
 		tasks: [_t.image]
 	}
+	// The quick checks on Tartan CI, beside GitHub's until they have proved themselves. Then
+	// main requires them (`checks` in the repository's tartan.cue) and GitHub's go.
+	test: {
+		providers: ["tartan"]
+		tasks: [_t.rust, _t.extensions, _t.web, _t.docs]
+	}
 }
 
 tasks: [string]: hermetic: false
