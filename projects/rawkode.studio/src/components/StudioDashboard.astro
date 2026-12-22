@@ -148,9 +148,19 @@ function eventState(event: StudioEventSummary): string {
 				dashboard.isOperator ? (
 					<>
 						<section class="studio-form-panel show-schedule-panel" aria-label="Schedule a live show">
-							<p class="eyebrow">Production</p>
-							<h2>Schedule a show</h2>
-							<p>The show appears on play.rawkode.academy before it starts. Viewers see the live stream only after you press Go live in the producer room.</p>
+							<div class="dashboard-primary">
+								<div>
+									<p class="eyebrow">Production</p>
+									<h2>Go live or schedule a show</h2>
+								</div>
+								<form method="POST" action={actions.createSession}>
+									<input name="streamEnvironment" type="hidden" value="test" />
+									<input name="show" type="hidden" value="Rawkode Live" />
+									<input name="title" type="hidden" value="Instant Studio Session" />
+									<button class="button primary" type="submit">Instant Studio (Test)</button>
+								</form>
+							</div>
+							<p>Scheduled shows appear on play.rawkode.academy before they start. Viewers see the live HLS stream after you press Go Live in the studio.</p>
 							<form method="POST" action={actions.createSession} data-show-schedule-form>
 								<input name="streamEnvironment" type="hidden" value="prod" />
 								<label>
@@ -186,7 +196,8 @@ function eventState(event: StudioEventSummary): string {
 									<div class="session-actions">
 										{session.status !== "complete" ? (
 											<>
-												<a class="button primary" href={`/studio/${session.id}/producer`}>Open producer room</a>
+												<a class="button primary" href={`/studio/${session.id}/producer`}>Open studio</a>
+												<a class="button" href={`/studio/${session.id}/outputs`}>Outputs</a>
 												<a class="button" href={`/studio/${session.id}/host`}>Host</a>
 												<form method="POST" action={actions.createInvite}>
 													<input name="sessionId" type="hidden" value={session.id} />

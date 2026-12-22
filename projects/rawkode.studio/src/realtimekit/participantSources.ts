@@ -403,7 +403,62 @@ function encodeIdentityTuple(values: readonly string[]): string | undefined {
     .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-function isRealtimeKitParticipantRole(
+export function mapRealtimeKitSelfSources(
+  self: RealtimeKitParticipant | null | undefined,
+  role: RealtimeKitParticipantRole,
+  _sessionId?: string,
+): RealtimeKitParticipantSourceMapping {
+  if (!self) return { sources: [], streams: [] };
+  const identity = getRealtimeKitParticipantIdentity(self);
+  if (!identity) return { sources: [], streams: [] };
+  const encoded = encodePeerIdentity(identity);
+  if (!encoded) return { sources: [], streams: [] };
+  const cameraSourceId = `${CAMERA_SOURCE_PREFIX}${encoded}`;
+  const sources: StudioSource[] = [];
+  const streams: RealtimeKitParticipantSourceMapping["streams"] = [];
+
+  sources.push(createCameraSource(cameraSourceId, self, role, 1));
+  const cameraTracks = getCameraTracks(self);
+  if (cameraTracks.length > 0) {
+    streams.push({ sourceId: cameraSourceId, tracks: cameraTracks });
+  }
+
+  const screenEnabled = self.screenShareEnabled === true || self.screenshareEnabled === true;
+  if (screenEnabled && self.screenShareTracks) {
+    const screenSourceId = `${SCREEN_SOURCE_PREFIX}${encoded}`;
+    const videoTrack = Array.isArray(self.screenShareTracks)
+      ? self.screenShareTracks.find((track) => track.kind === "video" && track.readyState === "live")
+      : getLiveTrack(self.screenShareTracks.video ?? self.screenShareTracks.videoTrack);
+    if (videoTrack) {
+      const audioTrack = Array.isArray(self.screenShareTracks)
+        ? self.screenShareTracks.find((track) => track.kind === "audio" && track.readyState === "live")
+        : getLiveTrack(self.screenShareTracks.audio ?? self.screenShareTracks.audioTrack);
+      const participantName = self.name?.trim() || getFallbackSourceName(role, 1);
+      sources.push({
+        id: screenSourceId,
+        name: `${participantName} screen`,
+        type: "screen",
+        status: "ready",
+        color: getSourceColor(role, 1),
+        label: `${participantName} screen`,
+        settings: {
+          realtimeKitParticipantId: identity,
+          realtimeKitRole: role,
+          realtimeKitSource: "screen",
+          runtimeSource: "realtimekit",
+        },
+      });
+      streams.push({
+        sourceId: screenSourceId,
+        tracks: audioTrack ? [videoTrack, audioTrack] : [videoTrack],
+      });
+    }
+  }
+
+  return { sources, streams };
+}
+
+export function isRealtimeKitParticipantRole(
   role: string | undefined,
 ): role is RealtimeKitParticipantRole {
   return role === "guest" || role === "host" || role === "producer" || role === "program";

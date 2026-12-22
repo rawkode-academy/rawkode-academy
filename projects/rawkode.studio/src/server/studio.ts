@@ -177,6 +177,7 @@ type StudioSessionRow = {
 
 export interface StudioPublicLiveState {
 	live: boolean;
+	playbackProtocol?: "hls" | "whep";
 	playbackUrl: string | null;
 	session: {
 		id: string;
@@ -194,6 +195,7 @@ export interface StudioPublicShowLineup {
 		show: string;
 		startsAt: string;
 		startedAt: number | null;
+		playbackProtocol?: "hls" | "whep";
 		playbackUrl: string;
 	} | null;
 	upcoming: Array<{
@@ -202,6 +204,12 @@ export interface StudioPublicShowLineup {
 		show: string;
 		startsAt: string;
 	}>;
+}
+
+function detectPlaybackProtocol(playbackUrl: string): "hls" | "whep" {
+	return playbackUrl.includes(".m3u8") || playbackUrl.includes("protocol=llhls")
+		? "hls"
+		: "whep";
 }
 
 type StudioPublicShowRow = {
@@ -1073,7 +1081,7 @@ export async function getPublicStudioLiveState(
 				    AND stream_status = 'live'
 				    AND status = 'live'
 				    AND stream_heartbeat_at IS NOT NULL
-				    AND stream_heartbeat_at >= unixepoch() - 20
+				    AND (stream_heartbeat_at >= unixepoch() - 20 OR (stream_start_token LIKE 'bcast-%' AND stream_heartbeat_at >= unixepoch() - 180))
 				    AND cloudflare_stream_playback_url IS NOT NULL
 				  ORDER BY COALESCE(stream_started_at, updated_at) DESC
 				  LIMIT 1`,
@@ -1101,6 +1109,7 @@ export async function getPublicStudioLiveState(
 
 	return {
 		live: true,
+		playbackProtocol: detectPlaybackProtocol(row.cloudflare_stream_playback_url),
 		playbackUrl: row.cloudflare_stream_playback_url,
 		session: {
 			id: row.id,
@@ -1127,7 +1136,7 @@ export async function getPublicStudioShowLineup(
 				  WHERE stream_environment = 'prod'
 				    AND stream_status = 'live'
 				    AND status = 'live'
-				    AND stream_heartbeat_at >= unixepoch() - 20
+				    AND (stream_heartbeat_at >= unixepoch() - 20 OR (stream_start_token LIKE 'bcast-%' AND stream_heartbeat_at >= unixepoch() - 180))
 				    AND cloudflare_stream_playback_url IS NOT NULL
 				  ORDER BY stream_started_at DESC, updated_at DESC
 				  LIMIT 1`,
@@ -1153,6 +1162,7 @@ export async function getPublicStudioShowLineup(
 					show: live.show_title,
 					startsAt: live.starts_at,
 					startedAt: live.stream_started_at ?? null,
+					playbackProtocol: detectPlaybackProtocol(live.cloudflare_stream_playback_url),
 					playbackUrl: live.cloudflare_stream_playback_url,
 				}
 				: null,

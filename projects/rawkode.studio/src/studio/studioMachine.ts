@@ -1,5 +1,15 @@
 import { buildLowerThirdHtml } from "../lowerThird";
-import type { Bounds, SceneAction, StudioLayer, StudioScene, StudioSource, StudioState } from "../types";
+import type {
+  Bounds,
+  SceneAction,
+  SceneLayout,
+  StudioBanner,
+  StudioBrandConfig,
+  StudioLayer,
+  StudioScene,
+  StudioSource,
+  StudioState,
+} from "../types";
 import { getDynamicGridBounds, getScreenshareCameraBounds } from "./layouts";
 import { getSceneLayerStack } from "./layerStack";
 import { STUDIO_SCENE_DEFINITIONS } from "./seed";
@@ -12,7 +22,14 @@ const MAXIMUM_SCENE_NAME_LENGTH = 64;
 
 export type StudioEvent =
   | { type: "scene.select"; sceneId: string }
+  | { type: "scene.cutTo"; sceneId: string }
   | { type: "scene.take" }
+  | { type: "layout.apply"; layout: SceneLayout; focusSourceId?: string }
+  | { type: "banner.add"; text: string; subtext?: string; ticker?: boolean }
+  | { type: "banner.delete"; bannerId: string }
+  | { type: "banner.toggle"; bannerId: string }
+  | { type: "banner.clear" }
+  | { type: "brand.update"; patch: Partial<StudioBrandConfig> }
   | { type: "scene.add" }
   | { type: "scene.duplicate"; sceneId: string }
   | { type: "scene.rename"; sceneId: string; name: string }
@@ -58,8 +75,22 @@ export function reduceStudioState(state: StudioState, event: StudioEvent): Studi
   switch (event.type) {
     case "scene.select":
       return selectScene(state, event.sceneId);
+    case "scene.cutTo":
+      return cutToScene(state, event.sceneId);
     case "scene.take":
       return takePreviewToProgram(state);
+    case "layout.apply":
+      return applyStageLayout(state, event.layout, event.focusSourceId);
+    case "banner.add":
+      return addBanner(state, event.text, event.subtext, event.ticker);
+    case "banner.delete":
+      return deleteBanner(state, event.bannerId);
+    case "banner.toggle":
+      return toggleBanner(state, event.bannerId);
+    case "banner.clear":
+      return { ...state, activeBannerId: null, status: "Banner hidden" };
+    case "brand.update":
+      return updateBrand(state, event.patch);
     case "scene.add":
       return addScene(state);
     case "scene.duplicate":
@@ -1055,4 +1086,198 @@ function isCurrentGeneration(activeGeneration: number | undefined, eventGenerati
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
+}
+
+const DEFAULT_BRAND_CONFIG: StudioBrandConfig = {
+  accentColor: "#39d5c5",
+  showLogo: true,
+  showNameTags: true,
+  theme: "rawkode",
+};
+
+const MAXIMUM_BANNERS = 50;
+
+function cutToScene(state: StudioState, sceneId: string): StudioState {
+  const scene = getScene(state, sceneId);
+  if (!scene) return state;
+  const selectedLayerId = getPreferredLayerId(state, scene.id) ?? state.selectedLayerId;
+  return {
+    ...state,
+    activeStinger: undefined,
+    previewSceneId: scene.id,
+    programSceneId: scene.id,
+    selectedLayerId,
+    htmlDraft: getLayerHtml(state, selectedLayerId),
+    phase: state.isRecording ? "recording" : "designing",
+    status: `${scene.name} live on stage`,
+  };
+}
+
+function applyStageLayout(
+  state: StudioState,
+  layout: SceneLayout,
+  focusSourceId?: string,
+): StudioState {
+  if (layout === "remotion") return state;
+  const targetSceneId =
+    layout === "screenshare" || layout === "screen-only"
+      ? state.scenes.find((scene) => scene.layout === "screenshare")?.id ?? state.programSceneId
+      : layout === "solo"
+        ? state.scenes.find((scene) => scene.layout === "solo")?.id ?? state.programSceneId
+        : state.scenes.find((scene) => scene.id === "guests")?.id ??
+          state.scenes.find((scene) => scene.layout === "dynamic-grid" || scene.layout === "side-by-side" || scene.layout === "spotlight")?.id ??
+          state.programSceneId;
+  const targetScene = getScene(state, targetSceneId);
+  if (!targetScene) return state;
+
+  let nextLayers = state.layers;
+  let nextSceneLayerIds = targetScene.layerIds;
+  let nextActiveScreenShareSourceId = state.activeScreenShareSourceId;
+
+  if (layout === "screenshare" || layout === "screen-only") {
+    const preferredScreen =
+      state.sources.find((source) => source.type === "screen" && state.onStageSourceIds.includes(source.id)) ??
+      state.sources.find((source) => source.type === "screen" && source.id === state.activeScreenShareSourceId) ??
+      state.sources.find((source) => source.type === "screen" && source.status === "ready");
+    if (preferredScreen) {
+      nextActiveScreenShareSourceId = preferredScreen.id;
+      const targetLayerSet = new Set(targetScene.layerIds);
+      nextLayers = nextLayers.map((layer) =>
+        targetLayerSet.has(layer.id) && layer.type === "screen"
+          ? {
+              ...layer,
+              sourceId: preferredScreen.id,
+              label: preferredScreen.name,
+            }
+          : layer,
+      );
+    }
+  }
+
+  if (focusSourceId && layout === "solo") {
+    const focusSource = state.sources.find((source) => source.id === focusSourceId && source.type === "camera");
+    if (focusSource) {
+      const targetLayerSet = new Set(targetScene.layerIds);
+      nextLayers = nextLayers.map((layer) => {
+        if (!targetLayerSet.has(layer.id) || layer.type !== "camera") return layer;
+        return {
+          ...layer,
+          enabled: layer.sourceId === focusSourceId,
+        };
+      });
+      const alreadyInScene = nextLayers.some(
+        (layer) => targetLayerSet.has(layer.id) && layer.type === "camera" && layer.sourceId === focusSourceId,
+      );
+      if (!alreadyInScene) {
+        const layerId = `${targetScene.id}-${toIdSegment(focusSource.id)}`;
+        const newLayer: StudioLayer = {
+          id: layerId,
+          name: focusSource.name,
+          type: "camera",
+          sourceId: focusSource.id,
+          enabled: true,
+          opacity: 1,
+          bounds: { x: 48, y: 40, width: 1824, height: 1000 },
+          color: focusSource.color ?? "#39d5c5",
+          label: focusSource.label ?? focusSource.name,
+        };
+        nextLayers = [...nextLayers, newLayer];
+        nextSceneLayerIds = [...nextSceneLayerIds, layerId];
+      }
+    }
+  } else if (layout === "solo") {
+    const targetLayerSet = new Set(targetScene.layerIds);
+    nextLayers = nextLayers.map((layer) =>
+      targetLayerSet.has(layer.id) && layer.type === "camera"
+        ? { ...layer, enabled: true }
+        : layer,
+    );
+  }
+
+  const nextScenes = state.scenes.map((scene) =>
+    scene.id === targetSceneId
+      ? { ...scene, layout, layerIds: nextSceneLayerIds }
+      : scene,
+  );
+  const selectedLayerId = getPreferredLayerId({ ...state, scenes: nextScenes, layers: nextLayers }, targetSceneId) ?? state.selectedLayerId;
+  const label = layout.replaceAll("-", " ");
+  return {
+    ...state,
+    activeScreenShareSourceId: nextActiveScreenShareSourceId,
+    activeStinger: undefined,
+    layers: nextLayers,
+    scenes: nextScenes,
+    previewSceneId: targetSceneId,
+    programSceneId: targetSceneId,
+    selectedLayerId,
+    phase: state.isRecording ? "recording" : "designing",
+    status: `Layout: ${label}`,
+  };
+}
+
+function addBanner(
+  state: StudioState,
+  text: string,
+  subtext?: string,
+  ticker?: boolean,
+): StudioState {
+  const cleanText = text.trim().slice(0, 240);
+  if (!cleanText) return state;
+  const existing = state.banners ?? [];
+  if (existing.length >= MAXIMUM_BANNERS) return state;
+  const id = `banner-${crypto.randomUUID().slice(0, 8)}`;
+  const banner: StudioBanner = {
+    id,
+    text: cleanText,
+    ...(subtext?.trim() ? { subtext: subtext.trim().slice(0, 240) } : {}),
+    ...(ticker ? { ticker: true } : {}),
+  };
+  return {
+    ...state,
+    banners: [...existing, banner],
+    status: `Banner added`,
+  };
+}
+
+function deleteBanner(state: StudioState, bannerId: string): StudioState {
+  const existing = state.banners ?? [];
+  if (!existing.some((banner) => banner.id === bannerId)) return state;
+  return {
+    ...state,
+    banners: existing.filter((banner) => banner.id !== bannerId),
+    activeBannerId: state.activeBannerId === bannerId ? null : state.activeBannerId,
+    status: "Banner removed",
+  };
+}
+
+function toggleBanner(state: StudioState, bannerId: string): StudioState {
+  const existing = state.banners ?? [];
+  const banner = existing.find((candidate) => candidate.id === bannerId);
+  if (!banner) return state;
+  const nextId = state.activeBannerId === bannerId ? null : bannerId;
+  return {
+    ...state,
+    activeBannerId: nextId,
+    status: nextId ? `Showing banner: ${banner.text}` : "Banner hidden",
+  };
+}
+
+function updateBrand(state: StudioState, patch: Partial<StudioBrandConfig>): StudioState {
+  const current: StudioBrandConfig = state.brand ?? DEFAULT_BRAND_CONFIG;
+  const nextTheme = patch.theme === "dark" || patch.theme === "rawkode" || patch.theme === "minimal"
+    ? patch.theme
+    : current.theme;
+  const nextAccent = typeof patch.accentColor === "string" && /^#[0-9a-fA-F]{6}$/.test(patch.accentColor)
+    ? patch.accentColor
+    : current.accentColor;
+  return {
+    ...state,
+    brand: {
+      accentColor: nextAccent,
+      showLogo: typeof patch.showLogo === "boolean" ? patch.showLogo : current.showLogo,
+      showNameTags: typeof patch.showNameTags === "boolean" ? patch.showNameTags : current.showNameTags,
+      theme: nextTheme,
+    },
+    status: "Brand settings updated",
+  };
 }
