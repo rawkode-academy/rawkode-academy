@@ -14,6 +14,9 @@ pub const MAX_TASK_LINES: i64 = 5000;
 /// The most output lines a task's page shows: its last ones.
 pub const SHOWN_LINES: i64 = 2000;
 
+/// The most lines one statement writes: two parameters each, under the host's limit of 1000.
+const LINES_PER_INSERT: usize = 400;
+
 /// One `ci.attempt.events` batch.
 #[derive(Deserialize)]
 pub struct Batch {
@@ -41,8 +44,30 @@ pub fn apply(batch: &Batch) -> Result<(), Error> {
     if batch.seq <= last {
         return Ok(());
     }
+    // A build's log is nearly all output: a batch holds hundreds of lines. Each statement is a
+    // round trip, so the lines are written together rather than one by one.
+    let mut output: Vec<Output> = Vec::new();
     for event in &batch.events {
-        apply_event(&batch.attempt_id, event)?;
+        match output_line(event) {
+            Some((task, stream, line)) => {
+                let at = match output.iter().position(|o| o.task == task) {
+                    Some(at) => at,
+                    None => {
+                        ensure_task(&batch.attempt_id, task)?;
+                        output.push(Output {
+                            task,
+                            lines: Vec::new(),
+                        });
+                        output.len() - 1
+                    }
+                };
+                output[at].lines.push((stream, line));
+            }
+            None => apply_event(&batch.attempt_id, event)?,
+        }
+    }
+    for task in &output {
+        append(&batch.attempt_id, task)?;
     }
     sql::execute(
         "UPDATE attempt_streams SET last_seq = ? WHERE attempt_id = ?",
@@ -53,6 +78,62 @@ pub fn apply(batch: &Batch) -> Result<(), Error> {
 
 fn text(value: &Value) -> Option<&str> {
     value.as_str()
+}
+
+/// The lines a batch adds to one task's output, each with its stream.
+struct Output<'a> {
+    task: &'a str,
+    lines: Vec<(String, &'a str)>,
+}
+
+/// The task, stream and text of an output event; `None` for any other.
+fn output_line(event: &Value) -> Option<(&str, String, &str)> {
+    let category = &event["category"];
+    if category["type"] != "Task" || category["data"]["event"] != "Output" {
+        return None;
+    }
+    let data = &category["data"]["data"];
+    Some((
+        text(&data["name"])?,
+        text(&data["stream"])
+            .unwrap_or("stdout")
+            .to_ascii_lowercase(),
+        text(&data["content"]).unwrap_or_default(),
+    ))
+}
+
+/// Adds `output` to its task, up to [`MAX_TASK_LINES`], and counts every line.
+fn append(attempt: &str, output: &Output) -> Result<(), Error> {
+    let written = sql::first(
+        "SELECT lines FROM attempt_tasks WHERE attempt_id = ? AND name = ?",
+        &params![attempt, output.task],
+    )?
+    .and_then(|row| row.int("lines"))
+    .unwrap_or_default();
+    let room = usize::try_from(MAX_TASK_LINES - written).unwrap_or(0);
+    let kept = &output.lines[..output.lines.len().min(room)];
+    for lines in kept.chunks(LINES_PER_INSERT) {
+        let mut values = params![attempt, output.task].to_vec();
+        for (stream, line) in lines {
+            values.push(stream.as_str().into());
+            values.push((*line).into());
+        }
+        sql::execute(&insert_lines(lines.len()), &values)?;
+    }
+    let count = i64::try_from(output.lines.len()).unwrap_or(i64::MAX);
+    set(attempt, output.task, "lines = lines + ?", &[count.into()])
+}
+
+/// The statement that writes `count` lines of one task: the attempt and the task are its first
+/// two parameters, then each line's stream and text.
+fn insert_lines(count: usize) -> String {
+    let rows: Vec<String> = (0..count)
+        .map(|i| format!("(?1, ?2, ?{}, ?{})", 2 * i + 3, 2 * i + 4))
+        .collect();
+    format!(
+        "INSERT INTO attempt_output (attempt_id, task, stream, line) VALUES {}",
+        rows.join(", ")
+    )
 }
 
 /// A value cuenv describes as text or as a tagged object, as text.
@@ -201,23 +282,6 @@ fn apply_task_event(attempt: &str, kind: &str, data: &Value, event: &Value) -> R
                     data["duration_ms"].as_i64().into(),
                 ],
             )?;
-        }
-        "Output" => {
-            let stream = text(&data["stream"]).unwrap_or("stdout");
-            let content = text(&data["content"]).unwrap_or_default();
-            let lines = sql::first(
-                "SELECT lines FROM attempt_tasks WHERE attempt_id = ? AND name = ?",
-                &params![attempt, name],
-            )?
-            .and_then(|row| row.int("lines"))
-            .unwrap_or_default();
-            if lines < MAX_TASK_LINES {
-                sql::execute(
-                    "INSERT INTO attempt_output (attempt_id, task, stream, line) VALUES (?, ?, ?, ?)",
-                    &params![attempt, name, stream.to_ascii_lowercase(), content],
-                )?;
-            }
-            set(attempt, name, "lines = lines + 1", &[])?;
         }
         _ => {}
     }
@@ -389,6 +453,26 @@ mod tests {
         );
         assert_eq!(describe(&Value::Null), "");
         assert!(describe(&serde_json::json!({ "a": 1, "b": 2 })).contains("\"a\""));
+    }
+
+    #[test]
+    fn only_output_events_are_lines() {
+        let output = serde_json::json!({"category": {"type": "Task", "data": {
+            "event": "Output",
+            "data": {"name": "image", "stream": "Stderr", "content": "#1 done"}}}});
+        assert_eq!(
+            output_line(&output),
+            Some(("image", "stderr".to_owned(), "#1 done"))
+        );
+        let started = serde_json::json!({"category": {"type": "Task", "data": {
+            "event": "Started", "data": {"name": "image"}}}});
+        assert_eq!(output_line(&started), None);
+    }
+
+    #[test]
+    fn lines_are_written_with_one_statement() {
+        assert!(insert_lines(2).ends_with("VALUES (?1, ?2, ?3, ?4), (?1, ?2, ?5, ?6)"));
+        assert!(insert_lines(LINES_PER_INSERT).ends_with("(?1, ?2, ?801, ?802)"));
     }
 
     #[test]
