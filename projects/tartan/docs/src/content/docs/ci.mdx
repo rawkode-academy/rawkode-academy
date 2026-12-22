@@ -10,12 +10,13 @@ Tartan's native CI runs in two Rivet actors:
 - **`CiControl`** (one per forge, keyed by `forge_id`): owns the global stop/drain switch (`admissions_enabled`, `drain_cancel_inflight`), the forge-wide `max_concurrent` limit, and expirable concurrency lease slots.
 - **`CiLedger`** (one per repository, keyed by immutable `repo_id`): stores `ci_runs`, `ci_attempts`, `ci_checks`, and `ci_ingest_cursor` in per-repository SQLite, validates runner reports, stores bounded reports in object storage (`ci/reports/<repo_id>/<run_id>/<attempt_id>.json`), and emits transactional events.
 
-Checks are **strictly advisory** (`advisory: true`). Native CI never blocks Git pushes and never grants runner workloads access to the [Delivery](/delivery/) report tool.
+Checks are **strictly advisory** (`advisory: true`). Native CI itself never blocks Git pushes (the [Pull requests](/pulls/#require-checks) extension can hold a pull request until pipelines pass) and never grants runner workloads access to the [Delivery](/delivery/) report tool.
 
 ## Ledger invariants and fencing
 
 - **Immutable repository identity**: every run, attempt, and check is keyed by immutable `repo_id`, never by mutable path.
 - **Explicit base semantics**: every run records full lowercase `head_sha` and **mutually exclusive** `base_sha` or `no_base_reason` (never both, never neither).
+- **Branches are compared with `main`**: a push to a branch uses the tip of `main` as its base, whether the branch is new or not, so a check covers the whole branch and not only its last push. Pushes to `main` and tags use the commit they moved from.
 - **Idempotent ingestion and out-of-order safety**: push and manual runs deduplicate on `dedupe_key`. Older push sequence numbers (`host_seq <= ci_checks.head_seq`) never regress `ci_checks` or overwrite newer checks.
 - **Dropped-wake recovery**: `Repo` wakes `CiLedger` fire-and-forget after recording ref events; `CiLedger` also reconciles against `Repo`'s event log from `last_repo_event_seq` so dropped wakes recover automatically.
 - **Persist-before-create**: before invoking a runner backend's `create`, `CiLedger` commits `state = 'dispatching'`, `attempt_id`, `lease_token`, and `lease_expires_at_ms`. On crash or ambiguous create recovery, reconciliation always calls `find_by_attempt(attempt_id)` before retrying or failing.

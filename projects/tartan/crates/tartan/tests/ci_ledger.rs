@@ -330,6 +330,7 @@ async fn m1_ci_ledger_end_to_end() {
     test_crash_during_dispatch_recovers_via_find_by_attempt(&env).await;
     test_duplicate_and_out_of_order_ref_events(&env).await;
     test_dropped_wake_cursor_reconciliation(&env).await;
+    test_branches_are_compared_with_main(&env).await;
     test_rerun_creates_new_attempt_and_cancels_prior(&env).await;
     test_cancellation_and_timeout(&env).await;
     test_stop_and_drain_admissions_switch(&env).await;
@@ -906,6 +907,40 @@ async fn test_dropped_wake_cursor_reconciliation(env: &CiTestEnv) {
     assert!(matching[0].base_sha.is_none());
     assert_eq!(matching[0].no_base_reason.as_deref(), Some("new_ref"));
     assert_eq!(matching[0].state, "passed");
+}
+
+async fn test_branches_are_compared_with_main(env: &CiTestEnv) {
+    let ledger = ci_ledger_handle(&env.client, &env.repo_id, None).expect("ledger");
+    let push = async |host_seq, ref_name: &str, old_sha: &str, new_sha: &str| {
+        ledger
+            .send(IngestRefUpdate {
+                host_seq,
+                ref_name: ref_name.into(),
+                old_sha: old_sha.into(),
+                new_sha: new_sha.into(),
+                project_name: "web".into(),
+                project_root: ".".into(),
+                pipeline_name: "ci".into(),
+            })
+            .await
+            .expect("ingest")
+            .expect("run")
+            .run
+    };
+    // Main, and a tag, are compared with what they were.
+    let main = push(300, "refs/heads/main", SHA_C, SHA_A).await;
+    assert_eq!(main.base_sha.as_deref(), Some(SHA_C));
+    let tag = push(301, "refs/tags/v1", ZERO_SHA, SHA_A).await;
+    assert_eq!(tag.no_base_reason.as_deref(), Some("new_ref"));
+    // A branch is compared with main, both when it is new and when it is pushed to again.
+    for (seq, old, new) in [(302, ZERO_SHA, SHA_B), (303, SHA_B, SHA_C)] {
+        let run = push(seq, "refs/heads/against-main", old, new).await;
+        assert_eq!(run.base_sha.as_deref(), Some(SHA_A));
+        assert_eq!(run.no_base_reason, None);
+    }
+    for _ in 0..4 {
+        env.reconcile(&env.repo_id, false).await;
+    }
 }
 
 async fn test_rerun_creates_new_attempt_and_cancels_prior(env: &CiTestEnv) {

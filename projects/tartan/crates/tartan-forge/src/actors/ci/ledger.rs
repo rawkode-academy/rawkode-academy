@@ -20,6 +20,7 @@ use crate::actors::ci::control::{AcquireCiSlot, ReleaseCiSlot, RenewCiSlot, Slot
 use crate::actors::oci::{ListOciTagged, PromoteOciImage};
 use crate::actors::projects::ListProjects;
 use crate::actors::repo::RepoStatusQuery;
+use crate::actors::signing::CONFIG_BRANCH;
 use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::actors::{Destroy, add_column, apply_schema, key_id};
 use crate::ci::backend::{
@@ -1062,7 +1063,8 @@ impl CiLedger {
         if is_zero_sha(&head_sha) {
             return Ok((None, false));
         }
-        let (base_sha, no_base_reason) = if is_zero_sha(&input.old_sha) {
+        let topic = input.ref_name.starts_with("refs/heads/") && input.ref_name != CONFIG_BRANCH;
+        let (pushed_base, pushed_reason) = if is_zero_sha(&input.old_sha) {
             (None, Some("new_ref".to_owned()))
         } else if let Some(base) = normalize_sha(&input.old_sha) {
             (Some(base), None)
@@ -1093,6 +1095,30 @@ impl CiLedger {
                         let existing_id = text(row, 0)?;
                         return Ok((Self::load_run_detail_tx(&tx, &existing_id).await?, false));
                     }
+
+                    // A branch is compared with main, not with its last push: a check says whether
+                    // the whole branch passed, and a push that only touches a README must not
+                    // clear the failure of the push before it. Where main has moved on, that
+                    // comparison also holds main's changes, which can only run more.
+                    let main = if topic {
+                        tx.execute(
+                            "SELECT head_sha FROM ci_checks WHERE ref_name = ?
+                             ORDER BY head_seq DESC LIMIT 1",
+                            Some(vec![param_text(CONFIG_BRANCH)]),
+                        )
+                        .await?
+                        .rows
+                        .first()
+                        .map(|row| text(row, 0))
+                        .transpose()?
+                    } else {
+                        None
+                    };
+                    let (base_sha, no_base_reason) = match main {
+                        Some(main) => (Some(main), None),
+                        None if topic => (None, Some("new_ref".to_owned())),
+                        None => (pushed_base, pushed_reason),
+                    };
 
                     let now = now_ms();
                     // Check existing ci_checks head_seq for out-of-order protection.
