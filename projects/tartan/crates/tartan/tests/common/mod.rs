@@ -21,6 +21,7 @@
 // Each test binary uses part of this module.
 #![allow(dead_code)]
 
+pub mod signed;
 pub mod tt;
 
 use std::collections::{BTreeMap, HashMap};

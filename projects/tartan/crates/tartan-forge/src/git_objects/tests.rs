@@ -219,6 +219,23 @@ fn a_new_branch_of_checked_commits_reads_no_bytes() {
 }
 
 #[test]
+fn a_new_branch_hides_the_commits_of_the_others() {
+    let source = Source::new();
+    let main = source.chain(4, None);
+    let topic = source.chain(2, Some(&main[1]));
+    let elsewhere = source.chain(1, Some(&main[1]));
+    let (_dir, cache) = cache();
+    let walk = read(&source, &cache, &topic[1], &[&main[3]]);
+    assert_eq!(oids(&walk), vec![topic[1].as_str(), topic[0].as_str()]);
+    let asked = [main[3].clone(), elsewhere[0].clone(), topic[0].clone()];
+    assert_eq!(
+        cache.held("acme/api", &asked).expect("an answer"),
+        vec![main[3].clone(), topic[0].clone()],
+        "what was never fetched is left out"
+    );
+}
+
+#[test]
 fn a_new_ref_with_more_than_the_limit_is_truncated() {
     let source = Source::new();
     let chain = source.chain(WALK_LIMIT + 5, None);

@@ -8,6 +8,8 @@ Verifying Tartan signatures on pushed commits and tags (each a reference to a `a
 ### Requirement: New objects are checked after each push
 For each `ref.updated` on `refs/heads/*` or `refs/tags/*` (not deletions), the forge SHALL list the commit `new` resolves to, the annotated tag if `new` is one, and every commit in `old..new`, newest first, at most 1000, and SHALL verify those it has no stored result for, within the verification bounds. Objects with a stored result SHALL NOT be verified again. Commits beyond the limit SHALL be `not_checked`.
 
+For a branch or tag that no signing rule covers, other than `main`, the list SHALL leave out the commits that another branch or tag already holds, when that ref's own updates are all checked with nothing left over. The commit `new` resolves to is always listed. A ref the rule covers, `main` and a re-check SHALL list all of `old..new`, so the rule judges every commit it did before.
+
 #### Scenario: Fast-forward
 - **WHEN** `main` moves from `A` to `C` with `B` in between
 - **THEN** `B` and `C` are checked and `A` is not checked again
@@ -19,6 +21,14 @@ For each `ref.updated` on `refs/heads/*` or `refs/tags/*` (not deletions), the f
 #### Scenario: Branch of existing commits
 - **WHEN** a new branch is pushed at a commit already checked
 - **THEN** no commit is verified again and the ref is judged on the stored results
+
+#### Scenario: New branch from main
+- **WHEN** a branch no rule covers is created two commits ahead of an older commit of `main`
+- **THEN** only those two commits are listed, however long `main`'s history is
+
+#### Scenario: New covered branch
+- **WHEN** a branch a rule covers is created at a commit whose history is on `main`
+- **THEN** its history is listed and judged, up to the limit
 
 ### Requirement: Signature statuses
 Each checked object SHALL get one status: `verified`, `unsigned`, `bad_signature`, `signer_inactive`, `unsupported_format` (OpenPGP, SSH, or X.509 that is not a Tartan signature), `unverifiable` (the record or identity could not be fetched or proved after retries) or `not_checked`.

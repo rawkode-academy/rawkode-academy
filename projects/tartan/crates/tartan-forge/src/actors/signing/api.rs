@@ -744,7 +744,7 @@ impl Handler<RecheckSignature> for Repo {
                         .first()
                         .map(|r| integer(r, 0))
                         .transpose()?
-                        .map_or(0, |generation| generation + 1);
+                        .map_or(1, |generation| generation + 1);
                     tx.execute(
                         "INSERT OR REPLACE INTO signature_checks
                            (seq, ref_name, old, new, rule, attempts, next_at, fetched_dids,

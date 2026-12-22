@@ -86,6 +86,10 @@ pub trait GitObjectReader: Send + Sync {
         skip: &(dyn for<'s> Fn(&'s str) -> bool + Send + Sync),
     ) -> Result<crate::Walk>;
 
+    /// Those of `oids`, the most useful first, that a walk can hide without much fetching. The
+    /// first is always one of them; the rest are only when they are at hand.
+    async fn known_objects(&self, owner: &str, name: &str, oids: &[String]) -> Result<Vec<String>>;
+
     /// Reads raw commit/tag objects by OID directly from the host's cache when supported.
     /// Returns `Ok(None)` when the host prefers callers to fetch via `read_new_objects`.
     async fn read_objects(
@@ -211,6 +215,17 @@ pub trait GitHost: Send + Sync {
         limit: usize,
         skip: &(dyn for<'s> Fn(&'s str) -> bool + Send + Sync),
     ) -> Result<crate::Walk>;
+
+    /// Those of `oids`, the most useful first, that a walk can hide without much fetching. The
+    /// first is always one of them; the rest are only when they are at hand.
+    async fn known_objects(
+        &self,
+        _owner: &str,
+        _name: &str,
+        oids: &[String],
+    ) -> Result<Vec<String>> {
+        Ok(oids.to_vec())
+    }
 
     /// Reads raw commit/tag objects by OID directly when supported (`Ok(None)` falls back to
     /// [`Self::read_new_objects`]).
@@ -392,6 +407,10 @@ impl<T: GitHost + ?Sized> GitHost for Arc<T> {
         (**self).read_file(owner, name, rev, path).await
     }
 
+    async fn known_objects(&self, owner: &str, name: &str, oids: &[String]) -> Result<Vec<String>> {
+        (**self).known_objects(owner, name, oids).await
+    }
+
     async fn read_new_objects(
         &self,
         owner: &str,
@@ -554,6 +573,10 @@ impl<T: GitHost + ?Sized> GitTreeReader for T {
 
 #[async_trait]
 impl<T: GitHost + ?Sized> GitObjectReader for T {
+    async fn known_objects(&self, owner: &str, name: &str, oids: &[String]) -> Result<Vec<String>> {
+        GitHost::known_objects(self, owner, name, oids).await
+    }
+
     async fn read_new_objects(
         &self,
         owner: &str,

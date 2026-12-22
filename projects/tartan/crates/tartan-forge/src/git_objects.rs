@@ -448,6 +448,22 @@ impl GitCache {
         finish_op("list_new_objects", started, &span, result)
     }
 
+    /// Those of `oids` that the cache repository for `key` holds, without fetching. Blocking:
+    /// call it from a blocking task.
+    pub fn held(&self, key: &str, oids: &[String]) -> Result<Vec<String>> {
+        let path = self.path(key)?;
+        let lock = repository_lock(&path);
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let repo = self.open(&path)?;
+        let mut held = Vec::new();
+        for oid in oids {
+            if repo.has_object(parse_oid(oid)?) {
+                held.push(oid.clone());
+            }
+        }
+        Ok(held)
+    }
+
     /// Reads `oids` (each a listed commit or tag) from the cache repository for `key`, checking
     /// each against its id. Blocking: call it from a blocking task.
     pub fn read_objects(&self, key: &str, oids: &[String]) -> Result<Vec<RawObject>> {

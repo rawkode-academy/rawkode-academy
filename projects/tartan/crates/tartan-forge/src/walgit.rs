@@ -313,6 +313,20 @@ impl GitHost for WalgitClient {
         Ok(walk)
     }
 
+    async fn known_objects(&self, owner: &str, name: &str, oids: &[String]) -> Result<Vec<String>> {
+        let Some((first, rest)) = oids.split_first() else {
+            return Ok(Vec::new());
+        };
+        let cache = self.cache()?;
+        let (key, rest) = (format!("{owner}/{name}"), rest.to_vec());
+        let mut known = vec![first.clone()];
+        known.extend(
+            tartan_telemetry::spawn_blocking_instrumented(move || cache.held(&key, &rest))
+                .await??,
+        );
+        Ok(known)
+    }
+
     async fn read_objects(
         &self,
         owner: &str,

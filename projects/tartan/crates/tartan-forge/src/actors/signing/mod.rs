@@ -157,6 +157,8 @@ const OBJECTS_IN_FLIGHT: usize = 8;
 const NEW_SIGNERS_PER_ATTEMPT: usize = 16;
 /// Signer DIDs one update may fetch for over its life.
 const SIGNERS_PER_UPDATE: usize = 64;
+/// The most checked refs whose history one new branch is compared with.
+const CHECKED_HEADS: i64 = 200;
 /// How long a check retries before it gives up.
 const WINDOW_MS: i64 = 60 * 60 * 1000;
 /// How long an update waiting on its signers retries before it gives up.
@@ -198,6 +200,16 @@ fn row_waiting(row: &CheckRow) -> bool {
         && row.failures.iter().all(|(_, failure)| {
             failure.waiting && failure.did.as_deref().is_some_and(|did| cover.allows(did))
         })
+}
+
+/// Whether an update is judged on the commits it adds to the repository, leaving out those that
+/// another checked ref already holds. The rule must be able to judge every commit of a ref it
+/// covers, and `main` is what the rest is compared with, so those list all of `old..new`. So does
+/// a re-check, whose objects may be on other refs by now.
+fn judges_only_additions(row: &CheckRow) -> bool {
+    row.generation == 0
+        && row.ref_name != CONFIG_BRANCH
+        && !coverage(row.rule.as_deref(), &row.ref_name).is_covered()
 }
 
 /// Whether `oid` is all zeros (a ref deletion or creation).
@@ -293,8 +305,8 @@ pub(crate) struct CheckRow {
     pub(crate) fetched_dids: Vec<String>,
     pub(crate) first_attempt_at: Option<i64>,
     pub(crate) failures: Vec<(String, StoredFailure)>,
-    /// Bumped each time a re-check replaces the row, so an attempt that read an earlier
-    /// generation writes nothing over the replacement.
+    /// 0 for a push. A re-check starts at 1 and counts up each time it replaces the row, so an
+    /// attempt that read an earlier generation writes nothing over the replacement.
     pub(crate) generation: i64,
 }
 
@@ -595,6 +607,28 @@ impl Repo {
         Ok(out)
     }
 
+    /// The heads whose history a new branch need not list again: those of the branches and tags
+    /// whose updates are all checked, `main` first. A ref with an object left over (deferred,
+    /// `unverifiable` or never listed) hides nothing, so another ref's check may still settle it.
+    async fn checked_heads(&self, ctx: &Ctx<Self>) -> Result<Vec<String>> {
+        let result = ctx
+            .sql()
+            .query(
+                "SELECT head FROM ref_signing r
+                 WHERE head != ''
+                   AND ref_name NOT IN (SELECT ref_name FROM signature_checks)
+                   AND NOT EXISTS (SELECT 1 FROM update_objects u
+                                   WHERE u.seq = r.seq AND u.ref_name = r.ref_name)
+                 ORDER BY ref_name = ? DESC, seq DESC LIMIT ?",
+                Some(vec![
+                    param_text(CONFIG_BRANCH),
+                    param_integer(CHECKED_HEADS),
+                ]),
+            )
+            .await?;
+        result.rows.iter().map(|row| text(row, 0)).collect()
+    }
+
     /// One attempt at one queued row (design D8, *Bounded attempts*).
     #[tracing::instrument(
         name = "signing.attempt",
@@ -611,8 +645,20 @@ impl Repo {
         let now = now_ms();
         let first = row.first_attempt_at.unwrap_or(now);
         let node = self.node(ctx).await?;
-        let hidden: Vec<String> = row.old.iter().cloned().collect();
         let host = services()?.git_host.clone();
+        let mut hidden: Vec<String> = row.old.iter().cloned().collect();
+        if judges_only_additions(&row) {
+            let checked = self.checked_heads(ctx).await?;
+            match host
+                .known_objects(&node.git_owner, &node.git_name, &checked)
+                .await
+            {
+                Ok(known) => hidden.extend(known),
+                // The walk then lists more, and says itself what is wrong with the host.
+                Err(error) => tracing::warn!(repo = %self.id, error = %format!("{error:#}"),
+                    "could not tell which checked commits are at hand"),
+            }
+        }
         // List candidate OIDs first without reading raw payloads, then check SQLite only for
         // those candidates (avoiding loading every verified OID in the repository into RAM).
         let listed_only = host
@@ -706,14 +752,6 @@ impl Repo {
                     .await;
             }
         };
-        self.save_listing(
-            ctx,
-            &row,
-            &walk.listed,
-            walk.truncated,
-            walk.tip_not_commit.as_deref(),
-        )
-        .await?;
         // A change's revisions come from the same walk; failing to record them does not hold
         // up the signature check.
         if let Err(error) = self
@@ -739,6 +777,18 @@ impl Repo {
                 Local::Final(stored) => finals.push(stored),
                 local @ Local::Tartan { .. } => tartan.push((raw, local)),
             }
+        }
+        // Only a check that waits on the network can outlive this attempt, or be asked about
+        // while it runs; one with nothing to fetch is judged below.
+        if !tartan.is_empty() {
+            self.save_listing(
+                ctx,
+                &row,
+                &listing.listed,
+                listing.truncated,
+                listing.tip_not_commit.as_deref(),
+            )
+            .await?;
         }
         let mut fetched: Vec<String> = row.fetched_dids.clone();
         let mut costed: HashSet<String> = HashSet::new();
