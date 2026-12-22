@@ -216,11 +216,11 @@ class BackupViewModelTest {
 
     @Test
     fun aFileOverTheCapIsRefusedWithTheReadersError() {
-        harness.documents.openFailure = DernFailure.Failed("This file is larger than 50 MB.")
+        harness.documents.openFailure = DernFailure.Failed("This file is larger than 64 MB.")
 
         viewModel.chooseBackupFile()
 
-        assertEquals("This file is larger than 50 MB.", viewModel.state.value.errorMessage)
+        assertEquals("This file is larger than 64 MB.", viewModel.state.value.errorMessage)
         assertNull(viewModel.state.value.selection)
     }
 

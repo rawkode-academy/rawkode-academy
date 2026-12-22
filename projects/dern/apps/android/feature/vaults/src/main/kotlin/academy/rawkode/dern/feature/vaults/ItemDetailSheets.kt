@@ -45,7 +45,7 @@ object ItemSheetTexts {
     const val CURRENT = "Current version"
     const val HISTORY_TAG = "item-history"
     const val ADD_TITLE = "Add an encrypted attachment"
-    const val CHOOSE_FILE = "Choose a file (up to 50 MB)"
+    const val CHOOSE_FILE = "Choose a file (up to 32 MB)"
     const val OR_TEXT = "Or attach text"
     const val FILENAME = "File name"
     const val CONTENTS = "Contents"
@@ -152,7 +152,7 @@ private fun VersionRow(
 
 /**
  * Adds an encrypted attachment: a file picked through the Storage Access
- * Framework (at most 50 MB, read through a bounded stream), or typed text.
+ * Framework (at most 32 MB, read through a bounded stream), or typed text.
  * The text goes in a secret field whose keyboard does not learn it.
  */
 @OptIn(ExperimentalMaterial3Api::class)
