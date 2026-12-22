@@ -344,6 +344,7 @@ impl Actor for Repo {
             "group_name",
             "image",
             "ci_pipelines",
+            "ci_refs",
             "applied_sha",
         ] {
             crate::actors::add_column(ctx.sql(), "projects", column, "TEXT").await?;

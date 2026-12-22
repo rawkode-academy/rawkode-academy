@@ -63,15 +63,56 @@ pub struct Project {
     /// The cuenv pipelines only the forge runs: those whose providers include `tartan`.
     #[serde(default, rename = "ciPipelines", skip_serializing_if = "Vec::is_empty")]
     pub ci_pipelines: Vec<String>,
+    /// The refs a push must change to run one of those pipelines, from its `when`: full names
+    /// or globs of them. A pipeline that is not here runs for every branch and tag.
+    #[serde(default, rename = "ciRefs", skip_serializing_if = "BTreeMap::is_empty")]
+    pub ci_refs: BTreeMap<String, Vec<String>>,
 }
 
 /// The cuenv CI provider that marks a pipeline the forge runs itself.
 const NATIVE_PROVIDER: &str = "tartan";
 
+/// The refs a pipeline's `when` names, or `None` when it names none and so runs for all.
+fn trigger_refs(pipeline: &dyn rscue_core::ValueView) -> Option<Vec<String>> {
+    use rscue_core::{ValueView, ValueViewExt};
+    fn concrete(value: &dyn ValueView) -> &dyn ValueView {
+        value.default_view().unwrap_or(value)
+    }
+    let when = pipeline.lookup_field("when").map(concrete)?;
+    let names = |field: &str, prefix: &str| -> Vec<String> {
+        let Some(value) = when.lookup_field(field).map(concrete) else {
+            return Vec::new();
+        };
+        value
+            .as_str()
+            .map(str::to_owned)
+            .into_iter()
+            .chain(
+                value
+                    .iter_list()
+                    .filter_map(|item| concrete(item).as_str().map(str::to_owned)),
+            )
+            .map(|name| format!("{prefix}{name}"))
+            .collect()
+    };
+    let mut refs = names("branch", "refs/heads/");
+    refs.extend(names("tag", "refs/tags/"));
+    if refs.is_empty() {
+        return None;
+    }
+    let pull_request = when.lookup_field("pullRequest").map(concrete);
+    if pull_request.is_some_and(|value| value.as_bool() != Some(false)) {
+        refs.push("refs/heads/**".to_owned());
+    }
+    refs.sort();
+    refs.dedup();
+    Some(refs)
+}
+
 /// The pipelines of a cuenv project whose providers include [`NATIVE_PROVIDER`]. A pipeline's
 /// own `providers` replaces `ci.providers`, as in cuenv; an empty list falls back to it.
 /// Names that could not name a project are left out, as they reach URLs and event data.
-fn native_pipelines(project: &dyn rscue_core::ValueView) -> Vec<String> {
+fn native_pipelines(project: &dyn rscue_core::ValueView) -> BTreeMap<String, Option<Vec<String>>> {
     use rscue_core::{ValueView, ValueViewExt};
     fn concrete(value: &dyn ValueView) -> &dyn ValueView {
         value.default_view().unwrap_or(value)
@@ -87,13 +128,13 @@ fn native_pipelines(project: &dyn rscue_core::ValueView) -> Vec<String> {
             .unwrap_or_default()
     }
     let Some(ci) = project.lookup_field("ci").map(concrete) else {
-        return Vec::new();
+        return BTreeMap::new();
     };
     let global = providers(ci.lookup_field("providers"));
     let Some(pipelines) = ci.lookup_field("pipelines").map(concrete) else {
-        return Vec::new();
+        return BTreeMap::new();
     };
-    let mut names: Vec<String> = pipelines
+    pipelines
         .iter_fields()
         .filter(|(info, _)| !info.is_definition && !info.is_hidden)
         .filter(|(info, _)| valid_project_name(&info.label))
@@ -102,11 +143,8 @@ fn native_pipelines(project: &dyn rscue_core::ValueView) -> Vec<String> {
             let effective = if own.is_empty() { &global } else { &own };
             effective.iter().any(|provider| provider == NATIVE_PROVIDER)
         })
-        .map(|(info, _)| info.label)
-        .collect();
-    names.sort();
-    names.dedup();
-    names
+        .map(|(info, pipeline)| (info.label, trigger_refs(concrete(pipeline))))
+        .collect()
 }
 
 /// What discovery found: the projects, by name, and what kept other directories from being
@@ -189,12 +227,17 @@ fn discover_blocking(
                             .filter(|value| !value.is_empty())
                             .map(str::to_owned)
                     };
+                    let pipelines = native_pipelines(&output.value);
                     named.entry(name.to_owned()).or_default().push(Project {
                         name: name.to_owned(),
                         root: dir.clone(),
                         display_name: label("displayName"),
                         group: label("group"),
-                        ci_pipelines: native_pipelines(&output.value),
+                        ci_pipelines: pipelines.keys().cloned().collect(),
+                        ci_refs: pipelines
+                            .into_iter()
+                            .filter_map(|(name, refs)| Some((name, refs?)))
+                            .collect(),
                     });
                 }
                 Some(name) => problems.push(format!(
@@ -344,7 +387,7 @@ mod tests {
             ),
             (
                 "apps/chat/env.cue",
-                "package cuenv\ndisplayName: \"Chat Room\"\nname: \"chat\"\nci: {\n\tproviders: [\"github\"]\n\tpipelines: {\n\t\tdefault: tasks: []\n\t\timage: providers: [\"tartan\"]\n\t\t_hidden: providers: [\"tartan\"]\n\t}\n}\n",
+                "package cuenv\ndisplayName: \"Chat Room\"\nname: \"chat\"\nci: {\n\tproviders: [\"github\"]\n\tpipelines: {\n\t\tdefault: tasks: []\n\t\timage: {\n\t\t\tproviders: [\"tartan\"]\n\t\t\twhen: branch: [\"main\"]\n\t\t}\n\t\ttest: {\n\t\t\tproviders: [\"tartan\"]\n\t\t\twhen: {\n\t\t\t\tbranch: \"main\"\n\t\t\t\ttag: \"v*\"\n\t\t\t\tpullRequest: true\n\t\t\t}\n\t\t}\n\t\t_hidden: providers: [\"tartan\"]\n\t}\n}\n",
             ),
             (
                 "apps/web/env.cue",
@@ -367,7 +410,18 @@ mod tests {
                     root: "apps/chat".into(),
                     display_name: Some("Chat Room".into()),
                     group: Some("Applications".into()),
-                    ci_pipelines: vec!["image".into()],
+                    ci_pipelines: vec!["image".into(), "test".into()],
+                    ci_refs: BTreeMap::from([
+                        ("image".into(), vec!["refs/heads/main".into()]),
+                        (
+                            "test".into(),
+                            vec![
+                                "refs/heads/**".into(),
+                                "refs/heads/main".into(),
+                                "refs/tags/v*".into(),
+                            ],
+                        ),
+                    ]),
                 },
                 Project {
                     name: "web-site".into(),
@@ -375,6 +429,7 @@ mod tests {
                     display_name: None,
                     group: Some("Applications".into()),
                     ci_pipelines: vec!["default".into()],
+                    ci_refs: BTreeMap::new(),
                 },
             ]
         );
