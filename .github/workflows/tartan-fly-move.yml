@@ -13,6 +13,11 @@ on:
         type: choice
         options: [status, logs, start, move, cleanup, destroy]
         default: status
+      app:
+        description: "status, logs: the forge, or the Rivet engine cluster behind it"
+        type: choice
+        options: [forge, engine]
+        default: forge
       machine:
         description: "destroy: the id of the stopped machine to destroy (its volume is kept)"
         type: string
@@ -69,6 +74,8 @@ jobs:
       - uses: superfly/flyctl-actions/setup-flyctl@master
       - name: Show the machines, their events and volumes
         if: inputs.action == 'status'
+        env:
+          FLY_APP: ${{ inputs.app == 'engine' && 'rawkode-academy-tartan-engine' || 'rawkode-academy-tartan' }}
         run: |
           set -uo pipefail
           flyctl status --app "$FLY_APP"
@@ -80,6 +87,7 @@ jobs:
       - name: Fetch the recent logs, encrypted to the recipient's key
         if: inputs.action == 'logs'
         env:
+          FLY_APP: ${{ inputs.app == 'engine' && 'rawkode-academy-tartan-engine' || 'rawkode-academy-tartan' }}
           RECIPIENT: ${{ inputs.recipient }}
         run: |
           set -euo pipefail
@@ -87,8 +95,12 @@ jobs:
           printf '%s' "$RECIPIENT" | base64 -d > "$RUNNER_TEMP/recipient.pem"
           openssl pkey -pubin -in "$RUNNER_TEMP/recipient.pem" -noout
           mkdir -p fly-logs
-          flyctl logs --app "$FLY_APP" --no-tail > "$RUNNER_TEMP/logs.txt" 2>&1 || true
-          openssl rand -out "$RUNNER_TEMP/key.bin" 32
+          # Fly returns the last 100 lines of a query, so each machine is asked for its own.
+          for machine in $(flyctl machines list --app "$FLY_APP" --json | jq -r '.[].id'); do
+            flyctl logs --app "$FLY_APP" --machine "$machine" --no-tail || true
+          done > "$RUNNER_TEMP/logs.txt" 2>&1
+          # Hex: openssl reads a password file up to its first newline, which random bytes can hold.
+          openssl rand -hex -out "$RUNNER_TEMP/key.bin" 32
           openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/logs.txt" -out fly-logs/logs.enc -pass "file:$RUNNER_TEMP/key.bin"
           openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/recipient.pem" -pkeyopt rsa_padding_mode:oaep \
             -in "$RUNNER_TEMP/key.bin" -out fly-logs/key.enc
