@@ -3,7 +3,17 @@
 # node's disk. A write is acknowledged once two of the three have it on disk.
 #
 # The cluster has two nodes, so one of them runs two instances. If that node stops, so does
-# Tartan until it is back; nothing already saved is lost. A third node removes that.
+# Tartan until it is back; nothing already saved is lost. If its disk is lost, two of the three
+# copies are gone and the engine doesn't serve again until they are restored (engine-backup.sh).
+# A third node removes both.
+#
+# To restore lost disks, without a release, because Tartan is down:
+#   1. flux suspend kustomization tartan
+#   2. kubectl scale statefulset tartan-engine --replicas=0
+#   3. kubectl delete pvc data-tartan-engine-<n>, for each lost disk only
+#   4. kubectl set env statefulset/tartan-engine -c restore TARTAN_ENGINE_RESTORE=<hour, UTC>
+#   5. kubectl scale statefulset tartan-engine --replicas=3
+#   6. flux resume kustomization tartan, once Tartan is back
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -40,6 +50,34 @@ spec:
           labelSelector:
             matchLabels:
               app.kubernetes.io/name: tartan-engine
+      initContainers:
+        - name: restore
+          image: ghcr.io/rawkode-academy/tartan:448cbe4ce6eae24334a271861b1481f49e807213
+          command: ["bash", "/etc/tartan/disks/engine-restore.sh"]
+          envFrom:
+            - configMapRef:
+                name: tartan-engine-env
+          env:
+            - name: TARTAN_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tartan
+                  key: TARTAN_S3_ACCESS_KEY
+            - name: TARTAN_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tartan
+                  key: TARTAN_S3_SECRET_KEY
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/tartan
+            - name: disks
+              mountPath: /etc/tartan/disks
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
       containers:
         - name: engine
           # Fixed, so releasing the forge doesn't restart the engine. Change it when the image's
@@ -104,6 +142,41 @@ spec:
               memory: 1Gi
             limits:
               memory: 3Gi
+        - name: backup
+          image: ghcr.io/rawkode-academy/tartan:448cbe4ce6eae24334a271861b1481f49e807213
+          command: ["bash", "/etc/tartan/disks/engine-backup.sh"]
+          envFrom:
+            - configMapRef:
+                name: tartan-engine-env
+          env:
+            - name: TARTAN_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tartan
+                  key: TARTAN_S3_ACCESS_KEY
+            - name: TARTAN_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tartan
+                  key: TARTAN_S3_SECRET_KEY
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/tartan
+            - name: disks
+              mountPath: /etc/tartan/disks
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+      volumes:
+        - name: disks
+          configMap:
+            name: tartan-engine-disks
   volumeClaimTemplates:
     - metadata:
         name: data
