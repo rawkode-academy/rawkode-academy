@@ -149,8 +149,10 @@ describe("a link to a dialog", () => {
 		const link = w.find("a");
 		expect(link.attributes("href")).toBe("/acme/api/test/new");
 		expect(link.attributes("aria-keyshortcuts")).toBe("c");
+		const go = vi.spyOn(w.vm.$router, "push");
 		await link.trigger("click", { button: 0 });
 		expect(pageDialog.path).toBe("/acme/api/test/new");
+		expect(go, "the page behind the dialog stays").not.toHaveBeenCalled();
 		closePageDialog();
 		document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "c", bubbles: true }));
 		expect(pageDialog.path).toBe("/acme/api/test/new");
