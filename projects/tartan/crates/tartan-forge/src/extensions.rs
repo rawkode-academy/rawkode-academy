@@ -216,6 +216,15 @@ impl Extensions {
         .await
     }
 
+    /// Keeps a compiled package for the next [`Extensions::load`].
+    fn keep(&self, digest: String, loaded: Loaded) {
+        let mut state = match self.loaded.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.lru.insert(digest, loaded);
+    }
+
     async fn load_with<F, Fut>(&self, digest: &str, mut loader: F) -> Result<Loaded>
     where
         F: FnMut() -> Fut,
@@ -443,13 +452,24 @@ async fn check_and_publish(
         package: PackageInfo {
             id: package.manifest.id.clone(),
             version: package.manifest.version.clone(),
-            digest,
+            digest: digest.clone(),
             manifest: package.manifest.raw.clone(),
         },
     };
-    step(PUBLISH, "publish", forge.send(publish))
+    let published = step(PUBLISH, "publish", forge.send(publish))
         .await
-        .map_err(RegisterError::Unavailable)
+        .map_err(RegisterError::Unavailable)?;
+    // A version is installed as soon as it is registered, and compiling it is nearly all the work
+    // of either.
+    let loaded = Loaded {
+        package: Arc::new(LoadedPackage {
+            manifest: package.manifest.clone(),
+            migrations: package.migrations.clone(),
+        }),
+        component,
+    };
+    extensions.keep(digest, loaded);
+    Ok(published)
 }
 
 /// Compiles a component on a blocking thread. The outer error is the thread's, the inner one
