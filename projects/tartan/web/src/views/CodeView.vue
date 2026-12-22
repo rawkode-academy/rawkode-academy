@@ -10,10 +10,10 @@ import { RouterLink, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { card, segmented } from "styled-system/recipes";
 import { Avatar, Button } from "../components/ds/index.ts";
+import DocumentView from "../components/code/DocumentView.vue";
 import RefPicker from "../components/code/RefPicker.vue";
 import ExtSlot from "../components/ext/ExtSlot.vue";
 import ExtView from "../components/ext/ExtView.vue";
-import MarkdownView from "../components/issues/MarkdownView.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
 import Icon from "../components/ui/Icon.vue";
 import Id from "../components/ui/Id.vue";
@@ -27,7 +27,10 @@ import { codeRest, directoryAt, resolveRead } from "../lib/page-reads.ts";
 import {
 	crumbs,
 	formatBytes,
+	isAsciidoc,
+	isMarkdown,
 	parentOf,
+	readmeOf,
 	shortChange,
 	treePaths,
 	type Blob,
@@ -101,7 +104,19 @@ const page = useResource<Page | undefined>(async (signal) => {
 	const at = resolved.data.value;
 	if (!at) return;
 	for (const path of directories.keys()) if (!dirs.value.includes(path)) directories.delete(path);
-	if (mode.value === "blob") return { at, blob: await client.code.blob(org.value, repo.value, at.sha, at.path, signal) };
+	if (mode.value === "blob") {
+		try {
+			return { at, blob: await client.code.blob(org.value, repo.value, at.sha, at.path, signal) };
+		} catch (error) {
+			// A link in a document does not say whether it names a file or a directory.
+			if (!isNotFound(error) || signal.aborted) throw error;
+			await directory(at, at.path, signal).catch(() => {
+				throw error;
+			});
+			if (!signal.aborted) void router.replace({ name: "code-tree", params: route.params, hash: route.hash });
+			return;
+		}
+	}
 	return { at, listing: await directory(at, at.path, signal) };
 }, [resolved.data]);
 
@@ -158,7 +173,11 @@ const selectLine = (line: number) => {
 	void router.replace({ query: { ...route.query, L: String(line) } });
 };
 
-const isMarkdown = computed(() => /\.(md|markdown)$/i.test(page.data.value?.blob?.name ?? ""));
+const isDocument = computed(() => {
+	const name = page.data.value?.blob?.name ?? "";
+	return isMarkdown(name) || isAsciidoc(name);
+});
+const readme = computed(() => (page.data.value?.listing ? readmeOf(page.data.value.listing) : undefined));
 
 /** Extensions' renderers for this file: `file.renderer:<glob>` contributions whose glob matches. */
 const renderers = computed(() => {
@@ -168,10 +187,10 @@ const renderers = computed(() => {
 		(c) => c.slot.startsWith(RENDERER) && globMatches(c.slot.slice(RENDERER.length), blob.path),
 	);
 });
-/** The ways to view the file: each renderer, a Markdown preview, and the source. */
+/** The ways to view the file: each renderer, a document's preview, and the source. */
 const viewers = computed(() => [
 	...renderers.value.map((c) => ({ key: `${c.extension}/${c.id}`, label: c.title ?? c.extensionName, contribution: c })),
-	...(isMarkdown.value ? [{ key: "preview", label: "Preview", contribution: undefined }] : []),
+	...(isDocument.value ? [{ key: "preview", label: "Preview", contribution: undefined }] : []),
 	{ key: "code", label: "Code", contribution: undefined },
 ]);
 const chosen = ref<string | null>(null);
@@ -375,11 +394,19 @@ const styles = {
 				<p v-if="page.data.value.listing.entries.length === 0" :class="styles.notice">This directory is empty.</p>
 			</section>
 
-			<section v-if="page.data.value.listing?.readme" :class="cardStyles.root" aria-label="README">
+			<section v-if="readme" :class="cardStyles.root" aria-label="README">
 				<div :class="cardStyles.header">
-					<h2 :class="[cardStyles.title, styles.headTitle]"><Icon name="file" :size="15" /> {{ page.data.value.listing.readme.name }}</h2>
+					<h2 :class="[cardStyles.title, styles.headTitle]"><Icon name="file" :size="15" /> {{ readme.name }}</h2>
 				</div>
-				<div :class="styles.readme"><MarkdownView :source="page.data.value.listing.readme.contents" /></div>
+				<div :class="styles.readme">
+					<DocumentView
+						:org="org"
+						:repo="repo"
+						:at="page.data.value.at"
+						:path="here ? `${here}/${readme.name}` : readme.name"
+						:source="readme.contents"
+					/>
+				</div>
 			</section>
 
 			<ExtSlot v-if="page.data.value.blob" :org="org" :repo="repo" slot="file.decorator" :view="fileView" />
@@ -427,7 +454,13 @@ const styles = {
 					<ExtView :org="org" :repo="repo" :contribution="viewer.contribution" :view="fileView" />
 				</div>
 				<div v-else-if="viewer.key === 'preview'" :class="styles.readme">
-					<MarkdownView :source="page.data.value.blob.contents ?? ''" />
+					<DocumentView
+						:org="org"
+						:repo="repo"
+						:at="page.data.value.at"
+						:path="page.data.value.blob.path"
+						:source="page.data.value.blob.contents ?? ''"
+					/>
 				</div>
 				<CodeFile
 					v-else

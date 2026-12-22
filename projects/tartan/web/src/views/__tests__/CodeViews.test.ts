@@ -423,3 +423,49 @@ test("a conflicted change's diff leaves out Jujutsu's bookkeeping", async () => 
 	expect(wrapper.text()).not.toContain(".jjconflict");
 	expect(wrapper.text()).toContain("Side 1: 0 files changed");
 });
+
+test("an AsciiDoc file shows its preview, with its includes, and its links stay in the app", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper, router } = await mountAt("/acme/api/-/blob/main/docs/handbook.adoc");
+	await settleUntil(() => wrapper.find("[data-testid=asciidoc]").exists());
+	const text = wrapper.find("[data-testid=asciidoc]").text();
+	expect(text).toContain("The service has no authentication of its own.");
+	expect(text).toContain("pub fn routes()");
+	expect(text).not.toContain("mod tests");
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/blob/${tip!.sha}/docs/parts/configuration.adoc`);
+	await wrapper.find("[data-testid=asciidoc] a[data-repo-link]").trigger("click");
+	await settleUntil(() => router.currentRoute.value.path !== "/acme/api/-/blob/main/docs/handbook.adoc");
+	expect(router.currentRoute.value.path).toBe("/acme/api/-/blob/main/docs/guide.md");
+});
+
+test("an AsciiDoc README the Git host's listing leaves out is read and shown", async () => {
+	const { fetch } = gateway();
+	const answer = fetch.getMockImplementation()!;
+	fetch.mockImplementation(async (input, init) => {
+		const url = String(input);
+		if (url.includes("/code/tree/")) {
+			const entry = { name: "README.adoc", type: "blob", mode: "100644", size: 9, sha: "1" };
+			return Response.json({ ref: "main", sha: tip!.sha, path: "", entries: [entry] });
+		}
+		if (url.includes(`/code/blob/${tip!.sha}/README.adoc`)) return Response.json({ contents: "Hello from *AsciiDoc*." });
+		return answer(input, init);
+	});
+	setAccount(sampleOwner());
+	for (const path of ["/acme/api", "/acme/api/-/tree"]) {
+		const { wrapper } = await mountAt(path);
+		await settleUntil(() => wrapper.find("[data-testid=asciidoc]").exists());
+		expect(wrapper.find("[aria-label=README]").text()).toContain("README.adoc");
+		expect(wrapper.find("[data-testid=asciidoc]").text()).toBe("Hello from AsciiDoc.");
+		wrapper.unmount();
+	}
+});
+
+test("a file address that names a directory opens the directory", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper, router } = await mountAt("/acme/api/-/blob/main/docs");
+	await settleUntil(() => wrapper.find("[aria-label=Directory]").exists());
+	expect(router.currentRoute.value.path).toBe("/acme/api/-/tree/main/docs");
+	expect(wrapper.find("[aria-label=Directory]").text()).toContain("guide.md");
+});

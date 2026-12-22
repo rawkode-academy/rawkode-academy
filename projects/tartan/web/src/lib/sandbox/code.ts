@@ -92,6 +92,39 @@ curl http://127.0.0.1:8080/health
 \`\`\`
 `;
 
+const HANDBOOK = `= Operations handbook
+:toc:
+
+How to run the service, and what it answers.
+
+TIP: New here? Start with link:guide.md[the short guide].
+
+include::parts/configuration.adoc[leveloffset=+1]
+
+== Routes
+
+The service answers these, as <<_configuration,configured>> above. The list comes from
+link:../src/lib.rs[the source]:
+
+[source,rust]
+----
+include::../src/lib.rs[lines=1..4]
+----
+`;
+
+const CONFIGURATION = `= Configuration
+
+.Settings
+[cols="1,1,2",options="header"]
+|===
+| Setting | Default | What it does
+| \`ADDRESS\` | \`127.0.0.1:8080\` | Where the service listens.
+| \`LOG\` | \`info\` | How much it logs.
+|===
+
+WARNING: The service has no authentication of its own.
+`;
+
 /** A time `days` (and an hour) before the sandbox started, so the history reads as recent. */
 const at = (days: number) => new Date(Date.now() - 3_600_000 - days * 86_400_000).toISOString();
 
@@ -219,6 +252,8 @@ const third = make("third", second.commit.sha, 0, "Document the layout", "", nul
 	...second.files,
 	"README.md": README_2,
 	"docs/guide.md": GUIDE,
+	"docs/handbook.adoc": HANDBOOK,
+	"docs/parts/configuration.adoc": CONFIGURATION,
 	...DECISIONS,
 });
 
