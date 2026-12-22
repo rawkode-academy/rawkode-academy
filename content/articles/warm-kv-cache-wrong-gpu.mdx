@@ -1,0 +1,45 @@
+---
+title: "When a Warm KV Cache Sends You to the Wrong GPU"
+description: "Design a two-replica Kubernetes inference benchmark that finds when waiting behind a warm prefix costs more than recomputing it on a cold GPU."
+type: guide
+draft: true
+publishedAt: 2026-12-13
+authors:
+  - rawkode
+technologies:
+  - kubernetes
+---
+
+Two vLLM replicas serve the same model. Pod A holds the KV blocks for a long prefix and has a queue. Pod B is idle but has never seen the prefix. If the router sends you to A, you save prefill work. If it sends you to B, you can start that work sooner. Which gets a token onto the wire first?
+
+That is the part of inference routing a cache-hit graph cannot answer. A better hit rate can come with a worse p99 if the router keeps feeding the same busy replica. The experiment below is a proposed benchmark, not a report of measured GPU results.
+
+## What the router actually knows
+
+[vLLM prefix caching](https://docs.vllm.ai/en/stable/design/prefix_caching/) reuses KV blocks for a matching prefix. For the full-attention model in this test, reuse is based on contiguous full blocks starting at the beginning. The hash includes the preceding prefix, not just the bytes in one block. Use the served model's tokenizer and chat template to build the test prompts. Equal text length isn't equal token length, and a one-token difference near the start can change every downstream block key. Reuse avoids some prompt computation; it does not make generation free.
+
+In [llm-d's precise routing guide](https://llm-d.ai/docs/well-lit-paths/foundations/precise-prefix-cache-routing), each model Pod emits KV block events, the router indexes them and tokenizes the incoming prompt for lookup. The affinity filter narrows the candidate set; the token-load scorer ranks the remaining endpoints. The guide's filter also has a load-dependent escape from the warm set based on calibrated `peakPrefillThroughput`. Removing just the load scorer is therefore **not** an affinity-only experiment. Exact indexing is also a description of the data source, not a guarantee of fresh state or a reservation on the GPU.
+
+The question to test is whether the extra wait on A exceeds the prefill time saved by its cache. As a first approximation, compare the warm-minus-cold difference in queue delay with the cold-minus-warm difference in prefill. That is not a scoring formula: batching changes both terms, and render time, dispatch, and the first decode iteration also contribute to client TTFT.
+
+## Use the same two Pods for three routing policies
+
+Use one model that fits on one accelerator and two identical replicas. Keep GPU assignment, dtype, tokenizer and model revisions, tensor parallelism, batch and context settings, and generation limits fixed. Disable autoscaling, speculative decoding, remote KV sharing, and offload for this experiment. Keep local prefix caching and event production on in every arm. Pin Kubernetes and Gateway API Inference Extension versions, the llm-d guide commit and router manifest, and the vLLM image digest. The reference overlay uses a particular model, hardware and `peakPrefillThroughput`; don't carry that calibration over to different hardware. Match the router's `tokenProcessorConfig.blockSizeTokens` to vLLM's `--block-size`. For policy replay, use one router replica and send background and probe traffic through that same router; its in-flight token accounting is process-local. Keep the deliberately forced-endpoint decision probe separate from this replay.
+
+| Policy | What it isolates |
+| --- | --- |
+| Round robin | An explicit per-request selector that ignores residency and load. Do not assume a Kubernetes Service with pooled connections provides per-request round robin. |
+| Affinity only | Pick the endpoint with the longest matching resident prefix, with a fixed tie policy. Use a controlled test selector over the same index or scripted placement for the isolated probe. Do not call this an unmodified llm-d affinity filter. |
+| Affinity plus load | Measure the pinned llm-d precise profile, with its saturation escape and token-load scoring enabled. Record which candidates the filter retained and which endpoint was picked. |
+
+Keep the common request path the same where possible. For the first policy comparison, hold tokenization and index collection constant and vary only the selector. Separately measure the full deployment cost if the production baseline would not render before routing. Otherwise a change in render latency can look like a change in scheduling quality.
+
+## First find the crossover, then replay the workload
+
+Start with a decision probe. Seed one shared synthetic prefix only on A, confirm B is cold, and apply unrelated background load to A. For each level of background load, repeat the exact target trace in matched trials forced to A or B. Re-seed to the same initial state each time; a call to B can make the next cold trial warm. Verify both the router's prediction and the server's observed cached tokens. Rotate replica roles and trial order to reduce hardware and run-order bias.
+
+Then test the three policies with an open-loop arrival trace and no forced target routing. Vary prefix reuse and offered rate independently; include a no-reuse control with the same token lengths. Keep prompts and arrivals identical across policies, with repeated runs and separate cold-start and steady-state windows. That second phase matters: a routing policy changes which replica warms next, so a single forced-choice result is not a fleet result.
+
+Measure client TTFT from send to **first generated token**, not the first SSE framing event. Record request class, picked endpoint, offered rate, completion status, inter-token gaps, and successes meeting the declared latency targets per second. Report per-class tail distributions alongside errors, timeouts and sample sizes. Dropping timed-out requests from a latency plot can make the worst policy look fastest. Cross-check queue and prefill time, cache hits and preemptions in [vLLM production metrics](https://docs.vllm.ai/en/stable/usage/metrics/), and predicted versus delivered cache reuse with [llm-d router metrics](https://llm-d.ai/docs/operations/observability/router-metrics). A prefix hit fraction counts tokens, not requests.
+
+The result worth publishing is a crossover plot with comparable load: where the warm replica stops winning, whether the load-aware router notices, and what the decision does to tail latency for the other requests. If no crossover appears within the tested range, show that range. An improvement in cache hits alone doesn't answer the question.
