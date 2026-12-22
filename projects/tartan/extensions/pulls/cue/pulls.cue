@@ -10,7 +10,7 @@ import "list"
 // An installation of Pull requests on a repository.
 #Extension: {
 	id:       "pulls.tartan.rawkode.academy"
-	version:  "0.2.0"
+	version:  "0.3.0"
 	settings: #Settings
 }
 

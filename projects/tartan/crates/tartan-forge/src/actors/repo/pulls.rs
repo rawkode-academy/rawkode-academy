@@ -79,20 +79,54 @@ async fn insert(
         .first()
         .ok_or_else(|| anyhow::anyhow!("draft missing after insert"))?;
     let number = integer(row, 0)?;
-    if inserted {
-        let event = json!({
-            "number": number,
-            "author": draft.author,
-            "base": draft.base,
-            "head": draft.head,
-        });
-        append(tx, source, "pull.drafted", event).await?;
-    }
+    announce(tx, source).await?;
     Ok((
         number,
         serde_json::from_str::<Draft>(&text(row, 1)?)?,
         inserted,
     ))
+}
+
+/// Appends `pull.drafted` for every draft whose whole content is not in the log yet, oldest
+/// first, so that a pull request extension takes them over with their numbers. Drafts from
+/// before the event carried it are appended again, with the time they were opened.
+async fn announce(tx: &rivetkit::SqliteTransaction, source: &str) -> Result<()> {
+    let drafts = tx
+        .execute(
+            "SELECT number, draft,
+                    (SELECT MIN(at_ms) FROM _tartan_events
+                     WHERE type='pull.drafted' AND json_extract(data,'$.number')=number)
+             FROM draft_pulls WHERE announced IS NULL ORDER BY number",
+            None,
+        )
+        .await?;
+    for row in &drafts.rows {
+        let mut event: serde_json::Value = serde_json::from_str(&text(row, 1)?)?;
+        event["number"] = json!(integer(row, 0)?);
+        if let Ok(opened_ms) = integer(row, 2) {
+            event["opened_ms"] = json!(opened_ms);
+        }
+        append(tx, source, "pull.drafted", event).await?;
+    }
+    if !drafts.rows.is_empty() {
+        tx.execute(
+            "UPDATE draft_pulls SET announced=1 WHERE announced IS NULL",
+            None,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+impl Repo {
+    /// Announces the drafts opened before `pull.drafted` carried their content.
+    pub(super) async fn announce_drafts(&self, ctx: &Ctx<Self>) -> Result<()> {
+        let source = self.source();
+        crate::sql::run_tx(ctx.sql(), "announce_drafts", move |tx| async move {
+            announce(&tx, &source).await
+        })
+        .await
+    }
 }
 
 /// Look up a draft by its repository-local number.

@@ -7,14 +7,15 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tartan_forge::{
-    DRAFTS_PAGE_MAX, Draft, ListDrafts, NodeInfo, OpenDraft, ReadDraft, git_host_browse,
-    repo_handle,
+    DRAFTS_PAGE_MAX, Draft, InstallationQuery, ListDrafts, NodeInfo, OpenDraft, ReadDraft,
+    git_host_browse, repo_handle,
 };
 
 use crate::{
     ApiError,
     access::Principal,
     code_routes::{is_full_sha, location},
+    extension_routes::{Operation, call_extension},
     gateway::GatewayState,
 };
 
@@ -84,7 +85,19 @@ fn fields(number: i64, draft: Draft) -> Value {
     })
 }
 
-pub(crate) async fn open_draft(
+/// The extension that keeps pull requests where it is installed. Core keeps drafts only for
+/// repositories without it.
+const EXTENSION: &str = "pulls.tartan.rawkode.academy";
+
+/// A draft and where its page is, under the repository's `/-/`.
+pub(crate) struct Opened {
+    pub(crate) number: i64,
+    pub(crate) draft: Draft,
+    pub(crate) page: String,
+}
+
+/// Opens a draft in the pull request extension, or in core where it is not installed.
+pub(crate) async fn propose(
     state: &GatewayState,
     repo: &NodeInfo,
     principal: &Principal,
@@ -92,7 +105,67 @@ pub(crate) async fn open_draft(
     head: String,
     title: String,
     body: String,
-) -> Result<(i64, Draft, bool), ApiError> {
+) -> Result<Opened, ApiError> {
+    let installed = repo_handle(&state.client, &repo.id, repo.pool.clone())?
+        .send(InstallationQuery {
+            project: String::new(),
+            extension_id: EXTENSION.to_owned(),
+        })
+        .await?;
+    if installed.is_none() {
+        let (number, draft) = open_draft(state, repo, principal, base, head, title, body).await?;
+        return Ok(Opened {
+            number,
+            draft,
+            page: format!("pulls/{number}"),
+        });
+    }
+    let Json(reply) = call_extension(
+        state,
+        repo,
+        "",
+        EXTENSION,
+        Operation {
+            kind: "tools",
+            name: "open".to_owned(),
+            pin: None,
+            allow_grant: false,
+        },
+        json!({"base": base, "head": head, "title": title, "body": body, "draft": true}),
+        principal,
+    )
+    .await?;
+    opened(&reply["pull"])
+        .ok_or_else(|| ApiError::Upstream("the pull request extension answered no draft".into()))
+}
+
+fn opened(pull: &Value) -> Option<Opened> {
+    let text = |key: &str| pull[key].as_str().map(str::to_owned);
+    let number = pull["number"].as_i64()?;
+    Some(Opened {
+        number,
+        draft: Draft {
+            author: pull["author"]["account"].as_str()?.to_owned(),
+            title: text("title")?,
+            body: text("body")?,
+            base: text("base")?,
+            head: text("head")?,
+            base_sha: text("base_sha")?,
+            head_sha: text("head_sha")?,
+        },
+        page: format!("x/{EXTENSION}/{number}"),
+    })
+}
+
+async fn open_draft(
+    state: &GatewayState,
+    repo: &NodeInfo,
+    principal: &Principal,
+    base: String,
+    head: String,
+    title: String,
+    body: String,
+) -> Result<(i64, Draft), ApiError> {
     if !principal.rights.read || !principal.rights.write {
         return Err(ApiError::Forbidden("drafts require read and write".into()));
     }
@@ -123,7 +196,7 @@ pub(crate) async fn open_draft(
         base_sha,
         head_sha,
     };
-    let (number, existing, created) = repo_handle(&state.client, &repo.id, repo.pool.clone())?
+    let (number, existing, _) = repo_handle(&state.client, &repo.id, repo.pool.clone())?
         .send(OpenDraft(draft.clone()))
         .await?;
     if existing != draft {
@@ -131,7 +204,7 @@ pub(crate) async fn open_draft(
             "draft #{number} already exists for these branches"
         )));
     }
-    Ok((number, existing, created))
+    Ok((number, existing))
 }
 
 pub(crate) async fn open(
@@ -145,16 +218,11 @@ pub(crate) async fn open(
     }
     let req: Request = serde_json::from_slice(body)
         .map_err(|_| ApiError::BadRequest("invalid draft fields".into()))?;
-    let (number, existing, created) = open_draft(
+    let Opened { number, draft, .. } = propose(
         state, repo, principal, req.base, req.head, req.title, req.body,
     )
     .await?;
-    let status = if created {
-        StatusCode::CREATED
-    } else {
-        StatusCode::OK
-    };
-    Ok((status, view(number, existing)).into_response())
+    Ok((StatusCode::CREATED, view(number, draft)).into_response())
 }
 
 pub(crate) async fn read(
@@ -195,6 +263,22 @@ pub(crate) async fn list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_extension_s_answer() {
+        let mut pull = json!({
+            "number": 22, "state": "draft", "title": "Add letters", "body": "",
+            "author": {"account": "acct_1", "agent": "agent_1"},
+            "base": "main", "head": "topic",
+            "base_sha": "a".repeat(40), "head_sha": "b".repeat(40),
+        });
+        let read = opened(&pull).expect("a pull request");
+        assert_eq!(read.number, 22);
+        assert_eq!(read.draft.author, "acct_1");
+        assert_eq!(read.page, "x/pulls.tartan.rawkode.academy/22");
+        pull["number"] = Value::Null;
+        assert!(opened(&pull).is_none());
+    }
 
     #[test]
     fn only_short_branch_paths() {

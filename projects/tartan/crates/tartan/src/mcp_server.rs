@@ -23,7 +23,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tartan_forge::{Draft, InstallationInfo, NodeInfo, NodeKind, NodePath, ProjectInfo};
+use tartan_forge::{InstallationInfo, NodeInfo, NodeKind, NodePath, ProjectInfo};
 use tracing::Instrument as _;
 
 use crate::{
@@ -31,7 +31,7 @@ use crate::{
     auth::percent_encode,
     code_routes::is_full_sha,
     mcp_oauth::{self, GitCredentialGrant, McpSession},
-    pull_routes::is_valid_branch,
+    pull_routes::{Opened, is_valid_branch},
 };
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -85,7 +85,7 @@ pub(crate) trait McpBackend: Send + Sync {
         head: String,
         title: String,
         body: String,
-    ) -> Result<(i64, Draft), ApiError>;
+    ) -> Result<Opened, ApiError>;
 
     /// Queues a new attempt of a CI run; the caller needs write access to the repository.
     async fn rerun_ci_run(&self, repo: &NodeInfo, run_id: &str) -> Result<Value, ApiError>;
@@ -178,8 +178,8 @@ impl McpBackend for GatewayBackend<'_> {
         head: String,
         title: String,
         body: String,
-    ) -> Result<(i64, Draft), ApiError> {
-        let (number, draft, _) = crate::pull_routes::open_draft(
+    ) -> Result<Opened, ApiError> {
+        crate::pull_routes::propose(
             self.state,
             repo,
             &self.session.principal,
@@ -188,8 +188,7 @@ impl McpBackend for GatewayBackend<'_> {
             title,
             body,
         )
-        .await?;
-        Ok((number, draft))
+        .await
     }
 
     async fn rerun_ci_run(&self, repo: &NodeInfo, run_id: &str) -> Result<Value, ApiError> {
@@ -1231,7 +1230,11 @@ async fn call_open_draft_pull_request(
         Ok(v) => v,
         Err(err) => return err,
     };
-    let (number, draft) = match backend
+    let Opened {
+        number,
+        draft,
+        page,
+    } = match backend
         .open_draft(
             &repo,
             base.to_owned(),
@@ -1263,8 +1266,7 @@ async fn call_open_draft_pull_request(
             "base_sha": draft.base_sha,
             "head_sha": draft.head_sha,
             "repository": repo_str,
-            "api_url": format!("{}/-/api/tree/{repo_str}/-/pulls/{number}", backend.origin()),
-            "url": format!("{}/{repo_str}/-/pulls/{number}", backend.origin()),
+            "url": format!("{}/{repo_str}/-/{page}", backend.origin()),
         }),
         false,
     )
@@ -2181,16 +2183,16 @@ mod tests {
             head: String,
             title: String,
             _body: String,
-        ) -> Result<(i64, Draft), ApiError> {
+        ) -> Result<Opened, ApiError> {
             self.state
                 .lock()
                 .expect("lock")
                 .calls
                 .push(format!("open_draft:{base}->{head}"));
             self.maybe_err()?;
-            Ok((
-                5,
-                Draft {
+            Ok(Opened {
+                number: 5,
+                draft: tartan_forge::Draft {
                     author: "acct_alice".into(),
                     base,
                     head,
@@ -2200,7 +2202,8 @@ mod tests {
                     base_sha: "a".repeat(40),
                     head_sha: "b".repeat(40),
                 },
-            ))
+                page: "x/pulls.example.com/5".into(),
+            })
         }
 
         async fn code_refs(&self, _repo: &NodeInfo) -> Result<Value, ApiError> {
@@ -2573,12 +2576,8 @@ mod tests {
         .await;
         assert_eq!(pull["isError"], false);
         assert_eq!(
-            pull["structuredContent"]["api_url"],
-            format!("{TEST_ORIGIN}/-/api/tree/{TEST_REPO}/-/pulls/5")
-        );
-        assert_eq!(
             pull["structuredContent"]["url"],
-            format!("{TEST_ORIGIN}/{TEST_REPO}/-/pulls/5")
+            format!("{TEST_ORIGIN}/{TEST_REPO}/-/x/pulls.example.com/5")
         );
         assert!(!pull.to_string().contains(&token));
         assert!(pull["structuredContent"].get("body").is_none());

@@ -35,3 +35,13 @@ The extension SHALL refuse to land a pull request whose head is not the commit t
 
 - **WHEN** `merge` names a commit and the head branch has moved since
 - **THEN** it is refused as a conflict
+
+### Requirement: Core's drafts are taken over
+
+The extension SHALL take over the drafts that core announced before or after its installation, with their numbers, and bring each up to date with its branch.
+
+#### Scenario: Drafts from before the installation
+
+- **WHEN** the extension is installed on a repository with three drafts, of which one landed, one lost its branch and one was pushed to
+- **THEN** they are pull requests 1 to 3: merged, closed, and a draft at the pushed commit
+- **AND** the next pull request opened is number 4

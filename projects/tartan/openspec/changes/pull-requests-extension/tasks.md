@@ -14,7 +14,7 @@
 ## 3. Replace core's drafts
 
 - [x] 3.1 Extensions are asked before a push is forwarded, and a `main` that only pull requests move
-- [ ] 3.2 Move the drafts, with their numbers
-- [ ] 3.3 The hosted MCP opens pull requests through the extension
+- [x] 3.2 Move the drafts, with their numbers
+- [x] 3.3 The hosted MCP opens pull requests through the extension
 - [ ] 3.4 Delete core's draft routes, actor code and views
 - [ ] 3.5 Install it on the Academy repository

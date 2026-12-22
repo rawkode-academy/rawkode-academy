@@ -207,6 +207,47 @@ pub struct Open {
     pub draft: bool,
 }
 
+/// A draft as the forge's `pull.drafted` event tells it.
+#[derive(Debug, Deserialize)]
+pub struct Drafted {
+    number: u32,
+    author: String,
+    title: String,
+    body: String,
+    base: String,
+    head: String,
+    base_sha: String,
+    head_sha: String,
+    /// When it was opened, if that was before the event.
+    opened_ms: Option<u64>,
+}
+
+impl Drafted {
+    pub fn pull(self, announced_ms: u64) -> Pull {
+        let at = self.opened_ms.unwrap_or(announced_ms);
+        Pull {
+            number: self.number,
+            state: State::Draft,
+            title: self.title,
+            body: self.body,
+            author: Author {
+                account: self.author,
+                agent: None,
+            },
+            base: self.base,
+            head: self.head,
+            base_sha: self.base_sha,
+            head_sha: self.head_sha,
+            created_ms: at,
+            updated_ms: at,
+            job: None,
+            problem: None,
+            merged_sha: None,
+            merged_by: None,
+        }
+    }
+}
+
 /// The branches of a new pull request, resolved.
 pub struct Tips {
     pub base: String,

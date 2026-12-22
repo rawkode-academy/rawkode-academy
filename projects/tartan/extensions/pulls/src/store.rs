@@ -6,7 +6,9 @@ use tartan_ext::serde_json::{self, Value, json};
 use tartan_ext::sql::{self, Row, params};
 use tartan_ext::{EntityRef, Error, Event, SlotContext, effects, host, parse_json};
 
-use crate::model::{Author, Edit, Merge, Open, Problem, Pull, Settings, State, Tips, heads};
+use crate::model::{
+    Author, Drafted, Edit, Merge, Open, Problem, Pull, Settings, State, Tips, heads,
+};
 
 const ACTIVE: &str = "state IN ('draft','open','merging')";
 const PAGE: u32 = 30;
@@ -142,12 +144,20 @@ pub fn open(input: Open, ctx: &SlotContext) -> Result<Pull, Error> {
         .filter(|base| !base.trim().is_empty())
         .unwrap_or_else(|| settings().base);
     if let Some(row) = sql::first(
-        &format!("SELECT number FROM pulls WHERE base=? AND head=? AND {ACTIVE}"),
+        &format!("SELECT snapshot FROM pulls WHERE base=? AND head=? AND {ACTIVE}"),
         &params![&base, &input.head],
     )? {
+        let opened = pull(&row)?;
+        // Asked again, because the first answer was lost.
+        if opened.author == author
+            && opened.title == input.title.trim()
+            && opened.body == input.body.trim()
+        {
+            return Ok(opened);
+        }
         return Err(Error::conflict(format!(
             "#{} is already open for these branches",
-            row.int("number").unwrap_or_default()
+            opened.number
         )));
     }
     let tips = Tips {
@@ -354,7 +364,47 @@ pub fn on_event(event: &Event) -> Result<(), Error> {
     match event.kind.as_str() {
         "ref.updated" => branch_moved(event, &data),
         "git.updated" => answered(event, &data),
+        "pull.drafted" => import(decode(data)?, event.time_ms),
         _ => Ok(()),
+    }
+}
+
+/// Takes over a draft that the forge kept before this extension did, with its number.
+fn import(drafted: Drafted, announced_ms: u64) -> Result<(), Error> {
+    let mut pull = drafted.pull(announced_ms);
+    let taken = sql::execute(
+        "INSERT INTO pulls (number,state,base,head,updated_ms,snapshot) VALUES (?,?,?,?,?,'')
+         ON CONFLICT DO NOTHING",
+        &params![
+            pull.number,
+            pull.state.as_str(),
+            &pull.base,
+            &pull.head,
+            pull.updated_ms
+        ],
+    )?;
+    if taken == 0 {
+        return Ok(());
+    }
+    let author = pull.author.clone();
+    let detail = json!({"sha": pull.head_sha});
+    save(&pull, "opened", Some(&author), detail)?;
+    // It was a snapshot: catch up with what became of its branch since.
+    if landed(&mut pull)? {
+        return Ok(());
+    }
+    pull.updated_ms = announced_ms;
+    match git::resolve(&heads(&pull.head))? {
+        None => {
+            pull.state = State::Closed;
+            save(&pull, "branch_deleted", None, Value::Null)
+        }
+        Some(sha) if sha != pull.head_sha => {
+            let from = std::mem::replace(&mut pull.head_sha, sha.clone());
+            save(&pull, "pushed", None, json!({"from": from, "to": sha}))?;
+            landed(&mut pull).map(|_| ())
+        }
+        Some(_) => Ok(()),
     }
 }
 

@@ -33,3 +33,11 @@ The forge runs `git merge-tree --write-tree` in a bare copy, so there is no chec
 A gate that fails, times out or is missing refuses the push, because a rule that disappears when it breaks is no rule. The configuration that installs the extension is on the branch it protects, so a broken gate would lock everybody out: people who hold `admin` may push when a gate cannot answer. A veto still binds them unless the extension decides otherwise. An MCP credential never carries `admin`.
 
 The gateway reads only the ref commands, at the start of the request, and forwards the rest as it arrives. It answers a refused push itself with Git's report format. A request whose commands it cannot read, such as one with a push certificate, is refused.
+
+### D8: Core's drafts move through the repository's log
+
+Core announces every draft with its whole content in `pull.drafted`: those from before the event carried it when the repository actor next starts, new ones as they open. An installation receives what the log recorded before it, so the extension takes the drafts over with their numbers whenever it is installed, and core needs no import interface. The draft was a snapshot, so the extension then looks at the branch: landed, deleted or moved since.
+
+The numbers are free only while nobody opens a pull request in the moment between the installation and the last imported draft. An import whose number or branches are taken is skipped.
+
+`open_draft_pull_request` opens the draft in the extension where it is installed and in core elsewhere, until core's drafts are deleted.

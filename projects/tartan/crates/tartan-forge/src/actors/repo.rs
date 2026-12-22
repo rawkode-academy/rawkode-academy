@@ -313,6 +313,7 @@ impl Actor for Repo {
             crate::actors::add_column(ctx.sql(), "projects", column, "TEXT").await?;
         }
         crate::actors::add_column(ctx.sql(), "repo_image", "sha", "TEXT").await?;
+        crate::actors::add_column(ctx.sql(), "draft_pulls", "announced", "INTEGER").await?;
         for column in ["checked_sha", "report"] {
             crate::actors::add_column(ctx.sql(), "project_discovery", column, "TEXT").await?;
         }
@@ -334,6 +335,10 @@ impl Actor for Repo {
     }
 
     async fn on_start(self: Arc<Self>, ctx: Ctx<Self>) -> Result<()> {
+        if let Err(error) = self.announce_drafts(&ctx).await {
+            // The next draft or start announces them again.
+            tracing::warn!(repo = %self.id, %error, "could not announce drafts");
+        }
         self.outbox.flush_later(&ctx, SubscriberSource::Forge);
         // Queued signature checks are scheduled first; a schedule lost to a crash is recovered
         // and a surviving one is not duplicated.

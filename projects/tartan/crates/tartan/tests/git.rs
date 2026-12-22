@@ -1226,7 +1226,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         vec![TokenScope::Read, TokenScope::Write],
     )
     .await;
-    pulls::pulls(&http, &base, dir, &writer, async |modules| {
+    pulls::pulls(&http, &base, dir, &writer, &client, async |modules| {
         common::sync(&modules.deployment(), &registry, &client, &extensions).await
     })
     .await;

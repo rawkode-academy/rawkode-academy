@@ -14,12 +14,13 @@ const ID: &str = "pulls.tartan.rawkode.academy";
 const REPO: &str = "/-/api/tree/acme/proposals/-";
 const CONFIG: &str = r#"package tartan
 extensions: "pulls.tartan.rawkode.academy": {
-	version: "0.2.0"
+	version: "0.3.0"
 	settings: protected: ["main"]
 }
 "#;
 
 struct World<'a> {
+    repo: &'static str,
     http: &'a Client,
     base: &'a str,
     work: &'a Path,
@@ -54,14 +55,39 @@ impl World<'_> {
     }
 
     async fn tool(&self, name: &str, body: Value) -> Value {
-        let path = format!("{REPO}/extensions/{ID}/tools/{name}");
+        let path = format!("{}/extensions/{ID}/tools/{name}", self.repo);
         api(self.http, self.base, &path, body).await
+    }
+
+    /// Waits until the pushed configuration has installed the extension.
+    async fn installed(&self) {
+        let start = Instant::now();
+        loop {
+            let listed = self
+                .http
+                .get(format!("{}{}/extensions", self.base, self.repo))
+                .bearer_auth(token())
+                .send()
+                .await
+                .expect("answers")
+                .text()
+                .await
+                .expect("body");
+            if listed.contains(ID) {
+                return;
+            }
+            assert!(start.elapsed() < DEADLINE, "never installed: {listed}");
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
     }
 
     async fn refused(&self, name: &str, body: Value, signed_in: bool) -> u16 {
         let mut request = self
             .http
-            .post(format!("{}{REPO}/extensions/{ID}/tools/{name}", self.base))
+            .post(format!(
+                "{}{}/extensions/{ID}/tools/{name}",
+                self.base, self.repo
+            ))
             .json(&body);
         if signed_in {
             request = request.bearer_auth(token());
@@ -82,11 +108,107 @@ impl World<'_> {
     }
 }
 
+/// Drafts that core kept keep their numbers, and catch up with what became of their branches.
+async fn takes_over_drafts(
+    http: &Client,
+    base: &str,
+    dir: &Path,
+    client: &rivetkit::client::Client,
+) {
+    let work = dir.join("drafts");
+    std::fs::create_dir_all(work.join("cue.mod")).expect("create work directory");
+    let created = api(
+        http,
+        base,
+        "/-/api/tree/acme",
+        json!({"kind": "repo", "slug": "drafts"}),
+    )
+    .await;
+    let world = World {
+        repo: "/-/api/tree/acme/drafts/-",
+        http,
+        base,
+        work: &work,
+        url: created["clone_url"].as_str().expect("clone URL").to_owned(),
+        auth: format!("http.extraHeader=Authorization: Bearer {}", token()),
+    };
+    world.git(&["init", "--quiet", "-b", "main"]).await;
+    std::fs::write(work.join("cue.mod/module.cue"), common::PLAIN_MODULE).expect("write module");
+    let first = world.commit("a.txt", "a\n", "start").await;
+    world.push("main").await;
+    let repo = tartan_forge::repo_handle(client, created["id"].as_str().expect("id"), None)
+        .expect("the repository");
+    let mut heads = Vec::new();
+    for branch in ["landed", "deleted", "moved"] {
+        world
+            .git(&["checkout", "--quiet", "-b", branch, &first])
+            .await;
+        let head = world
+            .commit(&format!("{branch}.txt"), "one\n", branch)
+            .await;
+        world.push(branch).await;
+        let draft = tartan_forge::Draft {
+            author: "acct_someone".into(),
+            title: format!("Add {branch}"),
+            body: "Kept by core.".into(),
+            base: "main".into(),
+            head: branch.into(),
+            base_sha: first.clone(),
+            head_sha: head.clone(),
+        };
+        let (number, _, created) = repo
+            .send(tartan_forge::OpenDraft(draft))
+            .await
+            .expect("opened");
+        heads.push(head);
+        assert_eq!((usize::try_from(number), created), (Ok(heads.len()), true));
+    }
+    let moved = world.commit("moved.txt", "two\n", "more").await;
+    world.push("moved").await;
+    world.push(":refs/heads/deleted").await;
+    world.git(&["checkout", "--quiet", "landed"]).await;
+    world.commit("tartan.cue", CONFIG, "configure").await;
+    world.push("landed:main").await;
+    world.installed().await;
+
+    // They arrive in order after the installation.
+    let start = Instant::now();
+    loop {
+        let all = world.tool("list", json!({"state": "all"})).await;
+        if all["pulls"][0]["number"] == 3 {
+            break;
+        }
+        assert!(start.elapsed() < DEADLINE, "never taken over: {all}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    world
+        .until(3, "followed its branch", |p| {
+            p["head_sha"] == moved.as_str()
+        })
+        .await;
+    let landed = world.tool("get", json!({"number": 1})).await;
+    assert_eq!(landed["pull"]["state"], "merged", "{landed}");
+    assert_eq!(landed["pull"]["merged_sha"], heads[0].as_str());
+    let deleted = world.tool("get", json!({"number": 2})).await;
+    assert_eq!(deleted["pull"]["state"], "closed", "{deleted}");
+    let kept = world.tool("get", json!({"number": 3})).await;
+    assert_eq!(kept["pull"]["state"], "draft", "{kept}");
+    assert_eq!(kept["pull"]["title"], "Add moved");
+    assert_eq!(kept["pull"]["body"], "Kept by core.");
+    assert_eq!(kept["pull"]["author"]["account"], "acct_someone");
+    world.push("moved:refs/heads/next").await;
+    let ask = json!({"head": "next", "title": "Next", "draft": true});
+    let next = world.tool("open", ask.clone()).await;
+    assert_eq!(next["pull"]["number"], 4, "{next}");
+    assert_eq!(world.tool("open", ask).await, next, "asking again finds it");
+}
+
 pub(super) async fn pulls(
     http: &Client,
     base: &str,
     dir: &Path,
     writer: &str,
+    client: &rivetkit::client::Client,
     sync: impl AsyncFn(&common::ModuleSource) -> SyncReport,
 ) {
     let modules = common::ModuleSource::default();
@@ -95,9 +217,11 @@ pub(super) async fn pulls(
     modules.publish(&package, &package.manifest.raw, None).await;
     let report = sync(&modules).await;
     assert!(
-        report.registered.contains(&format!("{ID}@0.2.0")),
+        report.registered.contains(&format!("{ID}@0.3.0")),
         "{report:?}"
     );
+
+    takes_over_drafts(http, base, dir, client).await;
 
     let work = dir.join("proposals");
     std::fs::create_dir_all(work.join("cue.mod")).expect("create work directory");
@@ -109,6 +233,7 @@ pub(super) async fn pulls(
     )
     .await;
     let world = World {
+        repo: REPO,
         http,
         base,
         work: &work,
@@ -119,23 +244,7 @@ pub(super) async fn pulls(
     std::fs::write(work.join("cue.mod/module.cue"), common::PLAIN_MODULE).expect("write module");
     let first = world.commit("tartan.cue", CONFIG, "configure").await;
     world.push("main").await;
-    let start = Instant::now();
-    loop {
-        let listed = http
-            .get(format!("{base}{REPO}/extensions"))
-            .bearer_auth(token())
-            .send()
-            .await
-            .expect("answers")
-            .text()
-            .await
-            .expect("body");
-        if listed.contains(ID) {
-            break;
-        }
-        assert!(start.elapsed() < DEADLINE, "never installed: {listed}");
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
+    world.installed().await;
 
     // A draft follows its branch and cannot land.
     world.git(&["checkout", "--quiet", "-b", "topic"]).await;
