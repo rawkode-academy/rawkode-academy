@@ -82,6 +82,7 @@ ci: pipelines: {
 	// quarantine and the forge promotes it when the attempt passes (docs "Images from CI").
 	image: {
 		providers: ["tartan"]
+		when: branch: ["main"]
 		tasks: [_t.image]
 	}
 	// The quick checks on Tartan CI, beside GitHub's until they have proved themselves. Then
