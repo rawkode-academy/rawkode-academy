@@ -15,6 +15,12 @@ zones: "rawkode.academy": zone.#CloudflareRegistrar & zone.#Gmail & zone.#WwwToA
 	// the domain and its muc/spaces components (RFC 6120 SRV, served by the
 	// Waddle server on 5269).
 	a: xmpp: "51.159.109.202": {}
+	// The old address of Tartan (code.rawkode.dev), on every node of rawkode.cloud. The cluster has
+	// its own certificate.
+	a: code: {
+		"62.210.216.250": {}
+		"62.210.216.237": {}
+	}
 	srv: {
 		"_xmpp-server._tcp":        {weight: 5, port: 5269, target: "xmpp.waddle.social"}
 		"_xmpp-server._tcp.muc":    {weight: 5, port: 5269, target: "xmpp.waddle.social"}
@@ -24,8 +30,8 @@ zones: "rawkode.academy": zone.#CloudflareRegistrar & zone.#Gmail & zone.#WwwToA
 	cname: {
 		// ACME DNS-01 delegation for the Waddle S2S certificate: Waddle answers the
 		// challenge in acme.waddle.social and holds no credential for this zone.
-		"_acme-challenge":        target: "rawkode.academy.acme.waddle.social"
-		"_acme-challenge.muc":    target: "muc.rawkode.academy.acme.waddle.social"
+		"_acme-challenge": target:        "rawkode.academy.acme.waddle.social"
+		"_acme-challenge.muc": target:    "muc.rawkode.academy.acme.waddle.social"
 		"_acme-challenge.spaces": target: "spaces.rawkode.academy.acme.waddle.social"
 		www: {target: "rawkode.academy", proxied: true}
 		// SavvyCal booking pages and its Postmark bounce domain.
@@ -35,9 +41,6 @@ zones: "rawkode.academy": zone.#CloudflareRegistrar & zone.#Gmail & zone.#WwwToA
 		billing: target: "hosted-checkout.stripecdn.com"
 		grafana: target: "rawkodeacademy.grafana.net"
 		rpc: {target: "rawkode-academy-rpc.pages.dev", proxied: true}
-		// Tartan, the forge, on Fly.io (projects/tartan/deploy/fly). Not proxied:
-		// Fly terminates TLS and issues the certificate itself.
-		code: target: "rawkode-academy-tartan.fly.dev"
 	}
 
 	txt: {
