@@ -13,6 +13,13 @@ zones: "rawkode.dev": zone.#CloudflareRegistrar & zone.#Gmail & {
 
 	gmail: domainKey: "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAm2cW65PANp1Ti8SIYhg4mgZ7Qet0BjJouuCdAM4WZaOgqoyjWutUu5FiDB+RergEhfANiFTlolhfKe9UofG0dpFK6fIg0xt51w4V26S0YGFubbY8rYo1m0IilEqmXbTeP0tR9Lx6AVvMZBpGshYs5nfg5TNlcwW4Q29IcqV5KNDbD93kY+glmlCvgYg5gzbag3F2409SP/YoHDo3eRIwztbTCyNK9PdXS5YhK8Z0lGUurwrWipK33GwSJIEt1IPgCOeutaYJPxL2sNcDdS19onxong/4k4RlR23iZHfbuOrn593/ixzNrxhlKbG4bozrjX0Ag4fY34VjJ24NaVZu4wIDAQAB"
 
+	// Tartan, the forge, on both nodes of rawkode.cloud. Not proxied: the cluster has its own
+	// certificate, and Git pushes are larger than Cloudflare's proxy accepts.
+	a: code: {
+		"62.210.216.250": {}
+		"62.210.216.237": {}
+	}
+
 	mx: "@": "smtp.google.com": ttl: 3600
 	txt: {
 		"@": {
