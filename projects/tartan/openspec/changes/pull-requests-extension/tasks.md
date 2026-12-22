@@ -23,7 +23,7 @@
 
 - [x] 4.1 The ledger compares a branch with `main`
 - [x] 4.2 `checks` in the settings, kept from `ci.run.updated`, shown on the page and enforced by `merge`
-- [ ] 4.3 Require them on the Academy repository
+- [x] 4.3 Require them on the Academy repository
 
 ## 5. Branches of other repositories
 

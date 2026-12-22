@@ -85,6 +85,8 @@ extensions: "pulls.tartan.rawkode.academy": {
 	settings: {
 		protected: ["main"]
 		strategies: ["rebase", "squash", "fast_forward"]
+		// Images are built only on main, so a branch has no image check to wait for.
+		checks: [{project: "tartan", pipeline: "test"}]
 	}
 }
 
