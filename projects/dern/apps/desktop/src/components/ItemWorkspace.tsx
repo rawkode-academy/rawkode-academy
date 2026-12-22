@@ -88,6 +88,7 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
   const [loadingHist, setLoadingHist] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [confirmPurge, setConfirmPurge] = useState(false);
+  const [confirmDeleteBlob, setConfirmDeleteBlob] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Clear any actively revealed single fields immediately when switching items.
@@ -730,15 +731,25 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
                       <Download size={13} />
                       Verify &amp; Save
                     </button>
-                    {!item.trashed && (
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm"
-                        onClick={() => void run(() => onDeleteAttachment(att.blobId))}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    )}
+                    {!item.trashed &&
+                      (confirmDeleteBlob !== att.blobId ? (
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          aria-label={`Delete ${att.filename}`}
+                          onClick={() => setConfirmDeleteBlob(att.blobId)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          onClick={() => void run(() => onDeleteAttachment(att.blobId))}
+                        >
+                          Confirm Delete
+                        </button>
+                      ))}
                   </div>
                 </div>
               ))
