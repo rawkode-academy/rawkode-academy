@@ -161,6 +161,7 @@ mod tests {
             group: Some("Academy".into()),
             image: None,
             ci_pipelines: vec![],
+            ci_refs: Default::default(),
             open_issues: 0,
             installations: vec![],
         }

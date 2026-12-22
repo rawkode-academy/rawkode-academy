@@ -5,6 +5,7 @@
 //! validation, bounded report storage in `Services::objects`, 4-way stale-success fencing on
 //! advisory checks, and `Repo` event-log cursor reconciliation.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
@@ -15,10 +16,11 @@ use rivetkit::{Handler, SqliteTransaction, action};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use tartan_extensions::contributions::glob_matches;
 
 use crate::actors::ci::control::{AcquireCiSlot, ReleaseCiSlot, RenewCiSlot, SlotAcquireResult};
 use crate::actors::oci::{ListOciTagged, PromoteOciImage};
-use crate::actors::projects::ListProjects;
+use crate::actors::projects::{ListProjects, ProjectInfo};
 use crate::actors::repo::RepoStatusQuery;
 use crate::actors::signing::CONFIG_BRANCH;
 use crate::actors::{CallerSpan, trace_actor_rpc};
@@ -59,14 +61,39 @@ const DEFAULT_PIPELINE_NAME: &str = "default";
 /// providers cuenv assigns them, such as GitHub, and a monorepo push must not fan out to
 /// every project on the runner backend. A repository without discovered projects runs
 /// `default` (see [`FALLBACK_PIPELINES`]).
-fn pipelines_to_run(native: Vec<String>) -> Vec<String> {
-    let mut pipelines = Vec::new();
-    for name in native {
-        if !pipelines.contains(&name) {
-            pipelines.push(name);
+#[derive(Default)]
+struct Pipelines {
+    names: Vec<String>,
+    /// The globs of the refs a pipeline runs for; one that is not here runs for all.
+    refs: BTreeMap<String, Vec<String>>,
+}
+
+impl Pipelines {
+    fn of(project: ProjectInfo) -> Self {
+        let mut names = project.ci_pipelines;
+        names.sort();
+        names.dedup();
+        Self {
+            names,
+            refs: project.ci_refs,
         }
     }
-    pipelines
+
+    fn fallback() -> Self {
+        Self {
+            names: FALLBACK_PIPELINES.iter().map(|p| (*p).to_owned()).collect(),
+            refs: BTreeMap::new(),
+        }
+    }
+
+    /// The pipelines a push to `ref_name` runs.
+    fn on<'a>(&'a self, ref_name: &'a str) -> impl Iterator<Item = &'a String> {
+        self.names.iter().filter(move |name| {
+            self.refs
+                .get(*name)
+                .is_none_or(|globs| globs.iter().any(|glob| glob_matches(glob, ref_name)))
+        })
+    }
 }
 
 /// Whether `ref_name` is a branch other than main.
@@ -1593,12 +1620,12 @@ impl CiLedger {
                 match repo.send(ListProjects {}).await {
                     Ok(list) if !list.is_empty() => list
                         .into_iter()
-                        .map(|p| (p.name, p.root, pipelines_to_run(p.ci_pipelines)))
+                        .map(|p| (p.name.clone(), p.root.clone(), Pipelines::of(p)))
                         .collect::<Vec<_>>(),
                     _ => vec![(
                         DEFAULT_PROJECT_NAME.to_owned(),
                         DEFAULT_PROJECT_ROOT.to_owned(),
-                        FALLBACK_PIPELINES.iter().map(|p| (*p).to_owned()).collect(),
+                        Pipelines::fallback(),
                     )],
                 }
             } else {
@@ -1647,7 +1674,7 @@ impl CiLedger {
                     continue;
                 }
                 for (project_name, project_root, pipelines) in &projects {
-                    for pipeline_name in pipelines {
+                    for pipeline_name in pipelines.on(ref_name) {
                         let (_, created) = self
                             .ingest_push_run(
                                 ctx,
@@ -2290,13 +2317,13 @@ impl CiLedger {
         &self,
         ctx: &Ctx<Self>,
         client: &rivetkit::client::Client,
-    ) -> Option<std::collections::BTreeMap<String, Vec<String>>> {
+    ) -> Option<BTreeMap<String, Vec<String>>> {
         let repo = repo_handle(client, &self.repo_id, self.pool(ctx)).ok()?;
         let projects = repo.send(ListProjects {}).await.ok()?;
         (!projects.is_empty()).then(|| {
             projects
                 .into_iter()
-                .map(|p| (p.name, pipelines_to_run(p.ci_pipelines)))
+                .map(|p| (p.name.clone(), Pipelines::of(p).names))
                 .collect()
         })
     }
@@ -4158,9 +4185,11 @@ fn row_to_attempt_view(row: &[rivetkit::ColumnValue]) -> Result<CiAttemptView> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::{
-        CiAttemptView, MAX_RUNNER_EVENTS_BYTES, generate_lease_token, is_task_output, keep_within,
-        pipelines_to_run,
+        CiAttemptView, MAX_RUNNER_EVENTS_BYTES, Pipelines, generate_lease_token, is_task_output,
+        keep_within,
     };
 
     fn output(line: &str) -> serde_json::Value {
@@ -4188,12 +4217,23 @@ mod tests {
     }
 
     #[test]
-    fn a_push_runs_only_the_native_pipelines_once() {
-        assert!(pipelines_to_run(Vec::new()).is_empty());
-        assert_eq!(
-            pipelines_to_run(vec!["image".into(), "image".into()]),
-            vec!["image"]
-        );
+    fn a_push_runs_the_pipelines_its_ref_triggers() {
+        let pipelines = Pipelines {
+            names: vec!["image".into(), "release".into(), "test".into()],
+            refs: BTreeMap::from([
+                ("image".into(), vec!["refs/heads/main".into()]),
+                (
+                    "release".into(),
+                    vec!["refs/heads/release/*".into(), "refs/tags/v*".into()],
+                ),
+            ]),
+        };
+        let on = |ref_name| pipelines.on(ref_name).cloned().collect::<Vec<_>>();
+        assert_eq!(on("refs/heads/main"), ["image", "test"]);
+        assert_eq!(on("refs/heads/claude/topic"), ["test"]);
+        assert_eq!(on("refs/heads/release/1"), ["release", "test"]);
+        assert_eq!(on("refs/tags/v1.0.0"), ["release", "test"]);
+        assert_eq!(Pipelines::default().on("refs/heads/main").count(), 0);
     }
 
     #[test]

@@ -178,6 +178,10 @@ pub struct ProjectInfo {
     /// The cuenv pipelines only the forge runs (providers include `tartan`), found at `sha`.
     #[serde(default, rename = "ciPipelines", skip_serializing_if = "Vec::is_empty")]
     pub ci_pipelines: Vec<String>,
+    /// The refs a push must change to run one of those pipelines (globs of full names); one
+    /// that is not here runs for every branch and tag.
+    #[serde(default, rename = "ciRefs", skip_serializing_if = "BTreeMap::is_empty")]
+    pub ci_refs: BTreeMap<String, Vec<String>>,
     /// The commit it was found at.
     pub sha: String,
     /// Open issues reported by enabled installations of this project.
@@ -235,7 +239,7 @@ pub(crate) async fn present<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<ProjectRef>> {
 /// disabling the last installation never removes a project from the switcher.
 const PROJECTS: &str =
     "SELECT p.name, p.root, p.sha, i.extension_id, i.installation_id, i.version, i.digest, p.display_name, p.group_name,
-        COALESCE(c.count, 0), p.image, p.ci_pipelines
+        COALESCE(c.count, 0), p.image, p.ci_pipelines, p.ci_refs
     FROM projects AS p LEFT JOIN installations AS i ON i.project = p.name AND i.enabled = 1
     LEFT JOIN _tartan_open_issues AS c ON c.child = i.installation_id
     WHERE p.present = 1";
@@ -257,6 +261,9 @@ fn project_rows(rows: &[Vec<rivetkit::ColumnValue>]) -> Result<Vec<ProjectInfo>>
                     image: optional_text(row, 10)?,
                     ci_pipelines: optional_text(row, 11)?
                         .and_then(|list| serde_json::from_str(&list).ok())
+                        .unwrap_or_default(),
+                    ci_refs: optional_text(row, 12)?
+                        .and_then(|refs| serde_json::from_str(&refs).ok())
                         .unwrap_or_default(),
                     open_issues: 0,
                     installations: Vec::new(),
@@ -668,12 +675,12 @@ impl Repo {
             tx.execute("UPDATE projects SET present = 0", None).await?;
             for project in &after {
                 tx.execute(
-                    "INSERT INTO projects (name, root, sha, present, display_name, group_name, ci_pipelines)
-                     VALUES (?, ?, ?, 1, ?, ?, ?)
+                    "INSERT INTO projects (name, root, sha, present, display_name, group_name, ci_pipelines, ci_refs)
+                     VALUES (?, ?, ?, 1, ?, ?, ?, ?)
                      ON CONFLICT (name) DO UPDATE SET root = excluded.root,
                        sha = excluded.sha, present = 1,
                        display_name = excluded.display_name, group_name = excluded.group_name,
-                       ci_pipelines = excluded.ci_pipelines",
+                       ci_pipelines = excluded.ci_pipelines, ci_refs = excluded.ci_refs",
                     Some(vec![
                         param_text(project.name.as_str()),
                         param_text(project.root.as_str()),
@@ -683,6 +690,10 @@ impl Repo {
                         param_optional_text(
                             (!project.ci_pipelines.is_empty())
                                 .then(|| json!(project.ci_pipelines).to_string()),
+                        ),
+                        param_optional_text(
+                            (!project.ci_refs.is_empty())
+                                .then(|| json!(project.ci_refs).to_string()),
                         ),
                     ]),
                 )
@@ -749,6 +760,7 @@ mod tests {
                 rivetkit::ColumnValue::Integer(if extension == "issues" { 5 } else { 0 }),
                 Text(format!("apps/{name}/logo.svg")),
                 Text(r#"["image"]"#.into()),
+                Text(r#"{"image":["refs/heads/main"]}"#.into()),
             ]
         };
         let mut empty = row("site", "");
@@ -761,7 +773,9 @@ mod tests {
         assert!(projects[1].group.is_none());
         assert_eq!(projects[0].image.as_deref(), Some("apps/api/logo.svg"));
         assert_eq!(projects[0].ci_pipelines, vec!["image".to_owned()]);
+        assert_eq!(projects[0].ci_refs["image"], vec!["refs/heads/main"]);
         assert!(projects[1].ci_pipelines.is_empty());
+        assert!(projects[1].ci_refs.is_empty());
         assert!(projects[1].image.is_none());
         assert_eq!(projects[0].open_issues, 5);
         assert_eq!(projects[1].open_issues, 0);
