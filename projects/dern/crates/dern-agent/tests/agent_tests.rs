@@ -2760,7 +2760,7 @@ async fn ssh_agent_socket_lists_signs_pqc_ed25519_p256_and_hides_keys_when_locke
     assert_eq!(
         ids.len(),
         3,
-        "archived and unusable SSH keys must not be listed"
+        "archived and deferred RSA SSH keys must not be listed"
     );
     let wire_ids = ssh_agent_request_identities(&ssh_sock).await.unwrap();
     assert_eq!(wire_ids.len(), 3);
@@ -2786,7 +2786,7 @@ async fn ssh_agent_socket_lists_signs_pqc_ed25519_p256_and_hides_keys_when_locke
         .find(|i| i.algorithm == SshKeyAlgorithm::Mldsa44Ed25519)
         .unwrap();
 
-    // Selecting the stored RSA key item explicitly says why it cannot sign.
+    // Selecting the stored RSA key item explicitly reports Dern's no-rsa deferral.
     let rsa_err = client
         .ssh_sign(SshSignPayload {
             key_id: "rsa-key".into(),
@@ -3462,6 +3462,15 @@ async fn standalone_ssh_agent_handle_and_real_openssh_git_interoperability() {
     srv.task.await.unwrap().unwrap();
 }
 
+#[test]
+fn openssh_rsa_pem_is_explicitly_rejected() {
+    let rsa_pem = test_rsa_openssh_pem("alice-rsa@dern.example");
+    assert!(matches!(
+        SshPrivateKey::from_pem(&rsa_pem),
+        Err(AgentError::Unsupported(ref msg)) if msg.contains("no-rsa")
+    ));
+}
+
 #[cfg(unix)]
 async fn verify_openssh_and_git_cli(
     work_dir: &std::path::Path,
@@ -3634,7 +3643,7 @@ async fn verify_git_commit_signing(
 
 #[cfg(unix)]
 #[test]
-fn openssh_keygen_native_keys_round_trip() {
+fn openssh_keygen_native_ed25519_p256_round_trip_and_rsa_rejection() {
     use std::io::Write as _;
 
     if std::process::Command::new("ssh-keygen")
@@ -3653,7 +3662,6 @@ fn openssh_keygen_native_keys_round_trip() {
             &["-t", "ecdsa", "-b", "256"],
             SshKeyAlgorithm::EcdsaNistP256,
         ),
-        ("id_rsa", &["-t", "rsa", "-b", "3072"], SshKeyAlgorithm::Rsa),
     ];
 
     for (name, args, expected_alg) in specs {
@@ -3722,6 +3730,34 @@ fn openssh_keygen_native_keys_round_trip() {
             String::from_utf8_lossy(&verify.stderr)
         );
     }
+
+    verify_rsa_keygen_rejection(dir.path());
+}
+
+#[cfg(unix)]
+fn verify_rsa_keygen_rejection(dir: &std::path::Path) {
+    let rsa_path = dir.join("id_rsa");
+    let rsa_out = std::process::Command::new("ssh-keygen")
+        .args([
+            "-t",
+            "rsa",
+            "-b",
+            "2048",
+            "-N",
+            "",
+            "-C",
+            "rsa@dern.test",
+            "-f",
+        ])
+        .arg(&rsa_path)
+        .output()
+        .unwrap();
+    assert!(rsa_out.status.success());
+    let rsa_pem = zeroize::Zeroizing::new(std::fs::read_to_string(&rsa_path).unwrap());
+    assert!(matches!(
+        SshPrivateKey::from_pem(&rsa_pem),
+        Err(AgentError::Unsupported(ref msg)) if msg.contains("no-rsa")
+    ));
 }
 
 #[test]

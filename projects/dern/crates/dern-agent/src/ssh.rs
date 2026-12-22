@@ -5,8 +5,8 @@
 //! # Security model
 //!
 //! * Supported signing algorithms are post-quantum hybrid
-//!   `ssh-mldsa44-ed25519`, `ssh-ed25519`, `ecdsa-sha2-nistp256`, and `ssh-rsa`
-//!   (SHA-2 signatures only; Dern signs with `RSA` keys but never makes one).
+//!   `ssh-mldsa44-ed25519`, `ssh-ed25519`, and `ecdsa-sha2-nistp256`. `RSA` SSH
+//!   keys (`ssh-rsa`) are explicitly deferred under Dern's `no-rsa` policy.
 //! * All private key material (decoded PEM buffers, `Ed25519` seeds, `P-256`
 //!   scalars, and `ML-DSA-44` + `Ed25519` seeds) is held in zeroizing memory
 //!   and wiped immediately on drop.
@@ -34,7 +34,8 @@ use p256::ecdsa::signature::Signer as _;
 use serde::{Deserialize, Serialize};
 use ssh_key::encoding::{Decode as _, Decoder, Encode as _};
 use ssh_key::{
-    Algorithm, EcdsaCurve, Fingerprint, HashAlg, LineEnding, PublicKey, Signature, SshSig,
+    Algorithm, EcdsaCurve, Fingerprint, HashAlg, LineEnding, PrivateKey, PublicKey, Signature,
+    SshSig,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Mutex, watch};
@@ -45,7 +46,7 @@ use crate::error::{AgentError, Result};
 use crate::ipc::{PeerIdentity, PeerPolicy};
 use crate::protocol::ActionKind;
 use crate::server::{ApprovalHandler, DefaultApprovalHandler};
-use crate::ssh_pem::{KeyMaterial, parse_private_key};
+use crate::ssh_pem::parse_private_key;
 
 /// Environment variable read by `OpenSSH` clients (`ssh`, `ssh-add`, `ssh-keygen`, `git`).
 pub const SSH_AGENT_ENV: &str = "SSH_AUTH_SOCK";
@@ -83,13 +84,15 @@ pub const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
 /// `OpenSSH` agent extension request (`SSH_AGENTC_EXTENSION`).
 pub const SSH_AGENTC_EXTENSION: u8 = 27;
 
-/// Wire flag requesting an `rsa-sha2-256` signature.
+/// Legacy wire flag requesting `rsa-sha2-256` (retained for wire compatibility).
 pub const SSH_AGENT_RSA_SHA2_256: u32 = 0x02;
 
-/// Wire flag requesting an `rsa-sha2-512` signature.
+/// Legacy wire flag requesting `rsa-sha2-512` (retained for wire compatibility).
 pub const SSH_AGENT_RSA_SHA2_512: u32 = 0x04;
 
 const SSHSIG_MAGIC: &[u8] = b"SSHSIG";
+pub(crate) const RSA_DEFERRED_MSG: &str =
+    "RSA SSH keys are deferred under Dern's no-rsa policy; use ssh-mldsa44-ed25519 or ssh-ed25519";
 
 /// Returns the default `SSH_AUTH_SOCK` path (`~/.local/state/dern/ssh-agent.sock`
 /// on Unix, or `$DERN_SSH_AUTH_SOCK` if overridden).
@@ -152,8 +155,8 @@ pub enum SshKeyAlgorithm {
     Ed25519,
     /// `ecdsa-sha2-nistp256` (`ECDSA` over NIST `P-256`).
     EcdsaNistP256,
-    /// `ssh-rsa` with 2048, 3072 or 4096 bits, signing only as `rsa-sha2-256`
-    /// or `rsa-sha2-512`.
+    /// `ssh-rsa` (deferred under Dern's `no-rsa` policy; loading or signing
+    /// returns [`AgentError::Unsupported`]).
     Rsa,
 }
 
@@ -166,17 +169,6 @@ impl SshKeyAlgorithm {
             Self::Ed25519 => "ssh-ed25519",
             Self::EcdsaNistP256 => "ecdsa-sha2-nistp256",
             Self::Rsa => "ssh-rsa",
-        }
-    }
-
-    /// The `SSH_AGENTC_SIGN_REQUEST` flags Dern signs with when the caller
-    /// does not choose: SHA-512 for `RSA`, and none for keys that have only
-    /// one signature algorithm.
-    #[must_use]
-    pub const fn default_sign_flags(self) -> u32 {
-        match self {
-            Self::Rsa => SSH_AGENT_RSA_SHA2_512,
-            Self::Mldsa44Ed25519 | Self::Ed25519 | Self::EcdsaNistP256 => 0,
         }
     }
 }
@@ -401,13 +393,13 @@ pub fn parse_openssh_public_key(line: &str) -> Result<(String, Vec<u8>, String)>
     Ok((pk.algorithm().as_str().to_owned(), blob, comment))
 }
 
-/// Parsed unencrypted private key holding all secret material in zeroizing
-/// memory.
+/// Parsed unencrypted private key holding all secret material
+/// in zeroizing memory via `ssh-key`.
 pub struct SshPrivateKey {
     algorithm: SshKeyAlgorithm,
     public_blob: Vec<u8>,
     comment: String,
-    inner: Option<KeyMaterial>,
+    inner: Option<PrivateKey>,
 }
 
 impl fmt::Debug for SshPrivateKey {
@@ -438,8 +430,8 @@ impl ZeroizeOnDrop for SshPrivateKey {}
 
 impl SshPrivateKey {
     /// Parses an unencrypted PEM private key (`ssh-mldsa44-ed25519`,
-    /// `ssh-ed25519`, `ecdsa-sha2-nistp256` or `ssh-rsa`) in the `OpenSSH`,
-    /// PKCS#8 or PKCS#1 format. The last two carry no comment.
+    /// `ssh-ed25519` or `ecdsa-sha2-nistp256`) in the `OpenSSH` or PKCS#8
+    /// format. PKCS#8 carries no comment.
     pub fn from_pem(pem: &str) -> Result<Self> {
         let trimmed = pem.trim();
         if trimmed.is_empty() {
@@ -453,7 +445,8 @@ impl SshPrivateKey {
             ));
         }
 
-        let (inner, public) = parse_private_key(trimmed)?;
+        let inner = parse_private_key(trimmed)?;
+        let public = inner.public_key();
         let algorithm = match public.algorithm() {
             Algorithm::MlDsa44Ed25519 => SshKeyAlgorithm::Mldsa44Ed25519,
             Algorithm::Ed25519 => SshKeyAlgorithm::Ed25519,
@@ -463,7 +456,9 @@ impl SshPrivateKey {
                 check_p256_keypair(&inner)?;
                 SshKeyAlgorithm::EcdsaNistP256
             }
-            Algorithm::Rsa { .. } => SshKeyAlgorithm::Rsa,
+            Algorithm::Rsa { .. } => {
+                return Err(AgentError::Unsupported(RSA_DEFERRED_MSG.into()));
+            }
             other => {
                 return Err(AgentError::Unsupported(format!(
                     "unsupported OpenSSH key type {other}"
@@ -488,7 +483,7 @@ impl SshPrivateKey {
         })
     }
 
-    fn inner_key(&self) -> Result<&KeyMaterial> {
+    fn inner_key(&self) -> Result<&PrivateKey> {
         self.inner.as_ref().ok_or(AgentError::Locked)
     }
 
@@ -537,42 +532,21 @@ impl SshPrivateKey {
                 "unsupported SSH agent sign flags: 0x{flags:x}"
             )));
         }
-        let signature = match self.inner_key()? {
-            KeyMaterial::Native(key) => key
-                .try_sign(data)
-                .map_err(|e| AgentError::Crypto(format!("SSH signature generation failed: {e}")))?,
-            KeyMaterial::Rsa(key) => key.sign(data, rsa_hash(flags)?)?,
-        };
+        if self.algorithm == SshKeyAlgorithm::Rsa {
+            return Err(AgentError::Unsupported(RSA_DEFERRED_MSG.into()));
+        }
+        let key = self.inner_key()?;
+        let signature = key
+            .try_sign(data)
+            .map_err(|e| AgentError::Crypto(format!("SSH signature generation failed: {e}")))?;
         signature
             .encode_vec()
             .map_err(|e| AgentError::Crypto(format!("encoding SSH signature blob: {e}")))
     }
 }
 
-/// The hash an `RSA` sign request asks for. Without a flag it asks for the
-/// original `ssh-rsa` signature over SHA-1, which Dern never makes. With both
-/// flags SHA-256 wins, as in `ssh-agent`.
-fn rsa_hash(flags: u32) -> Result<HashAlg> {
-    if flags & SSH_AGENT_RSA_SHA2_256 != 0 {
-        Ok(HashAlg::Sha256)
-    } else if flags & SSH_AGENT_RSA_SHA2_512 != 0 {
-        Ok(HashAlg::Sha512)
-    } else {
-        Err(AgentError::Unsupported(
-            "RSA signatures over SHA-1 (ssh-rsa) are not supported; the SSH client or server must \
-             use rsa-sha2-256 or rsa-sha2-512"
-                .into(),
-        ))
-    }
-}
-
 /// Refuses a P-256 key whose stored public point is not its own.
-fn check_p256_keypair(material: &KeyMaterial) -> Result<()> {
-    let KeyMaterial::Native(key) = material else {
-        return Err(AgentError::InvalidRequest(
-            "malformed NIST P-256 private key".into(),
-        ));
-    };
+fn check_p256_keypair(key: &PrivateKey) -> Result<()> {
     let Some(ssh_key::private::EcdsaKeypair::NistP256 { public, private }) = key.key_data().ecdsa()
     else {
         return Err(AgentError::InvalidRequest(
@@ -682,6 +656,9 @@ pub fn create_ssh_sig_armor(
     let signature = Signature::try_from(signature_blob).map_err(|e| {
         AgentError::InvalidRequest(format!("invalid signature blob for SSHSIG: {e}"))
     })?;
+    if public_key.algorithm().is_rsa() || signature.algorithm().is_rsa() {
+        return Err(AgentError::Unsupported(RSA_DEFERRED_MSG.into()));
+    }
     let sshsig = SshSig::new(
         public_key.into(),
         namespace,
@@ -712,9 +689,14 @@ pub fn sign_sshsig_with_key(
     payload: &[u8],
 ) -> Result<String> {
     validate_sshsig_namespace(namespace)?;
-    let signed_data = build_sshsig_signed_data(namespace, hash_alg, payload)?;
-    let signature = key.sign_wire(&signed_data, key.algorithm().default_sign_flags())?;
-    create_ssh_sig_armor(key.ssh_public_blob(), namespace, hash_alg, &signature)
+    if key.algorithm() == SshKeyAlgorithm::Rsa {
+        return Err(AgentError::Unsupported(RSA_DEFERRED_MSG.into()));
+    }
+    let sshsig = SshSig::sign(key.inner_key()?, namespace, hash_alg.to_ssh_key(), payload)
+        .map_err(|e| AgentError::Crypto(format!("signing SSHSIG payload: {e}")))?;
+    sshsig
+        .to_pem(LineEnding::LF)
+        .map_err(|e| AgentError::Crypto(format!("encoding SSHSIG PEM armor: {e}")))
 }
 
 /// Signs a Git commit or tag payload via an unlocked [`AgentClient`] session,
@@ -1262,7 +1244,12 @@ impl SshAgentHandle {
         let identities = self.backend.list_identities().await?;
         let identity = resolve_unique_identity(&identities, key_id)?;
         let signed_data = build_sshsig_signed_data("git", hash_alg, payload)?;
-        let flags = identity.algorithm.default_sign_flags();
+        let flags = match identity.algorithm {
+            SshKeyAlgorithm::Rsa => return Err(AgentError::Unsupported(RSA_DEFERRED_MSG.into())),
+            SshKeyAlgorithm::Mldsa44Ed25519
+            | SshKeyAlgorithm::Ed25519
+            | SshKeyAlgorithm::EcdsaNistP256 => 0,
+        };
         let sig_blob = self
             .sign_with_key(&identity.fingerprint_sha256, &signed_data, flags)
             .await?;
@@ -1629,12 +1616,12 @@ mod tests {
     use p256::ecdsa::signature::Verifier as _;
     use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
     use proptest::prelude::*;
+    use ssh_key::Mpint;
     use ssh_key::private::{
         EcdsaKeypair, EcdsaPrivateKey, KeypairData, MlDsa44Ed25519Keypair, RsaKeypair,
         RsaPrivateKey,
     };
     use ssh_key::public::RsaPublicKey;
-    use ssh_key::{Mpint, PrivateKey};
 
     use super::*;
 
@@ -1677,7 +1664,7 @@ mod tests {
     }
 
     fn encode_test_rsa_openssh_pem(comment: &str) -> String {
-        // Structurally an RSA key, but far too small to sign with.
+        // Minimal structural RSA keypair fixture for verifying explicit deferral on load.
         let modulus_n = Mpint::from_bytes(&[0x01, 0x00, 0x01]).unwrap();
         let exponent_e = Mpint::from_bytes(&[0x01, 0x00, 0x01]).unwrap();
         let priv_d = Mpint::from_bytes(&[0x03]).unwrap();
@@ -1793,12 +1780,12 @@ mod tests {
     }
 
     #[test]
-    fn an_rsa_key_too_small_to_sign_with_is_refused_with_the_reason() {
+    fn rsa_openssh_pem_is_explicitly_rejected_under_no_rsa_policy() {
         let pem = encode_test_rsa_openssh_pem("rsa@dern");
         let err = SshPrivateKey::from_pem(&pem).unwrap_err();
         assert!(
-            matches!(err, AgentError::Unsupported(ref msg) if msg.contains("2048")),
-            "expected the RSA size limit, got {err:?}"
+            matches!(err, AgentError::Unsupported(ref msg) if msg.contains("no-rsa")),
+            "expected explicit RSA deferral error, got {err:?}"
         );
     }
 

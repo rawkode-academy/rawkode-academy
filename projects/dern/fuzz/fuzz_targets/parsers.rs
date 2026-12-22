@@ -325,12 +325,10 @@ fn fuzz_ssh_private_key(rest: &[u8]) {
     if let Ok(text) = std::str::from_utf8(rest) {
         let _ = SshPrivateKey::from_pem(text);
     }
-    for label in ["PRIVATE KEY", "RSA PRIVATE KEY"] {
-        let body = STANDARD.encode(rest);
-        let text = format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----");
-        if let Ok(key) = SshPrivateKey::from_pem(&text) {
-            let _ = key.sign_wire(b"fuzz", key.algorithm().default_sign_flags());
-        }
+    let body = STANDARD.encode(rest);
+    let text = format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----");
+    if let Ok(key) = SshPrivateKey::from_pem(&text) {
+        let _ = key.sign_wire(b"fuzz", 0);
     }
 }
 

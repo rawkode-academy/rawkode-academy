@@ -1528,11 +1528,11 @@ async fn unified_generator_and_encrypted_30d_history_never_dumps_secrets_eagerly
             false,
         )
         .await
-        .expect_err("rsa ssh must be refused");
+        .expect_err("rsa ssh must be deferred");
     let rsa_msg = ssh_rsa_err.to_string();
     assert!(
-        rsa_msg.contains("does not generate RSA") && rsa_msg.contains("ssh-mldsa44-ed25519"),
-        "unexpected RSA refusal: {rsa_msg}"
+        rsa_msg.contains("no-rsa") && rsa_msg.contains("ssh-mldsa44-ed25519"),
+        "unexpected RSA deferral message: {rsa_msg}"
     );
 
     let ssh_pqc_err = rig
