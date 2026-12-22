@@ -1,8 +1,9 @@
 # Telemetry collector
 
-Errors and logs from our Cloudflare Workers, kept in Basin (R2 Iceberg) in the
-`telemetry` namespace of the analytics lake (`rawkode-analytics`). Errors are
-kept 180 days, logs 7. It replaces the Sentry and Grafana role for Workers. The
+Errors and logs from our Cloudflare Workers, and OpenTelemetry metrics and
+traces from services that run elsewhere (Tartan), kept in Basin (R2 Iceberg) in
+the `telemetry` namespace of the analytics lake (`rawkode-analytics`). Errors are
+kept 180 days, logs 7, metrics 90, spans 14. It replaces the Sentry and Grafana role for Workers. The
 lake's infrastructure (streams, sinks, pipelines, tokens) lives in
 `../observability-collector/infrastructure.cue`; this project is the Worker and
 the retention job.
@@ -15,6 +16,14 @@ telemetry-collector  ── parse Sentry envelope ── rate limit ── scrub
    │ ERRORS / LOGS pipeline bindings
    ▼
 stream ─► pipeline (SQL) ─► sink ─► Iceberg  telemetry.errors, telemetry.logs
+
+service outside Cloudflare
+   │  OTLP/HTTP, JSON   https://telemetry.rawkode.tools   Bearer: its own OIDC token
+   ▼
+telemetry-collector  ── check token ── rate limit ── scrub ── rebuild rows from an allowlist
+   │ METRICS / SPANS pipeline bindings
+   ▼
+stream ─► pipeline (SQL) ─► sink ─► Iceberg  telemetry.metrics, telemetry.spans
 ```
 
 ## Wiring a Worker
@@ -38,6 +47,21 @@ The release is Cloudflare's version ID, so nothing is pinned or kept in step.
 Without the binding the SDK stays off. `props.project` is the label on every
 row; any Worker in the account could claim any name, which is accepted.
 
+## Sending OpenTelemetry
+
+`POST /v1/metrics` and `/v1/traces` take OTLP/HTTP with a JSON body
+(`http/json`), gzip or not, up to 4 MiB unpacked. Logs are not accepted.
+
+There is no shared secret. The sender presents a token that its own platform
+signed, with audience `https://telemetry.rawkode.tools`, and `OTLP_ISSUERS` in
+`wrangler.jsonc` lists who is believed: the issuer, its public keys (a
+`jwks_uri`, or `keys` for a cluster that the internet can't reach), the exact
+subjects, and the `project` label their rows get. An issuer with neither is
+refused. A token is taken for at most 24 hours after it was issued.
+
+Send metrics with delta temporality. A delta point of zero is dropped, which is
+most of them; cumulative points are all kept.
+
 ## What is stored
 
 Rows are rebuilt field by field. Nothing else from the envelope is kept.
@@ -46,8 +70,11 @@ Rows are rebuilt field by field. Nothing else from the envelope is kept.
 | --- | --- |
 | `errors` | event_id, project, environment, release, platform, level, handled, occurred_at, received_at, exception_type, exception_value (scrubbed), fingerprint, trace_id, method, url_path (ids templated, no host or query), frames (JSON, raw until source maps) |
 | `logs` | log_id (hash, so redelivery dedupes), project, environment, release, level, logged_at, received_at, message (scrubbed), trace_id, attributes (JSON, allowlisted) |
+| `metrics` | point_id (hash, so redelivery dedupes), project, service, instance, environment, release, metric, kind, unit, temporality, started_at, observed_at, received_at, value (sums and gauges), count, total, min, max, bounds and buckets (histograms, JSON arrays), attributes (JSON, sorted keys) |
+| `spans` | trace_id, span_id, parent_span_id, project, service, instance, environment, release, name, kind, started_at, received_at, duration_ms, status, status_message (scrubbed), attributes (JSON), events (JSON, first 8) |
 
-Rows are at least once: deduplicate on `event_id` and `log_id`.
+Rows are at least once: deduplicate on `event_id`, `log_id`, `point_id`, and
+`trace_id` with `span_id`. Attributes go through the same scrubber as logs.
 
 ## PII
 
@@ -62,7 +89,8 @@ goes to Workers Logs as before; this only changes what Basin stores.
 ## Retention
 
 `basin/retention.py` runs daily (the `retention` pipeline) and deletes errors
-older than 180 days and logs older than 7. The catalog's existing snapshot expiry
+older than 180 days, logs older than 7, metrics older than 90 and spans older
+than 14. The catalog's existing snapshot expiry
 (7 days, from the observability collector's maintenance task) then removes the
 snapshots and unreferenced data files, so logs leave storage within about 14
 days. `basin/test_retention.py` proves the cutoffs on a disposable SQLite
@@ -74,8 +102,9 @@ Never put an R2 lifecycle rule on this bucket.
 - Frames are stored as sent. Bundled Workers have no useful function names until
   source maps are resolved; grouping therefore leans on type and message.
   Source map upload and symbolication are the next milestone.
-- Browser SDK and rawkode-link are next; the collector has no public ingress.
-- Traces are off (`tracesSampleRate: 0`).
+- Browser SDK and rawkode-link are next. The only public way in is OTLP with a
+  token; envelopes come over the service binding alone.
+- Traces from Workers are off (`tracesSampleRate: 0`).
 - Rows from tests carry `environment` `staging`; filter on it. There is one set of tables.
 - No alerting yet. `basin/queries.sql` has the spike query the alerter will run.
 
@@ -91,11 +120,16 @@ Never put an R2 lifecycle rule on this bucket.
    `telemetry.logs` and `telemetry.errors`, check no seeded data, and that the
    streams' HTTP endpoints are disabled.
 
+Metrics and spans go the same way: merge, let the observability collector's
+apply create their streams, add the `METRICS` and `SPANS` bindings, then turn on
+the senders. Until the bindings exist OTLP gets 503 and nothing is lost but the
+points of that time.
+
 Rollback: revert the star-catcher commit (it never depended on the collector),
 then the infrastructure.
 
 ## Tests
 
-`bun run test` (typecheck, 9 collector tests, an end-to-end run of the real SDK,
+`bun run test` (typecheck, the collector tests, an end-to-end run of the real SDK,
 the real star-catcher and the real collector in workerd) and
 `python3 basin/test_retention.py`. The SDK package has its own scrub tests.

@@ -75,11 +75,14 @@ _permissions: {
 _archiveSql: string @embed(file=basin/archive.sql, type=text)
 _typedSql:   string @embed(file=basin/typed.sql, type=text)
 
-// Errors and logs from the Workers, written by the telemetry collector
+// Errors and logs from the Workers, and OpenTelemetry metrics and spans from
+// services outside Cloudflare, written by the telemetry collector
 // (projects/rawkode.tools/telemetry-collector). Their own namespace, tables and
 // streams in this lake; the catalog token is the one above.
-_telemetryErrorsSql: string @embed(file=basin/telemetry_errors.sql, type=text)
-_telemetryLogsSql:   string @embed(file=basin/telemetry_logs.sql, type=text)
+_telemetryErrorsSql:  string @embed(file=basin/telemetry_errors.sql, type=text)
+_telemetryLogsSql:    string @embed(file=basin/telemetry_logs.sql, type=text)
+_telemetryMetricsSql: string @embed(file=basin/telemetry_metrics.sql, type=text)
+_telemetrySpansSql:   string @embed(file=basin/telemetry_spans.sql, type=text)
 
 // Every sink writes Parquet into the analytics namespace of the catalog.
 _icebergSink: {
@@ -307,12 +310,17 @@ infrastructure: {
 			}
 		}
 
-		// Errors and logs: one stream, sink and pipeline each, in the `telemetry`
-		// namespace. Rows are at least once: deduplicate on event_id and log_id.
-		// Retention (errors 180 days, logs 7) is the telemetry collector's
-		// retention task, which deletes rows; this catalog's snapshot expiry then
-		// removes the files.
-		for t, _query in {errors: _telemetryErrorsSql, logs: _telemetryLogsSql} {
+		// Errors, logs, metrics and spans: one stream, sink and pipeline each, in
+		// the `telemetry` namespace. Rows are at least once: deduplicate on
+		// event_id, log_id, point_id and span_id. Retention (errors 180 days, logs
+		// 7, metrics 90, spans 14) is the telemetry collector's retention task,
+		// which deletes rows; this catalog's snapshot expiry then removes the files.
+		for t, _query in {
+			errors:  _telemetryErrorsSql
+			logs:    _telemetryLogsSql
+			metrics: _telemetryMetricsSql
+			spans:   _telemetrySpansSql
+		} {
 			"telemetry_\(t)_stream": pipeline_stream.#Resource & {
 				configuration: {
 					account_id: _account

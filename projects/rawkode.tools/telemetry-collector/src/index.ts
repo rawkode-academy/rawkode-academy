@@ -1,5 +1,5 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { ingest, type Env } from "./collector";
+import { ingest, ingestOtlp, type Env } from "./collector";
 
 // Producers bind to this with props: { project: "<their name>" }.
 export class Ingest extends WorkerEntrypoint<Env, { project?: string }> {
@@ -8,8 +8,7 @@ export class Ingest extends WorkerEntrypoint<Env, { project?: string }> {
 	}
 }
 
+// telemetry.rawkode.tools: OpenTelemetry from services outside Cloudflare.
 export default {
-	fetch() {
-		return new Response(null, { status: 404 });
-	},
-};
+	fetch: (request, env) => ingestOtlp(request, env),
+} satisfies ExportedHandler<Env>;

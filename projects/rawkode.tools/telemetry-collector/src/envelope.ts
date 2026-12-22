@@ -14,16 +14,19 @@ export class Reject extends Error {
 	}
 }
 
-export async function read(request: Request) {
+export async function read(request: Request, max = limit, gzip = false) {
 	if (!request.body) throw new Reject(400);
-	if (Number(request.headers.get("content-length")) > limit) throw new Reject(413);
-	const bytes = new Uint8Array(limit);
-	const reader = request.body.getReader();
+	if (Number(request.headers.get("content-length")) > max) throw new Reject(413);
+	const bytes = new Uint8Array(max);
+	const body: ReadableStream<Uint8Array> = gzip
+		? request.body.pipeThrough(new DecompressionStream("gzip"))
+		: request.body;
+	const reader = body.getReader();
 	let size = 0;
 	while (true) {
 		const { value, done } = await reader.read();
 		if (done) break;
-		if (size + value.length > limit) {
+		if (size + value.length > max) {
 			void reader.cancel().catch(() => {});
 			throw new Reject(413);
 		}

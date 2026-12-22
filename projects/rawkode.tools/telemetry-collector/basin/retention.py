@@ -1,6 +1,6 @@
 """Retention for the telemetry tables in the analytics lake.
 
-Errors are kept 180 days and logs 7. Rows older than that are deleted from the
+Errors are kept 180 days, logs 7, metrics 90 and spans 14. Rows older than that are deleted from the
 current snapshot of each table. The catalog's own snapshot expiry (7 days, set
 by the observability collector's maintenance task) then removes the snapshots
 that still reference them, and with them the data files. So logs are gone from
@@ -17,7 +17,7 @@ from pyiceberg.expressions import LessThan
 
 BUCKET = "rawkode-analytics"
 NAMESPACE = "telemetry"
-DAYS = {"errors": 180, "logs": 7}
+DAYS = {"errors": 180, "logs": 7, "metrics": 90, "spans": 14}
 
 
 def purge(catalog, namespace, table, days, now=None):
@@ -40,6 +40,10 @@ def main():
         token=token,
     )
     for table, days in DAYS.items():
+        # A sink creates its table with the first rows.
+        if not catalog.table_exists(f"{NAMESPACE}.{table}"):
+            print(f"{NAMESPACE}.{table}: no such table yet")
+            continue
         cutoff = purge(catalog, NAMESPACE, table, days)
         print(f"{NAMESPACE}.{table}: deleted rows received before {cutoff.isoformat()}")
 

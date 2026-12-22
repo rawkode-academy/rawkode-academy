@@ -3,13 +3,15 @@
 // that reaches the sink is checked for it.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { gzipSync } from "node:zlib";
 import { build } from "esbuild";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { Miniflare } from "miniflare";
 
 const config = JSON.parse(readFileSync("wrangler.jsonc", "utf8").replace(/^\s*\/\/.*$/gm, ""));
 assert.equal(config.workers_dev, false);
 assert.equal(config.preview_urls, false);
-assert.deepEqual(config.routes, []);
+assert.deepEqual(config.routes, [{ pattern: "telemetry.rawkode.tools", custom_domain: true }]);
 
 const secrets = [
 	"jane.doe@example.com",
@@ -17,7 +19,7 @@ const secrets = [
 	"hunter2hunter2",
 	"s3cr3t-session-cookie",
 ];
-const rows = { errors: [], logs: [] };
+const rows = { errors: [], logs: [], metrics: [], spans: [] };
 const outbound = [];
 const wire = [];
 
@@ -67,6 +69,11 @@ const collectorScript = await bundle(
 	`export { Ingest, default } from "${new URL(config.main, `file://${process.cwd()}/`).pathname}";`,
 	process.cwd(),
 );
+
+// The forge's key set, served as the forge serves it.
+const signing = await generateKeyPair("ES256");
+const [issuer] = config.vars.OTLP_ISSUERS;
+const jwks = { keys: [{ ...(await exportJWK(signing.publicKey)), kid: "k", alg: "ES256" }] };
 
 const props = (project) => ({
 	name: "collector",
@@ -118,7 +125,12 @@ const mf = new Miniflare({
 			serviceBindings: {
 				ERRORS: { name: "sink", entrypoint: "Errors" },
 				LOGS: { name: "sink", entrypoint: "Logs" },
+				METRICS: { name: "sink", entrypoint: "Metrics" },
+				SPANS: { name: "sink", entrypoint: "Spans" },
 			},
+			bindings: config.vars,
+			outboundService: async (request) =>
+				request.url === issuer.jwks_uri ? Response.json(jwks) : new Response(null, { status: 404 }),
 		},
 		{
 			name: "sink",
@@ -127,6 +139,8 @@ const mf = new Miniflare({
 			script: `import {WorkerEntrypoint} from "cloudflare:workers";
 export class Errors extends WorkerEntrypoint { async send(batch){ await this.env.RECORD.fetch("https://r.invalid/errors",{method:"POST",body:JSON.stringify(batch)}) } }
 export class Logs extends WorkerEntrypoint { async send(batch){ await this.env.RECORD.fetch("https://r.invalid/logs",{method:"POST",body:JSON.stringify(batch)}) } }
+export class Metrics extends WorkerEntrypoint { async send(batch){ await this.env.RECORD.fetch("https://r.invalid/metrics",{method:"POST",body:JSON.stringify(batch)}) } }
+export class Spans extends WorkerEntrypoint { async send(batch){ await this.env.RECORD.fetch("https://r.invalid/spans",{method:"POST",body:JSON.stringify(batch)}) } }
 export default { fetch(){ return new Response() } }`,
 			serviceBindings: {
 				RECORD: async (request) => {
@@ -195,6 +209,40 @@ try {
 	// 4. The collector rejects callers without a project and public paths.
 	const collector = await mf.getWorker("collector");
 	assert.equal((await collector.fetch("https://c.invalid/api/1/envelope/", { method: "POST", body: "{}" })).status, 404);
+
+	// 5. OpenTelemetry comes in with the forge's own token, and not without.
+	const token = await new SignJWT({})
+		.setProtectedHeader({ alg: "ES256", kid: "k" })
+		.setIssuer(issuer.issuer)
+		.setSubject(issuer.subjects[0])
+		.setAudience("https://telemetry.rawkode.tools")
+		.setIssuedAt()
+		.setExpirationTime("5m")
+		.sign(signing.privateKey);
+	const post = (authorization) =>
+		collector.fetch("https://telemetry.rawkode.tools/v1/metrics", {
+			method: "POST",
+			headers: { authorization, "content-type": "application/json", "content-encoding": "gzip" },
+			body: gzipSync(
+				JSON.stringify({
+					resourceMetrics: [
+						{
+							scopeMetrics: [
+								{
+									metrics: [
+										{ name: "up", gauge: { dataPoints: [{ asInt: "1", timeUnixNano: `${Date.now()}000000` }] } },
+									],
+								},
+							],
+						},
+					],
+				}),
+			),
+		});
+	assert.equal((await post("Bearer nope")).status, 401);
+	assert.equal((await post(`Bearer ${token}`)).status, 200);
+	assert.equal(rows.metrics.length, 1);
+	assert.equal(rows.metrics[0].value.project, "tartan");
 
 	console.log(
 		`End to end: ${rows.errors.length} error and ${logs.length} log rows, no seeded data stored.`,

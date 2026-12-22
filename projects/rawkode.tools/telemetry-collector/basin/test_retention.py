@@ -35,7 +35,7 @@ def append(catalog, name, rows):
 def verify(root: Path):
     catalog = SqlCatalog("test", uri="sqlite:///:memory:", warehouse=root.as_uri())
     catalog.create_namespace("telemetry")
-    for name in ("errors", "logs"):
+    for name in retention.DAYS:
         catalog.create_table(f"telemetry.{name}", schema=SCHEMA)
     now = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
     second = timedelta(seconds=1)
@@ -49,10 +49,9 @@ def verify(root: Path):
             ("new", now - second),
         ])
 
-    assert retention.purge(catalog, "telemetry", "errors", 180, now) == now - timedelta(days=180)
-    assert retention.purge(catalog, "telemetry", "logs", 7, now) == now - timedelta(days=7)
-    assert table_ids(catalog, "telemetry.errors") == ["edge", "new"]
-    assert table_ids(catalog, "telemetry.logs") == ["edge", "new"]
+    for name, days in retention.DAYS.items():
+        assert retention.purge(catalog, "telemetry", name, days, now) == now - timedelta(days=days)
+        assert table_ids(catalog, f"telemetry.{name}") == ["edge", "new"]
 
     # Nothing left to delete: a second run changes nothing.
     snapshots = len(catalog.load_table("telemetry.logs").snapshots())
@@ -70,8 +69,8 @@ def verify(root: Path):
     assert "eight-days" in table_ids(catalog, "telemetry.errors")
 
     assert retention.NAMESPACE == "telemetry" and retention.BUCKET == "rawkode-analytics"
-    assert retention.DAYS == {"errors": 180, "logs": 7}
-    print("PASS: 180 and 7 day cutoffs, boundary row kept, idempotent, writes continue")
+    assert retention.DAYS == {"errors": 180, "logs": 7, "metrics": 90, "spans": 14}
+    print("PASS: the cutoff of every table, boundary row kept, idempotent, writes continue")
 
 
 if __name__ == "__main__":

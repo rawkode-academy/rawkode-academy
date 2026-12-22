@@ -1495,6 +1495,7 @@
       "name": "rawkode-tools-telemetry-collector",
       "dependencies": {
         "@rawkodeacademy/worker-telemetry": "workspace:*",
+        "jose": "^6.2.2",
       },
       "devDependencies": {
         "@cloudflare/workers-types": "4.20260602.1",

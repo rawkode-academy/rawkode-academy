@@ -1,4 +1,6 @@
+import { authenticate, type Issuer } from "./auth";
 import { parse, read, Reject } from "./envelope";
+import { metricRows, spanRows, type MetricRow, type SpanRow } from "./otlp";
 import { errorRow, logRow, type ErrorRow, type LogRow } from "./rows";
 
 interface Sink<T> {
@@ -8,6 +10,9 @@ interface Sink<T> {
 export interface Env {
 	ERRORS?: Sink<ErrorRow>;
 	LOGS?: Sink<LogRow>;
+	METRICS?: Sink<MetricRow>;
+	SPANS?: Sink<SpanRow>;
+	OTLP_ISSUERS?: readonly Issuer[];
 	QUOTA?: { limit(options: { key: string }): Promise<{ success: boolean }> };
 }
 
@@ -58,6 +63,72 @@ export async function ingest(request: Request, env: Env, name: unknown) {
 			logs.length ? env.LOGS.send(logs) : undefined,
 		]);
 		return reply(202, parsed.dropped + Math.max(0, parsed.logs.length - maxLogs));
+	} catch {
+		return reply(503);
+	}
+}
+
+// OpenTelemetry batches are larger than one Worker's envelope.
+const maxOtlp = 4 * 1024 * 1024;
+// A stream takes 5 MB a request.
+const maxSend = 1024 * 1024;
+
+async function sendAll<T>(sink: Sink<T>, rows: T[]) {
+	let batch: { value: T }[] = [];
+	let size = 0;
+	for (const value of rows) {
+		const length = JSON.stringify(value).length;
+		if (batch.length && size + length > maxSend) {
+			await sink.send(batch);
+			batch = [];
+			size = 0;
+		}
+		batch.push({ value });
+		size += length;
+	}
+	if (batch.length) await sink.send(batch);
+}
+
+// OTLP/HTTP with JSON bodies, from services outside Cloudflare. This is the
+// only public way in: nothing is read before the token has been checked.
+export async function ingestOtlp(request: Request, env: Env, now = Date.now()) {
+	let label = "unknown";
+	function reply(status: number, rows = 0, dropped = 0) {
+		console.info({ project: label, otlp: true, status, rows, dropped });
+		return new Response(status === 200 ? "{}" : null, {
+			status,
+			headers: {
+				...(status === 200 ? { "content-type": "application/json" } : {}),
+				...(status === 429 || status === 503 ? { "retry-after": "60" } : {}),
+			},
+		});
+	}
+	const path = new URL(request.url).pathname;
+	if (path !== "/v1/metrics" && path !== "/v1/traces") return new Response(null, { status: 404 });
+	if (request.method !== "POST") return reply(405);
+	try {
+		const project = await authenticate(request, env.OTLP_ISSUERS ?? []);
+		if (!project) return reply(401);
+		label = project;
+		if (!/^application\/json\b/.test(request.headers.get("content-type") ?? "")) return reply(415);
+		const encoding = request.headers.get("content-encoding") ?? "identity";
+		if (encoding !== "identity" && encoding !== "gzip") return reply(415);
+		if (!env.METRICS || !env.SPANS || !env.QUOTA) return reply(503);
+		if (!(await env.QUOTA.limit({ key: `otlp:${label}` })).success) return reply(429);
+		let body: unknown;
+		try {
+			body = JSON.parse(new TextDecoder().decode(await read(request, maxOtlp, encoding === "gzip")));
+		} catch (e) {
+			return reply(e instanceof Reject ? e.status : 400);
+		}
+		if (path === "/v1/metrics") {
+			const { rows, dropped } = await metricRows(body, label, now);
+			await sendAll(env.METRICS, rows);
+			return reply(200, rows.length, dropped);
+		}
+		const { rows, dropped } = spanRows(body, label, now);
+		await sendAll(env.SPANS, rows);
+		return reply(200, rows.length, dropped);
 	} catch {
 		return reply(503);
 	}

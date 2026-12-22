@@ -5,7 +5,19 @@
 	"compatibility_date": "2025-05-01",
 	"workers_dev": false,
 	"preview_urls": false,
-	"routes": [],
+	// OpenTelemetry from services outside Cloudflare (src/auth.ts says who).
+	"routes": [{ "pattern": "telemetry.rawkode.tools", "custom_domain": true }],
+	"vars": {
+		"OTLP_ISSUERS": [
+			// The forge signs its own tokens (projects/tartan/gitops/forge.cue).
+			{
+				"issuer": "https://code.rawkode.academy",
+				"project": "tartan",
+				"subjects": ["tartan-telemetry"],
+				"jwks_uri": "https://code.rawkode.academy/-/oidc/jwks.json"
+			}
+		]
+	},
 	"pipelines": [
 		{ "binding": "ERRORS", "stream": "2c72947f9a264a78941a3ead4b2723be" },
 		{ "binding": "LOGS", "stream": "361af530308943f8bcdbdd5ccf34b733" }

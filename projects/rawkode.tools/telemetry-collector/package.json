@@ -6,7 +6,8 @@
 		"test": "tsc --noEmit && bun test && node test/e2e.mjs"
 	},
 	"dependencies": {
-		"@rawkodeacademy/worker-telemetry": "workspace:*"
+		"@rawkodeacademy/worker-telemetry": "workspace:*",
+		"jose": "^6.2.2"
 	},
 	"devDependencies": {
 		"@cloudflare/workers-types": "4.20260602.1",

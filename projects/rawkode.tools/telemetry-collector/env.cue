@@ -52,7 +52,7 @@ ci: pipelines: {
 		tasks: [_t.test, _t."retention-test", _t."deploy-dry-run"]
 	}
 
-	// Deletes expired rows: errors after 180 days, logs after 7. Daily, plus manual.
+	// Deletes expired rows, as set by DAYS in basin/retention.py. Daily, plus manual.
 	retention: {
 		environment: "production"
 		when: {

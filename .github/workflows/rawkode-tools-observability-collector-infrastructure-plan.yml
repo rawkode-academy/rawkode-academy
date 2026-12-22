@@ -25,6 +25,8 @@ on:
     - projects/rawkode.tools/observability-collector/basin/archive.sql
     - projects/rawkode.tools/observability-collector/basin/telemetry_errors.sql
     - projects/rawkode.tools/observability-collector/basin/telemetry_logs.sql
+    - projects/rawkode.tools/observability-collector/basin/telemetry_metrics.sql
+    - projects/rawkode.tools/observability-collector/basin/telemetry_spans.sql
     - projects/rawkode.tools/observability-collector/basin/typed.sql
     - projects/rawkode.tools/observability-collector/env.cue
     - projects/rawkode.tools/observability-collector/infrastructure.cue
