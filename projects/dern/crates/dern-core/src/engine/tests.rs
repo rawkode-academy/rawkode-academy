@@ -5588,6 +5588,19 @@ async fn an_item_read_by_id_is_never_another_with_its_name() {
             assert_eq!(read.value["password"], password);
         }
     }
+
+    // Sharing by id shares that item, and leaves the other alone.
+    let share = alice
+        .share_item(&team, &his.item_id, "did:plc:bob", Role::Reader, None)
+        .await
+        .unwrap();
+    let shared = bob.open_vault(&share).await.unwrap();
+    assert_eq!(
+        shared.item("bank").unwrap().plaintext.fields["password"],
+        "his"
+    );
+    let kept = alice.get_item(&team, &hers.item_id).await.unwrap();
+    assert_eq!((kept.vault, kept.item_id), (team, hers.item_id));
 }
 
 /// Two devices of one account, each holding `bank` at v1 from its own sync.

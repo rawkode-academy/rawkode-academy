@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use dern_core::crypto::SymmetricKey;
 use dern_core::encoding::{Bytes, sha256};
 use dern_core::passkey::PasskeyAssertionResponse;
 use dern_core::ports::{Publisher as _, SystemClock};
@@ -13,8 +14,8 @@ use zeroize::Zeroizing;
 
 use crate::{
     AccountInfo, AccountProfile, DernClient, DernError, DeviceEvent, DeviceState, Keyring,
-    MobileEngine, PERSONAL_SKEY, Protection, Result, SetupListener, default_profile_label, nsid,
-    session_config,
+    KeyringContents, MobileEngine, PERSONAL_SKEY, Protection, Result, SetupListener,
+    default_profile_label, nsid, session_config,
 };
 use dern_core::engine::RecoveryRotation;
 use dern_core::fsm::StateMachine as _;
@@ -22,6 +23,35 @@ use dern_core::fsm::StateMachine as _;
 /// Owned vaults a recovery change could not rotate (`vault: reason`). The
 /// change itself has already taken effect, so these are reported with the
 /// success, not as an error: retrying the change would fail.
+/// Adds a newly set-up account to the keyring as it is on disk now. The
+/// passkey prompts took their time since it was first read, and a newer
+/// sign-in or setting may have been stored meanwhile. On a `fresh` device
+/// `db_key` is the key its new trust store was opened with.
+fn add_new_profile(
+    stored: &mut KeyringContents,
+    profile: AccountProfile,
+    fresh: bool,
+    db_key: SymmetricKey,
+) -> dern_core::Result<KeyringContents> {
+    stored.sync_active_profile();
+    if stored.profiles().is_empty() && stored.identity.is_none() {
+        stored.db_key = db_key;
+    } else if fresh {
+        return Err(dern_core::Error::Protocol(
+            "another account was set up here meanwhile; try again".into(),
+        ));
+    }
+    let did = profile.did.clone();
+    if stored.profile(&did).is_some_and(|p| p.identity.is_some()) {
+        return Err(dern_core::Error::Protocol(
+            "account already set up on this device".into(),
+        ));
+    }
+    stored.add_profile(profile)?;
+    stored.switch_profile(&did)?;
+    Ok(stored.clone())
+}
+
 fn unrotated_vaults(outcome: RecoveryRotation) -> Vec<String> {
     outcome
         .failed
@@ -372,7 +402,7 @@ impl DernClient {
     ) -> Result<PasskeySetupResult> {
         let generation = self.lock_generation();
         let protection = Zeroizing::new(protection);
-        let (_, mut contents) = self.fresh_keyring(&protection).await?;
+        let (_, contents) = self.fresh_keyring(&protection).await?;
         let fresh = contents.profiles().is_empty() && contents.identity.is_none();
         let net = self.sign_in(&handle, listener.as_ref()).await?;
         let did = net.did().to_owned();
@@ -433,20 +463,16 @@ impl DernClient {
             })?
             .0;
         let label = default_profile_label(Some(&session), fresh);
-        contents.add_profile(AccountProfile::new(
-            label,
-            did.clone(),
-            Some(me),
-            state,
-            Some(session),
-        ))?;
-        contents.switch_profile(&did)?;
+        let profile = AccountProfile::new(label, did.clone(), Some(me), state, Some(session));
         let path = self.keyring_path();
         let protector = protection.protector()?;
-        let saved = contents.clone();
-        tokio::task::spawn_blocking(move || Keyring::new(&path, protector).save(&saved))
-            .await
-            .map_err(|_| DernError::new("keyring save failed"))??;
+        let db_key = contents.db_key.clone();
+        let contents = tokio::task::spawn_blocking(move || {
+            Keyring::new(&path, protector)
+                .update(|stored| add_new_profile(stored, profile, fresh, db_key))
+        })
+        .await
+        .map_err(|_| DernError::new("keyring save failed"))??;
         if matches!(mode, PasskeySetup::Create { .. }) {
             let personal = VaultRef::parse(&format!(
                 "at:space/{did}/{}/{PERSONAL_SKEY}",

@@ -590,7 +590,19 @@ async fn collect_mobile_engine_batch(engine: &MobileEngine) -> Result<ImportBatc
         let view = match engine.open_vault(&vref).await {
             Ok(v) => v,
             Err(e) => {
-                let view = engine.read_vault(&vref).await?;
+                let view = match engine.read_vault(&vref).await {
+                    Ok(view) => view,
+                    // Another account's vault, deleted by its owner for
+                    // example, must not keep this account from backing up.
+                    Err(_) if vref.authority() != engine.identity().did => {
+                        batch.warnings.push(possibly_incomplete(
+                            vref.as_str(),
+                            &format!("left out this vault of another account: {e}"),
+                        ));
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 batch.warnings.push(possibly_incomplete(
                     &view.name,
                     &format!("could not be synced, so this is the copy on this device: {e}"),

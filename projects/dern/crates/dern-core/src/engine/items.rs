@@ -2521,13 +2521,14 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     pub async fn share_item(
         &self,
         vault: &VaultRef,
-        name: &str,
+        name_or_id: &str,
         did: &str,
         role: Role,
         expires_at: Option<u64>,
     ) -> Result<VaultRef> {
         let view = self.open_for_write(vault).await?;
-        let item = view.item(name)?;
+        let item = find_active_item(&view, name_or_id)?;
+        let name = item.plaintext.name.as_str();
         if let Some((target, _)) = trusted_link(&view, item)? {
             self.share(&target, did, role, expires_at).await?;
             return Ok(target);
@@ -2569,7 +2570,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         for (meta, bytes) in downloaded_attachments {
             self.upload_attachment(
                 &share,
-                &plaintext.name,
+                &shared.item_id,
                 &meta.filename,
                 &meta.mime_type,
                 &bytes,

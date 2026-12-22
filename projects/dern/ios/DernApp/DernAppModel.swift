@@ -41,7 +41,7 @@ public struct AddDeviceProgressState: Equatable, Sendable {
 }
 
 public enum SharingPromptState: Identifiable, Equatable {
-    case compareAccount(check: AccountCheck, joining: Bool, reference: String?, vaultRef: String?, role: String?, itemName: String?, expiresIn: UInt64?)
+    case compareAccount(check: AccountCheck, joining: Bool, reference: String?, vaultRef: String?, role: String?, nameOrId: String?, expiresIn: UInt64?)
     case showInvite(invite: ShareInvite, did: String)
 
     public var id: String {
@@ -1054,7 +1054,7 @@ public final class DernAppModel {
                     reference: clean,
                     vaultRef: nil,
                     role: nil,
-                    itemName: nil,
+                    nameOrId: nil,
                     expiresIn: nil
                 )
             }
@@ -1093,7 +1093,7 @@ public final class DernAppModel {
                     reference: nil,
                     vaultRef: vault.reference,
                     role: role,
-                    itemName: nil,
+                    nameOrId: nil,
                     expiresIn: expiresIn
                 )
             }
@@ -1102,7 +1102,7 @@ public final class DernAppModel {
 
     public func startShareItem(
         vault: VaultSummary,
-        itemName: String,
+        nameOrId: String,
         accountHandleOrDid: String,
         role: String,
         expiresIn: UInt64?,
@@ -1116,7 +1116,7 @@ public final class DernAppModel {
             if check.confirmed {
                 let invite = try await shareItemAuthorized(
                     vaultRef: vault.reference,
-                    name: itemName,
+                    name: nameOrId,
                     did: check.did,
                     role: role,
                     expiresIn: expiresIn,
@@ -1134,7 +1134,7 @@ public final class DernAppModel {
                     reference: nil,
                     vaultRef: vault.reference,
                     role: role,
-                    itemName: itemName,
+                    nameOrId: nameOrId,
                     expiresIn: expiresIn
                 )
             }
@@ -1142,7 +1142,7 @@ public final class DernAppModel {
     }
 
     public func confirmSharingFingerprintMatch(_ prompt: SharingPromptState, reauthPassphrase: String? = nil) async {
-        guard case let .compareAccount(check, joining, reference, vaultRef, role, itemName, expiresIn) = prompt else {
+        guard case let .compareAccount(check, joining, reference, vaultRef, role, nameOrId, expiresIn) = prompt else {
             return
         }
         let lockGen = lockGeneration
@@ -1164,10 +1164,10 @@ public final class DernAppModel {
             try await confirmAccountAuthorized(did: check.did, fingerprint: check.fingerprint, passphrase: reauthPassphrase)
             guard lockGen == lockGeneration, screen == .unlocked else { return }
             if let vaultRef, let role {
-                if let itemName {
+                if let nameOrId {
                     let invite = try await shareItemAuthorized(
                         vaultRef: vaultRef,
-                        name: itemName,
+                        name: nameOrId,
                         did: check.did,
                         role: role,
                         expiresIn: expiresIn,
