@@ -25,6 +25,7 @@ mod extensions;
 mod git_objects;
 pub mod oidc_source;
 mod outbox;
+mod plan;
 pub mod proof_cache;
 mod ref_gates;
 mod remotes;
@@ -101,6 +102,10 @@ pub use crate::git_objects::{
     SearchMatch, SearchResult, WALK_LIMIT, Walk,
 };
 pub use crate::outbox::{Flush, FlushTree};
+pub use crate::plan::{
+    Notify, PlanEntry, PlanQuery, PlanRef, PullEvents, Pulled, RecordedKind, Registration,
+    Subscriber as EventSubscriber, WhoWants,
+};
 pub use crate::ref_gates::{GateRefs, GateReply, RefChange, RefVia, ask_ref_gates, ref_gates};
 pub use crate::remotes::{
     KeyOwner, NoRemotes, PushMode, PushOutcome, PushReport, RefusedRef, RemotePush, Remotes,
