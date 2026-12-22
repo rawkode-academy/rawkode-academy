@@ -1,13 +1,13 @@
-//! The `git` import: where the repository's refs point, moving a branch, and pushing to other Git
-//! hosts. The manifest declares what it uses in `permissions.git`: `read`, `update`, `tag`,
-//! `push`.
+//! The `git` import: where the repository's refs point, moving a branch, fetching a proposal and
+//! pushing to other Git hosts. The manifest declares what it uses in `permissions.git`: `read`,
+//! `update`, `tag`, `fetch`, `push`.
 
 use crate::Error;
 use crate::bindings::tartan::ext::git as raw;
 
 pub use raw::{
-	Commit, CommitList, CommitQuery, Lease, PushMode, PushRequest, Strategy, TagRequest,
-	UpdateRequest,
+	ApproveRequest, Commit, CommitList, CommitQuery, FetchRequest, Lease, PushMode, PushRequest,
+	Strategy, TagRequest, UpdateRequest,
 };
 
 /// The commit a full ref (`refs/heads/main`, `refs/tags/v1`) points to now, or `None`.
@@ -32,6 +32,20 @@ pub fn update(request: &UpdateRequest) -> Result<(), Error> {
 /// subscribing: `{job, name, commit, ok, …}`.
 pub fn create_tag(request: &TagRequest) -> Result<(), Error> {
 	raw::create_tag(request)
+}
+
+/// Asks the host to copy a branch of another repository to `request.target` once this call has
+/// succeeded, as the person the call acts for, who needs the `participate` right. What came of
+/// it arrives as a `git.fetched` event, without subscribing: `{job, target, ok, commit, …}`.
+pub fn fetch(request: &FetchRequest) -> Result<(), Error> {
+	raw::fetch(request)
+}
+
+/// Asks the host to let CI run for a fetched commit once this call has succeeded, as the person
+/// the call acts for, who must have the `write` right. What came of it arrives as a
+/// `git.approved` event, without subscribing: `{job, source, commit, ok, …}`.
+pub fn approve(request: &ApproveRequest) -> Result<(), Error> {
+	raw::approve(request)
 }
 
 /// The commits `query.until` has and `query.since` lacks, newest first.

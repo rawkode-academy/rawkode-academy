@@ -96,6 +96,8 @@ pub struct Extension {
     query_only_dirty: Arc<AtomicBool>,
     // Held while the branch update queue runs, so each update runs once at a time.
     updating: tokio::sync::Mutex<()>,
+    // The same for fetches from other repositories.
+    fetching: tokio::sync::Mutex<()>,
 }
 
 // `org_id` holds the parent group's id: a migrated org's id is its group's, so the column keeps
@@ -485,6 +487,7 @@ impl Actor for Extension {
             calls: RwLock::new(()),
             query_only_dirty: Arc::new(AtomicBool::new(false)),
             updating: tokio::sync::Mutex::new(()),
+            fetching: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -725,6 +728,16 @@ impl Extension {
                 }
                 Effect::GitPush(push) => {
                     updates.push(RefRequest::Push(branch_updates::requested_push(push)));
+                }
+                Effect::GitFetch(fetch) => {
+                    updates.push(RefRequest::Fetch(branch_updates::requested_fetch(
+                        fetch, viewer,
+                    )?));
+                }
+                Effect::GitApprove(approval) => {
+                    updates.push(RefRequest::Approve(branch_updates::requested_approval(
+                        approval, viewer,
+                    )?));
                 }
             }
         }

@@ -25,6 +25,7 @@ use crate::actors::repo::RepoStatusQuery;
 use crate::actors::signing::CONFIG_BRANCH;
 use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::actors::{Destroy, add_column, apply_schema, key_id};
+use crate::branch_updates::{PROPOSALS, is_approved_proposal};
 use crate::ci::backend::{
     BackendError, CreateInstanceRequest, ExitDiagnostics, InstancePhase, RunnerBackend,
 };
@@ -96,9 +97,27 @@ impl Pipelines {
     }
 }
 
-/// Whether `ref_name` is a branch other than main.
+/// Whether `ref_name` holds work meant for main: another branch, or an approved proposal.
 fn is_topic(ref_name: &str) -> bool {
-    ref_name.starts_with("refs/heads/") && ref_name != CONFIG_BRANCH
+    (ref_name.starts_with("refs/heads/") && ref_name != CONFIG_BRANCH)
+        || is_approved_proposal(ref_name)
+}
+
+/// Whether a push to `ref_name` starts CI. A commit from another repository does only once
+/// somebody approved it, which gives it a ref of its own.
+fn runs_ci(ref_name: &str) -> bool {
+    ref_name.starts_with("refs/heads/")
+        || ref_name.starts_with("refs/tags/")
+        || is_approved_proposal(ref_name)
+}
+
+/// How far a run for `ref_name` is trusted.
+fn push_trust_tier(ref_name: &str) -> &'static str {
+    if ref_name.starts_with(PROPOSALS) {
+        UNTRUSTED_TIER
+    } else {
+        DEFAULT_TRUST_TIER
+    }
 }
 
 /// The runs a push or a deletion leaves behind.
@@ -116,6 +135,8 @@ const FALLBACK_PIPELINES: &[&str] = &[DEFAULT_PIPELINE_NAME];
 const DEFAULT_POLICY_REVISION: &str = "v1";
 /// Default trust tier stored on runs.
 const DEFAULT_TRUST_TIER: &str = "standard";
+/// Trust tier of runs for commits from other repositories. What they build is not published.
+const UNTRUSTED_TIER: &str = "untrusted";
 
 /// Per-repository CI ledger actor (keyed by immutable `repo_id`).
 #[derive(Debug)]
@@ -1211,7 +1232,7 @@ impl CiLedger {
                                 param_text(DEFAULT_POLICY_REVISION),
                                 param_text(runner_image.as_str()),
                                 param_text(cuenv_pin.as_str()),
-                                param_text(DEFAULT_TRUST_TIER),
+                                param_text(push_trust_tier(&input.ref_name)),
                                 param_integer(i64::try_from(deadline_secs)?),
                                 param_integer(now),
                                 param_integer(now),
@@ -1309,7 +1330,7 @@ impl CiLedger {
                             param_text(DEFAULT_POLICY_REVISION),
                             param_text(runner_image.as_str()),
                             param_text(cuenv_pin.as_str()),
-                            param_text(DEFAULT_TRUST_TIER),
+                            param_text(push_trust_tier(&input.ref_name)),
                             param_integer(i64::try_from(deadline_secs)?),
                             param_integer(now),
                             param_integer(now),
@@ -1641,7 +1662,7 @@ impl CiLedger {
                 let Some(ref_name) = envelope.data.get("ref_name").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                if !(ref_name.starts_with("refs/heads/") || ref_name.starts_with("refs/tags/")) {
+                if !runs_ci(ref_name) {
                     continue;
                 }
                 let Some(new_sha) = envelope.data.get("new").and_then(|v| v.as_str()) else {
@@ -2659,6 +2680,7 @@ impl CiLedger {
         let source = self.source();
         let repo_id = self.repo_id.clone();
         let attempt_id_for_promo = attempt.attempt_id.clone();
+        let trusted = attempt.trust_tier != UNTRUSTED_TIER;
         let head_sha_for_promo = attempt.head_sha.clone();
         let dispatched_at_ms = attempt.dispatched_at_ms;
         let attempt = attempt.clone();
@@ -2779,7 +2801,7 @@ impl CiLedger {
                         .await?;
 
                     if check_updated.changes == 1 {
-                        if state_str == "passed" {
+                        if state_str == "passed" && trusted {
                             // Durability outbox: record pending image promotion in the same
                             // transaction so crashes or transient Repo errors never strand
                             // a passed build's quarantined images.
@@ -2832,7 +2854,7 @@ impl CiLedger {
         }
 
         self.outbox.flush_later(ctx, SubscriberSource::Forge);
-        if check_was_updated && matches!(outcome_state.as_str(), "passed") {
+        if check_was_updated && outcome_state == "passed" && trusted {
             self.try_promote_pending(ctx, &attempt_id_for_promo, &head_sha_for_promo)
                 .await;
         }
@@ -3223,7 +3245,8 @@ impl Handler<ManualDispatchCi> for CiLedger {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(DEFAULT_TRUST_TIER)
+                .filter(|_| !ref_name.starts_with(PROPOSALS))
+                .unwrap_or_else(|| push_trust_tier(&ref_name))
                 .to_owned();
             let runner_image = Self::configured_runner_image();
             let cuenv_pin = Self::configured_cuenv_pin();
@@ -4189,8 +4212,27 @@ mod tests {
 
     use super::{
         CiAttemptView, MAX_RUNNER_EVENTS_BYTES, Pipelines, generate_lease_token, is_task_output,
-        keep_within,
+        keep_within, push_trust_tier, runs_ci,
     };
+
+    #[test]
+    fn a_proposal_runs_only_once_approved_and_is_never_trusted() {
+        for (name, runs, tier) in [
+            ("refs/heads/main", true, "standard"),
+            ("refs/heads/refs/pulls/7/head", true, "standard"),
+            ("refs/tags/1.0.0", true, "standard"),
+            ("refs/pulls/7/checks", true, "untrusted"),
+            ("refs/pulls/7/head", false, "untrusted"),
+            ("refs/pulls/7", false, "untrusted"),
+            ("refs/notes/commits", false, "standard"),
+        ] {
+            assert_eq!(
+                (runs_ci(name), push_trust_tier(name)),
+                (runs, tier),
+                "{name}"
+            );
+        }
+    }
 
     fn output(line: &str) -> serde_json::Value {
         serde_json::json!({"category": {"type": "Task", "data": {"event": "Output", "data": {

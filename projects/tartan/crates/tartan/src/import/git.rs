@@ -32,7 +32,33 @@ pub(crate) fn git_bin() -> String {
 /// A `git` command that never prompts, reads no global or system configuration, restricts
 /// protocols to `https` by default, and sends `headers` with every HTTP request.
 pub(crate) fn command(bin: &str, headers: &[String]) -> Command {
-    let mut command = Command::new(bin);
+    configured(Command::new(bin), headers)
+}
+
+/// What a `git` command and its helpers may use.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    /// The largest file one may write.
+    pub(crate) file_bytes: u64,
+    /// The address space of each process.
+    pub(crate) memory_bytes: u64,
+}
+
+/// [`command`] without headers and with `limits`, for a server that may mean harm.
+pub(crate) fn limited_command(bin: &str, limits: Limits) -> Command {
+    let mut shell = Command::new("sh");
+    // POSIX counts files in blocks of 512 bytes; shells count memory in KiB.
+    shell
+        .arg("-c")
+        .arg("ulimit -f \"$1\" && ulimit -v \"$2\" && shift 2 && exec \"$@\"")
+        .arg("sh")
+        .arg((limits.file_bytes / 512).to_string())
+        .arg((limits.memory_bytes / 1024).to_string())
+        .arg(bin);
+    configured(shell, &[])
+}
+
+fn configured(mut command: Command, headers: &[String]) -> Command {
     command
         .args([
             "-c",

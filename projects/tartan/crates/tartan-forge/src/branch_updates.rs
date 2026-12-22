@@ -1,5 +1,6 @@
-//! Moving a branch or creating a tag for an extension: the request, what came of it, and who
-//! carries it out. Pushes to other Git hosts ([`crate::remotes`]) wait in the same queue.
+//! Moving a branch, creating a tag or fetching a proposal for an extension: the request, what came
+//! of it, and who carries it out. Pushes to other Git hosts ([`crate::remotes`]) wait in the same
+//! queue.
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -63,6 +64,56 @@ pub struct TagCreation {
     pub at_ms: i64,
 }
 
+/// A branch of another repository an extension asked for, kept like a [`BranchUpdate`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteFetch {
+    /// The extension's name for it.
+    pub job: String,
+    /// The other repository's HTTPS address.
+    pub url: String,
+    /// The full ref of the branch there.
+    pub branch: String,
+    /// The proposal ref here that takes its commit.
+    pub target: String,
+    /// The full ref of the branch here that the work is meant for.
+    pub onto: String,
+    /// The account the push is recorded for.
+    pub principal: String,
+}
+
+/// Leave for CI to run a fetched commit, kept like a [`BranchUpdate`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiApproval {
+    /// The extension's name for it.
+    pub job: String,
+    /// The proposal ref that was looked at.
+    pub proposal: String,
+    /// The commit seen there.
+    pub commit: String,
+    /// The account the push is recorded for.
+    pub principal: String,
+}
+
+impl CiApproval {
+    /// The ref that CI runs once it points at the commit.
+    pub fn checks(&self) -> String {
+        let proposal = self
+            .proposal
+            .strip_suffix("/head")
+            .unwrap_or(&self.proposal);
+        format!("{proposal}/checks")
+    }
+}
+
+/// Where commits from other repositories are kept: `refs/pulls/<name>/head` as they arrived,
+/// and `refs/pulls/<name>/checks` once somebody let CI run for them.
+pub const PROPOSALS: &str = "refs/pulls/";
+
+/// Whether CI runs `ref_name` for a commit from another repository, which it does not trust.
+pub fn is_approved_proposal(ref_name: &str) -> bool {
+    ref_name.starts_with(PROPOSALS) && ref_name.ends_with("/checks")
+}
+
 /// What an extension asked the forge to do with the repository's refs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -73,6 +124,10 @@ pub enum RefRequest {
     Tag(TagCreation),
     /// Push the repository to another Git host.
     Push(RemotePush),
+    /// Copy a branch of another repository.
+    Fetch(RemoteFetch),
+    /// Let CI run for what was copied.
+    Approve(CiApproval),
 }
 
 impl RefRequest {
@@ -82,6 +137,8 @@ impl RefRequest {
             Self::Update(update) => &update.job,
             Self::Tag(tag) => &tag.job,
             Self::Push(push) => &push.job,
+            Self::Fetch(fetch) => &fetch.job,
+            Self::Approve(approval) => &approval.job,
         }
     }
 
@@ -91,6 +148,8 @@ impl RefRequest {
             Self::Update(update) => &update.target,
             Self::Tag(tag) => &tag.name,
             Self::Push(push) => &push.url,
+            Self::Fetch(fetch) => &fetch.target,
+            Self::Approve(approval) => &approval.proposal,
         }
     }
 
@@ -100,6 +159,8 @@ impl RefRequest {
             Self::Update(_) => "git.updated",
             Self::Tag(_) => "git.tagged",
             Self::Push(_) => "git.pushed",
+            Self::Fetch(_) => "git.fetched",
+            Self::Approve(_) => "git.approved",
         }
     }
 
@@ -113,6 +174,12 @@ impl RefRequest {
             }),
             Self::Tag(tag) => json!({"job": tag.job, "name": tag.name, "commit": tag.commit}),
             Self::Push(push) => json!({"job": push.job}),
+            Self::Fetch(fetch) => json!({"job": fetch.job, "target": fetch.target}),
+            Self::Approve(approval) => json!({
+                "job": approval.job,
+                "source": approval.proposal,
+                "commit": approval.commit,
+            }),
         };
         match outcome {
             BranchOutcome::Landed {
@@ -125,8 +192,12 @@ impl RefRequest {
                 data["to"] = json!(to);
                 data["sourceDeleted"] = json!(source_deleted);
             }
-            BranchOutcome::Tagged => data["ok"] = json!(true),
             BranchOutcome::Pushed(outcome) => data = outcome.event_data(self.job()),
+            BranchOutcome::Tagged | BranchOutcome::Approved => data["ok"] = json!(true),
+            BranchOutcome::Fetched { commit } => {
+                data["ok"] = json!(true);
+                data["commit"] = json!(commit);
+            }
             BranchOutcome::Refused { code, message } => {
                 data["ok"] = json!(false);
                 data["code"] = json!(code);
@@ -154,6 +225,13 @@ pub enum BranchOutcome {
     Tagged,
     /// A push to another Git host ran, or was refused.
     Pushed(PushOutcome),
+    /// The proposal ref holds the other repository's branch.
+    Fetched {
+        /// Its commit.
+        commit: String,
+    },
+    /// CI may run the commit.
+    Approved,
     /// Nothing moved.
     Refused {
         /// Why.
@@ -193,6 +271,14 @@ pub enum RefusalCode {
     DeployKeyMissing,
     /// The remote does not accept the deploy key.
     Unauthorized,
+    /// The other repository could not be read.
+    Unreachable,
+    /// The other repository has no such branch.
+    BranchMissing,
+    /// The other branch brings more data than the forge takes.
+    TooLarge,
+    /// The other branch shares no history with the one it is meant for.
+    Unrelated,
     /// The Git host refused the push.
     Refused,
     /// The forge could not carry it out.
@@ -209,6 +295,18 @@ pub trait BranchUpdater: Send + Sync {
     /// Creates `tag` in the Git host location `owner/name`. Running it again after it was
     /// created answers [`BranchOutcome::Tagged`]. An error means that it may work later.
     async fn tag(&self, owner: &str, name: &str, tag: &TagCreation) -> Result<BranchOutcome>;
+
+    /// Copies the branch `fetch` names into the Git host location `owner/name`. What is wrong
+    /// with the other repository is a refusal; an error means that it may work later.
+    async fn fetch(&self, owner: &str, name: &str, fetch: &RemoteFetch) -> Result<BranchOutcome>;
+
+    /// Points the ref that CI runs at the commit `approval` names, if the proposal still has it.
+    async fn approve(
+        &self,
+        owner: &str,
+        name: &str,
+        approval: &CiApproval,
+    ) -> Result<BranchOutcome>;
 }
 
 /// Refuses every update, for processes without a Git host to push to.
@@ -223,6 +321,14 @@ impl BranchUpdater for NoBranchUpdates {
 
     async fn tag(&self, _: &str, _: &str, _: &TagCreation) -> Result<BranchOutcome> {
         bail!("this forge does not create tags")
+    }
+
+    async fn fetch(&self, _: &str, _: &str, _: &RemoteFetch) -> Result<BranchOutcome> {
+        bail!("this forge does not fetch from other repositories")
+    }
+
+    async fn approve(&self, _: &str, _: &str, _: &CiApproval) -> Result<BranchOutcome> {
+        bail!("this forge does not approve proposals")
     }
 }
 
@@ -284,6 +390,26 @@ mod tests {
             tag.event_data(&BranchOutcome::Tagged),
             json!({"job": "1", "name": "refs/tags/v1", "commit": "a".repeat(40), "ok": true})
         );
+        let fetch = RefRequest::Fetch(RemoteFetch {
+            job: "3".into(),
+            url: "https://example.com/ada/api".into(),
+            branch: "refs/heads/topic".into(),
+            target: "refs/pulls/7/head".into(),
+            onto: "refs/heads/main".into(),
+            principal: "acct_1".into(),
+        });
+        let approval = CiApproval {
+            job: "4".into(),
+            proposal: "refs/pulls/7/head".into(),
+            commit: "a".repeat(40),
+            principal: "acct_1".into(),
+        };
+        assert_eq!(approval.checks(), "refs/pulls/7/checks");
+        for request in [fetch, RefRequest::Approve(approval)] {
+            let stored = serde_json::to_string(&request).expect("JSON");
+            let read: RefRequest = serde_json::from_str(&stored).expect("read back");
+            assert_eq!(read, request);
+        }
         // As updates were stored before there were tags.
         let update = r#"{"job":"2","target":"refs/heads/main","expected_target":"a",
             "source":"refs/heads/topic","expected_source":"b","strategy":"rebase",

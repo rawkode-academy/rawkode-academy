@@ -327,6 +327,9 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         .expect("secrets key"),
     );
     let fake_ssh = mirrors::fake_ssh(dir).display().to_string();
+    let updater = tartan::branch_updates::GitBranchUpdater::new(&dir.join("state"));
+    #[cfg(feature = "dev-identity")]
+    let updater = updater.with_private_remotes();
     install_services(Services {
         public_url: base.clone(),
         extensions: extensions.clone(),
@@ -349,9 +352,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         identity_limits: tartan_forge::IdentityLimits::default(),
         objects: store,
         state_dir: dir.join("state"),
-        branch_updater: Arc::new(tartan::branch_updates::GitBranchUpdater::new(
-            &dir.join("state"),
-        )),
+        branch_updater: Arc::new(updater),
         // Mirrors push over a stand-in for ssh to repositories on this machine.
         remotes: Arc::new(
             tartan::remotes::GitRemotes::new(
@@ -380,7 +381,14 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     let client = actors.client().clone();
     let state = GatewayState {
         client: client.clone(),
-        access: identity.access(&base, tartan_config::deployment::Readers::default(), clock),
+        access: identity.access_client(
+            &base,
+            tartan_config::deployment::Readers::Owners,
+            tartan_config::deployment::Readers::SignedIn,
+            clock,
+            Vec::new(),
+            tartan::settings::WebClient::Confidential(identity.keyset.clone()),
+        ),
         webhook_secret: Arc::from(WEBHOOK_SECRET.as_bytes()),
         registry: registry.clone(),
         tree: Arc::default(),

@@ -1,12 +1,12 @@
 //! Moves branches on the Git host for extensions: fast-forward, rebase or squash, computed in a
 //! bare copy under the state directory and pushed with a lease on every ref it touches. It
-//! creates their tags the same way.
+//! creates their tags the same way, and brings in branches of other repositories.
 //!
 //! New commits are a function of the request alone, so an update run twice makes the same
 //! commits and the second run sees that they landed.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,17 +14,23 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use tartan_forge::{
-    BranchOutcome, BranchStrategy, BranchUpdate, BranchUpdater, RefusalCode, TagCreation,
-    git_host_forwarding_token, git_host_url,
+    BranchOutcome, BranchStrategy, BranchUpdate, BranchUpdater, CiApproval, PROPOSALS, RefusalCode,
+    RemoteFetch, TagCreation, git_host_forwarding_token, git_host_url,
 };
 use tokio::io::AsyncWriteExt as _;
 
 use crate::import::git::{command, configure_protocol, git_bin, reason};
 
+mod remote;
+
 /// Maximum time for a fetch from or a push to the Git host.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Maximum time for one local Git command.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+/// Fetches from other repositories at a time, over all repositories.
+const REMOTE_FETCHES: usize = 2;
+/// Asks the Git host for refs that it does not list for everybody, such as proposals.
+const ALL_REFS: &str = "--server-option=ref-view=all";
 /// Conflicting files a refusal names.
 const CONFLICTS_NAMED: usize = 10;
 
@@ -32,17 +38,39 @@ const CONFLICTS_NAMED: usize = 10;
 #[derive(Debug)]
 pub struct GitBranchUpdater {
     dir: PathBuf,
+    /// Holds a directory for each fetch from another repository while it runs.
+    proposals: PathBuf,
     // One update per repository at a time: they share a copy.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    fetches: tokio::sync::Semaphore,
+    private_remotes: bool,
 }
 
 impl GitBranchUpdater {
     /// Keeps its copies of repositories under `state_dir`.
     pub fn new(state_dir: &std::path::Path) -> Self {
+        let proposals = state_dir.join("proposals");
+        // What a forge that was killed in the middle of a fetch left behind.
+        if let Err(error) = std::fs::remove_dir_all(&proposals)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, "could not clear old fetches");
+        }
         Self {
             dir: state_dir.join("branch-updates"),
+            proposals,
             locks: Mutex::default(),
+            fetches: tokio::sync::Semaphore::new(REMOTE_FETCHES),
+            private_remotes: false,
         }
+    }
+
+    /// Also fetches from this machine, over plain HTTP, and from private addresses, for tests.
+    #[cfg(any(test, feature = "dev-identity"))]
+    #[must_use]
+    pub fn with_private_remotes(mut self) -> Self {
+        self.private_remotes = true;
+        self
     }
 
     fn lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -93,6 +121,35 @@ impl BranchUpdater for GitBranchUpdater {
         let _running = lock.lock().await;
         copy.tag(tag).await
     }
+
+    #[tracing::instrument(name = "branch_update.fetch", skip_all, fields(owner, name, target = %fetch.target))]
+    async fn fetch(&self, owner: &str, name: &str, fetch: &RemoteFetch) -> Result<BranchOutcome> {
+        let copy = self.copy(owner, name, &fetch.principal)?;
+        let _fetching = self.fetches.acquire().await?;
+        let known = {
+            let lock = self.lock(&format!("{owner}/{name}"));
+            let _running = lock.lock().await;
+            copy.bring(&fetch.onto).await?
+        };
+        // Without the lock: the other server may be slow, and branches here must land meanwhile.
+        tokio::fs::create_dir_all(&self.proposals).await?;
+        let own = tempfile::tempdir_in(&self.proposals)?;
+        copy.fetch(fetch, known, own.path(), self.private_remotes)
+            .await
+    }
+
+    #[tracing::instrument(name = "branch_update.approve", skip_all, fields(owner, name, proposal = %approval.proposal))]
+    async fn approve(
+        &self,
+        owner: &str,
+        name: &str,
+        approval: &CiApproval,
+    ) -> Result<BranchOutcome> {
+        let copy = self.copy(owner, name, &approval.principal)?;
+        let lock = self.lock(&format!("{owner}/{name}"));
+        let _running = lock.lock().await;
+        copy.approve(approval).await
+    }
 }
 
 fn refused(code: RefusalCode, message: impl Into<String>) -> BranchOutcome {
@@ -103,6 +160,9 @@ fn refused(code: RefusalCode, message: impl Into<String>) -> BranchOutcome {
 }
 
 fn short(ref_name: &str) -> &str {
+    if ref_name.starts_with(PROPOSALS) {
+        return "the proposed branch";
+    }
     ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name)
 }
 
@@ -207,6 +267,7 @@ impl Copy {
             .remote(&[
                 "ls-remote",
                 "--refs",
+                ALL_REFS,
                 "--",
                 &self.url,
                 &update.target,
@@ -268,7 +329,7 @@ impl Copy {
         let Some(live_target) = tips.target.clone() else {
             return Ok(target_moved());
         };
-        let mut fetch = vec!["fetch", "--quiet", "--no-tags", "--", self.url.as_str()];
+        let mut fetch = vec!["fetch", "--quiet", "--no-tags", ALL_REFS, "--", &self.url];
         let target_spec = format!("+{0}:{0}", update.target);
         let source_spec = format!("+{0}:{0}", update.source);
         fetch.push(&target_spec);
@@ -435,6 +496,116 @@ impl Copy {
             return Ok(exists(&at));
         }
         rejected(&pushed?)
+    }
+
+    /// Fetches the ref `name` from the Git host into the copy and answers its commit.
+    async fn bring(&self, name: &str) -> Result<Option<String>> {
+        self.open().await?;
+        let spec = format!("+{name}:{name}");
+        let fetched = self
+            .remote(&[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                ALL_REFS,
+                "--",
+                &self.url,
+                &spec,
+            ])
+            .await?;
+        if fetched.code != Some(0) {
+            let why = reason(&fetched.stderr);
+            if why.contains("couldn't find remote ref") {
+                return Ok(None);
+            }
+            bail!("could not fetch {name}: {why}");
+        }
+        self.line(&["rev-parse", "--verify", name]).await.map(Some)
+    }
+
+    /// Copies a branch of another repository to the Git host. `known` is the commit of the
+    /// branch it is meant for, which the copy has, and `own` an empty directory for this fetch.
+    async fn fetch(
+        &self,
+        fetch: &RemoteFetch,
+        known: Option<String>,
+        own: &Path,
+        private: bool,
+    ) -> Result<BranchOutcome> {
+        let Some(known) = known else {
+            return Ok(refused(
+                RefusalCode::TargetMoved,
+                format!("there is no branch {}", short(&fetch.onto)),
+            ));
+        };
+        let from = match remote::Remote::find(&fetch.url, private).await {
+            Ok(from) => from,
+            Err(refusal) => return Ok(refusal),
+        };
+        let proposal = Copy {
+            dir: own.to_owned(),
+            url: self.url.clone(),
+            headers: self.headers.clone(),
+        };
+        proposal.open().await?;
+        let objects = std::path::absolute(self.dir.join("objects"))?;
+        let borrowed = objects.to_str().context("a path that is not UTF-8")?;
+        tokio::fs::write(own.join("objects/info/alternates"), format!("{borrowed}\n")).await?;
+        let commit = match from.fetch(&fetch.branch, own, &known).await? {
+            Ok(commit) => commit,
+            Err(refusal) => return Ok(refusal),
+        };
+        let base = proposal.git(&["merge-base", &known, &commit], None).await?;
+        match base.code {
+            Some(0) => {}
+            Some(1) => {
+                return Ok(refused(
+                    RefusalCode::Unrelated,
+                    format!(
+                        "the branch has no history in common with {}",
+                        short(&fetch.onto)
+                    ),
+                ));
+            }
+            _ => bail!("could not compare the branches: {}", reason(&base.stderr)),
+        }
+        proposal
+            .push(
+                &commit,
+                &fetch.target,
+                BranchOutcome::Fetched {
+                    commit: commit.clone(),
+                },
+            )
+            .await
+    }
+
+    /// Points the ref that CI runs at the approved commit.
+    async fn approve(&self, approval: &CiApproval) -> Result<BranchOutcome> {
+        if self.bring(&approval.proposal).await?.as_deref() != Some(&approval.commit) {
+            return Ok(refused(
+                RefusalCode::SourceMoved,
+                "the pull request has other commits now",
+            ));
+        }
+        self.push(
+            &approval.commit,
+            &approval.checks(),
+            BranchOutcome::Approved,
+        )
+        .await
+    }
+
+    /// Points the Git host's ref `to` at `commit`, wherever it was, which means `done`.
+    async fn push(&self, commit: &str, to: &str, done: BranchOutcome) -> Result<BranchOutcome> {
+        let spec = format!("+{commit}:{to}");
+        let pushed = self
+            .remote(&["push", "--porcelain", "--no-verify", "--", &self.url, &spec])
+            .await?;
+        if pushed.code == Some(0) {
+            return Ok(done);
+        }
+        rejected(&pushed)
     }
 
     /// The outcome of an update that landed. A deleted source's ref goes from the copy too.

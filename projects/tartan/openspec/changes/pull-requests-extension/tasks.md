@@ -24,3 +24,10 @@
 - [x] 4.1 The ledger compares a branch with `main`
 - [x] 4.2 `checks` in the settings, kept from `ci.run.updated`, shown on the page and enforced by `merge`
 - [ ] 4.3 Require them on the Academy repository
+
+## 5. Branches of other repositories
+
+- [x] 5.1 `fetch` and `approve` in the host, with `git.fetched` and `git.approved`
+- [x] 5.2 The ledger runs approved proposals only, as `untrusted`, and promotes none of their images
+- [x] 5.3 `remote`, `update` and `approve` in the extension, its pages and its tools
+- [ ] 5.4 Use it on the Academy repository

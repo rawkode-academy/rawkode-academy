@@ -1,14 +1,15 @@
 //! SQL, Git and event handling for an installation. The actor serializes calls and deliveries.
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tartan_ext::git::{self, UpdateRequest};
+use tartan_ext::git::{self, ApproveRequest, FetchRequest, UpdateRequest};
 use tartan_ext::serde_json::{self, Value, json};
 use tartan_ext::sql::{self, Row, params};
-use tartan_ext::{EntityRef, Error, Event, SlotContext, effects, host, parse_json};
+use tartan_ext::{EntityRef, Error, Event, SlotContext, effects, has_right, host, parse_json};
 
 use crate::checks;
 use crate::model::{
-    Author, Drafted, Edit, Merge, Open, Problem, Pull, Settings, State, Tips, heads,
+    Approval, Approve, Asked, Author, Drafted, Edit, Fetching, Merge, Open, Problem, Pull,
+    Settings, State, Tips, heads,
 };
 
 const ACTIVE: &str = "state IN ('draft','open','merging')";
@@ -17,6 +18,8 @@ const PAGE: u32 = 30;
 const LANDED: &str = "landed";
 /// Pull requests one run of that timer looks at.
 const LANDED_BATCH: u32 = 10;
+/// Pull requests from other repositories that someone who may not write can have open.
+const PROPOSALS_EACH: i64 = 10;
 
 pub fn decode<T: DeserializeOwned>(value: Value) -> Result<T, Error> {
     serde_json::from_value(value).map_err(|e| Error::invalid(e.to_string()))
@@ -137,8 +140,127 @@ fn tip(branch: &str) -> Result<String, Error> {
         .ok_or_else(|| Error::not_found(format!("there is no branch {branch}")))
 }
 
-pub fn open(input: Open, ctx: &SlotContext) -> Result<Pull, Error> {
+/// Whether the caller may change `pull`: whoever may write, and the author of one from another
+/// repository.
+pub fn may_change(pull: &Pull, ctx: &SlotContext) -> bool {
+    has_right(ctx, "write")
+        || pull.source.is_some()
+            && Author::of(ctx.viewer.as_ref()).is_ok_and(|who| who.account == pull.author.account)
+}
+
+/// Reads a pull request that the caller is about to change.
+fn own(number: u32, ctx: &SlotContext) -> Result<Pull, Error> {
+    let pull = read(number)?;
+    if !may_change(&pull, ctx) {
+        return Err(Error::denied("write"));
+    }
+    Ok(pull)
+}
+
+/// Asks the host for the branch of another repository. The answer is a `git.fetched` event.
+fn fetch(pull: &mut Pull, now: u64) -> Result<(), Error> {
+    let target = pull.head_ref();
+    let onto = heads(&pull.base);
+    let job = format!("{}:{}", pull.number, host::ulid());
+    let Some(source) = &mut pull.source else {
+        return Err(Error::invalid(format!(
+            "#{} follows its branch by itself",
+            pull.number
+        )));
+    };
+    git::fetch(&FetchRequest {
+        job: job.clone(),
+        url: source.url.clone(),
+        branch: heads(&source.branch),
+        target,
+        onto,
+    })?;
+    source.fetching = Some(Fetching { job, at_ms: now });
+    pull.problem = None;
+    Ok(())
+}
+
+/// Fetches a pull request's branch from the other repository again.
+pub fn update(number: u32, ctx: &SlotContext) -> Result<Pull, Error> {
+    let mut pull = own(number, ctx)?;
+    if !matches!(pull.state, State::Draft | State::Open) {
+        return Err(Error::conflict(format!(
+            "#{number} is {}",
+            pull.state.as_str()
+        )));
+    }
+    let now = host::now_ms();
+    if pull.fetching(now) {
+        return Ok(pull);
+    }
+    fetch(&mut pull, now)?;
+    pull.updated_ms = now;
     let author = Author::of(ctx.viewer.as_ref())?;
+    save(&pull, "fetching", Some(&author), Value::Null)?;
+    Ok(pull)
+}
+
+/// Lets CI run for the commit the caller looked at. The answer is a `git.approved` event.
+pub fn approve(input: &Approve, ctx: &SlotContext) -> Result<Pull, Error> {
+    let author = Author::of(ctx.viewer.as_ref())?;
+    let mut pull = read(input.number)?;
+    if input.expected_head != pull.head_sha {
+        return Err(Error::conflict(format!(
+            "{} has other commits now: look at it again",
+            pull.head
+        )));
+    }
+    if !pull.needs_approval() {
+        return Err(Error::conflict(format!(
+            "#{} needs no approval",
+            pull.number
+        )));
+    }
+    let job = format!("{}:{}", pull.number, host::ulid());
+    git::approve(&ApproveRequest {
+        job: job.clone(),
+        source: pull.head_ref(),
+        commit: pull.head_sha.clone(),
+    })?;
+    if let Some(source) = &mut pull.source {
+        source.approval = Some(Approval {
+            commit: pull.head_sha.clone(),
+            by: author.clone(),
+            job,
+        });
+    }
+    pull.problem = None;
+    pull.updated_ms = host::now_ms();
+    let detail = json!({"sha": pull.head_sha});
+    save(&pull, "approved", Some(&author), detail)?;
+    Ok(pull)
+}
+
+fn check_proposals(author: &Author) -> Result<(), Error> {
+    let open = sql::first(
+        &format!(
+            "SELECT COUNT(*) AS n FROM pulls WHERE {ACTIVE}
+             AND json_extract(snapshot,'$.source') IS NOT NULL
+             AND json_extract(snapshot,'$.author.account')=?"
+        ),
+        &params![&author.account],
+    )?
+    .and_then(|row| row.int("n"))
+    .unwrap_or_default();
+    if open >= PROPOSALS_EACH {
+        return Err(Error::conflict(format!(
+            "you have {open} open pull requests here: close one first"
+        )));
+    }
+    Ok(())
+}
+
+pub fn open(mut input: Open, ctx: &SlotContext) -> Result<Pull, Error> {
+    let author = Author::of(ctx.viewer.as_ref())?;
+    let source = input.take_source()?;
+    if source.is_none() && !has_right(ctx, "write") {
+        return Err(Error::denied("write"));
+    }
     let base = input
         .base
         .clone()
@@ -161,11 +283,19 @@ pub fn open(input: Open, ctx: &SlotContext) -> Result<Pull, Error> {
             opened.number
         )));
     }
+    if source.is_some() && !has_right(ctx, "write") {
+        check_proposals(&author)?;
+    }
     let tips = Tips {
         base: tip(&base)?,
-        head: tip(&input.head)?,
+        head: match source {
+            Some(_) => None,
+            None => Some(tip(&input.head)?),
+        },
     };
-    let mut pull = input.pull(base, tips, author.clone(), host::now_ms())?;
+    let now = host::now_ms();
+    let mut pull = input.pull(base, tips, author.clone(), now)?;
+    pull.source = source;
     let row = sql::first(
         "INSERT INTO pulls (state,base,head,updated_ms,snapshot) VALUES (?,?,?,?,'')
          RETURNING number",
@@ -175,18 +305,19 @@ pub fn open(input: Open, ctx: &SlotContext) -> Result<Pull, Error> {
         .and_then(|row| row.int("number"))
         .and_then(|n| n.try_into().ok())
         .ok_or_else(|| Error::internal("no number for the pull request"))?;
-    save(
-        &pull,
-        "opened",
-        Some(&author),
-        json!({"sha": pull.head_sha}),
-    )?;
+    let detail = if pull.source.is_some() {
+        fetch(&mut pull, now)?;
+        json!({"from": pull.head})
+    } else {
+        json!({"sha": pull.head_sha})
+    };
+    save(&pull, "opened", Some(&author), detail)?;
     Ok(pull)
 }
 
 pub fn edit(input: Edit, ctx: &SlotContext) -> Result<Pull, Error> {
     let author = Author::of(ctx.viewer.as_ref())?;
-    let mut pull = read(input.number)?;
+    let mut pull = own(input.number, ctx)?;
     let before = pull.title.clone();
     if pull.edit(&input)? {
         pull.updated_ms = host::now_ms();
@@ -202,10 +333,10 @@ pub fn edit(input: Edit, ctx: &SlotContext) -> Result<Pull, Error> {
 
 pub fn step(op: &str, number: u32, ctx: &SlotContext) -> Result<Pull, Error> {
     let author = Author::of(ctx.viewer.as_ref())?;
-    let mut pull = read(number)?;
+    let mut pull = own(number, ctx)?;
     pull.step(op)?;
+    let now = host::now_ms();
     if op == "reopen" {
-        pull.head_sha = tip(&pull.head)?;
         tip(&pull.base)?;
         if sql::first(
             &format!("SELECT 1 AS found FROM pulls WHERE base=? AND head=? AND {ACTIVE}"),
@@ -217,8 +348,16 @@ pub fn step(op: &str, number: u32, ctx: &SlotContext) -> Result<Pull, Error> {
                 "another pull request is open for these branches",
             ));
         }
+        if pull.source.is_some() {
+            if !has_right(ctx, "write") {
+                check_proposals(&author)?;
+            }
+            fetch(&mut pull, now)?;
+        } else {
+            pull.head_sha = tip(&pull.head)?;
+        }
     }
-    pull.updated_ms = host::now_ms();
+    pull.updated_ms = now;
     let action = match op {
         "close" => "closed",
         "reopen" => "reopened",
@@ -242,7 +381,10 @@ pub fn merge(input: Merge, ctx: &SlotContext) -> Result<Pull, Error> {
             strategy.as_str()
         )));
     }
-    let head = tip(&pull.head)?;
+    let head = match pull.source {
+        Some(_) => pull.head_sha.clone(),
+        None => tip(&pull.head)?,
+    };
     // Land only what the caller saw, or what the pull request shows when they do not say.
     if input.expected_head.as_deref().unwrap_or(&pull.head_sha) != head {
         return Err(Error::conflict(format!(
@@ -261,7 +403,7 @@ pub fn merge(input: Merge, ctx: &SlotContext) -> Result<Pull, Error> {
         job: job.clone(),
         target: heads(&pull.base),
         expected_target: base,
-        source: heads(&pull.head),
+        source: pull.head_ref(),
         expected_source: head,
         strategy: strategy.of_host(),
         message: (strategy == crate::model::Strategy::Squash).then(|| {
@@ -271,6 +413,7 @@ pub fn merge(input: Merge, ctx: &SlotContext) -> Result<Pull, Error> {
                 .unwrap_or_else(|| pull.squash_message())
         }),
         delete_source: input.delete_branch.unwrap_or(settings.delete_branch)
+            && pull.source.is_none()
             && !settings.protects(&pull.head),
     })?;
     pull.state = State::Merging;
@@ -368,6 +511,8 @@ pub fn on_event(event: &Event) -> Result<(), Error> {
     match event.kind.as_str() {
         "ref.updated" => branch_moved(event, &data),
         "git.updated" => answered(event, &data),
+        "git.fetched" => fetched(event, &data),
+        "git.approved" => approved(event, &data),
         "ci.run.updated" => checks::on_run(event),
         "pull.drafted" => import(decode(data)?, event.time_ms),
         _ => Ok(()),
@@ -533,15 +678,107 @@ fn retarget(landed: &Pull) -> Result<(), Error> {
     Ok(())
 }
 
-/// The host's answer to [`merge`]. It may be for a merge asked for again since.
-fn answered(event: &Event, data: &Value) -> Result<(), Error> {
+/// The job a host's answer is for, and its pull request.
+fn asked(data: &Value) -> Result<Option<(&str, Pull)>, Error> {
     let Some(job) = data["job"].as_str() else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(number) = job.split(':').next().and_then(|n| n.parse().ok()) else {
+        return Ok(None);
+    };
+    Ok(Some((job, read(number)?)))
+}
+
+/// What a host's answer says went wrong.
+fn problem(data: &Value, asked: Asked) -> Problem {
+    let text = |key: &str| data[key].as_str().unwrap_or_default().to_owned();
+    Problem {
+        code: text("code"),
+        message: text("message"),
+        asked,
+    }
+}
+
+/// The host's answer to [`fetch`]. It may be for a fetch asked for again since.
+fn fetched(event: &Event, data: &Value) -> Result<(), Error> {
+    let Some((job, mut pull)) = asked(data)? else {
         return Ok(());
     };
-    let mut pull = read(number)?;
+    let Some(source) = &mut pull.source else {
+        return Ok(());
+    };
+    if source
+        .fetching
+        .as_ref()
+        .is_none_or(|fetch| fetch.job != job)
+    {
+        return Ok(());
+    }
+    source.fetching = None;
+    pull.updated_ms = event.time_ms;
+    if data["ok"] != true {
+        let problem = problem(data, Asked::Fetch);
+        // There is nothing to look at if it never worked.
+        if pull.head_sha.is_empty() && matches!(pull.state, State::Draft | State::Open) {
+            pull.state = State::Closed;
+        }
+        pull.problem = Some(problem.clone());
+        return save(&pull, "fetch_failed", None, json!(problem));
+    }
+    let sha = data["commit"].as_str().unwrap_or_default().to_owned();
+    if !matches!(pull.state, State::Draft | State::Open) {
+        // It closed or is landing: what it shows stays what it was.
+        return save(&pull, "fetched", None, json!({"to": sha}));
+    }
+    let first = pull.head_sha.is_empty();
+    let base = git::resolve(&heads(&pull.base))?;
+    if first && let Some(base) = &base {
+        if git::is_ancestor(&sha, base)? {
+            let problem = Problem {
+                code: "empty".into(),
+                message: format!("{} already has everything on {}", pull.base, pull.head),
+                asked: Asked::Fetch,
+            };
+            pull.state = State::Closed;
+            pull.problem = Some(problem.clone());
+            return save(&pull, "fetch_failed", None, json!(problem));
+        }
+        pull.base_sha.clone_from(base);
+    }
+    let from = std::mem::replace(&mut pull.head_sha, sha.clone());
+    let detail = json!({"from": from, "to": sha});
+    save(
+        &pull,
+        if from == sha { "fetched" } else { "pushed" },
+        None,
+        detail,
+    )?;
+    landed(&mut pull).map(|_| ())
+}
+
+/// The host's answer to [`approve`].
+fn approved(event: &Event, data: &Value) -> Result<(), Error> {
+    let Some((job, mut pull)) = asked(data)? else {
+        return Ok(());
+    };
+    let Some(source) = &mut pull.source else {
+        return Ok(());
+    };
+    if data["ok"] == true || source.approval.as_ref().is_none_or(|a| a.job != job) {
+        return Ok(());
+    }
+    source.approval = None;
+    let problem = problem(data, Asked::Approve);
+    pull.problem = Some(problem.clone());
+    pull.updated_ms = event.time_ms;
+    save(&pull, "approve_failed", None, json!(problem))
+}
+
+/// The host's answer to [`merge`]. It may be for a merge asked for again since.
+fn answered(event: &Event, data: &Value) -> Result<(), Error> {
+    let Some((job, mut pull)) = asked(data)? else {
+        return Ok(());
+    };
     if pull.job.as_deref() != Some(job) {
         return Ok(());
     }
@@ -560,18 +797,16 @@ fn answered(event: &Event, data: &Value) -> Result<(), Error> {
         )?;
         retarget(&pull)
     } else {
-        let text = |key: &str| data[key].as_str().unwrap_or_default().to_owned();
-        let problem = Problem {
-            code: text("code"),
-            message: text("message"),
-        };
+        let problem = problem(data, Asked::Merge);
         pull.state = State::Open;
         pull.merged_by = None;
         pull.problem = Some(problem.clone());
         // A push that arrived while it was landing was left for now.
-        match git::resolve(&heads(&pull.head))? {
-            Some(head) => pull.head_sha = head,
-            None => pull.state = State::Closed,
+        if pull.source.is_none() {
+            match git::resolve(&heads(&pull.head))? {
+                Some(head) => pull.head_sha = head,
+                None => pull.state = State::Closed,
+            }
         }
         save(&pull, "merge_failed", None, json!(problem))
     }

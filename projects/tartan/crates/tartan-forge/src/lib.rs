@@ -82,8 +82,8 @@ pub use crate::actors::signing::{
 };
 pub use crate::actors::subscriber::{Received, ReceivedEvent, Subscriber};
 pub use crate::branch_updates::{
-    BranchOutcome, BranchStrategy, BranchUpdate, BranchUpdater, NoBranchUpdates, RefRequest,
-    RefusalCode, TagCreation,
+    BranchOutcome, BranchStrategy, BranchUpdate, BranchUpdater, CiApproval, NoBranchUpdates,
+    PROPOSALS, RefRequest, RefusalCode, RemoteFetch, TagCreation, is_approved_proposal,
 };
 pub use crate::clients::TypedActorHandle;
 pub use crate::clients::{

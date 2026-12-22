@@ -28,8 +28,9 @@ mod runtime;
 mod sql;
 
 pub use crate::bindings::git::{
-    Commit as GitCommit, CommitList as GitCommitList, CommitQuery as GitCommitQuery,
-    PushMode as GitPushMode, PushRequest as GitPush, Strategy as GitStrategy, TagRequest as GitTag,
+    ApproveRequest as GitApproval, Commit as GitCommit, CommitList as GitCommitList,
+    CommitQuery as GitCommitQuery, FetchRequest as GitFetch, PushMode as GitPushMode,
+    PushRequest as GitPush, Strategy as GitStrategy, TagRequest as GitTag,
     UpdateRequest as GitUpdate,
 };
 pub use crate::bindings::types::{

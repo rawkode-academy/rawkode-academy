@@ -123,10 +123,13 @@ The `git` import reads the refs and commits, moves branches and creates tags of 
 - `read` allows `resolve`, the commit a full ref name points at, `is-ancestor`, and `commits`, the commits one commit has and another lacks. `commits` can be limited to a directory and returns at most 500.
 - `update` allows `update`, which asks the forge to land one branch on another by `rebase`, `squash` or `fast-forward`. Only a write tool or an action may ask, and only for a person who holds the `write` right. An installation on a project may not ask, because a branch belongs to the whole repository.
 - `tag` allows `create-tag`, which asks the forge for a new annotated tag. The same people may ask, and an installation on a project may too. A tag that exists is never moved or deleted.
+- `fetch` allows `fetch`, which asks the forge to copy a branch of another public repository to `refs/pulls/<name>/head`, and `approve`, which lets [CI](/ci/) run for a commit fetched that way. `fetch` needs a person who holds `participate`, `approve` one who holds `write`. An installation on a project may not ask. `update` can then land that ref like a branch.
 
 An update names the commit the extension saw on each branch, and nothing moves if either branch has moved since. It is queued only if the call succeeds and runs afterwards. The outcome reaches `on-event` once as `git.updated`, with the `job` the extension chose and either the new commit or a refusal `code` and `message`. The push is recorded as made by the person who asked.
 
 A tag is queued in the same way. Its outcome reaches `on-event` once as `git.tagged`, with the `job`, the tag's `name` and `commit`, and `ok` or a refusal `code` and `message`.
+
+A fetch answers with `git.fetched`, which has the `job`, the `target` and the `commit` it now holds, and an approval with `git.approved`, which has the `job`, `source` and `commit`. Either carries `ok`, or a refusal `code` and `message`.
 
 ### Pushing to other Git hosts
 

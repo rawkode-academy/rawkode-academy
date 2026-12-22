@@ -103,6 +103,8 @@ fn trigger_refs(pipeline: &dyn rscue_core::ValueView) -> Option<Vec<String>> {
     let pull_request = when.lookup_field("pullRequest").map(concrete);
     if pull_request.is_some_and(|value| value.as_bool() != Some(false)) {
         refs.push("refs/heads/**".to_owned());
+        // A commit from another repository, once somebody approved it.
+        refs.push("refs/pulls/*/checks".to_owned());
     }
     refs.sort();
     refs.dedup();
@@ -418,6 +420,7 @@ mod tests {
                             vec![
                                 "refs/heads/**".into(),
                                 "refs/heads/main".into(),
+                                "refs/pulls/*/checks".into(),
                                 "refs/tags/v*".into(),
                             ],
                         ),

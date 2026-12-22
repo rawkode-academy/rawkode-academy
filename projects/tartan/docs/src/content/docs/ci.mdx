@@ -17,6 +17,7 @@ Checks are **strictly advisory** (`advisory: true`). Native CI itself never bloc
 - **Immutable repository identity**: every run, attempt, and check is keyed by immutable `repo_id`, never by mutable path.
 - **Explicit base semantics**: every run records full lowercase `head_sha` and **mutually exclusive** `base_sha` or `no_base_reason` (never both, never neither).
 - **Branches are compared with `main`**: a push to a branch uses the tip of `main` as its base, whether the branch is new or not, so a check covers the whole branch and not only its last push. A push to `main` or a tag uses the last commit of that ref that passed the pipeline, and runs everything if none has, so work that failed or was replaced in the queue is never skipped.
+- **Commits from other repositories wait for approval**: a [pull request from a fork](/pulls/#propose-a-branch-of-another-repository) starts nothing until somebody who may write approves its commit. That moves `refs/pulls/<number>/checks`, the only ref under `refs/pulls/` that CI follows. It is compared with `main` like a branch, its runs have the trust tier `untrusted`, and their images are never promoted.
 - **Outdated runs stop**: deleting a branch cancels its queued and running runs. A new push to a branch replaces its queued runs and cancels the running one. A run of `main` that has started always finishes.
 - **Idempotent ingestion and out-of-order safety**: push and manual runs deduplicate on `dedupe_key`. Older push sequence numbers (`host_seq <= ci_checks.head_seq`) never regress `ci_checks` or overwrite newer checks.
 - **Dropped-wake recovery**: `Repo` wakes `CiLedger` fire-and-forget after recording ref events; `CiLedger` also reconciles against `Repo`'s event log from `last_repo_event_seq` so dropped wakes recover automatically.
@@ -174,7 +175,7 @@ ci: {
 }
 ```
 
-A pipeline runs for every branch and tag unless its `when` names some: `when: branch: ["main"]` keeps a slow image build off every other branch, and `when: tag: "v*"` runs one for release tags only. Both take one glob or a list, where `*` stays within one part of the name and `**` crosses them. With `pullRequest: true` as well, the pipeline runs for every branch. Name no branches on a pipeline that `main` [requires](/pulls/), or its check never arrives.
+A pipeline runs for every branch and tag unless its `when` names some: `when: branch: ["main"]` keeps a slow image build off every other branch, and `when: tag: "v*"` runs one for release tags only. Both take one glob or a list, where `*` stays within one part of the name and `**` crosses them. With `pullRequest: true` as well, the pipeline runs for every branch and for approved commits from other repositories. Name no branches on a pipeline that `main` [requires](/pulls/), or its check never arrives.
 
 ## Images from CI
 
@@ -182,7 +183,7 @@ An attempt can build container images and push them to the forge's own [registry
 
 - **Grant.** The runner backend gives the attempt a registry grant, `tartan_ci_<attempt_id>_<secret>`, derived from the attempt's lease token. The bootstrap writes it to a Docker `config.json` and gives `cuenv ci` three variables: `DOCKER_CONFIG`, `TARTAN_CI_IMAGE_PREFIX` (`<host>/<repository>/ci/<attempt_id>`) and `TARTAN_CI_REVISION` (the head commit).
 - **Quarantine.** The grant pushes and pulls only `<repository>/ci/<attempt_id>` and the names under it, and only while the attempt is dispatching or running and inside its deadline. Any other image it pulls is read anonymously. No other credential may push to a `ci/` name. A push without a credential gets a 401 challenge, because BuildKit signs in only when asked.
-- **Promotion.** When the attempt passes and its check moves, the ledger looks at every image under the attempt's quarantine tagged with the head commit. Each one whose manifest carries `org.opencontainers.image.revision` set to the head commit is copied to the same name without `ci/<attempt_id>` and tagged with the head commit. For example, `acme/api/ci/att_…/worker:<sha>` becomes `acme/api/worker:<sha>`. The `registry.manifest.pushed` and `registry.tag.updated` events carry `promoted_from`. An attempt that fails, or is superseded by a newer head, promotes nothing.
+- **Promotion.** When the attempt passes and its check moves, the ledger looks at every image under the attempt's quarantine tagged with the head commit. Each one whose manifest carries `org.opencontainers.image.revision` set to the head commit is copied to the same name without `ci/<attempt_id>` and tagged with the head commit. For example, `acme/api/ci/att_…/worker:<sha>` becomes `acme/api/worker:<sha>`. The `registry.manifest.pushed` and `registry.tag.updated` events carry `promoted_from`. An attempt that fails, is superseded by a newer head or runs a commit from another repository promotes nothing.
 
 The pilot runner image ships rootless BuildKit, so an image task builds and pushes without a daemon or root:
 

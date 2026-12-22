@@ -179,9 +179,10 @@ interface calls {
 
 // Git in the installation's repository. `permissions.git` in the manifest names what it may do:
 // `read` for `resolve`, `is-ancestor` and `commits`, `update` for `update`, `tag` for
-// `create-tag`, `push` for `push` and the deploy keys. Only a repository's own installation gets
-// `update` and `push`; a project's does not, because a branch belongs to the whole repository. A
-// project may create tags: a new one changes nothing that others rely on.
+// `create-tag`, `fetch` for `fetch` and `approve`, `push` for `push` and the deploy keys. Only a
+// repository's own installation gets `update`, `fetch` and `push`; a project's does not, because a
+// branch belongs to the whole repository. A project may create tags: a new one changes nothing
+// that others rely on.
 interface git {
   use types.{error};
 
@@ -191,7 +192,8 @@ interface git {
   enum strategy { fast-forward, rebase, squash }
 
   // `job` is the extension's own name for the update and comes back in `git.updated`; reusing
-  // one that is still pending fails the call. `target` and `source` are full branch refs.
+  // one that is still pending fails the call. `target` and `source` are full branch refs, or
+  // `source` is a ref that `fetch` wrote, which `delete-source` cannot delete.
   // The update lands only if the target is still at `expected-target` and the source at
   // `expected-source`. `message` is the squash commit's message. `delete-source` deletes the
   // source branch in the same push.
@@ -235,6 +237,40 @@ interface git {
   // {job, name, commit, ok: true} or {job, name, commit, ok: false, code, message}, where
   // `code` is `tag_exists`, `commit_missing`, `refused` or `failed`.
   create-tag: func(request: tag-request) -> result<_, error>;
+
+  // `job` is as in `update-request`. `url` is a public repository's HTTPS address and `branch`
+  // the full ref of a branch there. `target` is where its commits go: `refs/pulls/<name>/head`,
+  // which is no branch, so nothing builds or mirrors it and clones do not list it. `onto` is
+  // the full ref of the branch here that the work is meant for.
+  record fetch-request {
+    job: string,
+    url: string,
+    branch: string,
+    target: string,
+    onto: string,
+  }
+
+  // Copies a branch of another repository, replacing what `target` held. Buffered like
+  // `update`, as the person the call acts for, who needs only the `participate` right. The
+  // host sends no credentials and reaches public addresses only. It then sends this
+  // installation `git.fetched`, at least once per job: {job, target, ok: true, commit} or
+  // {job, target, ok: false, code, message}, where `code` is `unreachable`, `branch_missing`,
+  // `too_large`, `unrelated`, `refused` or `failed`.
+  fetch: func(request: fetch-request) -> result<_, error>;
+
+  // `source` is a ref that `fetch` wrote and `commit` what the caller looked at there.
+  record approve-request {
+    job: string,
+    source: string,
+    commit: string,
+  }
+
+  // Lets CI run for a fetched commit; until then it does not. The runs' `ref_name` is `source`
+  // with `checks` in place of `head`, and nothing they build is published. Buffered like
+  // `update` and with the same rights. The host then sends this installation `git.approved`,
+  // at least once per job: {job, source, commit, ok: true} or {job, source, commit, ok: false,
+  // code, message}, where `code` is `source_moved`, `refused` or `failed`.
+  approve: func(request: approve-request) -> result<_, error>;
 
   record commit {
     id: string,

@@ -5,7 +5,7 @@ use tartan_ext::serde_json;
 use tartan_ext::sql::{self, params};
 use tartan_ext::{Error, Event};
 
-use crate::model::{Pull, Settings, heads};
+use crate::model::{Pull, Settings};
 
 /// The source prefix of the forge's own CI ledger: nobody else reports runs.
 const LEDGER: &str = "ci_ledger:";
@@ -72,7 +72,8 @@ pub fn on_run(event: &Event) -> Result<(), Error> {
     }
     let Snapshot { run } =
         serde_json::from_str(&event.data).map_err(|e| Error::invalid(e.to_string()))?;
-    if run.trigger_kind != "push" || !run.ref_name.starts_with("refs/heads/") {
+    let approved = run.ref_name.starts_with("refs/pulls/") && run.ref_name.ends_with("/checks");
+    if run.trigger_kind != "push" || !(approved || run.ref_name.starts_with("refs/heads/")) {
         return Ok(());
     }
     sql::execute(
@@ -109,7 +110,7 @@ pub fn of(pull: &Pull, settings: &Settings) -> Result<Vec<Check>, Error> {
                 "SELECT run_id,state FROM checks
                  WHERE ref_name=? AND project=? AND pipeline=? AND sha=?",
                 &params![
-                    heads(&pull.head),
+                    pull.checks_ref(),
                     &required.project,
                     &required.pipeline,
                     &pull.head_sha

@@ -5,15 +5,16 @@
 
 use super::*;
 use crate::branch_updates::{
-    BranchOutcome, BranchStrategy, BranchUpdate, RefRequest, RefusalCode, TagCreation,
+    BranchOutcome, BranchStrategy, BranchUpdate, CiApproval, RefRequest, RefusalCode, RemoteFetch,
+    TagCreation,
 };
 use crate::clients::existing_repo_handle;
 use crate::ref_gates::{GateRefs, RefChange, RefVia, ask_ref_gates, ref_gates};
 use crate::remotes::{KeyOwner, PushMode, RemotePush};
 use tartan_config::mirrors::{known_hosts_name, valid_url};
 use tartan_extensions::{
-    GitAccess, GitCommit, GitCommitList, GitCommitQuery, GitPermission, GitPush, GitPushMode,
-    GitStrategy, GitTag, GitUpdate, Manifest,
+    GitAccess, GitApproval, GitCommit, GitCommitList, GitCommitQuery, GitFetch, GitPermission,
+    GitPush, GitPushMode, GitStrategy, GitTag, GitUpdate, Manifest,
 };
 
 /// Attempts at one update, or at telling the extension its outcome, before giving up.
@@ -64,6 +65,8 @@ struct RepoGit {
     keys: KeyOwner,
     spec: InstallationSpec,
     manifest: Manifest,
+    fetch_refusal: Option<String>,
+    approve_refusal: Option<String>,
 }
 
 impl RepoGit {
@@ -150,6 +153,14 @@ impl GitAccess for RepoGit {
     async fn make_deploy_key(&self, name: &str) -> Result<String> {
         services()?.remotes.make_deploy_key(&self.keys, name).await
     }
+
+    fn fetch_refusal(&self) -> Option<String> {
+        self.fetch_refusal.clone()
+    }
+
+    fn approve_refusal(&self) -> Option<String> {
+        self.approve_refusal.clone()
+    }
 }
 
 async fn git_location(client: &rivetkit::client::Client, repo_id: &str) -> Result<String> {
@@ -234,10 +245,36 @@ fn key_owner(spec: &InstallationSpec) -> KeyOwner {
     }
 }
 
+/// Why a call may not use `git.fetch`, or `git.approve` for `right` write, if it may not.
+fn proposal_refusal(
+    spec: &InstallationSpec,
+    manifest: &Manifest,
+    grant: Option<&GitGrant<'_>>,
+    right: Right,
+) -> Option<String> {
+    if !manifest.permissions.git.contains(&GitPermission::Fetch) {
+        return Some("grant".to_owned());
+    }
+    if spec.project.is_some() {
+        return Some(
+            "proposals belong to the repository: install this on the repository".to_owned(),
+        );
+    }
+    (!holds(grant, right)).then(|| right.as_str().to_owned())
+}
+
 /// Whether the call acts for a person who may write.
 fn writes(grant: Option<&GitGrant<'_>>) -> bool {
+    holds(grant, Right::Write)
+}
+
+/// Whether the call acts for a person who has `right`. Whoever may write may also take part.
+fn holds(grant: Option<&GitGrant<'_>>, right: Right) -> bool {
     grant.is_some_and(|grant| {
-        grant.viewer.kind != CallerKind::Ext && Right::set(grant.rights).contains(&Right::Write)
+        let held = Right::set(grant.rights);
+        grant.viewer.kind != CallerKind::Ext
+            && (held.contains(&right)
+                || right == Right::Participate && held.contains(&Right::Write))
     })
 }
 
@@ -300,6 +337,37 @@ pub(super) fn requested_push(push: GitPush) -> RemotePush {
     }
 }
 
+/// The stored form of the fetch a call asked for.
+pub(super) fn requested_fetch(fetch: GitFetch, viewer: Option<&Caller>) -> Result<RemoteFetch> {
+    let Some(viewer) = viewer else {
+        bail!("a fetch needs a person to act for");
+    };
+    Ok(RemoteFetch {
+        job: fetch.job,
+        url: fetch.url,
+        branch: fetch.branch,
+        target: fetch.target,
+        onto: fetch.onto,
+        principal: principal(viewer),
+    })
+}
+
+/// The stored form of the approval a call asked for.
+pub(super) fn requested_approval(
+    approval: GitApproval,
+    viewer: Option<&Caller>,
+) -> Result<CiApproval> {
+    let Some(viewer) = viewer else {
+        bail!("an approval needs a person to act for");
+    };
+    Ok(CiApproval {
+        job: approval.job,
+        proposal: approval.source,
+        commit: approval.commit,
+        principal: principal(viewer),
+    })
+}
+
 /// The person `viewer` is or acts for.
 fn principal(viewer: &Caller) -> String {
     viewer
@@ -341,6 +409,29 @@ pub(super) async fn store(tx: &SqliteTransaction, updates: &[RefRequest]) -> Res
     Ok(())
 }
 
+/// The queue is worked off in two lanes at once: another repository's server may be slow, and
+/// must not hold up branches that land.
+#[derive(Clone, Copy)]
+enum Lane {
+    Here,
+    Elsewhere,
+}
+
+impl Lane {
+    fn jobs(self) -> &'static str {
+        match self {
+            Self::Here => {
+                "SELECT job FROM _tartan_branch_updates
+                 WHERE json_extract(request, '$.url') IS NULL ORDER BY rowid"
+            }
+            Self::Elsewhere => {
+                "SELECT job FROM _tartan_branch_updates
+                 WHERE json_extract(request, '$.url') IS NOT NULL ORDER BY rowid"
+            }
+        }
+    }
+}
+
 /// A row of the queue.
 struct Pending {
     update: RefRequest,
@@ -372,6 +463,8 @@ impl Extension {
             keys: key_owner(spec),
             spec: spec.clone(),
             manifest: manifest.clone(),
+            fetch_refusal: proposal_refusal(spec, manifest, grant, Right::Participate),
+            approve_refusal: proposal_refusal(spec, manifest, grant, Right::Write),
         }))
     }
 
@@ -408,14 +501,20 @@ impl Extension {
     }
 
     async fn run_branch_updates(&self, ctx: &Ctx<Self>) -> Result<()> {
-        let _running = self.updating.lock().await;
-        let jobs = ctx
-            .sql()
-            .query(
-                "SELECT job FROM _tartan_branch_updates ORDER BY rowid",
-                None,
-            )
-            .await?;
+        let (here, elsewhere) = tokio::join!(
+            self.run_lane(ctx, Lane::Here),
+            self.run_lane(ctx, Lane::Elsewhere)
+        );
+        here.and(elsewhere)
+    }
+
+    async fn run_lane(&self, ctx: &Ctx<Self>, lane: Lane) -> Result<()> {
+        let running = match lane {
+            Lane::Here => &self.updating,
+            Lane::Elsewhere => &self.fetching,
+        };
+        let _running = running.lock().await;
+        let jobs = ctx.sql().query(lane.jobs(), None).await?;
         let mut retry = None;
         for row in &jobs.rows {
             let job = text(row, 0)?;
@@ -479,6 +578,10 @@ impl Extension {
                         RefRequest::Update(update) => updater.run(owner, name, update).await,
                         RefRequest::Tag(tag) => updater.tag(owner, name, tag).await,
                         RefRequest::Push(_) => bail!("a push does not move refs here"),
+                        RefRequest::Fetch(fetch) => updater.fetch(owner, name, fetch).await,
+                        RefRequest::Approve(approval) => {
+                            updater.approve(owner, name, approval).await
+                        }
                     }
                 };
                 let outcome = match ran.await {
@@ -551,6 +654,8 @@ impl Extension {
             }
             // It moves nothing in this repository.
             RefRequest::Push(_) => return Ok(None),
+            // Proposals are no branch or tag that another extension could guard.
+            RefRequest::Fetch(_) | RefRequest::Approve(_) => return Ok(None),
         };
         let ask = GateRefs {
             changes,
@@ -564,8 +669,8 @@ impl Extension {
         ask_ref_gates(&client, &gates, &ask).await
     }
 
-    /// Delivers `git.updated`, `git.tagged` or `git.pushed` and forgets the request in one
-    /// transaction.
+    /// Delivers `git.updated`, `git.tagged`, `git.pushed`, `git.fetched` or `git.approved` and
+    /// forgets the request in one transaction.
     async fn tell(
         &self,
         ctx: &Ctx<Self>,
@@ -744,6 +849,22 @@ mod tests {
         assert_eq!(tag_refusal(&tags, None).as_deref(), Some("write"));
         assert_eq!(
             tag_refusal(&update, Some(&grant(&write))).as_deref(),
+            Some("grant")
+        );
+        // Whoever may take part proposes; only a writer lets CI run.
+        let take_part = ["read".to_owned(), "participate".to_owned()];
+        let fetch = manifest(r#"["fetch"]"#);
+        let refused = |rights, right| proposal_refusal(&spec, &fetch, Some(&grant(rights)), right);
+        assert_eq!(refused(&take_part, Right::Participate), None);
+        assert_eq!(refused(&write, Right::Participate), None);
+        assert_eq!(
+            refused(&read, Right::Participate).as_deref(),
+            Some("participate")
+        );
+        assert_eq!(refused(&take_part, Right::Write).as_deref(), Some("write"));
+        assert_eq!(refused(&write, Right::Write), None);
+        assert_eq!(
+            proposal_refusal(&spec, &update, Some(&grant(&write)), Right::Write).as_deref(),
             Some("grant")
         );
         spec.project = Some(crate::actors::installations::ProjectRef {

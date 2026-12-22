@@ -38,6 +38,7 @@ modules: [
 	"tartan.rawkode.academy/pulls@v0.2.0",
 	"tartan.rawkode.academy/pulls@v0.3.0",
 	"tartan.rawkode.academy/pulls@v0.4.0",
+	"tartan.rawkode.academy/pulls@v0.5.0",
 	"tartan.rawkode.academy/releases@v0.1.0",
 	"tartan.rawkode.academy/mirrors@v0.1.0",
 	"github.com/cuenv/cuenv@v0.86.0",

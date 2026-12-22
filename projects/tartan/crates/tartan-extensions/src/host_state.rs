@@ -45,6 +45,10 @@ pub enum Effect {
     GitTag(git::TagRequest),
     /// Push the installation's repository to another Git host, then deliver `git.pushed`.
     GitPush(git::PushRequest),
+    /// Copy a branch of another repository, then deliver `git.fetched`.
+    GitFetch(git::FetchRequest),
+    /// Let CI run for a fetched commit, then deliver `git.approved`.
+    GitApprove(git::ApproveRequest),
 }
 
 /// The largest buffer `host.random` returns.
@@ -73,6 +77,8 @@ pub(crate) const EFFECT_DATA_MAX_BYTES: usize = 256 * 1024;
 pub(crate) const EFFECTS_TOTAL_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum length in bytes of a branch update's job name and of a ref name.
 const GIT_NAME_MAX_BYTES: usize = 512;
+/// Maximum length in bytes of another repository's address.
+const GIT_URL_MAX_BYTES: usize = 2048;
 /// Maximum length in bytes of the message of a squash commit or a tag.
 const GIT_MESSAGE_MAX_BYTES: usize = 64 * 1024;
 /// Maximum length in bytes of a deploy key's name.
@@ -572,15 +578,34 @@ fn valid_commit(sha: &str) -> bool {
         && sha.bytes().any(|b| b != b'0')
 }
 
-/// What is wrong with a branch update, before anything runs.
-fn check_update(request: &git::UpdateRequest) -> Result<(), String> {
-    if request.job.is_empty() || request.job.len() > GIT_NAME_MAX_BYTES {
+/// Whether `name` is a ref that `git.fetch` writes: `refs/pulls/<name>/head`.
+fn valid_fetched_ref(name: &str) -> bool {
+    valid_ref(name, "refs/pulls/")
+        && name
+            .strip_prefix("refs/pulls/")
+            .and_then(|rest| rest.strip_suffix("/head"))
+            .is_some_and(|pull| !pull.is_empty() && !pull.contains('/'))
+}
+
+fn check_job(job: &str) -> Result<(), String> {
+    if job.is_empty() || job.len() > GIT_NAME_MAX_BYTES {
         return Err(format!("job must be 1..={GIT_NAME_MAX_BYTES} bytes"));
     }
-    for name in [&request.target, &request.source] {
-        if !valid_ref(name, "refs/heads/") {
-            return Err(format!("{name:?} is not a full branch ref"));
-        }
+    Ok(())
+}
+
+/// What is wrong with a branch update, before anything runs.
+fn check_update(request: &git::UpdateRequest) -> Result<(), String> {
+    check_job(&request.job)?;
+    let fetched = valid_fetched_ref(&request.source);
+    if !valid_ref(&request.target, "refs/heads/") {
+        return Err(format!("{:?} is not a full branch ref", request.target));
+    }
+    if !fetched && !valid_ref(&request.source, "refs/heads/") {
+        return Err(format!("{:?} is not a full branch ref", request.source));
+    }
+    if fetched && request.delete_source {
+        return Err("a fetched ref is not deleted".to_owned());
     }
     if request.target == request.source {
         return Err("target and source are the same branch".to_owned());
@@ -604,9 +629,7 @@ fn check_update(request: &git::UpdateRequest) -> Result<(), String> {
 
 /// What is wrong with a tag, before anything runs.
 fn check_tag(request: &git::TagRequest) -> Result<(), String> {
-    if request.job.is_empty() || request.job.len() > GIT_NAME_MAX_BYTES {
-        return Err(format!("job must be 1..={GIT_NAME_MAX_BYTES} bytes"));
-    }
+    check_job(&request.job)?;
     if !valid_ref(&request.name, "refs/tags/") {
         return Err(format!("{:?} is not a full tag ref", request.name));
     }
@@ -671,6 +694,29 @@ fn check_push(request: &git::PushRequest) -> Result<(), String> {
     Ok(())
 }
 
+/// What is wrong with a fetch, before anything runs. Whether the address may be reached is the
+/// host's to say when it fetches.
+fn check_fetch(request: &git::FetchRequest) -> Result<(), String> {
+    check_job(&request.job)?;
+    if request.url.len() > GIT_URL_MAX_BYTES || !request.url.starts_with("https://") {
+        return Err(format!(
+            "url must be an https address of at most {GIT_URL_MAX_BYTES} bytes"
+        ));
+    }
+    for name in [&request.branch, &request.onto] {
+        if !valid_ref(name, "refs/heads/") {
+            return Err(format!("{name:?} is not a full branch ref"));
+        }
+    }
+    if !valid_fetched_ref(&request.target) {
+        return Err(format!(
+            "{:?} is not refs/pulls/<name>/head",
+            request.target
+        ));
+    }
+    Ok(())
+}
+
 /// Whether `key` is an algorithm and a base64 public key, as in a `known_hosts` line.
 fn valid_host_key(key: &str) -> bool {
     key.len() <= GIT_HOST_KEY_MAX_BYTES
@@ -687,6 +733,21 @@ fn valid_host_key(key: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
         })
+}
+
+/// What is wrong with an approval, before anything runs.
+fn check_approval(request: &git::ApproveRequest) -> Result<(), String> {
+    check_job(&request.job)?;
+    if !valid_fetched_ref(&request.source) {
+        return Err(format!(
+            "{:?} is not refs/pulls/<name>/head",
+            request.source
+        ));
+    }
+    if !valid_commit(&request.commit) {
+        return Err(format!("{:?} is not a full commit id", request.commit));
+    }
+    Ok(())
 }
 
 /// What is wrong with a query for commits, before anything runs.
@@ -810,6 +871,47 @@ impl git::Host for HostState {
         }
         let size = request.message.as_ref().map_or(0, String::len) + 2 * GIT_NAME_MAX_BYTES;
         Ok(self.push_git(Effect::GitTag(request), size))
+    }
+
+    async fn fetch(
+        &mut self,
+        request: git::FetchRequest,
+    ) -> wasmtime::Result<Result<(), types::Error>> {
+        if self.read_only() {
+            return Ok(Err(types::Error::Denied("read-only".to_owned())));
+        }
+        let refusal = match &self.git {
+            Some(git) => git.fetch_refusal(),
+            None => Some("grant".to_owned()),
+        };
+        if let Some(reason) = refusal {
+            return Ok(Err(types::Error::Denied(reason)));
+        }
+        if let Err(problem) = check_fetch(&request) {
+            return Ok(Err(types::Error::Invalid(problem)));
+        }
+        let size = request.url.len() + 4 * GIT_NAME_MAX_BYTES;
+        Ok(self.push_git(Effect::GitFetch(request), size))
+    }
+
+    async fn approve(
+        &mut self,
+        request: git::ApproveRequest,
+    ) -> wasmtime::Result<Result<(), types::Error>> {
+        if self.read_only() {
+            return Ok(Err(types::Error::Denied("read-only".to_owned())));
+        }
+        let refusal = match &self.git {
+            Some(git) => git.approve_refusal(),
+            None => Some("grant".to_owned()),
+        };
+        if let Some(reason) = refusal {
+            return Ok(Err(types::Error::Denied(reason)));
+        }
+        if let Err(problem) = check_approval(&request) {
+            return Ok(Err(types::Error::Invalid(problem)));
+        }
+        Ok(self.push_git(Effect::GitApprove(request), 2 * GIT_NAME_MAX_BYTES))
     }
 
     async fn commits(
@@ -1063,6 +1165,14 @@ mod tests {
         async fn make_deploy_key(&self, name: &str) -> Result<String> {
             Ok(format!("ssh-ed25519 {name}"))
         }
+
+        fn fetch_refusal(&self) -> Option<String> {
+            self.0.clone()
+        }
+
+        fn approve_refusal(&self) -> Option<String> {
+            self.0.clone()
+        }
     }
 
     fn rebase() -> git::UpdateRequest {
@@ -1260,6 +1370,84 @@ mod tests {
             .expect("no trap")
             .expect("allowed");
         assert!(matches!(host.effects[..], [super::Effect::GitTag(_)]));
+    }
+
+    #[tokio::test]
+    async fn fetches_and_approvals_name_only_the_refs_they_may() {
+        let memory = Memory::new(rusqlite::Connection::open_in_memory().expect("open SQLite"));
+        let fetch = || git::FetchRequest {
+            job: "1".to_owned(),
+            url: "https://example.com/ada/api".to_owned(),
+            branch: "refs/heads/topic".to_owned(),
+            target: "refs/pulls/7/head".to_owned(),
+            onto: "refs/heads/main".to_owned(),
+        };
+        let approval = || git::ApproveRequest {
+            job: "2".to_owned(),
+            source: "refs/pulls/7/head".to_owned(),
+            commit: "a".repeat(40),
+        };
+        let mut host = state(&memory, CallKind::ReadWrite);
+        for (git, reason) in [(None, "grant"), (Some("write"), "write")] {
+            host.git =
+                git.map(|why| Arc::new(Refs(Some(str::to_owned(why)))) as Arc<dyn GitAccess>);
+            let answer = host.fetch(fetch()).await.expect("no trap");
+            assert!(matches!(answer, Err(types::Error::Denied(ref why)) if why == reason));
+            let answer = host.approve(approval()).await.expect("no trap");
+            assert!(matches!(answer, Err(types::Error::Denied(ref why)) if why == reason));
+        }
+        host.git = Some(Arc::new(Refs(None)));
+        let broken: [fn(&mut git::FetchRequest); 7] = [
+            |r| r.job.clear(),
+            |r| r.url = "http://example.com/ada/api".to_owned(),
+            |r| r.url = "ext::sh -c id".to_owned(),
+            |r| r.branch = "--upload-pack=id".to_owned(),
+            |r| r.target = "refs/heads/main".to_owned(),
+            |r| r.target = "refs/pulls/7/checks".to_owned(),
+            |r| r.target = "refs/pulls/7/x/head".to_owned(),
+        ];
+        for (index, change) in broken.iter().enumerate() {
+            let mut request = fetch();
+            change(&mut request);
+            let answer = host.fetch(request).await.expect("no trap");
+            assert!(
+                matches!(answer, Err(types::Error::Invalid(_))),
+                "request {index} was {answer:?}"
+            );
+        }
+        let mut branch = approval();
+        branch.source = "refs/heads/main".to_owned();
+        let answer = host.approve(branch).await.expect("no trap");
+        assert!(matches!(answer, Err(types::Error::Invalid(_))));
+
+        // A fetched ref lands like a branch, but is never deleted.
+        let mut landing = rebase();
+        landing.source = "refs/pulls/7/head".to_owned();
+        landing.delete_source = true;
+        let answer = host.update(landing.clone()).await.expect("no trap");
+        assert!(matches!(answer, Err(types::Error::Invalid(_))));
+        assert!(host.effects.is_empty());
+        landing.delete_source = false;
+        host.update(landing)
+            .await
+            .expect("no trap")
+            .expect("allowed");
+        host.fetch(fetch())
+            .await
+            .expect("no trap")
+            .expect("allowed");
+        host.approve(approval())
+            .await
+            .expect("no trap")
+            .expect("allowed");
+        assert!(matches!(
+            host.effects[..],
+            [
+                super::Effect::GitUpdate(_),
+                super::Effect::GitFetch(_),
+                super::Effect::GitApprove(_)
+            ]
+        ));
     }
 
     #[tokio::test]

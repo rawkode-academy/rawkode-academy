@@ -15,7 +15,7 @@ const ID: &str = "pulls.tartan.rawkode.academy";
 const REPO: &str = "/-/api/tree/acme/proposals/-";
 const CONFIG: &str = r#"package tartan
 extensions: "pulls.tartan.rawkode.academy": {
-	version: "0.4.0"
+	version: "0.5.0"
 	settings: {
 		protected: ["main"]
 		checks: [{project: "default", pipeline: "default"}]
@@ -142,7 +142,7 @@ pub(super) async fn pulls(
     modules.publish(&package, &package.manifest.raw, None).await;
     let report = sync(&modules).await;
     assert!(
-        report.registered.contains(&format!("{ID}@0.4.0")),
+        report.registered.contains(&format!("{ID}@0.5.0")),
         "{report:?}"
     );
 
@@ -383,4 +383,270 @@ pub(super) async fn pulls(
         let doc = api(http, base, &path, json!({"route": route})).await;
         assert_eq!(doc["v"], 2, "{page}: {doc}");
     }
+    from_a_fork(&world, dir, runner).await;
+}
+
+/// Somebody's fork on another server: its branch is proposed, looked at, built and landed.
+async fn from_a_fork(world: &World<'_>, dir: &Path, runner: &FakeRunnerBackend) {
+    let forks = dir.join("forks");
+    let fork = forks.join("api.git");
+    std::fs::create_dir_all(&fork).expect("create the fork");
+    run(&fork, "git", &["init", "--quiet", "--bare"]).await;
+    let remote = format!("https://{}/api", serve_forks(forks).await);
+    let to_fork = async |refspec: &str| {
+        let fork = fork.to_str().expect("UTF-8 path");
+        world
+            .git(&["push", "--quiet", "--force", fork, refspec])
+            .await
+    };
+    world
+        .git(&["-c", &world.auth, "fetch", "--quiet", &world.url, "main"])
+        .await;
+    world
+        .git(&["checkout", "--quiet", "-B", "fix", "FETCH_HEAD"])
+        .await;
+    let main = world.git(&["rev-parse", "FETCH_HEAD"]).await;
+    let one = world.commit("fork.txt", "one\n", "from a fork").await;
+    to_fork("fix").await;
+
+    // What cannot be fetched is said on the pull request, which then closes.
+    let opened = world
+        .tool(
+            "open",
+            json!({"remote": remote, "head": "nothing", "title": "No such branch"}),
+        )
+        .await;
+    assert_eq!(opened["pull"]["head_sha"], "", "{opened}");
+    let failed = world.until(4, "failed", |p| p["state"] == "closed").await;
+    assert_eq!(
+        failed["pull"]["problem"]["code"], "branch_missing",
+        "{failed}"
+    );
+
+    // Whoever may take part proposes it, and nothing more.
+    let carol = common::sign_in(world.base, "carol.test", "/", None)
+        .await
+        .session();
+    let as_carol = async |name: &str, body: Value| {
+        let response = common::browser()
+            .post(format!("{}{REPO}/extensions/{ID}/tools/{name}", world.base))
+            .header("cookie", format!("tartan_session={carol}"))
+            .header("origin", world.base)
+            .json(&body)
+            .send()
+            .await
+            .expect("answers");
+        let status = response.status().as_u16();
+        (status, response.json::<Value>().await.unwrap_or_default())
+    };
+    let (status, _) = as_carol("open", json!({"head": "large", "title": "Not mine"})).await;
+    assert_eq!(status, 403);
+    let open = json!({"remote": remote, "head": "fix", "title": "Fix it"});
+    let (status, opened) = as_carol("open", open.clone()).await;
+    assert_eq!(
+        (status, &opened["pull"]["number"]),
+        (200, &json!(5)),
+        "{opened}"
+    );
+    let (_, again) = as_carol("open", open).await;
+    assert_eq!(again["pull"]["number"], 5, "{again}");
+    let (status, _) = as_carol("edit", json!({"number": 4, "title": "Not mine"})).await;
+    assert_eq!(status, 403);
+    let fetched = world
+        .until(5, "was fetched", |p| {
+            p["head_sha"] != "" || !p["problem"].is_null()
+        })
+        .await;
+    assert_eq!(fetched["pull"]["head_sha"], one.as_str(), "{fetched}");
+    assert_eq!(world.tip("fix").await, "", "it makes no branch");
+
+    // Its changes can be read here before anything runs.
+    let page = async || {
+        api(
+            world.http,
+            world.base,
+            &format!("{REPO}/extensions/{ID}/render/pull"),
+            json!({"route": "5"}),
+        )
+        .await
+        .to_string()
+    };
+    let shown = page().await;
+    assert!(shown.contains("Approve and run CI"), "{shown}");
+    let change: Value = world
+        .http
+        .get(format!("{}{REPO}/code/commit/{one}", world.base))
+        .bearer_auth(token())
+        .send()
+        .await
+        .expect("answers")
+        .json()
+        .await
+        .expect("JSON");
+    assert!(
+        change["patch"]
+            .as_str()
+            .is_some_and(|patch| patch.contains("+one")),
+        "{change}"
+    );
+
+    // CI starts for a branch pushed afterwards, so it has seen the proposal and left it alone.
+    world
+        .git(&["checkout", "--quiet", "-B", "marker", "FETCH_HEAD"])
+        .await;
+    let marker = world.commit("marker.txt", "m\n", "marker").await;
+    world.push("marker").await;
+    let calls_for = |sha: &str| {
+        let calls = runner.create_calls();
+        calls
+            .into_iter()
+            .filter(|call| call.head_sha == sha)
+            .collect::<Vec<_>>()
+    };
+    let started = async |sha: &str| {
+        let start = Instant::now();
+        loop {
+            if let Some(call) = calls_for(sha).pop() {
+                return call;
+            }
+            assert!(start.elapsed() < DEADLINE, "CI never started for {sha}");
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    };
+    started(&marker).await;
+    assert_eq!(calls_for(&one).len(), 0, "nobody approved it");
+    assert_eq!(
+        world.refused("merge", json!({"number": 5}), true).await,
+        409
+    );
+    // Nor can anybody who pushes go around it.
+    let refused = tokio::process::Command::new("git")
+        .args(["-c", &world.auth, "push", &world.url])
+        .arg(format!("{one}:refs/pulls/5/checks"))
+        .current_dir(world.work)
+        .output()
+        .await
+        .expect("run git");
+    assert!(!refused.status.success());
+    assert_eq!(calls_for(&one).len(), 0);
+
+    // A push there changes nothing here until it is fetched, and then approving what was seen
+    // before is refused.
+    world.git(&["checkout", "--quiet", "fix"]).await;
+    let two = world.commit("fork.txt", "two\n", "more").await;
+    to_fork("fix").await;
+    let (status, updated) = as_carol("update", json!({"number": 5})).await;
+    assert_eq!(status, 200, "{updated}");
+    world
+        .until(5, "was fetched again", |p| p["head_sha"] == two.as_str())
+        .await;
+    let approve = |sha: &str| json!({"number": 5, "expected_head": sha});
+    for name in ["approve", "merge"] {
+        assert_eq!(as_carol(name, approve(&two)).await.0, 403, "{name}");
+    }
+    assert_eq!(world.refused("approve", approve(&one), true).await, 409);
+    assert!(matches!(
+        world.refused("approve", approve(&two), false).await,
+        401 | 403
+    ));
+    world.tool("approve", approve(&two)).await;
+    let call = started(&two).await;
+    assert_eq!(call.ref_name, "refs/pulls/5/checks");
+    assert_eq!(call.trust_tier, "untrusted");
+    assert_eq!(call.base_sha.as_deref(), Some(main.as_str()));
+    world.checked(5, "passed").await;
+    assert_eq!(calls_for(&one).len(), 0);
+
+    // Each commit needs its own approval.
+    let three = world.commit("fork.txt", "three\n", "and more").await;
+    to_fork("fix").await;
+    world.tool("update", json!({"number": 5})).await;
+    world
+        .until(5, "was fetched once more", |p| {
+            p["head_sha"] == three.as_str()
+        })
+        .await;
+    world.checked(5, "missing").await;
+    assert!(page().await.contains("Approve and run CI"));
+    world.tool("approve", approve(&three)).await;
+    world.checked(5, "passed").await;
+
+    world
+        .tool("merge", json!({"number": 5, "expected_head": three}))
+        .await;
+    let landed = world
+        .until(5, "landed", |p| {
+            p["state"] == "merged" || !p["problem"].is_null()
+        })
+        .await;
+    assert_eq!(landed["pull"]["merged_sha"], three.as_str(), "{landed}");
+    assert_eq!(world.tip("main").await, three);
+}
+
+/// Serves the bare repositories in `dir` as any Git server would, and answers its address.
+async fn serve_forks(dir: std::path::PathBuf) -> String {
+    use axum::body::Body;
+    use axum::http::{Request, Response, StatusCode};
+    use tokio::io::AsyncWriteExt as _;
+
+    let answer = async move |request: Request<Body>| {
+        let (parts, body) = request.into_parts();
+        let header = |name: &str| {
+            parts
+                .headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        // Like many servers, it knows a repository only by its address with `.git`.
+        if !parts.uri.path().contains(".git/") {
+            return Response::builder()
+                .status(StatusCode::MOVED_PERMANENTLY)
+                .header("location", "/elsewhere")
+                .body(Body::empty())
+                .expect("a response");
+        }
+        let mut child = tokio::process::Command::new("git")
+            .arg("http-backend")
+            .env("GIT_PROJECT_ROOT", &dir)
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("PATH_INFO", parts.uri.path())
+            .env("QUERY_STRING", parts.uri.query().unwrap_or_default())
+            .env("REQUEST_METHOD", parts.method.as_str())
+            .env("CONTENT_TYPE", header("content-type"))
+            .env("HTTP_CONTENT_ENCODING", header("content-encoding"))
+            .env("GIT_PROTOCOL", header("git-protocol"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("run git http-backend");
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.expect("body");
+        let mut stdin = child.stdin.take().expect("piped");
+        stdin.write_all(&bytes).await.expect("send");
+        drop(stdin);
+        let output = child.wait_with_output().await.expect("answers").stdout;
+        let end = output
+            .windows(4)
+            .position(|four| four == b"\r\n\r\n")
+            .expect("headers");
+        let mut response = Response::builder();
+        for line in String::from_utf8_lossy(&output[..end]).lines() {
+            let (name, value) = line.split_once(": ").expect("a header");
+            response = if name == "Status" {
+                response.status(value[..3].parse::<u16>().expect("a status"))
+            } else {
+                response.header(name, value)
+            };
+        }
+        response
+            .body(Body::from(output[end + 4..].to_vec()))
+            .expect("a response")
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listen");
+    let address = listener.local_addr().expect("address").to_string();
+    tokio::spawn(async move { axum::serve(listener, axum::Router::new().fallback(answer)).await });
+    address
 }

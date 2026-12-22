@@ -2,8 +2,8 @@
 	"schema": 1,
 	"id": "pulls.tartan.rawkode.academy",
 	"name": "Pull requests",
-	"description": "Propose a branch, follow its pushes and land it by rebase, squash or fast-forward.",
-	"version": "0.4.0",
+	"description": "Propose a branch, here or in another repository, follow it and land it by rebase, squash or fast-forward.",
+	"version": "0.5.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
@@ -31,7 +31,8 @@
 	"permissions": {
 		"git": [
 			"read",
-			"update"
+			"update",
+			"fetch"
 		]
 	},
 	"contributes": {
@@ -86,7 +87,7 @@
 				"slot": "repo.page",
 				"id": "new-pull-page",
 				"page": "new",
-				"right": "write"
+				"right": "participate"
 			},
 			{
 				"slot": "change.panel",
@@ -100,12 +101,16 @@
 		"actions": [
 			{
 				"id": "open",
-				"right": "write",
-				"description": "Open a pull request to land branch `head` on `base` (the repository's usual base when left out). Branch names are short, such as `fix/login`. A draft cannot land until it is ready.",
+				"right": "participate",
+				"description": "Open a pull request to land branch `head` on `base` (the repository's usual base when left out). Branch names are short, such as `fix/login`. A draft cannot land until it is ready. With `remote`, the address of another public repository such as a GitHub fork, `head` is a branch there: the forge fetches it in the background, so call `get` until the pull request has a `head_sha` or a `problem`, and call `update` after pushing more. Those who may only participate need `remote`.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
 					"properties": {
+						"remote": {
+							"type": "string",
+							"maxLength": 1024
+						},
 						"head": {
 							"type": "string",
 							"minLength": 1,
@@ -140,8 +145,8 @@
 			},
 			{
 				"id": "edit",
-				"right": "write",
-				"description": "Change a pull request's title or description.",
+				"right": "participate",
+				"description": "Change a pull request's title or description. Those who may only participate can do this to their own pull requests from another repository.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -171,8 +176,8 @@
 			},
 			{
 				"id": "ready",
-				"right": "write",
-				"description": "Mark a draft ready to land.",
+				"right": "participate",
+				"description": "Mark a draft ready to land. Those who may only participate can do this to their own pull requests from another repository.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -194,8 +199,8 @@
 			},
 			{
 				"id": "draft",
-				"right": "write",
-				"description": "Make an open pull request a draft again.",
+				"right": "participate",
+				"description": "Make an open pull request a draft again. Those who may only participate can do this to their own pull requests from another repository.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -217,8 +222,8 @@
 			},
 			{
 				"id": "close",
-				"right": "write",
-				"description": "Close a pull request without landing it. Its branch stays.",
+				"right": "participate",
+				"description": "Close a pull request without landing it. Its branch stays. Those who may only participate can do this to their own pull requests from another repository.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -240,8 +245,8 @@
 			},
 			{
 				"id": "reopen",
-				"right": "write",
-				"description": "Reopen a closed pull request whose branch still exists.",
+				"right": "participate",
+				"description": "Reopen a closed pull request whose branch still exists. Those who may only participate can do this to their own pull requests from another repository.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -253,6 +258,57 @@
 					},
 					"required": [
 						"number"
+					]
+				},
+				"invalidates": [
+					"pulls",
+					"pull",
+					"change-pulls"
+				]
+			},
+			{
+				"id": "update",
+				"right": "participate",
+				"description": "Fetch a pull request's branch from the other repository again, after something was pushed there. It happens in the background: call `get` until `source.fetching` is gone. Those who may only participate can do this to their own pull requests from another repository.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"number"
+					]
+				},
+				"invalidates": [
+					"pulls",
+					"pull",
+					"change-pulls"
+				]
+			},
+			{
+				"id": "approve",
+				"right": "write",
+				"description": "Let CI run for `expected_head`, the head commit of a pull request from another repository. CI never runs such a commit before this, and each new commit needs it again. Look at the changes first: the commit decides what CI executes.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"expected_head": {
+							"type": "string",
+							"pattern": "^[a-f0-9]{40}$"
+						}
+					},
+					"required": [
+						"number",
+						"expected_head"
 					]
 				},
 				"invalidates": [
@@ -403,12 +459,16 @@
 			},
 			{
 				"name": "open",
-				"access": "write",
-				"description": "Open a pull request to land branch `head` on `base` (the repository's usual base when left out). Branch names are short, such as `fix/login`. A draft cannot land until it is ready.",
+				"access": "participate",
+				"description": "Open a pull request to land branch `head` on `base` (the repository's usual base when left out). Branch names are short, such as `fix/login`. A draft cannot land until it is ready. With `remote`, the address of another public repository such as a GitHub fork, `head` is a branch there: the forge fetches it in the background, so call `get` until the pull request has a `head_sha` or a `problem`, and call `update` after pushing more. Those who may only participate need `remote`.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
 					"properties": {
+						"remote": {
+							"type": "string",
+							"maxLength": 1024
+						},
 						"head": {
 							"type": "string",
 							"minLength": 1,
@@ -449,8 +509,8 @@
 			},
 			{
 				"name": "edit",
-				"access": "write",
-				"description": "Change a pull request's title or description.",
+				"access": "participate",
+				"description": "Change a pull request's title or description. Those who may only participate can do this to their own pull requests from another repository.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -486,8 +546,8 @@
 			},
 			{
 				"name": "ready",
-				"access": "write",
-				"description": "Mark a draft ready to land.",
+				"access": "participate",
+				"description": "Mark a draft ready to land. Those who may only participate can do this to their own pull requests from another repository.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -515,8 +575,8 @@
 			},
 			{
 				"name": "draft",
-				"access": "write",
-				"description": "Make an open pull request a draft again.",
+				"access": "participate",
+				"description": "Make an open pull request a draft again. Those who may only participate can do this to their own pull requests from another repository.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -544,8 +604,8 @@
 			},
 			{
 				"name": "close",
-				"access": "write",
-				"description": "Close a pull request without landing it. Its branch stays.",
+				"access": "participate",
+				"description": "Close a pull request without landing it. Its branch stays. Those who may only participate can do this to their own pull requests from another repository.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -573,8 +633,8 @@
 			},
 			{
 				"name": "reopen",
-				"access": "write",
-				"description": "Reopen a closed pull request whose branch still exists.",
+				"access": "participate",
+				"description": "Reopen a closed pull request whose branch still exists. Those who may only participate can do this to their own pull requests from another repository.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -586,6 +646,69 @@
 					},
 					"required": [
 						"number"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"pull": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"pull"
+					]
+				}
+			},
+			{
+				"name": "update",
+				"access": "participate",
+				"description": "Fetch a pull request's branch from the other repository again, after something was pushed there. It happens in the background: call `get` until `source.fetching` is gone. Those who may only participate can do this to their own pull requests from another repository.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						}
+					},
+					"required": [
+						"number"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"pull": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"pull"
+					]
+				}
+			},
+			{
+				"name": "approve",
+				"access": "write",
+				"description": "Let CI run for `expected_head`, the head commit of a pull request from another repository. CI never runs such a commit before this, and each new commit needs it again. Look at the changes first: the commit decides what CI executes.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"expected_head": {
+							"type": "string",
+							"pattern": "^[a-f0-9]{40}$"
+						}
+					},
+					"required": [
+						"number",
+						"expected_head"
 					]
 				},
 				"output": {

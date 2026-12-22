@@ -106,6 +106,12 @@ pub trait GitAccess: Send + Sync {
 
     /// Makes the deploy key `name` unless it exists, and returns its public half.
     async fn make_deploy_key(&self, name: &str) -> Result<String>;
+
+    /// Why this call may not fetch from another repository, or `None` when it may.
+    fn fetch_refusal(&self) -> Option<String>;
+
+    /// Why this call may not let CI run for a fetched commit, or `None` when it may.
+    fn approve_refusal(&self) -> Option<String>;
 }
 
 /// The prefix of every table the host keeps in an installation's database.

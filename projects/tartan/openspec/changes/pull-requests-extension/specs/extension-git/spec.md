@@ -47,3 +47,31 @@ The forge SHALL let an extension whose manifest lists `update` in `permissions.g
 
 - **WHEN** the changes conflict
 - **THEN** no branch moves and the refusal names the files
+
+### Requirement: Extensions copy a branch of another repository
+
+The forge SHALL let an extension whose manifest lists `fetch` in `permissions.git` ask for a branch of another repository to be copied to `refs/pulls/<name>/head`. The person calling MUST hold `participate` and the installation MUST be on the repository. The forge SHALL send no credentials, use HTTPS on its usual port, connect only to public addresses it resolved itself, follow no redirect, and bound the time, memory and size of the transfer. The extension SHALL receive `git.fetched` once.
+
+#### Scenario: A server on a private network
+
+- **WHEN** the address is, or its name resolves only to, an address that is not public
+- **THEN** nothing is contacted and the extension receives a refusal
+
+#### Scenario: A slow server
+
+- **WHEN** the other server takes minutes to answer
+- **THEN** branch updates of the repository still run
+
+#### Scenario: An unrelated branch
+
+- **WHEN** the branch shares no history with the branch it is meant for
+- **THEN** no ref moves and the extension receives a refusal
+
+### Requirement: CI runs a fetched commit only once approved
+
+A fetched commit SHALL NOT start CI. The forge SHALL let an extension with `fetch` approve one commit for a person who holds `write`, and SHALL then run CI for `refs/pulls/<name>/checks` with the trust tier `untrusted`. Images such a run builds SHALL NOT be promoted.
+
+#### Scenario: The branch moved since
+
+- **WHEN** an approval names a commit that `refs/pulls/<name>/head` no longer holds
+- **THEN** no run starts and the extension receives a refusal

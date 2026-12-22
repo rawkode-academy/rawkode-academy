@@ -126,6 +126,8 @@ pub enum GitPermission {
     Tag,
     /// Push the repository to the remotes its configuration names (see [`Egress`]).
     Push,
+    /// Copy a branch of another repository, and let CI run for it.
+    Fetch,
 }
 
 impl Permissions {

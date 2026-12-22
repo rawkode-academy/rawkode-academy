@@ -29,6 +29,8 @@ fn mutate(op: &str, args: Value, ctx: &SlotContext) -> Result<Pull, Error> {
         "open" => store::open(decode(args)?, ctx),
         "edit" => store::edit(decode(args)?, ctx),
         "merge" => store::merge(decode(args)?, ctx),
+        "update" => store::update(decode::<Number>(args)?.number, ctx),
+        "approve" => store::approve(&decode(args)?, ctx),
         "ready" | "draft" | "close" | "reopen" => {
             store::step(op, decode::<Number>(args)?.number, ctx)
         }
@@ -93,6 +95,8 @@ impl Extension for Pulls {
             ui::result::navigate(&pull.number.to_string())
         } else {
             let text = match pull.state {
+                _ if action == "update" => format!("Fetching #{}", pull.number),
+                _ if action == "approve" => format!("CI may run for #{}", pull.number),
                 State::Merging => format!("Landing #{}", pull.number),
                 State::Draft => format!("#{} is a draft", pull.number),
                 State::Closed => format!("#{} closed", pull.number),

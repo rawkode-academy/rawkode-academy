@@ -2,10 +2,10 @@
 
 use tartan_ext::serde_json::{Value, json};
 use tartan_ext::ui::{self, Tone};
-use tartan_ext::{Error, SlotContext, account, context, has_right, route_param};
+use tartan_ext::{Error, SlotContext, account, context, has_right, host, route_param};
 
 use crate::checks::{self, Check, Verdict};
-use crate::model::{Author, Pull, State, Strategy};
+use crate::model::{Asked, Author, Pull, State, Strategy};
 use crate::store::{self, Entry, Filter};
 
 /// The extension with a page for each CI run.
@@ -132,7 +132,7 @@ fn queue(ctx: &SlotContext) -> Value {
         })
         .collect();
     let mut head = vec![ui::nav("Pull requests by state", &tabs)];
-    if has_right(ctx, "write") {
+    if has_right(ctx, "write") || has_right(ctx, "participate") {
         head.push(ui::link_button(
             "New pull request",
             "new",
@@ -143,41 +143,75 @@ fn queue(ctx: &SlotContext) -> Value {
     ui::stack(vec![ui::row(head), rows(current)])
 }
 
-fn new() -> Result<Value, Error> {
+fn new(ctx: &SlotContext) -> Result<Value, Error> {
     let settings = store::settings();
-    let branches = store::candidates(&settings.base)?;
-    if branches.is_empty() {
-        return Ok(ui::empty(
-            "No branch to propose",
-            Some("Push a branch, then open a pull request for it."),
-        ));
+    let form = |mut fields: Vec<Value>| {
+        fields.extend([
+            ui::input(
+                "base",
+                Some(&format!("Into (empty for {})", settings.base)),
+                false,
+            ),
+            ui::input("title", Some("Title"), true),
+            ui::textarea("body", Some("Description, in Markdown"), false),
+            ui::checkbox("draft", Some("Draft"), false),
+        ]);
+        ui::form(fields, "Open pull request", ui::action("open", None, None))
+    };
+    let mut nodes = vec![ui::heading("New pull request", 2)];
+    if has_right(ctx, "write") {
+        let branches = store::candidates(&settings.base)?;
+        nodes.push(ui::heading("From a branch here", 3));
+        if branches.is_empty() {
+            nodes.push(ui::text("Push a branch, then open a pull request for it."));
+        } else {
+            let options: Vec<_> = branches.iter().map(|b| (b.as_str(), b.as_str())).collect();
+            nodes.push(form(vec![ui::select(
+                "head",
+                Some("Branch"),
+                &options,
+                Some(options[0].0),
+            )]));
+        }
     }
-    let options: Vec<_> = branches.iter().map(|b| (b.as_str(), b.as_str())).collect();
-    Ok(ui::stack(vec![
-        ui::heading("New pull request", 2),
-        ui::form(
-            vec![
-                ui::select("head", Some("Branch"), &options, Some(options[0].0)),
-                ui::input(
-                    "base",
-                    Some(&format!("Into (empty for {})", settings.base)),
-                    false,
-                ),
-                ui::input("title", Some("Title"), true),
-                ui::textarea("body", Some("Description, in Markdown"), false),
-                ui::checkbox("draft", Some("Draft"), false),
-            ],
-            "Open pull request",
-            ui::action("open", None, None),
-        ),
-    ]))
+    nodes.extend([
+        ui::heading("From another repository", 3),
+        ui::text("A fork on GitHub or any other public Git repository. CI waits until a maintainer has looked at the commits."),
+        form(vec![
+            ui::input(
+                "remote",
+                Some("Remote, such as https://github.com/ada/api"),
+                true,
+            ),
+            ui::input("head", Some("Branch there"), true),
+        ]),
+    ]);
+    Ok(ui::stack(nodes))
 }
 
 fn moment(entry: Entry) -> ui::Moment {
     let text = |key: &str| entry.detail[key].as_str().unwrap_or_default().to_owned();
     let short = |key: &str| text(key).chars().take(10).collect::<String>();
     let (line, tone) = match entry.action.as_str() {
+        "opened" if entry.detail["from"].is_string() => {
+            (format!("opened this from {}", text("from")), None)
+        }
         "opened" => (format!("opened this at {}", short("sha")), None),
+        "fetching" => ("asked for the branch again".into(), None),
+        "fetched" => ("The branch was fetched and has nothing new".into(), None),
+        "pushed" if text("from").is_empty() => (format!("Fetched at {}", short("to")), None),
+        "fetch_failed" => (
+            format!("The branch was not fetched: {}", text("message")),
+            Some(Tone::Danger),
+        ),
+        "approved" => (
+            format!("approved {} for CI", short("sha")),
+            Some(Tone::Success),
+        ),
+        "approve_failed" => (
+            format!("CI was not started: {}", text("message")),
+            Some(Tone::Danger),
+        ),
         "pushed" => (format!("The branch moved to {}", short("to")), None),
         "edited" if entry.detail.is_null() => ("edited the description".into(), None),
         "edited" => (format!("renamed this from “{}”", text("from")), None),
@@ -235,22 +269,28 @@ fn moment(entry: Entry) -> ui::Moment {
     }
 }
 
-/// The controls someone who may write has.
-fn controls(pull: &Pull, checks: &[Check]) -> Vec<Value> {
+/// The controls of someone who may change it, and those of someone who may `write`.
+fn controls(pull: &Pull, checks: &[Check], write: bool) -> Vec<Value> {
+    let now = host::now_ms();
     let step = |op: &str, confirm: Option<&str>| {
         ui::action(op, Some(json!({"number": pull.number})), confirm)
     };
+    let again = (pull.source.is_some() && !pull.fetching(now))
+        .then(|| ui::button("Fetch again", step("update", None), Some(Tone::Muted)));
     match pull.state {
-        State::Draft => vec![
-            ui::button("Ready to land", step("ready", None), None),
-            ui::button(
+        State::Draft => {
+            let mut nodes = vec![ui::button("Ready to land", step("ready", None), None)];
+            nodes.extend(again);
+            nodes.push(ui::button(
                 "Close",
                 step("close", Some("Close this pull request?")),
                 Some(Tone::Danger),
-            ),
-        ],
+            ));
+            nodes
+        }
         State::Open => {
-            let mut nodes: Vec<Value> = if checks::refusal(checks).is_some() {
+            let lands = write && pull.mergeable(now).is_ok() && checks::refusal(checks).is_none();
+            let mut nodes: Vec<Value> = if !lands {
                 vec![]
             } else {
                 store::settings()
@@ -259,6 +299,7 @@ fn controls(pull: &Pull, checks: &[Check]) -> Vec<Value> {
                     .map(|strategy| land(pull, *strategy))
                     .collect()
             };
+            nodes.extend(again);
             nodes.push(ui::button(
                 "Make a draft",
                 step("draft", None),
@@ -326,7 +367,8 @@ fn commit(ctx: &SlotContext, sha: &str) -> Value {
 fn detail(ctx: &SlotContext, number: u32) -> Result<Value, Error> {
     let pull = store::read(number)?;
     let write = has_right(ctx, "write");
-    let edit = write.then(|| ui::action("edit", Some(json!({"number": number})), None));
+    let change = store::may_change(&pull, ctx);
+    let edit = change.then(|| ui::action("edit", Some(json!({"number": number})), None));
     let mut main = vec![
         ui::heading_editable(
             &pull.title,
@@ -347,7 +389,11 @@ fn detail(ctx: &SlotContext, number: u32) -> Result<Value, Error> {
     if let Some(problem) = &pull.problem {
         main.push(ui::alert(
             Tone::Danger,
-            "It did not land",
+            match problem.asked {
+                Asked::Merge => "It did not land",
+                Asked::Fetch => "The branch could not be fetched",
+                Asked::Approve => "CI was not started",
+            },
             Some(ui::text(&problem.message)),
         ));
     }
@@ -360,7 +406,16 @@ fn detail(ctx: &SlotContext, number: u32) -> Result<Value, Error> {
             )),
         ));
     }
-    if write {
+    if pull.fetching(host::now_ms()) {
+        main.push(ui::alert(
+            Tone::Info,
+            "Fetching",
+            Some(ui::text(format!("The forge is reading {}.", pull.head))),
+        ));
+    } else if pull.needs_approval() {
+        main.push(approval(&pull, write));
+    }
+    if change {
         main.push(ui::markdown_editor(
             "body",
             &pull.body,
@@ -368,13 +423,13 @@ fn detail(ctx: &SlotContext, number: u32) -> Result<Value, Error> {
             edit,
         ));
         let checks = match pull.state {
-            State::Draft | State::Open => checks::of(&pull, &store::settings())?,
+            State::Draft | State::Open if write => checks::of(&pull, &store::settings())?,
             _ => vec![],
         };
         if !checks.is_empty() {
             main.push(required(ctx, &checks));
         }
-        let controls = controls(&pull, &checks);
+        let controls = controls(&pull, &checks, write);
         if !controls.is_empty() {
             main.push(ui::row(controls));
         }
@@ -383,11 +438,27 @@ fn detail(ctx: &SlotContext, number: u32) -> Result<Value, Error> {
     }
     // A landed branch may be gone and its commits rewritten: show what landed.
     let shown = pull.merged_sha.as_deref().unwrap_or(&pull.head_sha);
-    main.push(ui::diff_range(&pull.base_sha, shown));
+    if !shown.is_empty() {
+        main.push(ui::diff_range(&pull.base_sha, shown));
+    }
     main.push(ui::timeline(
         store::history(number)?.into_iter().map(moment).collect(),
     ));
-    let mut facts = vec![("Head".to_owned(), commit(ctx, &pull.head_sha))];
+    let mut facts = vec![];
+    if !pull.head_sha.is_empty() {
+        facts.push(("Head".to_owned(), commit(ctx, &pull.head_sha)));
+    }
+    if let Some(source) = &pull.source {
+        facts.push((
+            "From".to_owned(),
+            ui::link(source.url.clone(), source.url.clone()),
+        ));
+        if let Some(approval) = &source.approval
+            && approval.commit == pull.head_sha
+        {
+            facts.push(("CI approved by".to_owned(), person(&approval.by)));
+        }
+    }
     if let Some(sha) = &pull.merged_sha {
         facts.push(("Landed as".to_owned(), commit(ctx, sha)));
     }
@@ -395,6 +466,28 @@ fn detail(ctx: &SlotContext, number: u32) -> Result<Value, Error> {
         facts.push(("Landed by".to_owned(), person(by)));
     }
     Ok(ui::split(main, vec![ui::kv(facts)]))
+}
+
+/// Says that CI waits, with the button for those who may start it.
+fn approval(pull: &Pull, write: bool) -> Value {
+    let short: String = pull.head_sha.chars().take(10).collect();
+    let mut nodes = vec![ui::text(&if write {
+        format!("These commits come from another repository. Look at them before CI runs {short}.")
+    } else {
+        format!("A maintainer has to look at {short} before CI runs it.")
+    })];
+    if write {
+        nodes.push(ui::button(
+            "Approve and run CI",
+            ui::action(
+                "approve",
+                Some(json!({"number": pull.number, "expected_head": pull.head_sha})),
+                Some(&format!("Run CI for {short} from {}?", pull.head)),
+            ),
+            None,
+        ));
+    }
+    ui::alert(Tone::Warning, "CI has not run", Some(ui::stack(nodes)))
 }
 
 /// The open pull requests of the commit a change page shows.
@@ -430,7 +523,7 @@ fn change(ctx: &SlotContext) -> Result<Value, Error> {
 pub fn render(renderer: &str, ctx: &SlotContext) -> Result<String, Error> {
     let content = match renderer {
         "pulls" => queue(ctx),
-        "new" => new()?,
+        "new" => new(ctx)?,
         "pull" => detail(
             ctx,
             route_param(ctx, "number")

@@ -47,3 +47,15 @@ The two repositories with drafts installed the extension before core's code was 
 The CI ledger already appends every run to its log, so the extension subscribes to `ci.run.updated` and keeps the newest run of each branch and pipeline. Core gains no notion of a required check. The ledger changed in what a run is compared with. It compares a branch with `main` instead of with its previous push, which would let a later, unrelated push report "nothing to do" over a failure. Comparing with `main`'s tip needs no history; for a branch that is behind, it can only run more. Runs of `main` are compared with its last commit that passed, for the same reason. The ledger also cancels the runs of a deleted branch and of an older push to a branch, which would hold up the others.
 
 A queue that lands a pull request once its checks pass is left out: events may not move branches (D5).
+
+### D10: Branches of other repositories are copied to `refs/pulls/`
+
+A pull request from a fork needs its commits here, to show, build and land them. The forge copies them to `refs/pulls/<number>/head`, outside `refs/heads/`, so that nothing that follows branches (CI, mirrors, clones, other extensions) sees them. Alternative: a branch such as `forks/ada/fix`. Everything would then treat a stranger's code as the repository's own.
+
+Fetching is the forge's, because an extension has no network. It has its own queue: the other server may be slow on purpose, and landing must not wait for it. Git runs with the resolved public addresses pinned, so a name cannot resolve to another address between the check and the connection.
+
+### D11: Approval is a ref
+
+An approval copies one commit to `refs/pulls/<number>/checks`. The CI ledger follows that ref and no other under `refs/pulls/`, so a fetch cannot start a run even if the extension is wrong, and the ledger needs no notion of a pull request. It names the commit, so what was not looked at is not approved. There is no standing approval for an author.
+
+The extension's gate refuses pushes to `refs/pulls/`, administrators included.

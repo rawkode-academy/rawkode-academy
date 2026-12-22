@@ -59,3 +59,31 @@ The extension SHALL take over the drafts that core announced before or after its
 - **WHEN** the extension is installed on a repository with three drafts, of which one landed, one lost its branch and one was pushed to
 - **THEN** they are pull requests 1 to 3: merged, closed, and a draft at the pushed commit
 - **AND** the next pull request opened is number 4
+
+### Requirement: Pull requests from other repositories
+
+The extension SHALL open a pull request for a branch of another public repository given its address, for anybody who holds `participate`. Its author and people who hold `write` SHALL be able to edit, close, reopen and fetch it again. The branch SHALL be copied when the pull request opens and when somebody asks, not by itself.
+
+#### Scenario: The branch cannot be read
+
+- **WHEN** the first fetch fails
+- **THEN** the pull request closes and shows why
+
+#### Scenario: It lands
+
+- **WHEN** somebody who holds `write` lands it
+- **THEN** its commits reach the base branch as a branch's would
+
+### Requirement: Approval before CI
+
+CI SHALL NOT run a commit from another repository until somebody who holds `write` approves that commit in the pull request. Each further commit SHALL need its own approval, whoever opened the pull request.
+
+#### Scenario: More is pushed after an approval
+
+- **WHEN** an approved pull request is fetched again and has a new commit
+- **THEN** CI does not run it, required checks are unmet, and the page asks for approval
+
+#### Scenario: A push around the approval
+
+- **WHEN** anybody pushes to a ref under `refs/pulls/`
+- **THEN** the push is refused

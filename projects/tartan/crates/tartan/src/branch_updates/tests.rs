@@ -104,7 +104,7 @@ fn path(path: &Path) -> String {
 fn code(outcome: &BranchOutcome) -> Option<RefusalCode> {
     match outcome {
         BranchOutcome::Refused { code, .. } => Some(*code),
-        BranchOutcome::Landed { .. } | BranchOutcome::Tagged | BranchOutcome::Pushed(_) => None,
+        _ => None,
     }
 }
 
@@ -307,4 +307,192 @@ async fn a_tag_is_created_once_and_never_moved() {
     tag.commit = "d".repeat(40);
     let missing = copy.tag(&tag).await.expect("runs");
     assert_eq!(code(&missing), Some(RefusalCode::CommitMissing));
+}
+
+/// Somebody's fork, reached as a file, and a proposal from it.
+impl Host {
+    fn fork(&self) {
+        self.git(&["clone", "--quiet", "--bare", "host.git", "fork.git"], ".");
+    }
+
+    fn proposal(&self, branch: &str) -> RemoteFetch {
+        RemoteFetch {
+            job: "1".into(),
+            url: format!("file://{}", path(&self.dir.path().join("fork.git"))),
+            branch: format!("refs/heads/{branch}"),
+            target: "refs/pulls/7/head".into(),
+            onto: "refs/heads/main".into(),
+            principal: "acct_1".into(),
+        }
+    }
+
+    fn copy(&self) -> Copy {
+        Copy {
+            dir: self.dir.path().join("copy.git"),
+            url: path(&self.dir.path().join("host.git")),
+            headers: Vec::new(),
+        }
+    }
+
+    async fn fetch(&self, fetch: &RemoteFetch) -> BranchOutcome {
+        let copy = self.copy();
+        let known = copy.bring(&fetch.onto).await.expect("the target is read");
+        let own = tempfile::tempdir().expect("temporary directory");
+        copy.fetch(fetch, known, own.path(), true)
+            .await
+            .expect("the fetch runs")
+    }
+
+    /// Every ref of the Git host and its commit.
+    fn refs(&self) -> String {
+        self.git(
+            &["for-each-ref", "--format=%(refname) %(objectname)"],
+            "host.git",
+        )
+    }
+}
+
+#[tokio::test]
+async fn a_branch_of_another_repository_becomes_a_proposal_that_can_land() {
+    let host = Host::new();
+    host.fork();
+    host.work(&["checkout", "--quiet", "topic"]);
+    host.commit("fork.txt", "fork\n", "from the fork");
+    host.work(&["push", "--quiet", "../fork.git", "topic"]);
+    let commit = host.work(&["rev-parse", "HEAD"]);
+    host.advance_main("c.txt", "c\n");
+    let before = host.refs();
+
+    let fetch = host.proposal("topic");
+    let fetched = BranchOutcome::Fetched {
+        commit: commit.clone(),
+    };
+    assert_eq!(host.fetch(&fetch).await, fetched);
+    assert_eq!(host.fetch(&fetch).await, fetched, "again");
+    assert_eq!(
+        host.refs(),
+        format!("{before}\nrefs/pulls/7/head {commit}"),
+        "nothing but the proposal's ref"
+    );
+
+    // Only the commit that was looked at is approved.
+    let mut approval = CiApproval {
+        job: "2".into(),
+        proposal: fetch.target.clone(),
+        commit: host.tip("main"),
+        principal: "acct_1".into(),
+    };
+    let copy = host.copy();
+    let outcome = copy.approve(&approval).await.expect("the approval runs");
+    assert_eq!(code(&outcome), Some(RefusalCode::SourceMoved));
+    assert!(!host.refs().contains("checks"));
+    approval.commit = commit.clone();
+    let outcome = copy.approve(&approval).await.expect("the approval runs");
+    assert_eq!(outcome, BranchOutcome::Approved);
+    assert!(
+        host.refs()
+            .contains(&format!("refs/pulls/7/checks {commit}"))
+    );
+
+    // Rewritten there, it replaces the proposal, and the approval stays with the old commit.
+    host.work(&["checkout", "--quiet", "topic"]);
+    host.work(&["commit", "--quiet", "--amend", "-m", "reworded"]);
+    host.work(&["push", "--quiet", "--force", "../fork.git", "topic"]);
+    let reworded = host.work(&["rev-parse", "HEAD"]);
+    assert_eq!(
+        host.fetch(&fetch).await,
+        BranchOutcome::Fetched {
+            commit: reworded.clone()
+        }
+    );
+    assert!(
+        host.refs()
+            .contains(&format!("refs/pulls/7/checks {commit}"))
+    );
+
+    let mut update = host.update(BranchStrategy::Rebase);
+    update.source = fetch.target.clone();
+    update.expected_source = reworded;
+    let landed = host.run(&update).await;
+    assert_eq!(code(&landed), None, "{landed:?}");
+    assert_eq!(
+        host.git(&["log", "--format=%s", "-2", "main"], "host.git"),
+        "reworded\nadd b"
+    );
+}
+
+#[tokio::test]
+async fn a_proposal_that_cannot_be_read_says_why() {
+    let host = Host::new();
+    host.fork();
+    let before = host.refs();
+    let missing = host.fetch(&host.proposal("nothing")).await;
+    assert_eq!(code(&missing), Some(RefusalCode::BranchMissing));
+
+    host.work(&["checkout", "--quiet", "--orphan", "alone"]);
+    host.commit("x.txt", "x\n", "another beginning");
+    host.work(&["push", "--quiet", "../fork.git", "alone"]);
+    let alone = host.fetch(&host.proposal("alone")).await;
+    assert_eq!(code(&alone), Some(RefusalCode::Unrelated));
+
+    let mut gone = host.proposal("topic");
+    gone.url.push_str("-gone");
+    assert_eq!(
+        code(&host.fetch(&gone).await),
+        Some(RefusalCode::Unreachable)
+    );
+    assert_eq!(host.refs(), before);
+}
+
+#[tokio::test]
+async fn only_public_https_addresses_are_reached() {
+    for url in [
+        "http://example.com/ada/api",
+        "file:///etc",
+        "ssh://git@example.com/ada/api",
+        "https://example.com:8443/ada/api",
+        "https://ada:secret@example.com/ada/api",
+        "https://127.0.0.1/ada/api",
+        "https://0x7f.1/ada/api",
+        "https://169.254.169.254/latest",
+        "https://[::1]/ada/api",
+        "https://[::ffff:10.0.0.5]/ada/api",
+        "https://localhost/ada/api",
+        "https://localhost./ada/api",
+        "not an address",
+    ] {
+        let refusal = remote::Remote::find(url, false).await.expect_err(url);
+        assert_eq!(code(&refusal), Some(RefusalCode::Refused), "{url}");
+    }
+    remote::Remote::find("https://1.1.1.1/ada/api/?tab=x#y", false)
+        .await
+        .expect("a public address");
+}
+
+#[tokio::test]
+async fn a_git_command_can_be_held_to_a_file_size() {
+    let host = Host::new();
+    let limits = crate::import::git::Limits {
+        file_bytes: 64 * 1024,
+        memory_bytes: 3 * 1024 * 1024 * 1024,
+    };
+    // Bytes that do not compress.
+    let mut state = 1_u64;
+    let noise: Vec<u8> = (0..256 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    std::fs::write(host.dir.path().join("work/noise"), noise).expect("write");
+    let run = |file: &'static str| {
+        let mut git = crate::import::git::limited_command(&git_bin(), limits);
+        git.args(["hash-object", "-w", file])
+            .current_dir(host.dir.path().join("work"));
+        async move { git.output().await.expect("run git").status.success() }
+    };
+    assert!(run("base.txt").await);
+    assert!(!run("noise").await);
 }
