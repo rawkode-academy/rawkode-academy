@@ -55,6 +55,19 @@ owners: ["rawkode-academy:sub:HmYDQjc3JVFo7visJIL5FneGFzNAJjDT"]
 readers:      "signed_in"
 participants: "signed_in"
 
+// The telemetry collector (projects/rawkode.tools/telemetry-collector) admits this subject. The
+// issuer and its key are native CI's, below.
+telemetry: {
+	audience: "https://telemetry.rawkode.tools"
+	identity: {
+		kind:         "self_issuer"
+		issuer:       "https://code.rawkode.academy"
+		subject:      "tartan-telemetry"
+		key_file_env: "TARTAN_CI_OIDC_KEY_FILE"
+		ttl_secs:     300
+	}
+}
+
 // Native CI on Namespace Compute (docs/ci.mdx). Tartan signs in to Namespace as its own OIDC
 // issuer (self_issuer): Namespace fetches /.well-known/openid-configuration and
 // /-/oidc/jwks.json from code.rawkode.academy, and its trust relationship admits subject

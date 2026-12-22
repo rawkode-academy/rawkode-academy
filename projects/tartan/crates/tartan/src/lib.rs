@@ -54,6 +54,7 @@ pub mod secrets;
 pub mod settings;
 mod signature_routes;
 pub mod sync;
+pub mod telemetry_auth;
 mod tree;
 pub mod tree_routes;
 mod web;

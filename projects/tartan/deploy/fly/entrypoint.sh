@@ -58,6 +58,11 @@ if [[ -n "${TARTAN_CI_OIDC_KEY_B64:-}" ]]; then
 fi
 unset TARTAN_CI_OIDC_KEY_B64
 
+# Tells one Machine's metrics from another's while a deploy replaces it.
+if [[ -n "${FLY_MACHINE_ID:-}" ]]; then
+	export OTEL_RESOURCE_ATTRIBUTES="${OTEL_RESOURCE_ATTRIBUTES:+$OTEL_RESOURCE_ATTRIBUTES,}service.instance.id=$FLY_MACHINE_ID"
+fi
+
 # Hand off via exec so tini forwards SIGTERM/SIGINT directly to tartan-container (and its
 # children) without an extra shell layer trapping signals.
 exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- /usr/local/bin/tartan-container "$@"

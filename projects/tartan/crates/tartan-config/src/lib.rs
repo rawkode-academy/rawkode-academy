@@ -47,6 +47,7 @@ mod projects;
 mod providers;
 pub mod secret_backends;
 pub mod signing;
+mod telemetry;
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path};

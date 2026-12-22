@@ -298,8 +298,6 @@ jobs:
       INFISICAL_API: https://app.infisical.com
       INFISICAL_PROJECT: 6575a392d7a5ef0555ade86b
       INFISICAL_ENVIRONMENT: production
-      GRAFANA_OTLP_ENDPOINT: https://otlp-gateway-prod-gb-south-1.grafana.net/otlp
-      GRAFANA_INSTANCE_ID: "1457812"
       FLY_APP: rawkode-academy-tartan
       FLY_ENGINE_APP: rawkode-academy-tartan-engine
       FLY_ORG: personal
@@ -350,16 +348,6 @@ jobs:
           # Without it they are stored unsealed in the forge's bucket.
           sealing="$(read_secret /projects/tartan TARTAN_SECRETS_KEY || true)"
           if [ -n "$sealing" ]; then put TARTAN_SECRETS_KEY "$sealing"; else echo "::warning::TARTAN_SECRETS_KEY is not in Infisical; the forge's secrets are stored unsealed"; fi
-          # Optional: a Grafana Cloud token that can only write metrics and traces. Without it the
-          # forge sends its telemetry nowhere.
-          grafana="$(read_secret /projects/tartan GRAFANA_OTLP_TOKEN || true)"
-          if [ -n "$grafana" ]; then
-            basic="$(printf '%s:%s' "$GRAFANA_INSTANCE_ID" "$grafana" | base64 -w0)"
-            # The variable's values are URL-encoded.
-            put OTLP_HEADERS "Authorization=$(jq -rn --arg value "Basic $basic" '$value | @uri')"
-          else
-            echo "::warning::GRAFANA_OTLP_TOKEN is not in Infisical; the forge's metrics and traces are not exported"
-          fi
       - uses: superfly/flyctl-actions/setup-flyctl@master
       - name: Create the apps on their first deploy
         run: |
@@ -421,10 +409,6 @@ jobs:
             if [ -n "${TARTAN_SECRETS_KEY:-}" ]; then
               printf 'TARTAN_SECRETS_KEY=%s\n' "$TARTAN_SECRETS_KEY"
             fi
-            if [ -n "${OTLP_HEADERS:-}" ]; then
-              printf 'OTEL_EXPORTER_OTLP_ENDPOINT=%s\nOTEL_EXPORTER_OTLP_HEADERS=%s\n' \
-                "$GRAFANA_OTLP_ENDPOINT" "$OTLP_HEADERS"
-            fi
           } | flyctl secrets import --stage --app "$FLY_APP"
       # The forge ran its own engine on a volume until the engine became its own app. A Machine
       # still attached to a volume cannot drop the mount in place, so it is destroyed and the
@@ -442,7 +426,7 @@ jobs:
         working-directory: projects/tartan/deploy/fly
         run: |
           set -euo pipefail
-          flyctl deploy --app "$FLY_APP" --build-arg "TARTAN_IMAGE=$IMAGE:$GITHUB_SHA" --ha=false --wait-timeout 10m
+          flyctl deploy --app "$FLY_APP" --build-arg "TARTAN_IMAGE=$IMAGE:$GITHUB_SHA" --env "TARTAN_REVISION=$GITHUB_SHA" --ha=false --wait-timeout 10m
           # A deploy updates a stopped Machine without starting it, and auto_start_machines is off.
           for machine in $(flyctl machines list --app "$FLY_APP" --json | jq -r '.[] | select(.state != "started") | .id'); do
             echo "starting $machine, which the deploy left stopped"

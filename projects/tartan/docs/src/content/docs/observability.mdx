@@ -10,12 +10,24 @@ The forge records OpenTelemetry metrics and traces, and sends them nowhere until
 | Variable | Meaning |
 | --- | --- |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | a collector that accepts OTLP; unset, nothing is sent |
-| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` (the default) or `grpc` |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` (the default), `http/json` or `grpc` |
+| `OTEL_EXPORTER_OTLP_COMPRESSION` | optional: `gzip` |
+| `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` | `cumulative` (the default) or `delta`, for a store that adds points up itself |
 | `OTEL_EXPORTER_OTLP_HEADERS` | optional: headers for the collector, such as its credential |
 | `OTEL_SERVICE_NAME` | the service's name, default `tartan-gateway` |
 | `OTEL_RESOURCE_ATTRIBUTES` | optional: attributes for everything sent, such as `deployment.environment.name=production` |
+| `TARTAN_REVISION` | optional: the build running, such as its commit, sent as `service.version` |
 | `OTEL_METRIC_EXPORT_INTERVAL` | how often metrics are sent, in milliseconds, default 60000 |
 | `TARTAN_METRICS_LISTEN` | optional: an address serving Prometheus metrics (below). Keep it private |
+
+A collector that asks who is sending can be given a short-lived OIDC token instead of a stored credential. The `telemetry` block of `forge.cue` names the token's audience and where it comes from, with the same choices as [secret backends](/secrets/). The forge renews it, and sends it over `https` only:
+
+```cue
+telemetry: {
+	audience: "https://telemetry.example.com"
+	identity: {kind: "file", path: "/var/run/secrets/telemetry/token"}
+}
+```
 
 Spans are recorded at the `info` level, so a stricter `RUST_LOG` drops them.
 

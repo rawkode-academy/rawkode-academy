@@ -9,6 +9,7 @@
 //! in-process SDK providers with no network exporters so local development and unit tests generate
 //! valid W3C trace/span IDs without a collector and never panic.
 
+mod export;
 pub mod http_client;
 pub mod metrics;
 pub mod operation;
@@ -22,7 +23,9 @@ use anyhow::{Context as _, Result};
 use opentelemetry::global;
 use opentelemetry::propagation::TextMapCompositePropagator;
 use opentelemetry::trace::TracerProvider as _;
-use opentelemetry_otlp::{MetricExporter, SpanExporter, WithExportConfig as _};
+use opentelemetry_otlp::{
+    MetricExporter, Protocol, SpanExporter, WithExportConfig as _, WithHttpConfig as _,
+};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
 use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
@@ -34,6 +37,7 @@ use tracing_subscriber::{EnvFilter, Layer, fmt};
 
 pub use opentelemetry::KeyValue;
 
+pub use crate::export::set_bearer_token;
 pub use crate::http_client::{HttpCall, method_name};
 pub use crate::metrics::{TartanMetrics, metrics};
 pub use crate::operation::{Operation, step, wait};
@@ -75,6 +79,8 @@ pub enum OtlpProtocol {
     /// OTLP over HTTP/protobuf (default per OTel specification).
     #[default]
     HttpProtobuf,
+    /// OTLP over HTTP/JSON.
+    HttpJson,
     /// OTLP over gRPC (tonic).
     Grpc,
 }
@@ -88,6 +94,7 @@ impl OtlpProtocol {
             .map(str::trim)
         {
             Some(value) if value.eq_ignore_ascii_case("grpc") => Self::Grpc,
+            Some(value) if value.eq_ignore_ascii_case("http/json") => Self::HttpJson,
             _ => Self::HttpProtobuf,
         }
     }
@@ -104,7 +111,7 @@ pub struct TelemetryConfig {
     /// Optional OTLP collector endpoint. When `None` (and signal-specific env vars are unset),
     /// in-process no-export providers are installed.
     pub otlp_endpoint: Option<String>,
-    /// OTLP protocol (`http/protobuf` or `grpc`).
+    /// OTLP protocol (`http/protobuf`, `http/json` or `grpc`).
     pub otlp_protocol: OtlpProtocol,
     /// Structured log format (`pretty` or `json`).
     pub log_format: LogFormat,
@@ -247,7 +254,10 @@ pub fn init(config: TelemetryConfig) -> Result<TelemetryGuard> {
     crate::metrics::refresh_global_metrics();
 
     let filter = build_env_filter(&config);
-    let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
+    let otel_layer = tracing_opentelemetry::layer()
+        .with_location(false)
+        .with_threads(false)
+        .with_tracer(tracer);
 
     let fmt_layer = if config.emit_stderr_logs {
         match config.log_format {
@@ -305,8 +315,11 @@ fn build_tracer_provider(
                 }
                 exp.build().context("build OTLP gRPC span exporter")?
             }
-            OtlpProtocol::HttpProtobuf => {
-                let mut exp = SpanExporter::builder().with_http();
+            OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => {
+                let mut exp = SpanExporter::builder()
+                    .with_http()
+                    .with_http_client(export::client(gzip_from_env())?)
+                    .with_protocol(http_protocol(config.otlp_protocol));
                 if let Some(endpoint) = &config.otlp_endpoint {
                     exp = exp.with_endpoint(endpoint.clone());
                 }
@@ -325,16 +338,18 @@ fn build_meter_provider(config: &TelemetryConfig, resource: Resource) -> Result<
             OtlpProtocol::Grpc => {
                 let mut exp = MetricExporter::builder()
                     .with_tonic()
-                    .with_temporality(Temporality::default());
+                    .with_temporality(temporality_from_env());
                 if let Some(endpoint) = &config.otlp_endpoint {
                     exp = exp.with_endpoint(endpoint.clone());
                 }
                 exp.build().context("build OTLP gRPC metric exporter")?
             }
-            OtlpProtocol::HttpProtobuf => {
+            OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => {
                 let mut exp = MetricExporter::builder()
                     .with_http()
-                    .with_temporality(Temporality::default());
+                    .with_http_client(export::client(gzip_from_env())?)
+                    .with_protocol(http_protocol(config.otlp_protocol))
+                    .with_temporality(temporality_from_env());
                 if let Some(endpoint) = &config.otlp_endpoint {
                     exp = exp.with_endpoint(endpoint.clone());
                 }
@@ -345,6 +360,28 @@ fn build_meter_provider(config: &TelemetryConfig, resource: Resource) -> Result<
         builder = builder.with_reader(reader);
     }
     Ok(builder.build())
+}
+
+fn http_protocol(protocol: OtlpProtocol) -> Protocol {
+    match protocol {
+        OtlpProtocol::HttpJson => Protocol::HttpJson,
+        OtlpProtocol::HttpProtobuf | OtlpProtocol::Grpc => Protocol::HttpBinary,
+    }
+}
+
+/// `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE`, which this SDK version does not read.
+fn temporality_from_env() -> Temporality {
+    match non_empty_env("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE") {
+        Some(value) if value.eq_ignore_ascii_case("delta") => Temporality::Delta,
+        Some(value) if value.eq_ignore_ascii_case("lowmemory") => Temporality::LowMemory,
+        _ => Temporality::Cumulative,
+    }
+}
+
+/// `OTEL_EXPORTER_OTLP_COMPRESSION`, which this SDK version reads for gRPC alone.
+fn gzip_from_env() -> bool {
+    non_empty_env("OTEL_EXPORTER_OTLP_COMPRESSION")
+        .is_some_and(|value| value.eq_ignore_ascii_case("gzip"))
 }
 
 fn non_empty_env(name: &str) -> Option<String> {

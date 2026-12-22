@@ -40,11 +40,14 @@ WALGIT__CACHE__MAX_BYTES = "2GiB"
 # a sealed store.
 TARTAN_ALLOW_UNSEALED_SECRETS = "1"
 # OpenTelemetry tracing, metrics, and JSON structured logs.
-# The deploy sets OTEL_EXPORTER_OTLP_ENDPOINT and OTEL_EXPORTER_OTLP_HEADERS as Fly secrets when
-# Infisical has GRAFANA_OTLP_TOKEN; without them nothing is exported.
+# Metrics and traces go to the telemetry collector (projects/rawkode.tools/telemetry-collector),
+# which keeps them in Basin. The forge signs in with its own OIDC token (forge.cue telemetry).
+OTEL_EXPORTER_OTLP_ENDPOINT = "https://telemetry.rawkode.tools"
+OTEL_EXPORTER_OTLP_COMPRESSION = "gzip"
+OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE = "delta"
 OTEL_SERVICE_NAME = "tartan-gateway"
 OTEL_RESOURCE_ATTRIBUTES = "service.namespace=tartan,deployment.environment.name=fly"
-OTEL_EXPORTER_OTLP_PROTOCOL = "http/protobuf"
+OTEL_EXPORTER_OTLP_PROTOCOL = "http/json"
 TARTAN_LOG_FORMAT = "json"
 
 # The deployment configuration (package forge), shared with the cluster deployment.

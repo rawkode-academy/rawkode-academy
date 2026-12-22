@@ -7848,12 +7848,15 @@ name = "tartan-telemetry"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "flate2",
  "http",
  "opentelemetry",
  "opentelemetry-http",
  "opentelemetry-otlp",
  "opentelemetry-semantic-conventions",
  "opentelemetry_sdk",
+ "reqwest 0.12.28",
  "tokio",
  "tracing",
  "tracing-opentelemetry",

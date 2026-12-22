@@ -8,12 +8,15 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
+flate2 = "1.1.11"
 http.workspace = true
 opentelemetry.workspace = true
 opentelemetry-http.workspace = true
 opentelemetry-otlp.workspace = true
 opentelemetry-semantic-conventions.workspace = true
 opentelemetry_sdk.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
 tokio = { workspace = true, features = ["rt", "time"] }
 tracing.workspace = true
 tracing-opentelemetry.workspace = true

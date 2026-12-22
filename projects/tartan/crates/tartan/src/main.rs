@@ -50,6 +50,7 @@ use tartan_atproto::fetch::{FetchClient, FetchConfig};
 use tartan_atproto::resolver::{ResolverConfig, VerifyingResolver};
 use tartan_config::deployment::{self, Deployment, IdentityRef, Readers};
 use tartan_extensions::ExtensionRuntime;
+use tartan_forge::oidc_source::token_source_from_config;
 use tartan_forge::{
     Extensions, GIT_CACHE_MAX_BYTES, GitCache, Services, SystemClock, WalgitClient,
     install_services, register_actors,
@@ -60,7 +61,7 @@ use tokio_util::sync::CancellationToken;
 async fn main() -> Result<()> {
     let mut telemetry = tartan_telemetry::init(
         tartan_telemetry::TelemetryConfig::from_env("tartan-gateway")
-            .with_service_version(env!("CARGO_PKG_VERSION")),
+            .with_service_version(env_or("TARTAN_REVISION", env!("CARGO_PKG_VERSION"))),
     )?;
 
     tartan_telemetry::observe_process();
@@ -171,6 +172,19 @@ async fn main() -> Result<()> {
     let extensions = Arc::new(Extensions::new(ExtensionRuntime::new()?, store.clone()));
     let forge_id = env_or("TARTAN_FORGE_ID", "forge");
     let clock: Arc<dyn tartan_forge::Clock> = Arc::new(SystemClock);
+    if let Some(auth) = &deployment.telemetry {
+        let source = token_source_from_config(
+            &auth.identity,
+            &|name| std::env::var(name).ok(),
+            clock.clone(),
+        )
+        .map_err(|error| refuse(format!("telemetry.identity: {error:#}")))?;
+        tokio::spawn(tartan::telemetry_auth::keep_signed_in(
+            source,
+            auth.audience.clone(),
+            clock.clone(),
+        ));
+    }
     let ci_runtime = tartan::ci_runtime::build_ci_runtime(
         &forge_id,
         settings.public_url.origin(),
