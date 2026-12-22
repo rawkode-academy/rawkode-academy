@@ -11,7 +11,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt, stream};
-use tartan_forge::{GateRefs, NodeInfo, RefChange, RefVia, ask_ref_gates, ref_gates};
+use tartan_forge::{GateRefs, GatedRepo, NodeInfo, RefChange, RefVia, ask_ref_gates, ref_gates};
 
 use crate::ApiError;
 use crate::access::Principal;
@@ -70,6 +70,7 @@ pub(crate) async fn ask(
     // Git first sends an empty request to see whether its credentials are taken.
     if !commands.changes.is_empty() {
         let request = GateRefs {
+            plan: None,
             changes: commands.changes.clone(),
             via: RefVia::Push,
             viewer: pusher.caller(),
@@ -80,7 +81,11 @@ pub(crate) async fn ask(
                 .map(str::to_owned)
                 .collect(),
         };
-        let refused = match ask_ref_gates(&state.client, &gates, &request).await {
+        let gated = GatedRepo {
+            id: &repo.id,
+            pool: repo.pool.clone(),
+        };
+        let refused = match ask_ref_gates(&state.client, &gated, &gates, &request).await {
             Ok(refused) => refused,
             Err(error) => {
                 tracing::warn!(repo = %repo.id, admin = pusher.rights.admin,

@@ -18,10 +18,15 @@ mod branch_updates;
 pub mod ci;
 mod clients;
 mod clock;
+mod deliveries;
 mod envelope;
 mod event_log;
 mod event_pattern;
 mod extensions;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod faults;
+#[cfg(not(any(test, feature = "test-utils")))]
+mod faults;
 mod git_objects;
 pub mod oidc_source;
 mod outbox;
@@ -46,14 +51,14 @@ pub use crate::actors::ci::{
     SetCiAdmissions, SlotAcquireResult, WakeFromRepo,
 };
 pub use crate::actors::extension::{
-    Act, Badges, CallReply, CallTool, Caller, CallerKind, DeliverEvents, Disable, Extension,
+    Act, Apply, Badges, CallReply, CallTool, Caller, CallerKind, Disable, Extension,
     InstallationSpec, Render, RunBranchUpdates, ViewContext, ViewEntity,
 };
 pub use crate::actors::forge::{
     Forge, ListPackages, ListRecipients, ListSubscribers, Migrate, MigrationPending,
     MigrationReport, PackageInfo, PackageQuery, Placement, PublishPackage, Recipient,
-    RegisterSubscriber, RootGroup, RootGroupInfo, SetPlacement, SubscribeInstallation,
-    SubscriberSpec, valid_placement_target,
+    RegisterSubscriber, RootGroup, RootGroupInfo, SetPlacement, SubscriberSpec,
+    valid_placement_target,
 };
 pub use crate::actors::group::{
     CloseGroup, CreateChild, CreateChildReply, DeleteChild, DeleteChildReply, ForgetLocation,
@@ -101,12 +106,14 @@ pub use crate::git_objects::{
     JjCommit, ListedCommit, MemoryObjects, ObjectKind, ObjectNotServed, RawObject, SearchLimits,
     SearchMatch, SearchResult, WALK_LIMIT, Walk,
 };
-pub use crate::outbox::{Flush, FlushTree};
+pub use crate::outbox::Flush;
 pub use crate::plan::{
     Notify, PlanEntry, PlanQuery, PlanRef, PullEvents, Pulled, RecordedKind, Registration,
     Subscriber as EventSubscriber, WhoWants,
 };
-pub use crate::ref_gates::{GateRefs, GateReply, RefChange, RefVia, ask_ref_gates, ref_gates};
+pub use crate::ref_gates::{
+    GateRefs, GateReply, GatedRepo, RefChange, RefVia, ask_ref_gates, ref_gates,
+};
 pub use crate::remotes::{
     KeyOwner, NoRemotes, PushMode, PushOutcome, PushReport, RefusedRef, RemotePush, Remotes,
 };

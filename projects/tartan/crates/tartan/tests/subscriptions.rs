@@ -61,7 +61,7 @@ async fn an_extension_receives_its_scope_and_emits_its_own() {
     // requires the fixture beside it.
     let mut listener = fixture.manifest.raw.clone();
     listener["id"] = json!(LISTENER);
-    listener["subscribe"] = json!([{"event": "x.tartan.fixture.seen"}]);
+    listener["subscribe"] = json!([{"event": "x.tartan.fixture.seen", "history": true}]);
     listener["requires"] = json!([FIXTURE]);
     forge.modules.publish(&fixture, &listener, None).await;
     let report = forge.publish(&fixture, &fixture.manifest.raw).await;
@@ -73,7 +73,7 @@ async fn an_extension_receives_its_scope_and_emits_its_own() {
         "{report:?}"
     );
 
-    // The configuration push is itself a ref update the fixture then receives.
+    // The fixture registers with this push, so the ref update of the push itself is not for it.
     forge
         .push_config("acme/api", Some(&install(&[FIXTURE])))
         .await;
@@ -110,7 +110,7 @@ async fn an_extension_receives_its_scope_and_emits_its_own() {
     )]);
     assert_eq!(forge.hook(&elsewhere).await, 204);
 
-    // Three ref updates it could handle, once each; the failing one became a dead letter
+    // The two ref updates it could handle, once each; the failing one became a dead letter
     // without blocking the update after it.
     let seen_tool = seen_tool("api", FIXTURE);
     let seen_tool = seen_tool.as_str();
@@ -118,7 +118,7 @@ async fn an_extension_receives_its_scope_and_emits_its_own() {
         .until(
             "the fixture's seen tool",
             async || forge.post(seen_tool, json!({})).await.1,
-            |value| value["seen"].as_array().is_some_and(|seen| seen.len() >= 3),
+            |value| value["seen"].as_array().is_some_and(|seen| seen.len() >= 2),
         )
         .await;
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -128,7 +128,7 @@ async fn an_extension_receives_its_scope_and_emits_its_own() {
         "nothing more arrived"
     );
     let seen = seen["seen"].as_array().expect("a list");
-    assert_eq!(seen.len(), 3, "{seen:#?}");
+    assert_eq!(seen.len(), 2, "{seen:#?}");
     let repo_source = seen[0]["source"].as_str().expect("a source").to_owned();
     assert!(repo_source.starts_with("repo:"), "{repo_source}");
     assert!(
@@ -141,11 +141,11 @@ async fn an_extension_receives_its_scope_and_emits_its_own() {
         .until(
             "the emitted events",
             async || Value::from(forge.received("emitted").await),
-            |value| value.as_array().is_some_and(|events| events.len() >= 3),
+            |value| value.as_array().is_some_and(|events| events.len() >= 2),
         )
         .await;
     let emitted = emitted.as_array().expect("a list");
-    assert_eq!(emitted.len(), 3, "{emitted:#?}");
+    assert_eq!(emitted.len(), 2, "{emitted:#?}");
     for event in emitted {
         assert_eq!(event["type"], "x.tartan.fixture.seen");
         assert_eq!(event["data"]["data"]["type"], "ref.updated");
@@ -298,6 +298,10 @@ async fn another_extension_on_the_repository_receives_its_events(forge: &Forge) 
         .await;
     forge
         .until_installed("acme/other", &["tartan.fixture@0.1.0"])
+        .await;
+    let zero = "0".repeat(40);
+    forge
+        .push_ref("acme/other", "refs/heads/y", &zero, &"c".repeat(40))
         .await;
     let other_seen = seen_tool("other", FIXTURE);
     forge

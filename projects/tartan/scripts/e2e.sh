@@ -179,6 +179,7 @@ cargo test -p tartan --features dev-identity --test subscriptions -- --include-i
 cargo test -p tartan --features dev-identity --test kanban -- --include-ignored
 cargo test -p tartan --features dev-identity --test projects -- --include-ignored
 cargo test -p tartan --features dev-identity --test delivery -- --include-ignored
+cargo test -p tartan --features dev-identity --test many_projects -- --include-ignored
 
 # The full stack: RustFS, walgit, the git CLI and, for signing, `tt` against tartan-devnet.
 cargo test -p tartan --features dev-identity --test git -- --include-ignored

@@ -157,7 +157,7 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
         registered,
         vec![
             "issues.tartan.rawkode.academy@0.11.1",
-            "kanban.tartan.rawkode.academy@0.4.3"
+            "kanban.tartan.rawkode.academy@0.4.4"
         ],
         "{report:?}"
     );
@@ -224,7 +224,7 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
             "acme/api",
             &[
                 "issues.tartan.rawkode.academy@0.11.1",
-                "kanban.tartan.rawkode.academy@0.4.3",
+                "kanban.tartan.rawkode.academy@0.4.4",
             ],
         )
         .await;

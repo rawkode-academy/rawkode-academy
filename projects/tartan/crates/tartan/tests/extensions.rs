@@ -138,9 +138,6 @@ async fn extensions_come_from_modules_and_pushed_configuration() {
     assert_eq!(count("extension.installed"), 2, "{types:?}");
     assert_eq!(count("extension.upgraded"), 1, "{types:?}");
     assert_eq!(count("extension.uninstalled"), 1, "{types:?}");
-    // Only an installation that comes or goes changes its subscriptions. An upgrade or a new
-    // configuration keeps them, and so wakes no other installation.
-    assert_eq!(count("extension.subscribed"), 3, "{types:?}");
     assert_eq!(count("package.published"), 3, "{types:?}");
 
     forge.stop().await;

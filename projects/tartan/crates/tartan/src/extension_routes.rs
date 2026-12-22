@@ -396,6 +396,7 @@ pub(crate) async fn call_extension(
             limit_participation(state, principal)?;
         }
     }
+    let plan = Some(installation.plan(&repo.id));
     let handle = extension_handle(
         &state.client,
         &installation.installation_id,
@@ -405,6 +406,7 @@ pub(crate) async fn call_extension(
         "tools" => {
             handle
                 .send(CallTool {
+                    plan,
                     pin,
                     granted,
                     tool: name,
@@ -430,6 +432,7 @@ pub(crate) async fn call_extension(
             };
             handle
                 .send(Render {
+                    plan,
                     contribution: name,
                     props: props.unwrap_or_else(|| Value::Object(Default::default())),
                     context,
@@ -455,6 +458,7 @@ pub(crate) async fn call_extension(
             };
             handle
                 .send(Act {
+                    plan,
                     action: name,
                     payload: payload.unwrap_or_else(|| Value::Object(Default::default())),
                     contribution,
@@ -581,6 +585,7 @@ pub(crate) async fn contributions_on_repo(
                 repo.pool.clone(),
             )?
             .send(Badges {
+                plan: Some(installation.plan(&repo.id)),
                 viewer: principal.caller(),
                 rights: rights.clone(),
             })
@@ -714,6 +719,7 @@ mod tests {
                 extension_id: id.to_owned(),
                 version: "1.0.0".to_owned(),
                 digest: "d".to_owned(),
+                revision: 1,
                 project: String::new(),
             },
             id.to_uppercase(),

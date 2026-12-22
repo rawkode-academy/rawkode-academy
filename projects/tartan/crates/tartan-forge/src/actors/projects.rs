@@ -3,6 +3,7 @@
 //! the project's own installations.
 
 use anyhow::Result;
+use rivetkit::SqliteTransaction;
 use rivetkit::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -10,12 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tartan_telemetry::step;
 
-use crate::actors::installations::{self, InstallTarget, InstallationInfo, ProjectRef, Wanted};
+use crate::actors::installations::{InstallationInfo, Packages, Plan, ProjectRef, wanted};
 use crate::actors::repo::{Reconciled, Repo, RepoNode};
 use crate::event_log::append;
 use crate::outbox::SubscriberSource;
 use crate::services::services;
-use crate::sql::{integer, optional_text, param_optional_text, param_text, text};
+use crate::sql::{integer, optional_text, param_text, text};
 
 /// The operation of applying each project's configuration.
 const APPLY: &str = "projects.apply";
@@ -36,9 +37,6 @@ pub(crate) const PROJECTS_SCHEMA: &str = "
         sha TEXT NOT NULL
     );
 ";
-
-/// How many projects in a row may fail before an attempt to configure them ends.
-const MAX_FAILURES_IN_A_ROW: usize = 3;
 
 /// A directory-level problem needn't hide other projects. Keep a bounded summary for
 /// clients while the detailed diagnostics remain in the repository's activity log.
@@ -239,7 +237,7 @@ pub(crate) async fn present<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<ProjectRef>> {
 /// disabling the last installation never removes a project from the switcher.
 const PROJECTS: &str =
     "SELECT p.name, p.root, p.sha, i.extension_id, i.installation_id, i.version, i.digest, p.display_name, p.group_name,
-        COALESCE(c.count, 0), p.image, p.ci_pipelines, p.ci_refs
+        COALESCE(c.count, 0), p.image, p.ci_pipelines, p.ci_refs, i.revision
     FROM projects AS p LEFT JOIN installations AS i ON i.project = p.name AND i.enabled = 1
     LEFT JOIN _tartan_open_issues AS c ON c.child = i.installation_id
     WHERE p.present = 1";
@@ -279,6 +277,7 @@ fn project_rows(rows: &[Vec<rivetkit::ColumnValue>]) -> Result<Vec<ProjectInfo>>
                 installation_id: text(row, 4)?,
                 version: text(row, 5)?,
                 digest: text(row, 6)?,
+                revision: integer(row, 13)?,
             });
         }
     }
@@ -364,10 +363,62 @@ fn graph_change(before: &[ProjectRef], after: &[ProjectRef]) -> GraphChange {
     change
 }
 
+/// A project's row, but for what its own configuration says.
+fn project_row(project: &tartan_config::Project) -> Value {
+    json!({
+        "name": project.name,
+        "root": project.root,
+        "display_name": project.display_name,
+        "group": project.group,
+        "ci_pipelines": (!project.ci_pipelines.is_empty())
+            .then(|| json!(project.ci_pipelines).to_string()),
+        "ci_refs": (!project.ci_refs.is_empty()).then(|| json!(project.ci_refs).to_string()),
+    })
+}
+
+/// Stores the projects `found` at `sha`, and what the configuration of those that have one says.
+async fn store_projects(
+    tx: &SqliteTransaction,
+    sha: &str,
+    found: Vec<Value>,
+    configured: Vec<Value>,
+) -> Result<()> {
+    tx.execute("UPDATE projects SET present = 0", None).await?;
+    tx.execute(
+        "INSERT INTO projects
+           (name, root, sha, present, display_name, group_name, ci_pipelines, ci_refs)
+         SELECT value ->> 'name', value ->> 'root', ?1, 1, value ->> 'display_name',
+                value ->> 'group', value ->> 'ci_pipelines', value ->> 'ci_refs'
+         FROM json_each(?2) WHERE true
+         ON CONFLICT (name) DO UPDATE SET root = excluded.root, sha = excluded.sha, present = 1,
+           display_name = excluded.display_name, group_name = excluded.group_name,
+           ci_pipelines = excluded.ci_pipelines, ci_refs = excluded.ci_refs",
+        Some(vec![
+            param_text(sha),
+            param_text(Value::Array(found).to_string()),
+        ]),
+    )
+    .await?;
+    tx.execute(
+        "UPDATE projects SET image = configured.value ->> 'image',
+           applied_sha = CASE WHEN configured.value ->> 'applied' THEN ?1 ELSE applied_sha END
+         FROM json_each(?2) AS configured WHERE projects.name = configured.value ->> 'name'",
+        Some(vec![
+            param_text(sha),
+            param_text(Value::Array(configured).to_string()),
+        ]),
+    )
+    .await?;
+    Ok(())
+}
+
 impl Repo {
     /// Finds the repository's projects at `sha` and applies each one's configuration to its
     /// installations; `defaults` is the root configuration's `projects` field. Nothing is
     /// evaluated again when the module's CUE is what it was the last time this succeeded.
+    ///
+    /// `plan` holds the repository's own changes. Once the projects' are added to it, it is taken
+    /// and stored with them, in one transaction whatever the number of projects.
     pub(crate) async fn apply_projects(
         &self,
         ctx: &Ctx<Self>,
@@ -375,6 +426,7 @@ impl Repo {
         sha: &str,
         defaults: Option<Value>,
         available: &BTreeSet<String>,
+        plan: &mut Option<Plan>,
     ) -> Result<Reconciled> {
         let limits = tartan_config::TREE_LIMITS;
         let reading = services()?.git_host.files(
@@ -459,208 +511,7 @@ impl Repo {
             .collect();
         let before = present(ctx).await?;
         let change = graph_change(&before, &after);
-        self.record_graph(
-            ctx,
-            sha,
-            &discovered.projects,
-            &change,
-            &discovered.problems,
-        )
-        .await?;
-
-        let mut problems = discovered.problems;
-        let target = |project: Option<ProjectRef>| InstallTarget {
-            parent_id: node.parent_id.clone(),
-            repo_id: self.id.clone(),
-            path: node.path.to_string(),
-            project,
-        };
-        // One project that fails does not keep the others waiting, and an attempt that follows
-        // goes on with the projects still to do. Several failures in a row are not the
-        // projects' own: the attempt ends, rather than asking more of a forge in trouble.
-        let done = applied_at(ctx, sha).await?;
-        let mut unfinished: Vec<String> = Vec::new();
-        let mut in_a_row = 0;
-        for project in after.iter().filter(|p| !done.contains(&p.name)) {
-            if in_a_row == MAX_FAILURES_IN_A_ROW {
-                break;
-            }
-            let evaluating =
-                tartan_config::evaluate_project(files.clone(), &project.root, defaults.clone());
-            let config = match step(APPLY, "evaluate", evaluating).await {
-                Ok(config) => config,
-                Err(error) if error.is_transient() => {
-                    unfinished.push(format!("{}: {error}", project.name));
-                    in_a_row += 1;
-                    continue;
-                }
-                Err(error) => {
-                    problems.push(format!("{}: {error}", project.name));
-                    installations::refuse(
-                        ctx,
-                        &self.outbox,
-                        &self.source(),
-                        sha,
-                        &project.name,
-                        vec![error.to_string()],
-                    )
-                    .await?;
-                    continue;
-                }
-            };
-            ctx.sql()
-                .execute(
-                    "UPDATE projects SET image = ? WHERE name = ?",
-                    Some(vec![
-                        param_optional_text(config.image.as_deref().map(|image| {
-                            match project.root.as_str() {
-                                "" => image.to_owned(),
-                                root => format!("{root}/{image}"),
-                            }
-                        })),
-                        param_text(project.name.as_str()),
-                    ]),
-                )
-                .await?;
-            let wanted = config
-                .extensions
-                .into_iter()
-                .map(|(id, entry)| {
-                    let wanted = Wanted {
-                        version: entry.version,
-                        config: entry.settings,
-                    };
-                    (id, wanted)
-                })
-                .collect();
-            let (source, scope, mirrors) = (
-                self.source(),
-                target(Some(project.clone())),
-                BTreeMap::new(),
-            );
-            let installing = installations::reconcile(
-                ctx,
-                &self.outbox,
-                &source,
-                &scope,
-                sha,
-                wanted,
-                available,
-                None,
-                false,
-                None,
-                &mirrors,
-            );
-            let installed = match step(APPLY, "install", installing).await {
-                Ok(installed) => installed,
-                Err(error) => {
-                    unfinished.push(format!("{}: {error:#}", project.name));
-                    in_a_row += 1;
-                    continue;
-                }
-            };
-            in_a_row = 0;
-            if installed {
-                ctx.sql()
-                    .execute(
-                        "UPDATE projects SET applied_sha = ? WHERE name = ?",
-                        Some(vec![param_text(sha), param_text(project.name.as_str())]),
-                    )
-                    .await?;
-            } else {
-                problems.push(format!(
-                    "{}: the forge refused the project's extension configuration",
-                    project.name
-                ));
-            }
-        }
-        if !unfinished.is_empty() {
-            return Ok(Reconciled::Later(format!(
-                "could not configure every project: {}",
-                unfinished.join("; ")
-            )));
-        }
-        // A project that is gone has its installations disabled, with their data kept.
-        let present_names: BTreeSet<&str> = after.iter().map(|p| p.name.as_str()).collect();
-        for scope in installations::scopes(ctx).await? {
-            if present_names.contains(scope.as_str())
-                || installations::list(ctx, &scope).await?.is_empty()
-            {
-                continue;
-            }
-            let root = before
-                .iter()
-                .find(|p| p.name == scope)
-                .map_or_else(String::new, |p| p.root.clone());
-            installations::reconcile(
-                ctx,
-                &self.outbox,
-                &self.source(),
-                &target(Some(ProjectRef { name: scope, root })),
-                sha,
-                BTreeMap::new(),
-                available,
-                None,
-                false,
-                None,
-                &BTreeMap::new(),
-            )
-            .await?;
-        }
-        let summary = report(&problems);
-        // Never cache the input digest when problems occurred, so retries or subsequent pushes
-        // re-evaluate instead of short-circuiting on a partial/failed discovery result.
-        let cached_digest = if problems.is_empty() {
-            digest
-        } else {
-            String::new()
-        };
-        let source = self.source();
-        let checked = sha.to_owned();
-        // Emit a completion event even if a display name was the only change.
-        // Do not fill the activity log of repositories that have no cuenv packages.
-        let event = (!after.is_empty() || !before.is_empty() || !problems.is_empty()).then(|| {
-            json!({
-                "sha": sha, "count": after.len(), "problemCount": problems.len(),
-            })
-        });
-        crate::sql::run_tx(ctx.sql(), "projects_indexed", move |tx| async move {
-            tx.execute(
-                "INSERT INTO project_discovery (id, digest, sha, checked_sha, report)
-                 VALUES (1, ?, ?, ?, ?)
-                 ON CONFLICT (id) DO UPDATE SET digest = excluded.digest, sha = excluded.sha,
-                    checked_sha = excluded.checked_sha, report = excluded.report",
-                Some(vec![
-                    param_text(cached_digest.as_str()),
-                    param_text(checked.as_str()),
-                    param_text(checked.as_str()),
-                    param_text(summary.to_string()),
-                ]),
-            )
-            .await?;
-            if let Some(data) = event {
-                append(&tx, &source, "projects.indexed", data).await?;
-            }
-            Ok(())
-        })
-        .await?;
-        self.outbox.flush_later(ctx, SubscriberSource::Forge);
-        Ok(Reconciled::Done)
-    }
-
-    /// Stores the projects found at `sha` and records `projects.changed` when the graph
-    /// changed, with the problems that kept directories out.
-    async fn record_graph(
-        &self,
-        ctx: &Ctx<Self>,
-        sha: &str,
-        after: &[tartan_config::Project],
-        change: &GraphChange,
-        problems: &[String],
-    ) -> Result<()> {
-        let (source, sha) = (self.source(), sha.to_owned());
-        let after = after.to_vec();
-        let event = (!change.is_empty() || !problems.is_empty()).then(|| {
+        let graph = (!change.is_empty() || !discovered.problems.is_empty()).then(|| {
             json!({
                 "sha": sha,
                 "added": change.added,
@@ -668,45 +519,126 @@ impl Repo {
                 "moved": change.moved.iter().map(|(from, to)| json!({
                     "name": from.name, "from": from.root, "to": to,
                 })).collect::<Vec<_>>(),
-                "problems": problems,
+                "problems": discovered.problems,
             })
         });
-        crate::sql::run_tx(ctx.sql(), "projects_changed", move |tx| async move {
-            tx.execute("UPDATE projects SET present = 0", None).await?;
-            for project in &after {
-                tx.execute(
-                    "INSERT INTO projects (name, root, sha, present, display_name, group_name, ci_pipelines, ci_refs)
-                     VALUES (?, ?, ?, 1, ?, ?, ?, ?)
-                     ON CONFLICT (name) DO UPDATE SET root = excluded.root,
-                       sha = excluded.sha, present = 1,
-                       display_name = excluded.display_name, group_name = excluded.group_name,
-                       ci_pipelines = excluded.ci_pipelines, ci_refs = excluded.ci_refs",
-                    Some(vec![
-                        param_text(project.name.as_str()),
-                        param_text(project.root.as_str()),
-                        param_text(sha.as_str()),
-                        param_optional_text(project.display_name.clone()),
-                        param_optional_text(project.group.clone()),
-                        param_optional_text(
-                            (!project.ci_pipelines.is_empty())
-                                .then(|| json!(project.ci_pipelines).to_string()),
-                        ),
-                        param_optional_text(
-                            (!project.ci_refs.is_empty())
-                                .then(|| json!(project.ci_refs).to_string()),
-                        ),
-                    ]),
-                )
-                .await?;
+        let found: Vec<Value> = discovered.projects.iter().map(project_row).collect();
+
+        let mut problems = discovered.problems;
+        let mut changed = match plan.take() {
+            Some(plan) => plan,
+            None => Plan::load(ctx).await?,
+        };
+        let mut packages = Packages::new(available);
+        // A project that could not be read does not keep the others waiting, and an attempt that
+        // follows goes on with the projects still to do.
+        let done = applied_at(ctx, sha).await?;
+        let mut unfinished: Vec<String> = Vec::new();
+        let mut configured: Vec<Value> = Vec::new();
+        for project in after.iter().filter(|p| !done.contains(&p.name)) {
+            let evaluating =
+                tartan_config::evaluate_project(files.clone(), &project.root, defaults.clone());
+            let config = match step(APPLY, "evaluate", evaluating).await {
+                Ok(config) => config,
+                Err(error) if error.is_transient() => {
+                    unfinished.push(format!("{}: {error}", project.name));
+                    continue;
+                }
+                Err(error) => {
+                    problems.push(format!("{}: {error}", project.name));
+                    changed.refuse(&project.name, sha, &[error.to_string()]);
+                    continue;
+                }
+            };
+            let image = config.image.map(|image| match project.root.as_str() {
+                "" => image,
+                root => format!("{root}/{image}"),
+            });
+            let wanted = wanted(config.extensions);
+            let applied = match packages.resolve(ctx, &wanted).await? {
+                Ok(packages) => {
+                    changed.configure(Some(project), sha, &wanted, &packages)?;
+                    true
+                }
+                Err(refused) => {
+                    changed.refuse(&project.name, sha, &refused);
+                    problems.push(format!(
+                        "{}: the forge refused the project's extension configuration",
+                        project.name
+                    ));
+                    false
+                }
+            };
+            configured.push(json!({"name": project.name, "image": image, "applied": applied}));
+        }
+        // A project that is gone has its installations disabled, with their data kept.
+        let present_names: BTreeSet<&str> = after.iter().map(|p| p.name.as_str()).collect();
+        for name in changed.projects() {
+            if !present_names.contains(name.as_str()) {
+                let root = before
+                    .iter()
+                    .find(|p| p.name == name)
+                    .map_or_else(String::new, |p| p.root.clone());
+                let gone = ProjectRef { name, root };
+                changed.configure(Some(&gone), sha, &BTreeMap::new(), &BTreeMap::new())?;
             }
-            if let Some(data) = event {
+        }
+
+        let summary = report(&problems).to_string();
+        // Never cache the input digest when problems occurred, so retries or subsequent pushes
+        // re-evaluate instead of short-circuiting on a partial/failed discovery result.
+        let digest = if problems.is_empty() {
+            digest
+        } else {
+            String::new()
+        };
+        // Emit a completion event even if a display name was the only change.
+        // Do not fill the activity log of repositories that have no cuenv packages.
+        let indexed =
+            (!after.is_empty() || !before.is_empty() || !problems.is_empty()).then(|| {
+                json!({
+                    "sha": sha, "count": after.len(), "problemCount": problems.len(),
+                })
+            });
+        let (source, checked, changes) = (self.source(), sha.to_owned(), changed.finish(sha));
+        let complete = unfinished.is_empty();
+        let storing = crate::sql::run_tx(ctx.sql(), "apply_projects", move |tx| async move {
+            store_projects(&tx, &checked, found, configured).await?;
+            if let Some(data) = graph {
                 append(&tx, &source, "projects.changed", data).await?;
             }
+            changes.store(&tx).await?;
+            if !complete {
+                return Ok(());
+            }
+            tx.execute(
+                "INSERT INTO project_discovery (id, digest, sha, checked_sha, report)
+                 VALUES (1, ?, ?, ?, ?)
+                 ON CONFLICT (id) DO UPDATE SET digest = excluded.digest, sha = excluded.sha,
+                    checked_sha = excluded.checked_sha, report = excluded.report",
+                Some(vec![
+                    param_text(digest),
+                    param_text(checked.as_str()),
+                    param_text(checked.as_str()),
+                    param_text(summary),
+                ]),
+            )
+            .await?;
+            if let Some(data) = indexed {
+                append(&tx, &source, "projects.indexed", data).await?;
+            }
             Ok(())
-        })
-        .await?;
+        });
+        step(APPLY, "store", storing).await?;
         self.outbox.flush_later(ctx, SubscriberSource::Forge);
-        Ok(())
+        if complete {
+            Ok(Reconciled::Done)
+        } else {
+            Ok(Reconciled::Later(format!(
+                "could not configure every project: {}",
+                unfinished.join("; ")
+            )))
+        }
     }
 
     /// Records that the projects at `sha` could not be found; the previous ones stay.
@@ -761,6 +693,7 @@ mod tests {
                 Text(format!("apps/{name}/logo.svg")),
                 Text(r#"["image"]"#.into()),
                 Text(r#"{"image":["refs/heads/main"]}"#.into()),
+                rivetkit::ColumnValue::Integer(3),
             ]
         };
         let mut empty = row("site", "");

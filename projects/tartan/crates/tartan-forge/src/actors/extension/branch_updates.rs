@@ -9,7 +9,7 @@ use crate::branch_updates::{
     TagCreation,
 };
 use crate::clients::existing_repo_handle;
-use crate::ref_gates::{GateRefs, RefChange, RefVia, ask_ref_gates, ref_gates};
+use crate::ref_gates::{GateRefs, GatedRepo, RefChange, RefVia, ask_ref_gates, ref_gates};
 use crate::remotes::{KeyOwner, PushMode, RemotePush};
 use tartan_config::mirrors::{known_hosts_name, valid_url};
 use tartan_extensions::{
@@ -515,6 +515,10 @@ impl Extension {
         };
         let _running = running.lock().await;
         let jobs = ctx.sql().query(lane.jobs(), None).await?;
+        // The installation may have been removed, or its settings changed, since they were asked for.
+        if !jobs.rows.is_empty() && !self.ask_plan(ctx).await? {
+            return Ok(());
+        }
         let mut retry = None;
         for row in &jobs.rows {
             let job = text(row, 0)?;
@@ -658,6 +662,7 @@ impl Extension {
             RefRequest::Fetch(_) | RefRequest::Approve(_) => return Ok(None),
         };
         let ask = GateRefs {
+            plan: None,
             changes,
             via: RefVia::Update {
                 extension: spec.extension_id.clone(),
@@ -666,7 +671,11 @@ impl Extension {
             // An update was only stored for somebody who may write.
             rights: ["read", "participate", "write"].map(str::to_owned).to_vec(),
         };
-        ask_ref_gates(&client, &gates, &ask).await
+        let repo = GatedRepo {
+            id: &spec.repo_id,
+            pool: ctx.inner().client_pool_name().map(str::to_owned),
+        };
+        ask_ref_gates(&client, &repo, &gates, &ask).await
     }
 
     /// Delivers `git.updated`, `git.tagged`, `git.pushed`, `git.fetched` or `git.approved` and
