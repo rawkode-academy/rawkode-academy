@@ -4,3 +4,4 @@ metadata:
   name: tartan
   labels:
     app.kubernetes.io/name: tartan
+    pod-security.kubernetes.io/enforce: restricted

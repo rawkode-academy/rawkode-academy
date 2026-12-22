@@ -1,0 +1,162 @@
+# The Rivet engine: three instances that hold every actor's data, which is the forge's database.
+# The durable copy is in the R2 bucket, and each instance keeps its recent writes on its own
+# node's disk. A write is acknowledged once two of the three have it on disk.
+#
+# The cluster has two nodes, so one of them runs two instances. If that node stops, so does
+# Tartan until it is back; nothing already saved is lost. A third node removes that.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: tartan-engine
+  labels:
+    app.kubernetes.io/name: tartan-engine
+spec:
+  serviceName: tartan-engine
+  replicas: 3
+  # All at once: one instance alone can't serve.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tartan-engine
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tartan-engine
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      # An instance hands its actors to the others before it stops.
+      terminationGracePeriodSeconds: 660
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: tartan-engine
+      containers:
+        - name: engine
+          # Fixed, so releasing the forge doesn't restart the engine. Change it when the image's
+          # Rivet version changes (RIVET_ENGINE in projects/tartan/Dockerfile).
+          image: ghcr.io/rawkode-academy/tartan:448cbe4ce6eae24334a271861b1481f49e807213
+          args: ["engine"]
+          ports:
+            - name: api
+              containerPort: 6420
+            - name: peer
+              containerPort: 6421
+          envFrom:
+            - configMapRef:
+                name: tartan-engine-env
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: RIVET__API_PEER__ADVERTISE_ADDRESS
+              value: $(POD_IP):6421
+            # Copies of the same data go to different nodes first.
+            - name: RIVET__STORAGE__ZONE
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: RIVET__AUTH__ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: tartan
+                  key: TARTAN_ENGINE_TOKEN
+            - name: TARTAN_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tartan
+                  key: TARTAN_S3_ACCESS_KEY
+            - name: TARTAN_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tartan
+                  key: TARTAN_S3_SECRET_KEY
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/tartan
+          # /ready answers only once storage serves, so an update waits for each instance to
+          # rejoin before it replaces the next.
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: api
+            periodSeconds: 5
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "1"
+              memory: 1Gi
+            limits:
+              memory: 3Gi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 20Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tartan-engine
+  labels:
+    app.kubernetes.io/name: tartan-engine
+spec:
+  selector:
+    app.kubernetes.io/name: tartan-engine
+  ports:
+    - name: api
+      port: 6420
+      targetPort: api
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: tartan-engine
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tartan-engine
+---
+# Only the forge uses the engine, and only instances talk to each other.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tartan-engine
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: tartan-engine
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tartan
+      ports:
+        - port: api
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tartan-engine
+      ports:
+        - port: api
+        - port: peer

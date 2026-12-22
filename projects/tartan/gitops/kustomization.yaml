@@ -1,16 +1,61 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: tartan
+namespace: tartan-rehearsal
 resources:
   - namespace.yaml
   - external-secret.yaml
-  - persistent-volume-claim.yaml
+  - engine.yaml
   - deployment.yaml
   - service.yaml
   - http-route.yaml
-# The deployment configuration (package forge). The name's hash changes with
-# its contents, so editing forge.cue restarts the forge, which reads it once.
+
+# A name's hash changes with its contents, so an edit restarts whatever reads it.
+#
+# REHEARSAL, until the forge at code.rawkode.academy moves here from Fly.io: an empty one at
+# code.rawkode.dev, its new address, with a namespace and a bucket of its own. It never touches the live
+# forge's data, and Flux deletes all of it once the namespace here is tartan.
 configMapGenerator:
+  # The deployment configuration (package forge).
   - name: tartan-config
     files:
-      - forge.cue
+      - forge.cue=rehearsal.cue
+  - name: tartan-env
+    literals:
+      - TARTAN_PUBLIC_URL=https://code.rawkode.dev
+      - TARTAN_CONFIG=/etc/tartan/config/forge.cue
+      - TARTAN_OAUTH_KEYS_FILE=/var/lib/tartan/oauth-keys.json
+      - TARTAN_CI_OIDC_KEY_FILE=/var/lib/tartan/ci-oidc-key.json
+      # Stable callbacks of ChatGPT and Claude for OAuth servers that identify the issuer (RFC 9207).
+      - TARTAN_MCP_REDIRECT_URI=https://chatgpt.com/connector_platform_oauth_redirect,https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback
+      # Cilium's gateway connects from inside the cluster.
+      - TARTAN_TRUSTED_PROXIES=10.0.0.0/8
+      - RIVET_ENDPOINT=http://tartan-engine:6420
+      - TARTAN_S3_ENDPOINT=https://0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com
+      - TARTAN_S3_BUCKET=rawkode-academy-tartan-rehearsal
+      - TARTAN_S3_REGION=auto
+      - WALGIT__CACHE__MAX_BYTES=5GiB
+      # The push mirrors' keys already in the bucket are unsealed, and a sealing key would refuse
+      # them.
+      - TARTAN_ALLOW_UNSEALED_SECRETS=1
+      - OTEL_SERVICE_NAME=tartan-gateway
+      - TARTAN_LOG_FORMAT=json
+  - name: tartan-engine-env
+    literals:
+      - TARTAN_S3_ENDPOINT=https://0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com
+      - TARTAN_S3_BUCKET=rawkode-academy-tartan-rehearsal
+      - TARTAN_S3_REGION=auto
+      # Each prefix is a cluster of its own, so its disks go in a directory of the same name.
+      # Never run two clusters on one prefix.
+      - RIVET__OBJECT_STORAGE__PRIMARY__S3__PREFIX=rivet
+      - RIVET__STORAGE__LOG_DIRECTORY=/var/lib/tartan/rehearsal/log
+      # The default, ::, needs IPv6, which the cluster doesn't have.
+      - RIVET__GUARD__HOST=0.0.0.0
+      - RIVET__API_PEER__HOST=0.0.0.0
+      - RIVET__METRICS__HOST=0.0.0.0
+      # Scans over the history of runner heartbeats can use an instance's whole CPU, so that
+      # runners cannot register (rivet-dev/rivet#5990, engine 3.0). Longer storage commands finish
+      # instead of being retried, and due alarms no longer crowd them out.
+      - RIVET__STORAGE__COMMAND_TIMEOUT_MS=30000
+      - RIVET__STORAGE__ALARMS__MAX_CALLBACKS=1
+      - RIVET__STORAGE__ALARMS__MAX_OPERATIONS=1
+      - OTEL_SERVICE_NAME=tartan-engine
