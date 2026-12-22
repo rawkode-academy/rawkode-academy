@@ -69,6 +69,19 @@ fn pipelines_to_run(native: Vec<String>) -> Vec<String> {
     pipelines
 }
 
+/// Whether `ref_name` is a branch other than main.
+fn is_topic(ref_name: &str) -> bool {
+    ref_name.starts_with("refs/heads/") && ref_name != CONFIG_BRANCH
+}
+
+/// The runs a push or a deletion leaves behind.
+struct Outdated<'a> {
+    ref_name: &'a str,
+    /// The change's place in the host's log: only runs of earlier pushes are outdated.
+    before: i64,
+    deleted: bool,
+}
+
 /// The pipelines a push runs in a repository without discovered cuenv projects.
 const FALLBACK_PIPELINES: &[&str] = &[DEFAULT_PIPELINE_NAME];
 
@@ -1063,14 +1076,6 @@ impl CiLedger {
         if is_zero_sha(&head_sha) {
             return Ok((None, false));
         }
-        let topic = input.ref_name.starts_with("refs/heads/") && input.ref_name != CONFIG_BRANCH;
-        let (pushed_base, pushed_reason) = if is_zero_sha(&input.old_sha) {
-            (None, Some("new_ref".to_owned()))
-        } else if let Some(base) = normalize_sha(&input.old_sha) {
-            (Some(base), None)
-        } else {
-            (None, Some("unknown_base".to_owned()))
-        };
 
         let dedupe_key = format!(
             "push:{}:{}:{}:{}:{}",
@@ -1096,29 +1101,42 @@ impl CiLedger {
                         return Ok((Self::load_run_detail_tx(&tx, &existing_id).await?, false));
                     }
 
-                    // A branch is compared with main, not with its last push: a check says whether
-                    // the whole branch passed, and a push that only touches a README must not
-                    // clear the failure of the push before it. Where main has moved on, that
-                    // comparison also holds main's changes, which can only run more.
-                    let main = if topic {
+                    // A push is never compared with the one before it, whose run may have failed
+                    // or been replaced in the queue: "nothing to do" would then hide work that
+                    // never passed. A branch is compared with main, so its checks cover all of
+                    // it; where main has moved on, that also holds main's changes, which can only
+                    // run more. Main and tags are compared with their last commit that passed.
+                    let base = if is_topic(&input.ref_name) {
                         tx.execute(
                             "SELECT head_sha FROM ci_checks WHERE ref_name = ?
                              ORDER BY head_seq DESC LIMIT 1",
                             Some(vec![param_text(CONFIG_BRANCH)]),
                         )
                         .await?
-                        .rows
-                        .first()
-                        .map(|row| text(row, 0))
-                        .transpose()?
                     } else {
-                        None
+                        tx.execute(
+                            "SELECT head_sha FROM ci_runs
+                             WHERE ref_name = ? AND project_name = ? AND pipeline_name = ?
+                               AND trigger_kind = 'push' AND host_seq < ?
+                               AND state IN ('passed', 'passed_no_work')
+                             ORDER BY host_seq DESC LIMIT 1",
+                            Some(vec![
+                                param_text(input.ref_name.as_str()),
+                                param_text(input.project_name.as_str()),
+                                param_text(input.pipeline_name.as_str()),
+                                param_integer(input.host_seq),
+                            ]),
+                        )
+                        .await?
                     };
-                    let (base_sha, no_base_reason) = match main {
-                        Some(main) => (Some(main), None),
-                        None if topic => (None, Some("new_ref".to_owned())),
-                        None => (pushed_base, pushed_reason),
-                    };
+                    let base_sha = base.rows.first().map(|row| text(row, 0)).transpose()?;
+                    let no_base_reason = base_sha.is_none().then(|| {
+                        if is_zero_sha(&input.old_sha) {
+                            "new_ref".to_owned()
+                        } else {
+                            "never_passed".to_owned()
+                        }
+                    });
 
                     let now = now_ms();
                     // Check existing ci_checks head_seq for out-of-order protection.
@@ -1371,6 +1389,171 @@ impl CiLedger {
         Ok((detail, created_new))
     }
 
+    /// Cancels a run's queued attempt, and marks one that is in flight for its backend to stop.
+    /// Answers whether the run exists and whether [`Self::reconcile_cancelling`] has work.
+    async fn mark_cancelled(
+        &self,
+        ctx: &Ctx<Self>,
+        run_id: &str,
+        reason: &str,
+    ) -> Result<(bool, bool)> {
+        let source = self.source();
+        let repo_id = self.repo_id.clone();
+        let run_id = run_id.to_owned();
+        let reason = reason.to_owned();
+        crate::sql::run_tx(ctx.sql(), "cancel_ci_run", move |tx| async move {
+            let run_rows = tx
+                .execute(
+                    "SELECT ref_name, project_name, pipeline_name, head_sha, latest_attempt
+                             FROM ci_runs WHERE run_id = ?",
+                    Some(vec![param_text(run_id.as_str())]),
+                )
+                .await?;
+            let Some(row) = run_rows.rows.first() else {
+                return Ok((false, false));
+            };
+            let ref_name = text(row, 0)?;
+            let project_name = text(row, 1)?;
+            let pipeline_name = text(row, 2)?;
+            let head_sha = text(row, 3)?;
+            let latest = u32::try_from(integer(row, 4)?.max(0))?;
+            let now = now_ms();
+
+            let cancelled_queued = tx
+                .execute(
+                    "UPDATE ci_attempts
+                             SET state = 'cancelled', summary = ?, failure_reason = ?,
+                                 completed_at_ms = ?, updated_at_ms = ?
+                             WHERE run_id = ? AND state = 'queued'",
+                    Some(vec![
+                        param_text(reason.as_str()),
+                        param_text(reason.as_str()),
+                        param_integer(now),
+                        param_integer(now),
+                        param_text(run_id.as_str()),
+                    ]),
+                )
+                .await?;
+
+            let cancelling_inflight = tx
+                .execute(
+                    "UPDATE ci_attempts
+                             SET state = 'cancelling', summary = ?, failure_reason = ?,
+                                 updated_at_ms = ?
+                             WHERE run_id = ? AND state IN ('dispatching', 'running')",
+                    Some(vec![
+                        param_text(reason.as_str()),
+                        param_text(reason.as_str()),
+                        param_integer(now),
+                        param_text(run_id.as_str()),
+                    ]),
+                )
+                .await?;
+
+            if cancelled_queued.changes > 0 && cancelling_inflight.changes == 0 {
+                tx.execute(
+                    "UPDATE ci_runs SET state = 'cancelled', updated_at_ms = ?
+                             WHERE run_id = ?",
+                    Some(vec![param_integer(now), param_text(run_id.as_str())]),
+                )
+                .await?;
+
+                append(
+                    &tx,
+                    &source,
+                    "ci.attempt.completed",
+                    json!({
+                        "repo_id": repo_id,
+                        "run_id": run_id,
+                        "attempt_number": latest,
+                        "head_sha": head_sha,
+                        "state": "cancelled",
+                        "summary": reason,
+                        "failure_reason": reason,
+                    }),
+                )
+                .await?;
+
+                let check_updated = tx
+                    .execute(
+                        "UPDATE ci_checks
+                                 SET state = 'cancelled', summary = ?, updated_at_ms = ?
+                                 WHERE ref_name = ? AND project_name = ? AND pipeline_name = ?
+                                   AND head_sha = ? AND active_run_id = ?",
+                        Some(vec![
+                            param_text(reason.as_str()),
+                            param_integer(now),
+                            param_text(ref_name.as_str()),
+                            param_text(project_name.as_str()),
+                            param_text(pipeline_name.as_str()),
+                            param_text(head_sha.as_str()),
+                            param_text(run_id.as_str()),
+                        ]),
+                    )
+                    .await?;
+                if check_updated.changes == 1 {
+                    append(
+                        &tx,
+                        &source,
+                        "ci.check.updated",
+                        json!({
+                            "repo_id": repo_id,
+                            "ref_name": ref_name,
+                            "project_name": project_name,
+                            "pipeline_name": pipeline_name,
+                            "head_sha": head_sha,
+                            "run_id": run_id,
+                            "state": "cancelled",
+                            "advisory": true,
+                            "summary": reason,
+                        }),
+                    )
+                    .await?;
+                }
+            }
+
+            Self::append_run_snapshot(&tx, &source, &run_id).await?;
+            Ok((true, cancelling_inflight.changes > 0))
+        })
+        .await
+    }
+
+    /// Cancels what a branch's or tag's older pushes still have to run, once it is deleted. A
+    /// new push to a branch stops them as well; it replaces the queued ones itself. Main keeps
+    /// what is running, because its image is still wanted.
+    async fn cancel_outdated(&self, ctx: &Ctx<Self>, outdated: Outdated<'_>) -> Result<()> {
+        let (states, reason) = if outdated.deleted {
+            (
+                "'queued', 'dispatching', 'running'",
+                "its branch was deleted",
+            )
+        } else {
+            ("'dispatching', 'running'", "superseded by a newer push")
+        };
+        let rows = ctx
+            .sql()
+            .query(
+                &format!(
+                    "SELECT DISTINCT r.run_id FROM ci_runs r
+                     JOIN ci_attempts a ON a.run_id = r.run_id
+                     WHERE r.ref_name = ? AND r.trigger_kind = 'push' AND r.host_seq < ?
+                       AND a.state IN ({states})"
+                ),
+                Some(vec![
+                    param_text(outdated.ref_name),
+                    param_integer(outdated.before),
+                ]),
+            )
+            .await?;
+        for row in &rows.rows {
+            self.mark_cancelled(ctx, &text(row, 0)?, reason).await?;
+        }
+        if !rows.rows.is_empty() {
+            self.outbox.flush_later(ctx, SubscriberSource::Forge);
+        }
+        Ok(())
+    }
+
     async fn reconcile_repo_events(&self, ctx: &Ctx<Self>) -> Result<(u32, u32)> {
         let Ok(client) = ctx.client() else {
             return Ok((0, 0));
@@ -1437,9 +1620,7 @@ impl CiLedger {
                 let Some(new_sha) = envelope.data.get("new").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                if is_zero_sha(new_sha) {
-                    continue;
-                }
+                let deleted = is_zero_sha(new_sha);
                 let old_sha = envelope
                     .data
                     .get("old")
@@ -1451,6 +1632,20 @@ impl CiLedger {
                     .and_then(|v| v.as_i64())
                     .unwrap_or_else(|| i64::try_from(envelope.seq).unwrap_or(i64::MAX));
 
+                if deleted || is_topic(ref_name) {
+                    self.cancel_outdated(
+                        ctx,
+                        Outdated {
+                            ref_name,
+                            before: host_seq,
+                            deleted,
+                        },
+                    )
+                    .await?;
+                }
+                if deleted {
+                    continue;
+                }
                 for (project_name, project_root, pipelines) in &projects {
                     for pipeline_name in pipelines {
                         let (_, created) = self
@@ -3371,130 +3566,13 @@ impl Handler<CancelCiRun> for CiLedger {
     ) -> Result<CiRunMutationReply> {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, "ci_ledger", CancelCiRun::NAME, async move {
-            let source = self.source();
-            let repo_id = self.repo_id.clone();
-            let run_id = action.run_id.clone();
             let reason = action
                 .reason
                 .clone()
                 .unwrap_or_else(|| format!("cancelled by {}", action.requested_by));
 
             let (exists, needs_backend_cancel) =
-                crate::sql::run_tx(ctx.sql(), "cancel_ci_run", move |tx| async move {
-                    let run_rows = tx
-                        .execute(
-                            "SELECT ref_name, project_name, pipeline_name, head_sha, latest_attempt
-                             FROM ci_runs WHERE run_id = ?",
-                            Some(vec![param_text(run_id.as_str())]),
-                        )
-                        .await?;
-                    let Some(row) = run_rows.rows.first() else {
-                        return Ok((false, false));
-                    };
-                    let ref_name = text(row, 0)?;
-                    let project_name = text(row, 1)?;
-                    let pipeline_name = text(row, 2)?;
-                    let head_sha = text(row, 3)?;
-                    let latest = u32::try_from(integer(row, 4)?.max(0))?;
-                    let now = now_ms();
-
-                    let cancelled_queued = tx
-                        .execute(
-                            "UPDATE ci_attempts
-                             SET state = 'cancelled', summary = ?, failure_reason = ?,
-                                 completed_at_ms = ?, updated_at_ms = ?
-                             WHERE run_id = ? AND state = 'queued'",
-                            Some(vec![
-                                param_text(reason.as_str()),
-                                param_text(reason.as_str()),
-                                param_integer(now),
-                                param_integer(now),
-                                param_text(run_id.as_str()),
-                            ]),
-                        )
-                        .await?;
-
-                    let cancelling_inflight = tx
-                        .execute(
-                            "UPDATE ci_attempts
-                             SET state = 'cancelling', summary = ?, failure_reason = ?,
-                                 updated_at_ms = ?
-                             WHERE run_id = ? AND state IN ('dispatching', 'running')",
-                            Some(vec![
-                                param_text(reason.as_str()),
-                                param_text(reason.as_str()),
-                                param_integer(now),
-                                param_text(run_id.as_str()),
-                            ]),
-                        )
-                        .await?;
-
-                    if cancelled_queued.changes > 0 && cancelling_inflight.changes == 0 {
-                        tx.execute(
-                            "UPDATE ci_runs SET state = 'cancelled', updated_at_ms = ?
-                             WHERE run_id = ?",
-                            Some(vec![param_integer(now), param_text(run_id.as_str())]),
-                        )
-                        .await?;
-
-                        append(
-                            &tx,
-                            &source,
-                            "ci.attempt.completed",
-                            json!({
-                                "repo_id": repo_id,
-                                "run_id": run_id,
-                                "attempt_number": latest,
-                                "head_sha": head_sha,
-                                "state": "cancelled",
-                                "summary": reason,
-                                "failure_reason": reason,
-                            }),
-                        )
-                        .await?;
-
-                        let check_updated = tx
-                            .execute(
-                                "UPDATE ci_checks
-                                 SET state = 'cancelled', summary = ?, updated_at_ms = ?
-                                 WHERE ref_name = ? AND project_name = ? AND pipeline_name = ?
-                                   AND head_sha = ? AND active_run_id = ?",
-                                Some(vec![
-                                    param_text(reason.as_str()),
-                                    param_integer(now),
-                                    param_text(ref_name.as_str()),
-                                    param_text(project_name.as_str()),
-                                    param_text(pipeline_name.as_str()),
-                                    param_text(head_sha.as_str()),
-                                    param_text(run_id.as_str()),
-                                ]),
-                            )
-                            .await?;
-                        if check_updated.changes == 1 {
-                            append(
-                                &tx,
-                                &source,
-                                "ci.check.updated",
-                                json!({
-                                    "repo_id": repo_id,
-                                    "ref_name": ref_name,
-                                    "project_name": project_name,
-                                    "pipeline_name": pipeline_name,
-                                    "head_sha": head_sha,
-                                    "run_id": run_id,
-                                    "state": "cancelled",
-                                    "advisory": true,
-                                    "summary": reason,
-                                }),
-                            )
-                            .await?;
-                        }
-                    }
-
-                    Self::append_run_snapshot(&tx, &source, &run_id).await?;
-                    Ok((true, cancelling_inflight.changes > 0))
-                })
-                .await?;
+                self.mark_cancelled(&ctx, &action.run_id, &reason).await?;
 
             if !exists {
                 return Ok(CiRunMutationReply::NotFound);

@@ -16,7 +16,8 @@ Checks are **strictly advisory** (`advisory: true`). Native CI itself never bloc
 
 - **Immutable repository identity**: every run, attempt, and check is keyed by immutable `repo_id`, never by mutable path.
 - **Explicit base semantics**: every run records full lowercase `head_sha` and **mutually exclusive** `base_sha` or `no_base_reason` (never both, never neither).
-- **Branches are compared with `main`**: a push to a branch uses the tip of `main` as its base, whether the branch is new or not, so a check covers the whole branch and not only its last push. Pushes to `main` and tags use the commit they moved from.
+- **Branches are compared with `main`**: a push to a branch uses the tip of `main` as its base, whether the branch is new or not, so a check covers the whole branch and not only its last push. A push to `main` or a tag uses the last commit of that ref that passed the pipeline, and runs everything if none has, so work that failed or was replaced in the queue is never skipped.
+- **Outdated runs stop**: deleting a branch cancels its queued and running runs. A new push to a branch replaces its queued runs and cancels the running one. A run of `main` that has started always finishes.
 - **Idempotent ingestion and out-of-order safety**: push and manual runs deduplicate on `dedupe_key`. Older push sequence numbers (`host_seq <= ci_checks.head_seq`) never regress `ci_checks` or overwrite newer checks.
 - **Dropped-wake recovery**: `Repo` wakes `CiLedger` fire-and-forget after recording ref events; `CiLedger` also reconciles against `Repo`'s event log from `last_repo_event_seq` so dropped wakes recover automatically.
 - **Persist-before-create**: before invoking a runner backend's `create`, `CiLedger` commits `state = 'dispatching'`, `attempt_id`, `lease_token`, and `lease_expires_at_ms`. On crash or ambiguous create recovery, reconciliation always calls `find_by_attempt(attempt_id)` before retrying or failing.

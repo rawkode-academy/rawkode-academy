@@ -331,6 +331,7 @@ async fn m1_ci_ledger_end_to_end() {
     test_duplicate_and_out_of_order_ref_events(&env).await;
     test_dropped_wake_cursor_reconciliation(&env).await;
     test_branches_are_compared_with_main(&env).await;
+    test_outdated_branch_runs_are_cancelled(&env).await;
     test_rerun_creates_new_attempt_and_cancels_prior(&env).await;
     test_cancellation_and_timeout(&env).await;
     test_stop_and_drain_admissions_switch(&env).await;
@@ -927,13 +928,21 @@ async fn test_branches_are_compared_with_main(env: &CiTestEnv) {
             .expect("run")
             .run
     };
-    // Main, and a tag, are compared with what they were.
-    let main = push(300, "refs/heads/main", SHA_C, SHA_A).await;
-    assert_eq!(main.base_sha.as_deref(), Some(SHA_C));
-    let tag = push(301, "refs/tags/v1", ZERO_SHA, SHA_A).await;
+    // Main and tags are compared with their last commit that passed.
+    let main = push(300, "refs/heads/main", SHA_C, SHA_B).await;
+    assert_eq!(main.no_base_reason.as_deref(), Some("never_passed"));
+    env.fake.push_script(FakeScript::default());
+    env.reconcile(&env.repo_id, false).await;
+    env.reconcile(&env.repo_id, false).await;
+    for seq in [301, 302] {
+        // The first of these is replaced in the queue before it runs, so the second covers it.
+        let main = push(seq, "refs/heads/main", SHA_C, SHA_A).await;
+        assert_eq!(main.base_sha.as_deref(), Some(SHA_B));
+    }
+    let tag = push(303, "refs/tags/v1", ZERO_SHA, SHA_A).await;
     assert_eq!(tag.no_base_reason.as_deref(), Some("new_ref"));
     // A branch is compared with main, both when it is new and when it is pushed to again.
-    for (seq, old, new) in [(302, ZERO_SHA, SHA_B), (303, SHA_B, SHA_C)] {
+    for (seq, old, new) in [(304, ZERO_SHA, SHA_B), (305, SHA_B, SHA_C)] {
         let run = push(seq, "refs/heads/against-main", old, new).await;
         assert_eq!(run.base_sha.as_deref(), Some(SHA_A));
         assert_eq!(run.no_base_reason, None);
@@ -941,6 +950,41 @@ async fn test_branches_are_compared_with_main(env: &CiTestEnv) {
     for _ in 0..4 {
         env.reconcile(&env.repo_id, false).await;
     }
+}
+
+async fn test_outdated_branch_runs_are_cancelled(env: &CiTestEnv) {
+    let repo = repo_handle(&env.client, &env.repo_id, None).expect("repo handle");
+    let moved = async |seq: u32, action: &str, old: &str, new: &str| {
+        let event: RefEvent = serde_json::from_value(json!({
+            "repo": env.git_location, "action": action, "ref_type": "branch",
+            "ref_name": "refs/heads/short-lived", "old": old, "new": new, "pusher": "alice",
+            "_walgit": {"seq": seq.to_string(), "entry_kind": "push"},
+        }))
+        .expect("ref event");
+        repo.send(RecordRefEvents {
+            events: vec![event],
+        })
+        .await
+        .expect("recorded");
+        env.reconcile(&env.repo_id, true).await;
+        env.reconcile(&env.repo_id, true).await;
+        let mut runs = env.list_runs(&env.writer_token).await;
+        runs.retain(|run| run.ref_name == "refs/heads/short-lived");
+        runs.sort_by_key(|run| run.host_seq);
+        runs.into_iter().map(|run| run.state).collect::<Vec<_>>()
+    };
+    let (first, second) = ("1d".repeat(20), "2e".repeat(20));
+    env.fake.script_for_head(&first, FakeScript::Hanging);
+    env.fake.script_for_head(&second, FakeScript::Hanging);
+    assert_eq!(moved(1000, "create", ZERO_SHA, &first).await, ["running"]);
+    assert_eq!(
+        moved(1001, "update", &first, &second).await,
+        ["cancelled", "running"]
+    );
+    assert_eq!(
+        moved(1002, "delete", &second, ZERO_SHA).await,
+        ["cancelled", "cancelled"]
+    );
 }
 
 async fn test_rerun_creates_new_attempt_and_cancels_prior(env: &CiTestEnv) {

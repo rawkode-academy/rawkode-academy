@@ -44,6 +44,6 @@ The two repositories with drafts installed the extension before core's code was 
 
 ### D9: Required checks are the extension's, from the ledger's own log
 
-The CI ledger already appends every run to its log, so the extension subscribes to `ci.run.updated` and keeps the newest run of each branch and pipeline. Core gains no notion of a required check. The ledger changed in one way: it compares a branch with `main` instead of with its previous push, which would let a later, unrelated push report "nothing to do" over a failure. Comparing with `main`'s tip needs no history; for a branch that is behind, it can only run more.
+The CI ledger already appends every run to its log, so the extension subscribes to `ci.run.updated` and keeps the newest run of each branch and pipeline. Core gains no notion of a required check. The ledger changed in what a run is compared with. It compares a branch with `main` instead of with its previous push, which would let a later, unrelated push report "nothing to do" over a failure. Comparing with `main`'s tip needs no history; for a branch that is behind, it can only run more. Runs of `main` are compared with its last commit that passed, for the same reason. The ledger also cancels the runs of a deleted branch and of an older push to a branch, which would hold up the others.
 
 A queue that lands a pull request once its checks pass is left out: events may not move branches (D5).
