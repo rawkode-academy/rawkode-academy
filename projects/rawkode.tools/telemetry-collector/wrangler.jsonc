@@ -20,7 +20,9 @@
 	},
 	"pipelines": [
 		{ "binding": "ERRORS", "stream": "2c72947f9a264a78941a3ead4b2723be" },
-		{ "binding": "LOGS", "stream": "361af530308943f8bcdbdd5ccf34b733" }
+		{ "binding": "LOGS", "stream": "361af530308943f8bcdbdd5ccf34b733" },
+		{ "binding": "METRICS", "stream": "929852c1e77a4958a4330fe0d57fa72e" },
+		{ "binding": "SPANS", "stream": "50ee355e2d1e45838606976adb6f797d" }
 	],
 	"observability": {
 		"enabled": true,
