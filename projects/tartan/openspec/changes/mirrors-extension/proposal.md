@@ -10,7 +10,10 @@ A repository installs Mirrors and lists where it is copied to:
 extensions: "mirrors.tartan.rawkode.academy": {
 	version: "0.1.0"
 	settings: mirrors: {
-		github: url: "git@github.com:acme/web.git"
+		github: {
+			url:  "git@github.com:acme/web.git"
+			push: "force-with-lease"
+		}
 		backup: {
 			url:  "git@gitlab.com:acme/web.git"
 			push: "force"
@@ -20,7 +23,7 @@ extensions: "mirrors.tartan.rawkode.academy": {
 ```
 
 - **Network access comes from that list.** The hosts in the mirror URLs are the only ones the installation can reach. Nobody writes an egress list.
-- **Each mirror says how it is pushed.** `push: "fast-forward"` (the default) only moves branches forward and rejects conflicts. `push: "force"` makes the mirror an exact copy.
+- **Each mirror says how it is pushed.** `push: "fast-forward"` (the default) only moves branches forward and rejects conflicts. `push: "force-with-lease"` also copies rebases and deletions, unless someone else changed the branch on the mirror. `push: "force"` makes the mirror an exact copy.
 - **Tartan makes the deploy key**, as it does today. The private key never enters WebAssembly.
 - **BREAKING**: the core `mirrors:` key in `tartan.cue` goes away, along with `force` and `prune`. Existing deploy keys carry over.
 

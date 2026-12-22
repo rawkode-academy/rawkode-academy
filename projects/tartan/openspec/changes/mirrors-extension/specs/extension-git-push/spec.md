@@ -37,7 +37,7 @@ The host SHALL make and keep an Ed25519 key per installation and name, and give 
 - **THEN** it gets no key and none is made
 
 ### Requirement: Extensions push through an effect
-The host SHALL run a requested push in the background, only if the requesting call succeeds, and report it to the installation as `git.pushed`. The event SHALL list the refs updated and, for each ref refused, the reason, with the server's own error lines.
+The host SHALL run a requested push in the background, only if the requesting call succeeds, and report it to the installation as `git.pushed`. A push SHALL be plain, forced, or forced with a lease per ref. The event SHALL list the sha the server now holds for each ref updated or already up to date and, for each ref refused, the reason, with the server's own error lines.
 
 #### Scenario: Rule on the server
 - **WHEN** GitHub declines a branch because of a repository rule

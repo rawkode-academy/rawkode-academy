@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Mirrors are configured in the repository's CUE
-The extension SHALL read `settings.mirrors: <name>: {url, push?, host_key?}` from the repository's `tartan.cue`. `url` SHALL be an SSH remote. `push` SHALL be `"fast-forward"` or `"force"`, and `"fast-forward"` when left out. Invalid settings SHALL be refused with a message naming the mirror.
+The extension SHALL read `settings.mirrors: <name>: {url, push?, host_key?}` from the repository's `tartan.cue`. `url` SHALL be an SSH remote. `push` SHALL be `"fast-forward"`, `"force-with-lease"` or `"force"`, and `"fast-forward"` when left out. Invalid settings SHALL be refused with a message naming the mirror.
 
 #### Scenario: One line for GitHub
 - **WHEN** the settings are `mirrors: github: url: "git@github.com:acme/web.git"`
@@ -17,6 +17,25 @@ With `push: "fast-forward"`, the extension SHALL push new branches and tags and 
 #### Scenario: Branch deleted in Tartan
 - **WHEN** a branch is deleted in Tartan
 - **THEN** it stays on the mirror
+
+### Requirement: Force-with-lease mirrors follow rebases
+With `push: "force-with-lease"`, the extension SHALL also copy rewritten branches, moved tags and deletions, each only if the mirror still holds the sha it last confirmed for that ref. The extension SHALL keep confirmed shas across restarts. An update with no confirmed sha, or whose lease is refused, SHALL be pushed plainly. A deletion SHALL NOT be sent without its lease.
+
+#### Scenario: Branch rebased in Tartan
+- **WHEN** a branch is rebased in Tartan and GitHub still holds the commit Tartan last pushed
+- **THEN** GitHub's branch becomes the rebased one
+
+#### Scenario: Branch also changed on the mirror
+- **WHEN** a branch is rebased in Tartan and someone pushed a commit to it on GitHub
+- **THEN** GitHub's branch is unchanged and the mirror is `diverged` naming it
+
+#### Scenario: Tartan caught up with the mirror
+- **WHEN** GitHub holds a commit Tartan never pushed, and Tartan's branch now contains it
+- **THEN** GitHub's branch moves forward
+
+#### Scenario: Branch deleted in Tartan
+- **WHEN** a branch is deleted in Tartan and GitHub still holds the commit Tartan last pushed
+- **THEN** it is deleted on GitHub
 
 ### Requirement: Force mirrors are exact copies
 With `push: "force"`, the extension SHALL overwrite the mirror's branches and tags with the repository's and delete those the repository lacks.
