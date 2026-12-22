@@ -1073,6 +1073,14 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func items(vault: String) async throws  -> [ItemSummary]
     
     /**
+     * Whether `protection` opens the stored keyring. An app that made a new
+     * device key asks this after a set-up or a change of protection failed:
+     * the keyring may already be sealed with that key, and then the app must
+     * keep it, or nothing opens the keyring again.
+     */
+    func keyringOpensWith(protection: Protection) async  -> Bool
+    
+    /**
      * Lists all account profiles enrolled in this device's keyring.
      */
     func listAccounts() async throws  -> [AccountProfileSummary]
@@ -2374,6 +2382,29 @@ open func items(vault: String)async throws  -> [ItemSummary]  {
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypeItemSummary.lift,
             errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Whether `protection` opens the stored keyring. An app that made a new
+     * device key asks this after a set-up or a change of protection failed:
+     * the keyring may already be sealed with that key, and then the app must
+     * keep it, or nothing opens the keyring again.
+     */
+open func keyringOpensWith(protection: Protection)async  -> Bool  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_keyring_opens_with(
+                        self.uniffiCloneHandle(),FfiConverterTypeProtection_lower(protection)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_i8,
+            completeFunc: ffi_dern_mobile_rust_future_complete_i8,
+            freeFunc: ffi_dern_mobile_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: nil
+            
         )
 }
     
@@ -20053,6 +20084,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_items() != 10417) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_keyring_opens_with() != 30459) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_list_accounts() != 43797) {

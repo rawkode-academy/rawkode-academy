@@ -268,7 +268,6 @@ public final class SecureEnclaveVault: DeviceKeySealing, @unchecked Sendable {
                 keyData: rawKey,
                 biometryCurrentSetOnly: useBiometryCurrentSet,
                 onCommit: { [self] in
-                    try Self.saveEnvelopeToKeychain(encoded, accessGroup: group)
                     if self.fileManager.fileExists(atPath: targetURL.path) {
                         _ = try self.fileManager.replaceItemAt(targetURL, withItemAt: stagedURL)
                     } else {
@@ -278,6 +277,9 @@ public final class SecureEnclaveVault: DeviceKeySealing, @unchecked Sendable {
                         targetURL.deletingLastPathComponent(),
                         fileManager: self.fileManager
                     )
+                    // Last: the file already holds the new envelope should
+                    // the Keychain drop the old one and refuse this one.
+                    try Self.saveEnvelopeToKeychain(encoded, accessGroup: group)
                     if let old = previousTag, old != keyTagToCommit {
                         Self.deletePrivateKey(tag: old, accessGroup: group)
                     }

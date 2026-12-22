@@ -463,6 +463,11 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_item(uint64_t ptr, RustBuffer v
 uint64_t uniffi_dern_mobile_fn_method_dernclient_items(uint64_t ptr, RustBuffer vault
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_KEYRING_OPENS_WITH
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_KEYRING_OPENS_WITH
+uint64_t uniffi_dern_mobile_fn_method_dernclient_keyring_opens_with(uint64_t ptr, RustBuffer protection
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_LIST_ACCOUNTS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_LIST_ACCOUNTS
 uint64_t uniffi_dern_mobile_fn_method_dernclient_list_accounts(uint64_t ptr
@@ -1864,6 +1869,12 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_item(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_ITEMS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_ITEMS
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_items(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_KEYRING_OPENS_WITH
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_KEYRING_OPENS_WITH
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_keyring_opens_with(void
     
 );
 #endif

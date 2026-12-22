@@ -66,7 +66,7 @@ class RepositoryHooksTest {
 
     /** Client and free-function calls that change no state a hook depends on. */
     private val readOnlyCalls = setOf(
-        "status", "unlockMethod", "sessionState", "sessionPolicy", "sessionPolicyLimits",
+        "status", "unlockMethod", "keyringOpensWith", "sessionState", "sessionPolicy", "sessionPolicyLimits",
         "sensitiveClipboardTtlSeconds", "account",
         "listAccounts", "trustAnchor", "previewPurgePds", "previewPurgePdsWithSignIn", "cachedVaults",
         "checkVaultOwner", "members", "items", "archivedItems", "trashedItems", "allArchivedItems",

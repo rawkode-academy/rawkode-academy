@@ -219,6 +219,10 @@ class DernRepository(
     /** How the stored keyring is sealed, or `null` when none is stored. */
     override suspend fun unlockMethod(): UnlockMethod? = call(CallKind.Read) { it.unlockMethod() }
 
+    /** Whether [protection] opens the stored keyring. */
+    override suspend fun keyringOpensWith(protection: Protection): Boolean =
+        call(CallKind.Read) { it.keyringOpensWith(protection) }
+
     /**
      * Opens the keyring from the main app. With [presencePublicKey], Rust
      * also seals it as this device's presence key with the same secret,

@@ -177,6 +177,12 @@ class ProtectionProviderTest {
         override suspend fun presenceKeyEnrolled(publicKey: ByteArray): Boolean =
             enrolledAnswer ?: (enrolledKey?.contentEquals(publicKey) == true)
 
+        /** The device key the keyring is sealed with. */
+        var sealedWith: ByteArray? = null
+
+        override suspend fun keyringOpensWith(protection: Protection): Boolean =
+            protection is Protection.DeviceKey && sealedWith?.contentEquals(protection.key) == true
+
         override suspend fun enrolPresenceKey(current: Protection, publicKey: ByteArray) {
             enrolmentFailure?.let { throw it }
             enrolments += current.copy() to publicKey
@@ -280,6 +286,27 @@ class ProtectionProviderTest {
         assertEquals(1, staged.rolledBack)
         assertTrue("key bytes are zero after a failure", staged.key.isZeroed())
         assertTrue("no presence key is enrolled for a key that was not sealed", rust.enrolments.isEmpty())
+    }
+
+    @Test
+    fun aStagedKeyTheKeyringIsSealedWithStaysWhenALaterStepFails() {
+        val vault = FakeVault()
+        val rust = RustTickets(UnlockMethod.DEVICE_KEY)
+        val provider = ProtectionProvider(vault, FakePresenceSigner(), rust)
+        try {
+            blocking {
+                provider.withNewProtection(ProtectionChoice.DeviceKey(biometricOnly = false)) { protection ->
+                    rust.sealedWith = (protection as Protection.DeviceKey).key.copyOf()
+                    throw DernFailure.Failed("The network failed after the keyring was saved")
+                }
+            }
+            fail("the failure must propagate")
+        } catch (_: DernFailure.Failed) {
+        }
+        val staged = vault.staged.single()
+        assertEquals("the key the keyring is sealed with is kept", 1, staged.committed)
+        assertEquals(0, staged.rolledBack)
+        assertTrue(staged.key.isZeroed())
     }
 
     @Test

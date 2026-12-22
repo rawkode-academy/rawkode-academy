@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use dern_core::crypto::SymmetricKey;
 use dern_core::encoding::{Bytes, sha256};
 use dern_core::passkey::PasskeyAssertionResponse;
 use dern_core::ports::{Publisher as _, SystemClock};
@@ -14,7 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     AccountInfo, AccountProfile, DernClient, DernError, DeviceEvent, DeviceState, Keyring,
-    KeyringContents, MobileEngine, PERSONAL_SKEY, Protection, Result, SetupListener,
+    MobileEngine, PERSONAL_SKEY, Protection, Result, SetupListener, add_new_profile,
     default_profile_label, nsid, session_config,
 };
 use dern_core::engine::RecoveryRotation;
@@ -23,35 +22,6 @@ use dern_core::fsm::StateMachine as _;
 /// Owned vaults a recovery change could not rotate (`vault: reason`). The
 /// change itself has already taken effect, so these are reported with the
 /// success, not as an error: retrying the change would fail.
-/// Adds a newly set-up account to the keyring as it is on disk now. The
-/// passkey prompts took their time since it was first read, and a newer
-/// sign-in or setting may have been stored meanwhile. On a `fresh` device
-/// `db_key` is the key its new trust store was opened with.
-fn add_new_profile(
-    stored: &mut KeyringContents,
-    profile: AccountProfile,
-    fresh: bool,
-    db_key: SymmetricKey,
-) -> dern_core::Result<KeyringContents> {
-    stored.sync_active_profile();
-    if stored.profiles().is_empty() && stored.identity.is_none() {
-        stored.db_key = db_key;
-    } else if fresh {
-        return Err(dern_core::Error::Protocol(
-            "another account was set up here meanwhile; try again".into(),
-        ));
-    }
-    let did = profile.did.clone();
-    if stored.profile(&did).is_some_and(|p| p.identity.is_some()) {
-        return Err(dern_core::Error::Protocol(
-            "account already set up on this device".into(),
-        ));
-    }
-    stored.add_profile(profile)?;
-    stored.switch_profile(&did)?;
-    Ok(stored.clone())
-}
-
 fn unrotated_vaults(outcome: RecoveryRotation) -> Vec<String> {
     outcome
         .failed

@@ -150,6 +150,9 @@ interface ReauthenticationAuthority {
 
     /** Seals [publicKey] as the presence key; [current] must open the keyring. */
     suspend fun enrolPresenceKey(current: Protection, publicKey: ByteArray)
+
+    /** Whether [protection] opens the stored keyring. */
+    suspend fun keyringOpensWith(protection: Protection): Boolean
 }
 
 /**
@@ -212,7 +215,14 @@ class ProtectionProvider(
                         staged.commit()
                         result
                     } catch (e: Throwable) {
-                        staged.rollback()
+                        // The call can fail after the keyring was sealed with
+                        // the staged key, in a later step of a set-up. Then
+                        // the key stays, or nothing opens the keyring again.
+                        if (authority.keyringOpensWith(Protection.DeviceKey(staged.key))) {
+                            staged.commit()
+                        } else {
+                            staged.rollback()
+                        }
                         throw e
                     } finally {
                         staged.key.fill(0)

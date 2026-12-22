@@ -441,16 +441,32 @@ public final class DernAppModel {
                 screen = .unlocked
                 await loadUnlockedWorkspace(syncNetwork: true)
             } catch is CancellationError {
-                staged?.rollback()
+                await keepOrRollBack(staged)
                 oauthController.dismissActiveSession()
                 setupProgress = SetupProgressState()
             } catch {
-                staged?.rollback()
+                await keepOrRollBack(staged)
                 oauthController.dismissActiveSession()
                 setupProgress = SetupProgressState()
                 errorMessage = DernBridge.message(of: error)
             }
             self.setupListener = nil
+        }
+    }
+
+    /// Ends a failed use of a new device key. The call can fail after the
+    /// keyring was sealed with that key, in a later step of a set-up. Then the
+    /// key stays, or nothing opens the keyring again.
+    private func keepOrRollBack(_ staged: StagedDeviceKey?) async {
+        guard let staged else { return }
+        if await client.keyringOpensWith(protection: .deviceKey(key: staged.keyData)) {
+            do {
+                try staged.commit()
+            } catch {
+                errorMessage = DernBridge.message(of: error)
+            }
+        } else {
+            staged.rollback()
         }
     }
 
@@ -558,7 +574,7 @@ public final class DernAppModel {
                     try staged.commit()
                     appliedBiometryCurrentSet = staged.biometryCurrentSetOnly
                 } catch {
-                    staged.rollback()
+                    await keepOrRollBack(staged)
                     throw error
                 }
             }
