@@ -1199,15 +1199,21 @@ impl ApprovalCoordinator {
                 guard.requests[idx].status
             )));
         }
-        if approved
-            && guard.requests[idx].kind == ApprovalKindDto::NmhPairing
-            && let Some(expected) = guard.requests[idx].sas_code.as_deref()
-            && let Some(given) = confirm_code
-            && expected.trim() != given.trim()
-        {
-            return Err(DesktopError::Unauthorized(
-                "6-digit SAS pairing confirmation code mismatch".into(),
-            ));
+        if approved && guard.requests[idx].kind == ApprovalKindDto::NmhPairing {
+            // The code the browser shows proves that this request is that
+            // browser's, so an approval without it is refused.
+            let expected = guard.requests[idx].sas_code.as_deref().map(str::trim);
+            let given = confirm_code.map_or("", str::trim);
+            if given.is_empty() {
+                return Err(DesktopError::Unauthorized(
+                    "type the 6-digit code the browser extension shows".into(),
+                ));
+            }
+            if expected != Some(given) {
+                return Err(DesktopError::Unauthorized(
+                    "6-digit SAS pairing confirmation code mismatch".into(),
+                ));
+            }
         }
         guard.requests[idx].status = if approved {
             "approved".to_owned()

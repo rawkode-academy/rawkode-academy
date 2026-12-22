@@ -46,7 +46,7 @@ export const AuthHostView: React.FC<AuthHostViewProps> = ({
   async function handleAction(req: ApprovalRequest, approved: boolean) {
     setError(null);
     try {
-      const code = req.kind === 'nmhPairing' ? (sasInputs[req.id] ?? req.sasCode ?? undefined) : undefined;
+      const code = req.kind === 'nmhPairing' ? (sasInputs[req.id]?.replace(/\s/g, '') || undefined) : undefined;
       await onResolve(req.id, approved, code);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -138,7 +138,7 @@ export const AuthHostView: React.FC<AuthHostViewProps> = ({
                   )}
                 </div>
 
-                {req.kind === 'nmhPairing' && req.sasCode && (
+                {req.kind === 'nmhPairing' && (
                   <div
                     style={{
                       display: 'flex',
@@ -152,17 +152,16 @@ export const AuthHostView: React.FC<AuthHostViewProps> = ({
                       flexWrap: 'wrap',
                     }}
                   >
-                    <div>
-                      <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>6-Digit SAS Code</div>
-                      <div className="mono" style={{ fontSize: 20, fontWeight: 800, color: '#34d399', letterSpacing: '0.14em' }}>
-                        {req.sasCode}
-                      </div>
-                    </div>
+                    <label htmlFor={`sas-${req.id}`} style={{ fontSize: 12 }}>
+                      Type the 6-digit code that the Dern extension shows in your browser.
+                      Deny this request if no extension is showing one.
+                    </label>
                     <input
+                      id={`sas-${req.id}`}
                       type="text"
                       className="input mono"
                       style={{ width: 180 }}
-                      placeholder="Confirm 6-digit SAS"
+                      placeholder="6-digit code"
                       value={sasInputs[req.id] ?? ''}
                       onChange={(e) =>
                         setSasInputs((prev) => ({ ...prev, [req.id]: e.target.value }))

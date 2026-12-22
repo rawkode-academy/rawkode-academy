@@ -203,6 +203,15 @@ export const GeneratorModal: React.FC<GeneratorModalProps> = ({
 
   if (!open) return null;
 
+  async function run(action: () => Promise<unknown>) {
+    setError(null);
+    try {
+      await action();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async function handleToggleRevealHistory(id: string) {
     if (id in revealedValues) {
       const next = { ...revealedValues };
@@ -387,7 +396,7 @@ export const GeneratorModal: React.FC<GeneratorModalProps> = ({
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      onClick={() => generated && void onCopySecret(generated.value)}
+                      onClick={() => generated && void run(() => onCopySecret(generated.value))}
                     >
                       <Copy size={13} />
                       Copy Concealed
@@ -653,7 +662,7 @@ export const GeneratorModal: React.FC<GeneratorModalProps> = ({
                   type="button"
                   className="btn btn-danger btn-sm"
                   disabled={busy}
-                  onClick={() => void handleClearHistory()}
+                  onClick={() => void run(() => handleClearHistory())}
                 >
                   <Trash2 size={12} />
                   Clear History
@@ -687,7 +696,7 @@ export const GeneratorModal: React.FC<GeneratorModalProps> = ({
                         type="button"
                         className="btn btn-sm"
                         aria-label={`Reveal history ${entry.id}`}
-                        onClick={() => void handleToggleRevealHistory(entry.id)}
+                        onClick={() => void run(() => handleToggleRevealHistory(entry.id))}
                       >
                         {revealed ? <EyeOff size={12} /> : <Eye size={12} />}
                         {revealed ? 'Hide' : 'Reveal'}
@@ -696,7 +705,7 @@ export const GeneratorModal: React.FC<GeneratorModalProps> = ({
                         type="button"
                         className="btn btn-sm"
                         aria-label={`Copy history ${entry.id}`}
-                        onClick={() => void onCopyHistoryEntry(entry.id)}
+                        onClick={() => void run(() => onCopyHistoryEntry(entry.id))}
                       >
                         <Copy size={12} />
                         Copy

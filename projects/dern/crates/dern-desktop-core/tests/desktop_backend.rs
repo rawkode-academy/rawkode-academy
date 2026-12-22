@@ -1199,7 +1199,10 @@ async fn authorization_host_handles_nmh_sas_passkey_and_ssh() {
     }
     let id = prompt_id.expect("nmh prompt");
 
-    // Wrong 6-digit SAS must fail
+    // Without the browser's code, or with a wrong one, nothing is paired.
+    for code in [None, Some(""), Some(" ")] {
+        assert!(rig.backend.resolve_approval(&id, true, code).await.is_err());
+    }
     assert!(
         rig.backend
             .resolve_approval(&id, true, Some("000000"))

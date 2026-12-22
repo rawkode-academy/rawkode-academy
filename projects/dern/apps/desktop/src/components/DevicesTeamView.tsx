@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   GitFork,
@@ -104,6 +104,10 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
   const [banner, setBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // The vault the members on screen belong to, so that a list that arrives
+  // after the user picked another vault is dropped.
+  const shownVault = useRef(selectedVault);
+
   async function loadAll() {
     setError(null);
     try {
@@ -111,7 +115,7 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
       setTree(t);
       if (selectedVault) {
         const m = await onListMembers(selectedVault);
-        setMembers(m);
+        if (shownVault.current === selectedVault) setMembers(m);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -119,8 +123,23 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
   }
 
   useEffect(() => {
+    shownVault.current = selectedVault;
+    setMembers([]);
     void loadAll();
   }, [selectedVault]);
+
+  /** Runs a change to the vault's members or key, and shows its failure. */
+  async function changeVault(change: () => Promise<string>) {
+    setError(null);
+    setBanner(null);
+    try {
+      const done = await change();
+      await loadAll();
+      setBanner(done);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
 
   useEffect(() => {
     if (!pairingSession || isPairingFinished(pairingSession.state)) {
@@ -520,22 +539,24 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
             <button
               type="button"
               className="btn btn-sm"
-              onClick={async () => {
-                const removed = await onSweepVault(selectedVault);
-                setBanner(`Swept ${removed.length} expired grant(s) and rotated revoked devices.`);
-                await loadAll();
-              }}
+              onClick={() =>
+                void changeVault(async () => {
+                  const removed = await onSweepVault(selectedVault);
+                  return `Swept ${removed.length} expired grant(s) and rotated revoked devices.`;
+                })
+              }
             >
               Sweep Expired
             </button>
             <button
               type="button"
               className="btn btn-sm"
-              onClick={async () => {
-                const epoch = await onRotateVault(selectedVault);
-                setBanner(`Rotated vault key to epoch ${epoch}.`);
-                await loadAll();
-              }}
+              onClick={() =>
+                void changeVault(async () => {
+                  const epoch = await onRotateVault(selectedVault);
+                  return `Rotated vault key to epoch ${epoch}.`;
+                })
+              }
             >
               Rotate Key
             </button>
@@ -570,7 +591,7 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
           >
             <div style={{ fontSize: 12, marginBottom: 6 }}>
               DID: <span className="mono">{checkedAccount.did}</span> · Fingerprint:{' '}
-              <span className="mono">{checkedAccount.fingerprint.slice(0, 24)}...</span>
+              <span className="mono" style={{ wordBreak: 'break-all' }}>{checkedAccount.fingerprint}</span>
             </div>
             {(!checkedAccount.confirmed || inviteRole === 'owner') && (
               <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
@@ -658,11 +679,12 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
               <button
                 type="button"
                 className="btn btn-danger btn-sm"
-                onClick={async () => {
-                  await onUnshareVault(selectedVault, m.did);
-                  setBanner(`Removed ${m.did} and rotated vault key.`);
-                  await loadAll();
-                }}
+                onClick={() =>
+                  void changeVault(async () => {
+                    await onUnshareVault(selectedVault, m.did);
+                    return `Removed ${m.did} and rotated vault key.`;
+                  })
+                }
               >
                 Remove &amp; Rotate
               </button>

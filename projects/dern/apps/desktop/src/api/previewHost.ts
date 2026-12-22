@@ -1925,7 +1925,7 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
     async resolveApproval(id: string, approved: boolean, confirmCode?: string) {
       const req = approvals.find((a) => a.id === id);
       if (!req) throw new Error('approval request not found');
-      if (approved && req.kind === 'nmhPairing' && req.sasCode && confirmCode && confirmCode.trim() !== req.sasCode) {
+      if (approved && req.kind === 'nmhPairing' && confirmCode?.trim() !== req.sasCode) {
         throw new Error('6-digit SAS pairing confirmation code mismatch');
       }
       req.status = approved ? 'approved' : 'denied';

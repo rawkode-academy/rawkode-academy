@@ -116,6 +116,16 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
     return () => clearInterval(timer);
   }, [item.vault, item.itemId, item.liveTotp, onGetTotp]);
 
+  /** Runs an action on the item and shows its failure: a silent one looks done. */
+  async function run(action: () => Promise<void>) {
+    setError(null);
+    try {
+      await action();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async function toggleReveal(scope: string, key: string) {
     const id = `${scope}:${key}`;
     if (revealed[id] !== undefined) {
@@ -223,7 +233,7 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
           <button
             type="button"
             className="btn btn-sm"
-            onClick={() => void onToggleFavorite(!item.favorite)}
+            onClick={() => void run(() => onToggleFavorite(!item.favorite))}
             aria-label={item.favorite ? 'Remove favourite' : 'Mark favourite'}
           >
             <Star
@@ -241,12 +251,12 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => void onToggleArchived(!item.archived)}
+                onClick={() => void run(() => onToggleArchived(!item.archived))}
               >
                 <Archive size={13} />
                 {item.archived ? 'Unarchive' : 'Archive'}
               </button>
-              <button type="button" className="btn btn-danger btn-sm" onClick={() => void onTrash()}>
+              <button type="button" className="btn btn-danger btn-sm" onClick={() => void run(() => onTrash())}>
                 <Trash2 size={13} />
                 Trash
               </button>
@@ -257,7 +267,7 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                onClick={() => void onRestoreTrash()}
+                onClick={() => void run(() => onRestoreTrash())}
               >
                 <RotateCcw size={13} />
                 Restore
@@ -275,7 +285,7 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
                 <button
                   type="button"
                   className="btn btn-danger btn-sm"
-                  onClick={() => void onPurgeTrash()}
+                  onClick={() => void run(() => onPurgeTrash())}
                 >
                   Confirm Purge
                 </button>
@@ -715,7 +725,7 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
                     <button
                       type="button"
                       className="btn btn-sm"
-                      onClick={() => void onDownloadAttachment(att.blobId, att.filename)}
+                      onClick={() => void run(() => onDownloadAttachment(att.blobId, att.filename))}
                     >
                       <Download size={13} />
                       Verify &amp; Save
@@ -724,7 +734,7 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
                       <button
                         type="button"
                         className="btn btn-danger btn-sm"
-                        onClick={() => void onDeleteAttachment(att.blobId)}
+                        onClick={() => void run(() => onDeleteAttachment(att.blobId))}
                       >
                         <Trash2 size={13} />
                       </button>
@@ -775,7 +785,7 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
                     <button
                       type="button"
                       className="btn btn-sm"
-                      onClick={() => void onRestoreVersion(ver.version)}
+                      onClick={() => void run(() => onRestoreVersion(ver.version))}
                     >
                       <RotateCcw size={13} />
                       Restore v{ver.version}
@@ -859,7 +869,7 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      onClick={() => void onResolveConflict(c.itemId, br.digestHex)}
+                      onClick={() => void run(() => onResolveConflict(c.itemId, br.digestHex))}
                     >
                       Promote This Version
                     </button>
