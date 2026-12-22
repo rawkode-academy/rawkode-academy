@@ -323,6 +323,26 @@ class ItemEditorViewModelTest {
     }
 
     @Test
+    fun aCustomValueWithNoTitleReachesRustWhichRefusesIt() {
+        val fakes = FakeItemEditor(source = FakeItemEditorSource(item = null))
+        val model = editor(fakes, itemId = null)
+        model.setName("Bank")
+        model.addSection()
+        val section = model.state.value.sections.single()
+        val field = section.fields.single()
+        model.setSectionTitle(section.id, "")
+        model.setSectionFieldLabel(section.id, field.id, "Code")
+        model.secret(SecretSlot.SectionValue(field.id)).replace("1234-5678")
+
+        model.save()
+
+        assertEquals(
+            listOf(CustomSectionEntry("", listOf(CustomFieldEntry("Code", "1234-5678", "text")))),
+            fakes.source.saves.single().third.sections,
+        )
+    }
+
+    @Test
     fun theUrlDialogTakesAppUrisAndOnlyKnownMatchModes() {
         val model = editor(FakeItemEditor(source = FakeItemEditorSource(item = null)), itemId = null)
 

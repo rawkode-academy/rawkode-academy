@@ -548,7 +548,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                         return Err(Error::NotFound("matching passkey credential".into()));
                     }
                 }
-                return self.delete_item(vault, &cur.plaintext.name).await;
+                return self.delete_item(vault, &cur.record.item_id).await;
             }
             return self
                 .detach_passkey_matching(&target_view, target_cur, credential_id)
@@ -561,7 +561,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     return Err(Error::NotFound("matching passkey credential".into()));
                 }
             }
-            return self.delete_item(vault, &cur.plaintext.name).await;
+            return self.delete_item(vault, &cur.record.item_id).await;
         }
         self.detach_passkey_matching(&view, cur, credential_id)
             .await

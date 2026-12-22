@@ -1217,9 +1217,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     /// Deletes an item immediately by writing a tombstone version. Deleting a
     /// link removes only the link.
-    pub async fn delete_item(&self, vault: &VaultRef, name: &str) -> Result<()> {
+    pub async fn delete_item(&self, vault: &VaultRef, name_or_id: &str) -> Result<()> {
         let view = self.open_for_write(vault).await?;
-        let cur = view.item(name)?;
+        let cur = find_active_item(&view, name_or_id)?;
         let mut tomb = cur.plaintext.clone();
         tomb.deleted = true;
         tomb.deleted_at = None;

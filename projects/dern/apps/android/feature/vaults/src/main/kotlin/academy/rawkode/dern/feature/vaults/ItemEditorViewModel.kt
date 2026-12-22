@@ -487,7 +487,7 @@ class ItemEditorViewModel(
             current.envVariables.mapNotNull { variable ->
                 val key = variable.key.trim()
                 val value = readString(SecretSlot.EnvValue(variable.id))
-                if (key.isEmpty() || value.isEmpty()) null else ItemField(key, value, false)
+                if (value.isEmpty()) null else ItemField(key, value, false)
             }
         } else {
             current.fields.filter { it.key in allowed }.mapNotNull { field ->
@@ -495,15 +495,17 @@ class ItemEditorViewModel(
                 if (value.isEmpty()) null else ItemField(field.key, value, false)
             }
         }
-        val sections = current.sections.filter { it.title.isNotBlank() }.map { section ->
+        // A value without a name, label or title goes to Rust, which refuses
+        // it: dropping it here would lose it without a word.
+        val sections = current.sections.map { section ->
             CustomSectionEntry(
                 title = section.title.trim(),
                 fields = section.fields.mapNotNull { field ->
                     val value = readString(SecretSlot.SectionValue(field.id))
-                    if (field.label.isBlank() || value.isEmpty()) null else CustomFieldEntry(field.label.trim(), value, field.kind)
+                    if (value.isEmpty()) null else CustomFieldEntry(field.label.trim(), value, field.kind)
                 },
             )
-        }
+        }.filter { it.title.isNotEmpty() || it.fields.isNotEmpty() }
         return RichItemInput(
             name = current.name.trim(),
             kind = current.kind,

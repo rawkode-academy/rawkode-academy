@@ -276,7 +276,7 @@ struct ItemDetailView: View {
 
             Section {
                 NavigationLink {
-                    ItemHistoryView(model: model, vault: vault, itemName: detail.name, nameOrId: detail.nameOrId(in: vault))
+                    ItemHistoryView(model: model, vault: vault, itemName: detail.name, nameOrId: model.itemId(of: detail, in: vault))
                 } label: {
                     Label("Version History", systemImage: "clock.arrow.circlepath")
                 }
@@ -333,7 +333,7 @@ struct ItemDetailView: View {
                 Task {
                     await model.startShareItem(
                         vault: vault,
-                        nameOrId: detail.nameOrId(in: vault),
+                        nameOrId: model.itemId(of: detail, in: vault),
                         accountHandleOrDid: account,
                         role: role,
                         expiresIn: expiresIn,
@@ -580,13 +580,5 @@ private struct AttachmentPreviewSheet: View {
                 }
             }
         }
-    }
-}
-
-private extension ItemDetail {
-    /// What finds this item in `vault`: its id, because names can repeat, or
-    /// the link's name when the item is shared from another vault.
-    func nameOrId(in vault: VaultSummary) -> String {
-        self.vault == vault.reference ? itemId : name
     }
 }

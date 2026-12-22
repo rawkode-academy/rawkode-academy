@@ -294,7 +294,7 @@ impl DernClient {
             OfflineWriteOp::Delete => {
                 if let Some(cur) = view.latest.get(&entry.item_id) {
                     engine
-                        .delete_item(&entry.vault, &cur.plaintext.name)
+                        .delete_item(&entry.vault, &cur.record.item_id)
                         .await?;
                 }
             }

@@ -422,9 +422,11 @@ impl DernClient {
 
     /// Deletes an item immediately. Deleting a shared item's link deletes only
     /// the link.
-    pub async fn delete_item(&self, vault: String, name: String) -> Result<()> {
+    pub async fn delete_item(&self, vault: String, name_or_id: String) -> Result<()> {
         let engine = self.engine().await?;
-        engine.delete_item(&VaultRef::parse(&vault)?, &name).await?;
+        engine
+            .delete_item(&VaultRef::parse(&vault)?, &name_or_id)
+            .await?;
         Ok(())
     }
 
@@ -617,11 +619,13 @@ impl DernClient {
         let vref = VaultRef::parse(&vault)?;
         let rec = engine.restore_version(&vref, &name_or_id, version).await?;
         let view = engine.read_vault(&vref).await?;
-        let resolved_name = view
+        // The restored version may bring back an old name, so find the item by
+        // id. A shared item's own id is in another vault: follow the link.
+        let restored = view
             .item_by_id(&rec.item_id)
-            .map_or_else(|_| name_or_id.clone(), |i| i.plaintext.name.clone());
+            .map_or(name_or_id, |i| i.record.item_id.clone());
         drop(engine);
-        self.item(vault, resolved_name).await
+        self.item(vault, restored).await
     }
 
     /// Encrypts and uploads a file attachment onto an item.
@@ -1119,8 +1123,11 @@ pub(crate) fn to_core_rich(input: RichItemInput) -> Result<CoreRichItemInput> {
     let mut fields = BTreeMap::new();
     for f in input.fields {
         let key = f.key.trim();
-        if key.is_empty() || f.value.is_empty() {
+        if f.value.is_empty() {
             continue;
+        }
+        if key.is_empty() {
+            return Err(DernError::new("give every field a name"));
         }
         if fields.insert(key.to_owned(), f.value).is_some() {
             return Err(DernError::new(format!("the field {key:?} is given twice")));
@@ -1151,14 +1158,18 @@ pub(crate) fn to_core_rich(input: RichItemInput) -> Result<CoreRichItemInput> {
     let mut sections = Vec::new();
     for s in input.sections {
         let title = s.title.trim().to_owned();
-        if title.is_empty() {
-            continue;
-        }
         let mut sfields = Vec::new();
         for cf in s.fields {
-            let label = cf.label.trim().to_owned();
-            if label.is_empty() || cf.value.is_empty() {
+            if cf.value.is_empty() {
                 continue;
+            }
+            // Leaving either out would drop the value without a word.
+            let label = cf.label.trim().to_owned();
+            if label.is_empty() {
+                return Err(DernError::new("give every custom field a label"));
+            }
+            if title.is_empty() {
+                return Err(DernError::new("give every custom section a title"));
             }
             sfields.push(CustomField {
                 label,
@@ -1195,8 +1206,11 @@ fn to_core(input: ItemInput) -> Result<CoreItemInput> {
     let mut fields = BTreeMap::new();
     for f in input.fields {
         let key = f.key.trim();
-        if key.is_empty() || f.value.is_empty() {
+        if f.value.is_empty() {
             continue;
+        }
+        if key.is_empty() {
+            return Err(DernError::new("give every field a name"));
         }
         if fields.insert(key.to_owned(), f.value).is_some() {
             return Err(DernError::new(format!("the field {key:?} is given twice")));
@@ -1731,6 +1745,46 @@ mod tests {
             "{} is stale; rerun with DERN_WRITE_FIXTURES=1 and update FieldSecrecy.swift",
             path.display()
         );
+    }
+
+    /// A custom value whose label or title was cleared is refused. Left out,
+    /// it would be lost without a word.
+    #[test]
+    fn a_value_with_no_label_or_title_is_refused_rather_than_dropped() {
+        let input = |key: &str, title: &str, label: &str, value: &str| RichItemInput {
+            name: "Bank".into(),
+            kind: "#Login".into(),
+            fields: vec![ItemField {
+                key: key.into(),
+                value: value.into(),
+                derived: false,
+            }],
+            notes: None,
+            tags: Vec::new(),
+            favorite: false,
+            archived: false,
+            urls: Vec::new(),
+            sections: vec![CustomSectionEntry {
+                title: title.into(),
+                fields: vec![CustomFieldEntry {
+                    label: label.into(),
+                    value: value.into(),
+                    kind: "text".into(),
+                }],
+            }],
+        };
+        let kept = to_core_rich(input("password", "Extra", "PIN", "1234")).unwrap();
+        assert_eq!(kept.sections[0].fields[0].value, "1234");
+        for (key, title, label) in [
+            ("password", " ", "PIN"),
+            ("password", "Extra", ""),
+            ("", "Extra", "PIN"),
+        ] {
+            assert!(to_core_rich(input(key, title, label, "1234")).is_err());
+            // With no value there is nothing to lose.
+            let empty = to_core_rich(input(key, title, label, "")).unwrap();
+            assert!(empty.sections.is_empty() && empty.fields.is_empty());
+        }
     }
 
     /// The diff the history sheet shows: `kind` with `fields`, and one

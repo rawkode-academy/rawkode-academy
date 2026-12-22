@@ -1541,7 +1541,7 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * Deletes an item immediately. Deleting a shared item's link deletes only
      * the link.
      */
-    func deleteItem(vault: String, name: String) async throws 
+    func deleteItem(vault: String, nameOrId: String) async throws 
     
     /**
      * Downloads, verifies, and decrypts an item's attachment bytes.
@@ -3721,12 +3721,12 @@ open func deleteAttachment(vault: String, nameOrId: String, blobId: String)async
      * Deletes an item immediately. Deleting a shared item's link deletes only
      * the link.
      */
-open func deleteItem(vault: String, name: String)async throws   {
+open func deleteItem(vault: String, nameOrId: String)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_delete_item(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(name)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(nameOrId)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_void,
@@ -20275,7 +20275,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_delete_attachment() != 44355) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_delete_item() != 51098) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_delete_item() != 15778) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_download_attachment() != 34865) {

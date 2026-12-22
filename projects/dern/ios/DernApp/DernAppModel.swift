@@ -90,6 +90,10 @@ public final class DernAppModel {
     public var itemFilter: ItemFilter = .active
 
     public var selectedItem: ItemDetail?
+    /// Where `selectedItem` was opened from: the vault, and the id of the item
+    /// there. For a shared item that is its link, so it differs from the
+    /// vault and id of the item itself.
+    public private(set) var openedItem: (vault: String, itemId: String)?
     public var itemTypes: [ItemTypeInfo] = []
     public var itemHistory: [ItemHistoryVersion] = []
     public var itemDiff: [ItemVersionDiffEntry] = []
@@ -801,23 +805,40 @@ public final class DernAppModel {
     /// item on screen under this one's vault.
     @ObservationIgnored private var openItemGeneration = 0
 
-    public func openItem(vaultRef: String, name: String) async {
+    public func openItem(vaultRef: String, itemId: String) async {
         let lockGen = lockGeneration
         guard screen == .unlocked else { return }
         openItemGeneration += 1
         let generation = openItemGeneration
-        // Loaders match the selection by name alone; clear it so a previous
-        // item (perhaps from another vault) is never shown, or edited and
-        // saved, under this vault while the load runs or after it fails.
+        // Clear the selection so a previous item (perhaps from another vault)
+        // is never shown, or edited and saved, under this vault while the load
+        // runs or after it fails.
         selectedItem = nil
+        openedItem = (vaultRef, itemId)
         await performBusyAction {
             if let v = vaults.first(where: { $0.reference == vaultRef }) {
                 selectedVault = v
             }
-            let detail = try await client.item(vault: vaultRef, name: name)
+            let detail = try await client.item(vault: vaultRef, name: itemId)
             guard lockGen == lockGeneration, screen == .unlocked, generation == openItemGeneration else { return }
             selectedItem = detail
         }
+    }
+
+    /// The selected item, if it was opened as `itemId` in `vaultRef`. Names
+    /// can repeat, so they never decide which item a screen shows.
+    public func openedDetail(itemId: String, in vaultRef: String) -> ItemDetail? {
+        guard let openedItem, openedItem == (vaultRef, itemId) else { return nil }
+        return selectedItem
+    }
+
+    /// What finds `detail` in `vault`: its id, or its link's id when it is
+    /// shared from another vault.
+    public func itemId(of detail: ItemDetail, in vault: VaultSummary) -> String {
+        if detail.vault != vault.reference, let openedItem, openedItem.vault == vault.reference {
+            return openedItem.itemId
+        }
+        return detail.itemId
     }
 
     public func saveRichItem(vault: VaultSummary, edited: ItemDetail?, input: RichItemInput) async -> Bool {
@@ -833,6 +854,7 @@ public final class DernAppModel {
                 saved = try await client.updateRichItem(vault: edited.vault, itemId: edited.itemId, version: edited.version, input: input)
             } else {
                 saved = try await client.putRichItem(vault: vault.reference, input: input)
+                openedItem = (saved.vault, saved.itemId)
             }
             selectedItem = saved
             await loadVaultContents(vault)
@@ -886,7 +908,7 @@ public final class DernAppModel {
     public func trashOrUnlinkItem(vault: VaultSummary, detail: ItemDetail) async {
         await performBusyAction {
             if detail.vault != vault.reference {
-                try await client.deleteItem(vault: vault.reference, name: detail.name)
+                try await client.deleteItem(vault: vault.reference, nameOrId: itemId(of: detail, in: vault))
                 selectedItem = nil
                 await loadVaultContents(vault)
                 await refreshAutofillAndPasskeyCaches()

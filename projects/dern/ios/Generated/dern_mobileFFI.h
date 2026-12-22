@@ -780,7 +780,7 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_delete_attachment(uint64_t ptr,
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_DELETE_ITEM
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_DELETE_ITEM
-uint64_t uniffi_dern_mobile_fn_method_dernclient_delete_item(uint64_t ptr, RustBuffer vault, RustBuffer name
+uint64_t uniffi_dern_mobile_fn_method_dernclient_delete_item(uint64_t ptr, RustBuffer vault, RustBuffer name_or_id
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_DOWNLOAD_ATTACHMENT

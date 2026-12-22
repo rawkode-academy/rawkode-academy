@@ -1442,24 +1442,20 @@ impl DernClient {
     async fn item_detail_in(engine: &MobileEngine, vault: &str, name: &str) -> Result<ItemDetail> {
         let vref = VaultRef::parse(vault)?;
         let view = engine.local_items(&vref).await?;
-        if let Ok(vi) = view.item(name) {
-            if vi.plaintext.kind.as_str() == dern_core::item::ItemType::LINK {
-                let resolved = engine.local_item(&vref, name).await?;
+        // An id finds its own item, never another that shows under its name.
+        let link = dern_core::item::ItemType::LINK;
+        let by_id = view.latest.get(name).filter(|item| {
+            let kind = &item.plaintext.kind;
+            item.plaintext.is_active() && (!kind.is_internal() || kind.as_str() == link)
+        });
+        if let Some(vi) = by_id.or_else(|| view.item(name).ok()) {
+            if vi.plaintext.kind.as_str() == link {
+                let resolved = engine.local_item(&vref, &vi.record.item_id).await?;
                 let target_view = engine.local_items(&resolved.vault).await?;
                 let target = target_view.item_by_id(&resolved.item_id)?;
-                let shown = target_view.item(&target.plaintext.name)?;
-                if shown.record.item_id != target.record.item_id {
-                    // The config sees items by name: this one has no derived
-                    // fields of its own.
-                    return Ok(detail_of_view_item(
-                        &resolved.vault,
-                        target,
-                        &serde_json::Value::Null,
-                    ));
-                }
-                return item_detail_from_sanitized(&resolved.vault, &target_view, target);
+                return active_item_detail(&resolved.vault, &target_view, target);
             }
-            return item_detail_from_sanitized(&view.vault, &view, vi);
+            return active_item_detail(&view.vault, &view, vi);
         }
         let vi = items::find_item_including_archived_trashed(&view, name)
             .ok_or_else(|| DernError::new(format!("item {name:?} not found")))?;
@@ -2215,6 +2211,17 @@ impl DernClient {
 }
 
 const UNREVEALABLE_PLACEHOLDER: &str = "unrevealable";
+
+/// The detail of an active item. The vault's config sees items by name, so one
+/// that another of the same name hides has no derived fields of its own.
+fn active_item_detail(vault: &VaultRef, view: &VaultView, item: &ViewItem) -> Result<ItemDetail> {
+    let shown = view.item(&item.plaintext.name)?;
+    if shown.record.item_id == item.record.item_id {
+        item_detail_from_sanitized(vault, view, item)
+    } else {
+        Ok(detail_of_view_item(vault, item, &serde_json::Value::Null))
+    }
+}
 
 fn item_detail_from_sanitized(
     vault: &VaultRef,

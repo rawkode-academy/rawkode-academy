@@ -160,7 +160,7 @@ private struct RegularWorkspaceView: View {
             }
         } detail: {
             if let detail = model.selectedItem,
-               let vault = model.vaults.first(where: { $0.reference == model.selectedVault?.reference }) ?? model.selectedVault {
+               let vault = model.vaults.first(where: { $0.reference == model.openedItem?.vault }) {
                 ItemDetailView(model: model, vault: vault, detail: detail)
             } else {
                 ContentUnavailableView(

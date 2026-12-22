@@ -113,15 +113,14 @@ private struct ItemLoadDestinationView: View {
 
     var body: some View {
         Group {
-            if let detail = model.selectedItem,
-               (detail.itemId == item.itemId || detail.name == item.name) {
+            if let detail = model.openedDetail(itemId: item.itemId, in: vault.reference) {
                 ItemDetailView(model: model, vault: vault, detail: detail)
             } else {
                 ProgressView("Decrypting \(item.name)...")
             }
         }
-        .task(id: item.itemId + item.name) {
-            await model.openItem(vaultRef: vault.reference, name: item.name)
+        .task(id: item.itemId) {
+            await model.openItem(vaultRef: vault.reference, itemId: item.itemId)
         }
     }
 }

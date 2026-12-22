@@ -5600,7 +5600,17 @@ async fn an_item_read_by_id_is_never_another_with_its_name() {
         "his"
     );
     let kept = alice.get_item(&team, &hers.item_id).await.unwrap();
-    assert_eq!((kept.vault, kept.item_id), (team, hers.item_id));
+    assert_eq!((&kept.vault, kept.item_id), (&team, hers.item_id));
+
+    // Its place holds a link with the same id; deleting by id removes only
+    // that, and the item that shows under the name stays.
+    alice.delete_item(&team, &his.item_id).await.unwrap();
+    let view = alice.open_vault(&team).await.unwrap();
+    assert!(view.item_by_id(&his.item_id).unwrap().plaintext.deleted);
+    assert_eq!(
+        view.item("bank").unwrap().plaintext.fields["password"],
+        "hers"
+    );
 }
 
 /// Two devices of one account, each holding `bank` at v1 from its own sync.
