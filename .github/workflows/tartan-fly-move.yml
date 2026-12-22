@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "move: fork the volume and clone the machine onto it; status: show machines and their events; cleanup: destroy stopped machines when one is started"
+        description: "move: fork the volume and clone the machine onto it; status: show machines and their events; cleanup: destroy stopped machines when one is started; export: STOP Tartan on Fly and copy the engine's data for rawkode.cloud; rollback: start Tartan on Fly again; remove: DELETE both Fly apps and all they hold, once rawkode.cloud serves Tartan"
         type: choice
-        options: [status, logs, start, move, cleanup, destroy]
+        options: [status, logs, start, move, cleanup, destroy, export, rollback, remove]
         default: status
       app:
         description: "status, logs: the forge, or the Rivet engine cluster behind it"
@@ -20,6 +20,10 @@ on:
         default: forge
       machine:
         description: "destroy: the id of the stopped machine to destroy (its volume is kept)"
+        type: string
+        required: false
+      confirm:
+        description: "export: type STOP TARTAN; it is down until rawkode.cloud serves it. remove: type DELETE FLY; there is no rollback afterwards"
         type: string
         required: false
       recipient:
@@ -47,10 +51,16 @@ jobs:
       INFISICAL_PROJECT: 6575a392d7a5ef0555ade86b
       INFISICAL_ENVIRONMENT: production
       FLY_APP: rawkode-academy-tartan
+      FLY_ENGINE_APP: rawkode-academy-tartan-engine
     steps:
+      - uses: actions/checkout@v7
+        if: inputs.action == 'export'
+        with:
+          persist-credentials: false
       - name: Read the Fly token from Infisical
         env:
           INFISICAL_MACHINE_IDENTITY_ID: ${{ vars.INFISICAL_MACHINE_IDENTITY_ID }}
+          ACTION: ${{ inputs.action }}
         run: |
           set -euo pipefail
           jwt="$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -r '.value // empty')"
@@ -61,16 +71,25 @@ jobs:
             | jq -r '.accessToken // empty')"
           [ -n "$token" ] || { echo "::error::Infisical refused the github-actions login" >&2; exit 1; }
           echo "::add-mask::$token"
-          fly="$(curl -fsS -G -H "Authorization: Bearer $token" \
-            --data-urlencode "projectId=$INFISICAL_PROJECT" \
-            --data-urlencode "environment=$INFISICAL_ENVIRONMENT" \
-            --data-urlencode "secretPath=/projects/code-rawkode-academy" \
-            --data-urlencode "expandSecretReferences=false" \
-            "$INFISICAL_API/api/v4/secrets/FLY_API_TOKEN" | jq -r '.secret.secretValue // empty')"
-          [ -n "$fly" ] || { echo "::error::FLY_API_TOKEN is empty or unreadable in Infisical" >&2; exit 1; }
-          echo "::add-mask::$fly"
-          delimiter="ghadelimiter_$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
-          printf 'FLY_API_TOKEN<<%s\n%s\n%s\n' "$delimiter" "$fly" "$delimiter" >> "$GITHUB_ENV"
+          # put <variable> <folder> <secret>
+          put() {
+            local value
+            value="$(curl -fsS -G -H "Authorization: Bearer $token" \
+              --data-urlencode "projectId=$INFISICAL_PROJECT" \
+              --data-urlencode "environment=$INFISICAL_ENVIRONMENT" \
+              --data-urlencode "secretPath=$2" \
+              --data-urlencode "expandSecretReferences=false" \
+              "$INFISICAL_API/api/v4/secrets/$3" | jq -r '.secret.secretValue // empty')"
+            [ -n "$value" ] || { echo "::error::$3 is empty or unreadable in Infisical" >&2; exit 1; }
+            echo "::add-mask::$value"
+            delimiter="ghadelimiter_$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+            printf '%s<<%s\n%s\n%s\n' "$1" "$delimiter" "$value" "$delimiter" >> "$GITHUB_ENV"
+          }
+          put FLY_API_TOKEN /projects/code-rawkode-academy FLY_API_TOKEN
+          if [ "$ACTION" = export ]; then
+            put RCLONE_CONFIG_R2_ACCESS_KEY_ID /projects/tartan TARTAN_S3_ACCESS_KEY
+            put RCLONE_CONFIG_R2_SECRET_ACCESS_KEY /projects/tartan TARTAN_S3_SECRET_KEY
+          fi
       - uses: superfly/flyctl-actions/setup-flyctl@master
       - name: Show the machines, their events and volumes
         if: inputs.action == 'status'
@@ -181,3 +200,128 @@ jobs:
           flyctl machine destroy "$machine" --app "$FLY_APP" --force
           flyctl machines list --app "$FLY_APP"
           flyctl volumes list --app "$FLY_APP"
+      - name: Check that the export can start
+        if: inputs.action == 'export'
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          RCLONE_VERSION: v1.71.2
+        run: |
+          set -euo pipefail
+          [ "$CONFIRM" = "STOP TARTAN" ] || { echo "::error::confirm must be STOP TARTAN" >&2; exit 1; }
+          curl -fsSL "https://github.com/rclone/rclone/releases/download/$RCLONE_VERSION/rclone-$RCLONE_VERSION-linux-amd64.zip" -o "$RUNNER_TEMP/rclone.zip"
+          unzip -q -j "$RUNNER_TEMP/rclone.zip" '*/rclone' -d "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          {
+            echo RCLONE_CONFIG_R2_TYPE=s3
+            echo RCLONE_CONFIG_R2_PROVIDER=Cloudflare
+            echo RCLONE_CONFIG_R2_REGION=auto
+            echo RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
+            echo RCLONE_CONFIG_R2_ENDPOINT=https://0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com
+            echo BUCKET=r2:rawkode-academy-tartan
+          } >> "$GITHUB_ENV"
+      # Nothing has stopped yet: refuse to mix with an earlier attempt or a cluster already using
+      # the new prefix.
+      - name: Check that the destination is empty
+        if: inputs.action == 'export'
+        run: |
+          set -euo pipefail
+          for prefix in move rivet-cloud; do
+            found="$(rclone lsf --max-depth 1 "$BUCKET/$prefix/" 2>/dev/null | head -n 1 || true)"
+            [ -z "$found" ] || { echo "::error::$prefix/ is not empty" >&2; exit 1; }
+          done
+          rclone size "$BUCKET/rivet"
+          [ "$(flyctl machines list --app "$FLY_ENGINE_APP" --json | jq '[.[] | select(.state == "started")] | length')" = 3 ] \
+            || { echo "::error::expected three started engine machines" >&2; exit 1; }
+      # The engine keeps its latest writes only on its disks, so both they and the bucket move.
+      # All three stop together: stopped one by one, each would wait to hand over to the others.
+      - name: Stop Tartan and copy the engine
+        if: inputs.action == 'export'
+        run: |
+          set -euo pipefail
+          echo STOPPED=true >> "$GITHUB_ENV"
+          for machine in $(flyctl machines list --app "$FLY_APP" --json | jq -r '.[] | select(.state == "started") | .id'); do
+            flyctl machine stop "$machine" --app "$FLY_APP" --wait-timeout 90s
+          done
+          script="$(base64 -w0 projects/tartan/deploy/move/export.sh)"
+          machines="$(flyctl machines list --app "$FLY_ENGINE_APP" --json | jq -r '.[].id')"
+          updates=()
+          for machine in $machines; do
+            flyctl machine update "$machine" --app "$FLY_ENGINE_APP" --yes --skip-health-checks \
+              --command "bash -c 'echo $script | base64 -d | bash'" &
+            updates+=("$!")
+          done
+          for update in "${updates[@]}"; do wait "$update"; done
+          for machine in $machines; do
+            for _ in $(seq 60); do
+              sum="$(rclone cat "$BUCKET/move/$machine.sha256" 2>/dev/null || true)"
+              [ -z "$sum" ] || break
+              sleep 5
+            done
+            [ -n "$sum" ] || { echo "::error::$machine did not export its disk" >&2; exit 1; }
+            echo "$sum  $machine.tar" >> "$RUNNER_TEMP/ready"
+          done
+          rclone copy --transfers 64 --checkers 64 "$BUCKET/rivet" "$BUCKET/rivet-cloud"
+          rclone check --checkers 64 "$BUCKET/rivet" "$BUCKET/rivet-cloud"
+          # The instances on rawkode.cloud wait for this file.
+          rclone copyto "$RUNNER_TEMP/ready" "$BUCKET/move/ready"
+          cat "$RUNNER_TEMP/ready"
+      # The data on Fly is never changed, so Tartan can go back to it. Anything written on
+      # rawkode.cloud since the export stays behind: use this only before people use it there.
+      - name: Start Tartan on Fly again
+        if: inputs.action == 'rollback' || (failure() && inputs.action == 'export' && env.STOPPED == 'true')
+        run: |
+          set -euo pipefail
+          updates=()
+          for machine in $(flyctl machines list --app "$FLY_ENGINE_APP" --json | jq -r '.[].id'); do
+            flyctl machine update "$machine" --app "$FLY_ENGINE_APP" --yes --skip-health-checks --command engine &
+            updates+=("$!")
+          done
+          for update in "${updates[@]}"; do wait "$update"; done
+          for machine in $(flyctl machines list --app "$FLY_APP" --json | jq -r '.[] | select(.state != "started") | .id'); do
+            flyctl machine start "$machine" --app "$FLY_APP"
+          done
+          flyctl machines list --app "$FLY_ENGINE_APP"
+          flyctl machines list --app "$FLY_APP"
+      # Destroying an app takes its machines, volumes, addresses, certificates and secrets with it.
+      # Fly keeps a deleted volume's snapshots for as long as the volume was set to, so that is
+      # shortened first.
+      - name: Remove Tartan from Fly
+        if: inputs.action == 'remove'
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          [ "$CONFIRM" = "DELETE FLY" ] || { echo "::error::confirm must be DELETE FLY" >&2; exit 1; }
+          # The old address must already redirect to a healthy forge in the cluster.
+          curl -fsS -m 20 -o /dev/null https://code.rawkode.dev/-/health
+          target="$(curl -sS -m 20 -o /dev/null -w '%{http_code} %{redirect_url}' https://code.rawkode.academy/-/health)"
+          case "$target" in
+            "308 https://code.rawkode.dev/"*) ;;
+            *) echo "::error::code.rawkode.academy doesn't redirect to code.rawkode.dev ($target)" >&2; exit 1 ;;
+          esac
+          flyctl apps list --json >"$RUNNER_TEMP/apps"
+          present() { jq -e --arg app "$1" 'any(.[]; .Name == $app)' "$RUNNER_TEMP/apps" >/dev/null; }
+          # Stopped by the export: the forge has no started machine. The engine's run only the
+          # export's script, not the engine.
+          if present "$FLY_APP"; then
+            [ "$(flyctl machines list --app "$FLY_APP" --json | jq '[.[] | select(.state == "started")] | length')" = 0 ] \
+              || { echo "::error::the forge still runs on Fly" >&2; exit 1; }
+          fi
+          if present "$FLY_ENGINE_APP"; then
+            flyctl machines list --app "$FLY_ENGINE_APP" --json | jq -e 'all(.[]; .state != "started" or .config.init.cmd != ["engine"])' >/dev/null \
+              || { echo "::error::the engine still runs on Fly" >&2; exit 1; }
+          fi
+          for app in "$FLY_APP" "$FLY_ENGINE_APP"; do
+            present "$app" || { echo "$app is already gone"; continue; }
+            for volume in $(flyctl volumes list --app "$app" --json | jq -r '.[].id'); do
+              flyctl volumes update "$volume" --app "$app" --snapshot-retention 1 --scheduled-snapshots=false >/dev/null \
+                || echo "::warning::$volume keeps its snapshots for their full time"
+            done
+            flyctl apps destroy "$app" --yes
+          done
+          flyctl apps list --json >"$RUNNER_TEMP/apps"
+          for app in "$FLY_APP" "$FLY_ENGINE_APP"; do
+            if present "$app"; then echo "::error::$app is still there" >&2; exit 1; fi
+          done
+          # This run is public, so other apps are only counted.
+          echo "Tartan is gone from Fly. Other apps this token can see: $(jq length "$RUNNER_TEMP/apps")"
