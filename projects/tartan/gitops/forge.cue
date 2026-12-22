@@ -61,7 +61,8 @@ participants: "signed_in"
 // Runner VMs block egress except for the hosts below. The forge and ghcr.io (with its blob host)
 // are needed to pull the runner image and report back: without them the container never starts.
 // The rest are what `cuenv ci` and the `image` pipeline fetch: CUE modules, the Nix cache, and the
-// Tartan Dockerfile's base images, Debian packages, crates, npm packages and GitHub sources.
+// Tartan Dockerfile's base images, Debian packages, Rust toolchains, crates, npm packages and
+// GitHub sources.
 // A blocked host is not refused but dropped, so a fetch from one hangs until the deadline.
 ci: {
 	max_concurrent:        1
@@ -94,6 +95,7 @@ ci: {
 			"deb.debian.org:443",
 			"index.crates.io:443",
 			"static.crates.io:443",
+			"static.rust-lang.org:443",
 			"registry.npmjs.org:443",
 			"github.com:443",
 			"codeload.github.com:443",
