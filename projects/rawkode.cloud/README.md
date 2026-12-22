@@ -6,9 +6,10 @@ A Talos Kubernetes cluster on Scaleway Elastic Metal, declared in [infrastructur
 |---|---|---|
 | `kubectl` | `https://kubernetes.scaleway.rawkode.cloud:6443` | Kubernetes, using Academy |
 | Talos API | NetBird | Talos certificates |
+| Websites, such as Tartan | Ports 80 and 443 of every node | Each website |
 | Private apps and databases | Warpgate in the cluster (not built yet) | Warpgate, using Academy |
 
-It has two nodes until a third server is available. **With two, losing either one stops the Kubernetes API.** Talos uses the first disk of each server without RAID, and the second disk is unused.
+It has two nodes until a third server is available. **With two, losing either one stops the Kubernetes API.** Talos uses the first disk of each server without RAID, and the second disk holds [local volumes](#storage).
 
 [warpgate/](warpgate) still holds the files for the earlier Warpgate server. Nothing here deploys them.
 
@@ -74,6 +75,22 @@ _operatorCIDRs: ["203.0.113.7/32"]
 
 Applying it opens the Talos API to that address and connects to the nodes' public addresses. The nodes only accept that change over NetBird, so this works for adding nodes, or before NetBird goes down. If it is already down, use the Kubernetes API or reinstall the node. Delete the file and apply again to close it.
 
+## Websites
+
+Cilium's Gateway `rawkode-cloud` answers on every node ([gitops/config/gateway.yaml](gitops/config/gateway.yaml)). To add one:
+
+1. Point its DNS name at the public address of every node, without Cloudflare's proxy.
+2. Add an HTTPS listener for the name. cert-manager gets its certificate from Let's Encrypt over port 80, so there is no DNS credential.
+3. Attach an `HTTPRoute` to that listener from the website's own namespace.
+
+## Storage
+
+The storage class `local-path` keeps a volume on the second disk of the node where it was made. It has no copies: use it only for software that keeps its own on several nodes, or that can lose it.
+
+## Secrets
+
+An `ExternalSecret` reads from Infisical through the `ClusterSecretStore` named `infisical`. The cluster signs in with a Kubernetes service account and stores no Infisical credential. To let another website read its folder, add the folder to `_infisical.clusterReads` in `infrastructure.cue` and its namespace to [gitops/config/secrets.yaml](gitops/config/secrets.yaml).
+
 ## Upgrades
 
 - **Talos and Kubernetes:** change `_talosVersion` or `_kubernetesVersion` and apply. Nodes are upgraded one at a time. Leave `bootTalosVersion` alone.
@@ -88,4 +105,6 @@ Flux applies [gitops/](gitops) from an OCI bundle pinned by digest in [manifests
 gh workflow run rawkode-cloud.yml --ref main -f publish=true -f reviewed_sha="$REVIEWED_SHA"
 ```
 
-The job summary shows the new digest. Put it in `manifests/flux-sync.yaml`.
+The job summary shows the new digest. Put it in `manifests/flux-sync.yaml`, then run `kubectl apply -f manifests/flux-sync.yaml` as an admin. Run `cuenv -e scaleway i apply` too, so that new nodes get the same digest: on its own it does not update a running cluster.
+
+Tartan is the exception. [gitops/config/tartan.yaml](gitops/config/tartan.yaml) follows the latest release that `projects/tartan` publishes.

@@ -1,0 +1,26 @@
+# Tartan (projects/tartan/gitops). Its own release publishes the manifests with the image to run,
+# so the cluster follows its latest release instead of a digest pinned here.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: tartan
+  namespace: flux-system
+spec:
+  interval: 1m
+  url: oci://ghcr.io/rawkode-academy/tartan/gitops
+  ref:
+    tag: latest
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: tartan
+  namespace: flux-system
+spec:
+  interval: 5m
+  retryInterval: 30s
+  path: ./
+  prune: true
+  sourceRef:
+    kind: OCIRepository
+    name: tartan
