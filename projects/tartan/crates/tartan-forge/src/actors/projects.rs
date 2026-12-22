@@ -32,6 +32,9 @@ pub(crate) const PROJECTS_SCHEMA: &str = "
     );
 ";
 
+/// How many projects in a row may fail before an attempt to configure them ends.
+const MAX_FAILURES_IN_A_ROW: usize = 3;
+
 /// A directory-level problem needn't hide other projects. Keep a bounded summary for
 /// clients while the detailed diagnostics remain in the repository's activity log.
 fn report(problems: &[String]) -> Value {
@@ -305,6 +308,18 @@ impl GraphChange {
     }
 }
 
+/// The present projects whose configuration at commit `sha` is applied already.
+async fn applied_at(ctx: &Ctx<Repo>, sha: &str) -> Result<BTreeSet<String>> {
+    let result = ctx
+        .sql()
+        .query(
+            "SELECT name FROM projects WHERE present = 1 AND applied_sha = ?",
+            Some(vec![param_text(sha)]),
+        )
+        .await?;
+    result.rows.iter().map(|row| text(row, 0)).collect()
+}
+
 /// What changes when the present projects `before` become `after`.
 fn graph_change(before: &[ProjectRef], after: &[ProjectRef]) -> GraphChange {
     let before: BTreeMap<&str, &str> = before
@@ -444,7 +459,16 @@ impl Repo {
             path: node.path.to_string(),
             project,
         };
-        for project in &after {
+        // One project that fails does not keep the others waiting, and an attempt that follows
+        // goes on with the projects still to do. Several failures in a row are not the
+        // projects' own: the attempt ends, rather than asking more of a forge in trouble.
+        let done = applied_at(ctx, sha).await?;
+        let mut unfinished: Vec<String> = Vec::new();
+        let mut in_a_row = 0;
+        for project in after.iter().filter(|p| !done.contains(&p.name)) {
+            if in_a_row == MAX_FAILURES_IN_A_ROW {
+                break;
+            }
             let config = match tartan_config::evaluate_project(
                 files.clone(),
                 &project.root,
@@ -454,7 +478,9 @@ impl Repo {
             {
                 Ok(config) => config,
                 Err(error) if error.is_transient() => {
-                    return Ok(Reconciled::Later(error.to_string()));
+                    unfinished.push(format!("{}: {error}", project.name));
+                    in_a_row += 1;
+                    continue;
                 }
                 Err(error) => {
                     problems.push(format!("{}: {error}", project.name));
@@ -508,13 +534,35 @@ impl Repo {
                 None,
                 &BTreeMap::new(),
             )
-            .await?;
-            if !installed {
+            .await;
+            let installed = match installed {
+                Ok(installed) => installed,
+                Err(error) => {
+                    unfinished.push(format!("{}: {error:#}", project.name));
+                    in_a_row += 1;
+                    continue;
+                }
+            };
+            in_a_row = 0;
+            if installed {
+                ctx.sql()
+                    .execute(
+                        "UPDATE projects SET applied_sha = ? WHERE name = ?",
+                        Some(vec![param_text(sha), param_text(project.name.as_str())]),
+                    )
+                    .await?;
+            } else {
                 problems.push(format!(
                     "{}: the forge refused the project's extension configuration",
                     project.name
                 ));
             }
+        }
+        if !unfinished.is_empty() {
+            return Ok(Reconciled::Later(format!(
+                "could not configure every project: {}",
+                unfinished.join("; ")
+            )));
         }
         // A project that is gone has its installations disabled, with their data kept.
         let present_names: BTreeSet<&str> = after.iter().map(|p| p.name.as_str()).collect();

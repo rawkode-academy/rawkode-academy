@@ -309,7 +309,13 @@ impl Actor for Repo {
         installations::migrate(ctx.sql()).await?;
         apply_schema(ctx.sql(), INSTALLATIONS_SCHEMA).await?;
         apply_schema(ctx.sql(), PROJECTS_SCHEMA).await?;
-        for column in ["display_name", "group_name", "image", "ci_pipelines"] {
+        for column in [
+            "display_name",
+            "group_name",
+            "image",
+            "ci_pipelines",
+            "applied_sha",
+        ] {
             crate::actors::add_column(ctx.sql(), "projects", column, "TEXT").await?;
         }
         crate::actors::add_column(ctx.sql(), "repo_image", "sha", "TEXT").await?;
@@ -1189,11 +1195,11 @@ impl Handler<ListInstallations> for Repo {
 }
 
 impl Handler<FlushTree> for Repo {
-    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: FlushTree) -> Result<()> {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: FlushTree) -> Result<()> {
         crate::actors::trace_actor_rpc("repo", FlushTree::NAME, async move {
             self.outbox.flush_later(&ctx, SubscriberSource::Forge);
             let client = ctx.client()?;
-            for installation in installations::list_all(&ctx).await? {
+            for installation in installations::list(&ctx, &action.project).await? {
                 let flushed = client
                     .get_typed::<crate::Extension>(
                         crate::actors::EXTENSION,

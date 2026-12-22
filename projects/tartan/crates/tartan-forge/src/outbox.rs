@@ -6,12 +6,13 @@
 //! in order and at least once. A failed flush is retried by a scheduled `flush` action.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use rivetkit::prelude::*;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, MutexGuard, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::actors::extension::DeliverEvents;
@@ -41,11 +42,15 @@ impl Action for Flush {
     const NAME: &'static str = "flush";
 }
 
-/// Flushes a repository and every extension installed on it: the sources a repository's
-/// installation receives events from. Sent when an installation subscribes, so it receives the
-/// history it matches without waiting for the next event.
+/// Flushes a repository and the extensions installed on `project`: the sources an installation on
+/// that project receives events from. Sent when an installation's subscriptions change, so it
+/// receives the history it matches without waiting for the next event.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct FlushTree {}
+pub struct FlushTree {
+    /// The project, `""` for the repository's own installations.
+    #[serde(default)]
+    pub project: String,
+}
 
 impl Action for FlushTree {
     type Output = ();
@@ -70,6 +75,8 @@ pub(crate) struct Outbox {
     event_project: std::sync::Mutex<&'static [&'static str]>,
     // One flush at a time per source, so a subscriber sees each source's events in order.
     flushing: Mutex<()>,
+    // A background flush is waiting for its turn, and will deliver what is recorded meanwhile.
+    waiting: AtomicBool,
     // Shared exponential backoff + jitter + circuit breaker across consecutive failed flushes.
     backoff: std::sync::Mutex<RetryBackoff>,
 }
@@ -83,6 +90,7 @@ impl Outbox {
             project: std::sync::Mutex::new(String::new()),
             event_project: std::sync::Mutex::new(&[]),
             flushing: Mutex::new(()),
+            waiting: AtomicBool::new(false),
             backoff: std::sync::Mutex::new(RetryBackoff::new(RetryPolicy::delivery())),
         })
     }
@@ -165,16 +173,27 @@ impl Outbox {
     }
 
     /// Flushes in the background, and schedules a retry with exponential backoff if delivery fails.
+    /// Many events recorded in quick succession share the flush that has not begun yet.
     pub(crate) fn flush_later<A>(self: &Arc<Self>, ctx: &Ctx<A>, subscribers: SubscriberSource)
     where
         A: Actor + Handler<Flush>,
     {
+        // A flush reads its recipients and events once it begins, so one that has not begun
+        // delivers this caller's events too. A known list was read already, and may be older.
+        let shared = matches!(subscribers, SubscriberSource::Forge);
+        if shared && self.waiting.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let outbox = Arc::clone(self);
         let ctx = ctx.clone();
         let parent_span = tracing::Span::current();
         ctx.clone().wait_until(
             async move {
-                if let Err(error) = outbox.flush(&ctx, subscribers).await {
+                let flushing = outbox.flushing.lock().await;
+                if shared {
+                    outbox.waiting.store(false, Ordering::Release);
+                }
+                if let Err(error) = outbox.flush_locked(&ctx, subscribers, flushing).await {
                     tracing::warn!(source = %outbox.source, %error, "event delivery failed");
                 }
             }
@@ -191,7 +210,16 @@ impl Outbox {
         ctx: &Ctx<A>,
         subscribers: SubscriberSource,
     ) -> Result<()> {
-        let _flushing = self.flushing.lock().await;
+        let flushing = self.flushing.lock().await;
+        self.flush_locked(ctx, subscribers, flushing).await
+    }
+
+    async fn flush_locked<A: Actor>(
+        self: &Arc<Self>,
+        ctx: &Ctx<A>,
+        subscribers: SubscriberSource,
+        _flushing: MutexGuard<'_, ()>,
+    ) -> Result<()> {
         let result = self.flush_all_recipients(ctx, subscribers).await;
         match result {
             Ok(()) => {

@@ -1,6 +1,7 @@
 //! The forge actor: one per forge. It records the root group, and owns the placement directory
 //! and the subscriber registry. On start it migrates an org-based forge to the tree (design D5).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -880,7 +881,13 @@ impl Handler<ListScopedRecipients> for Forge {
 impl Handler<SubscribeInstallation> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SubscribeInstallation) -> Result<()> {
         crate::actors::trace_actor_rpc("forge", SubscribeInstallation::NAME, async move {
-            let repo_id = action.repo_id.clone();
+            // An upgrade usually keeps its subscriptions. Its sources then have nothing to send
+            // that they would not send anyway, and waking them all for each of a repository's
+            // projects is what overloads the engine.
+            if subscribed(&ctx, &action).await? {
+                return Ok(());
+            }
+            let (repo_id, project) = (action.repo_id.clone(), action.project.clone());
             crate::sql::run_tx(ctx.sql(), "subscribe_installation", move |tx| async move {
                 tx.execute(
                     "DELETE FROM installation_subscriptions WHERE installation_id = ?",
@@ -912,7 +919,7 @@ impl Handler<SubscribeInstallation> for Forge {
             })
             .await?;
             self.flush_later(&ctx).await;
-            // Wake the repository and its extensions, so the installation gets their history now.
+            // Wake the sources it receives events from, so it gets their history now.
             let client = ctx.client()?;
             ctx.wait_until(async move {
                 use rivetkit::TypedClientExt;
@@ -923,7 +930,7 @@ impl Handler<SubscribeInstallation> for Forge {
                     [repo_id.as_str()],
                     GetOptions::default(),
                 ) {
-                    Ok(repo) => repo.send(FlushTree {}).await,
+                    Ok(repo) => repo.send(FlushTree { project }).await,
                     Err(error) => Err(error),
                 };
                 if let Err(error) = flushed {
@@ -935,6 +942,35 @@ impl Handler<SubscribeInstallation> for Forge {
         })
         .await
     }
+}
+
+/// Whether the installation is subscribed exactly as `action` asks.
+async fn subscribed(ctx: &Ctx<Forge>, action: &SubscribeInstallation) -> Result<bool> {
+    let current = ctx
+        .sql()
+        .query(
+            "SELECT pattern, repo_id, COALESCE(pool, ''), project
+             FROM installation_subscriptions WHERE installation_id = ?",
+            Some(vec![param_text(action.installation_id.as_str())]),
+        )
+        .await?;
+    let pool = action.pool.as_deref().unwrap_or_default();
+    let mut patterns = BTreeSet::new();
+    for row in &current.rows {
+        if text(row, 1)? != action.repo_id
+            || text(row, 2)? != pool
+            || text(row, 3)? != action.project
+        {
+            return Ok(false);
+        }
+        patterns.insert(text(row, 0)?);
+    }
+    let wanted: BTreeSet<String> = action
+        .patterns
+        .iter()
+        .map(|pattern| pattern.as_str().to_owned())
+        .collect();
+    Ok(patterns == wanted)
 }
 
 /// Forge-wide recipients (the inbox and registered subscribers), without installation
