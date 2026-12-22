@@ -72,7 +72,7 @@ const val DELETE_SOURCE_TEXT =
 
 /**
  * Imports from another password manager, a developer file or a backup:
- * the data comes from a picked file (refused over 50 MB) or pasted text,
+ * the data comes from a picked file (refused over 64 MB) or pasted text,
  * its format is detected and can be changed, a dry run previews the
  * import, and only then is it applied. The data is held only until the
  * import is applied, the selection changes, Dern locks or the screen

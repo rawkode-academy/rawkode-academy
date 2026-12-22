@@ -21,7 +21,8 @@ use zeroize::Zeroizing;
 
 use crate::commands::config::report_pull;
 use crate::context::{
-    Ctx, DernEngine, format_fingerprint, print_json, revoke_oauth_session, sanitize_terminal, wire,
+    Ctx, DernEngine, confirm, format_fingerprint, print_json, revoke_oauth_session,
+    sanitize_terminal, wire,
 };
 use crate::{LoginArgs, OptionalLoginArgs};
 
@@ -37,10 +38,14 @@ pub enum AccountCommand {
         /// Account DID (`did:plc:...` or `did:web:...`).
         did: String,
     },
-    /// Remove an account profile from this device's keyring.
+    /// Remove an account profile, and this device's keys for it, from the
+    /// keyring.
     Remove {
         /// Account DID (`did:plc:...` or `did:web:...`).
         did: String,
+        /// Do not ask first.
+        #[arg(long)]
+        yes: bool,
     },
     /// Delete all Dern public records and owned spaces from the account's PDS.
     ///
@@ -259,10 +264,19 @@ pub async fn run_account(ctx: &Ctx, cmd: AccountCommand) -> Result<i32> {
             );
             Ok(0)
         }
-        AccountCommand::Remove { did } => {
+        AccountCommand::Remove { did, yes } => {
+            let target = resolve_profile_did(&ring.load()?, &did)?;
+            if !yes
+                && !confirm(&format!(
+                    "Remove {} from this device? Its keys here are deleted. Without another \
+                     device or a recovery passkey you lose the account's vaults.",
+                    sanitize_terminal(&target)
+                ))?
+            {
+                bail!("nothing was removed");
+            }
             let (removed_did, next_active, removed_session) = ring.update(|c| {
                 c.sync_active_profile();
-                let target = resolve_profile_did(c, &did)?;
                 let removed = c.remove_profile(&target).ok_or_else(|| {
                     dern_core::Error::NotFound(format!("account profile {target}"))
                 })?;
@@ -1342,6 +1356,7 @@ mod tests {
                 &test_ctx,
                 super::AccountCommand::Remove {
                     did: "did:plc:bobbbbbbbbbbbbbbbbbbbbbb".into(),
+                    yes: true,
                 }
             )
             .await

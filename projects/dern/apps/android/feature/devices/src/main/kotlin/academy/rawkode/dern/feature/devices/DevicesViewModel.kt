@@ -628,7 +628,7 @@ class DevicesViewModel(
 internal fun recoveryUpdatedNotice(failedVaults: List<String>): String {
     val updated = "Recovery updated. Save the new account fingerprint independently."
     if (failedVaults.isEmpty()) return updated
-    return "$updated These vaults were not rotated; rotate them again: ${failedVaults.joinToString("; ")}"
+    return "$updated These vaults still need a key rotation: ${failedVaults.joinToString("; ")}"
 }
 
 /** This text, then why Rust refused, when Rust said more than the generic text. */

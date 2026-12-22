@@ -15,7 +15,7 @@ use crate::membership::Role;
 use crate::nsid;
 use crate::pairing::Certifier;
 use crate::ports::{Clock, Network, PinStore, RollbackStore, SpacePolicy, TravelStore, TrustStore};
-use crate::records::{DeviceRecord, RootRecord, RootRotationRecord};
+use crate::records::{DeviceRecord, EnvelopeRecord, RootRecord, RootRotationRecord};
 use crate::recovery_prf::{Factor, Proof, RecoverySet};
 use crate::vault::{self, Recipient, VaultRef};
 use crate::view::VaultView;
@@ -42,6 +42,9 @@ pub struct RecoveryRotation {
     /// The old account key still opens their current epoch until they are
     /// rotated.
     pub failed: Vec<(VaultRef, String)>,
+    /// Vaults other accounts own. The old account key opens their current
+    /// epoch until their owner rotates them.
+    pub shared: Vec<VaultRef>,
 }
 
 /// Checks local trust pins and remembered revocations using only [`PinStore`]
@@ -348,9 +351,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         }
         // Vaults another account owns are rotated by their owner; the new
         // account key was wrapped into them by `rotate_root_key`.
-        for vault in vaults.into_iter().filter(|v| v.authority() == did) {
+        let (owned, shared): (Vec<_>, Vec<_>) =
+            vaults.into_iter().partition(|v| v.authority() == did);
+        for vault in &owned {
             let result = async {
-                let view = self.open_for_rotation(&vault).await?;
+                let view = self.open_for_rotation(vault).await?;
                 self.require_authority_owner(&view)?;
                 // A rotation opened this way does not refuse expired grants,
                 // so it must remove them rather than wrap them the new key.
@@ -359,15 +364,53 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             }
             .await;
             match result {
-                Ok(_) => rotated.push(vault),
-                Err(e) => failed.push((vault, e.to_string())),
+                Ok(_) => rotated.push(vault.clone()),
+                Err(e) => failed.push((vault.clone(), e.to_string())),
+            }
+        }
+        for vault in owned.iter().chain(&shared) {
+            if let Err(e) = self.delete_superseded_envelopes(vault).await {
+                failed.push((
+                    vault.clone(),
+                    format!("envelopes for the old account key were not deleted: {e}"),
+                ));
             }
         }
         Ok(RecoveryRotation {
             record,
             rotated,
             failed,
+            shared,
         })
+    }
+
+    /// Deletes this account's own envelopes for its old account key from
+    /// `vault`, once `rotate_root_key` and the rotation after it wrapped the
+    /// same vault keys to the new one. An epoch whose key this device does
+    /// not hold keeps its envelope, since nothing replaces it.
+    async fn delete_superseded_envelopes(&self, vault: &VaultRef) -> Result<()> {
+        let did = &self.me.did;
+        let device = self.me.device.id();
+        let own: Vec<(String, EnvelopeRecord)> = self
+            .own_records(vault)
+            .await?
+            .into_iter()
+            .filter(|raw| raw.collection == nsid::ENVELOPE)
+            .filter_map(|raw| Some((raw.rkey.clone(), raw.parse::<EnvelopeRecord>().ok()?)))
+            .filter(|(_, env)| env.recipient_did == *did && env.recipient_device.is_none())
+            .collect();
+        let current = |epoch| EnvelopeRecord::rkey_for(epoch, did, None, &device);
+        let replaced: BTreeSet<u64> = own
+            .iter()
+            .filter(|(rkey, env)| *rkey == current(env.epoch))
+            .map(|(_, env)| env.epoch)
+            .collect();
+        for (rkey, env) in &own {
+            if replaced.contains(&env.epoch) && *rkey != current(env.epoch) {
+                self.delete_record(vault, nsid::ENVELOPE, rkey).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether `root` is this account's root now: pinned on this device, or
@@ -512,7 +555,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// `new_account`: publishes a signed [`RootRotationRecord`], publishes the
     /// new [`RootRecord`], re-certifies active root-issued devices and
     /// revocations under `new_account.root()`, updates the local root pin, and
-    /// re-wraps account-key envelopes for all openable writable vaults.
+    /// wraps every vault key this device holds, of past epochs too, to the
+    /// new account key in all openable writable vaults.
     pub async fn rotate_root_key(
         &self,
         old_account: &AccountKeys,
@@ -573,18 +617,27 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
         let new_acct_kem = new_account.account().public_key();
         for vault in self.list_vaults().await? {
-            if let Ok(view) = self.open_for_write(&vault).await
-                && view
-                    .log
-                    .members()
-                    .get(&self.me.did)
-                    .copied()
-                    .is_some_and(Role::can_write)
-                && let Ok(key) = view.current_key()
+            // Opened as for reading: a vault that waits for a sweep refuses
+            // edits, but its keys must still move to the new account key.
+            let Ok(view) = self.open_vault(&vault).await else {
+                continue;
+            };
+            if !view
+                .log
+                .members()
+                .get(&self.me.did)
+                .copied()
+                .is_some_and(Role::can_write)
             {
+                continue;
+            }
+            for (&epoch, key) in &view.keys {
+                if view.log.role_during(&self.me.did, epoch).is_none() {
+                    continue;
+                }
                 let env = vault::wrap_key(
                     &vault,
-                    view.epoch(),
+                    epoch,
                     key,
                     &Recipient {
                         did: &self.me.did,
@@ -594,12 +647,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     &self.author(),
                     self.me.device.signer(),
                 )?;
-                let rkey = crate::records::EnvelopeRecord::rkey_for(
-                    view.epoch(),
-                    &self.me.did,
-                    None,
-                    &env.author.device,
-                );
+                let rkey = EnvelopeRecord::rkey_for(epoch, &self.me.did, None, &env.author.device);
                 self.put_record(&vault, &Self::record(nsid::ENVELOPE, rkey, &env))
                     .await?;
             }

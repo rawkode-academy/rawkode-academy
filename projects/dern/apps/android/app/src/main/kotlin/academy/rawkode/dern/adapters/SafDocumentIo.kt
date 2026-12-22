@@ -111,7 +111,7 @@ class SafDocumentIo(
         /** Write, truncating whatever the document held. */
         const val WRITE_TRUNCATE_MODE = "wt"
 
-        internal const val TOO_LARGE_TEXT = "This file is larger than 50 MB."
+        internal const val TOO_LARGE_TEXT = "This file is larger than 64 MB."
         internal const val READ_FAILED_TEXT = "The file could not be read."
         internal const val WRITE_FAILED_TEXT = "The file could not be written."
         internal const val NO_PICKER_TEXT = "No app on this device can pick a document."

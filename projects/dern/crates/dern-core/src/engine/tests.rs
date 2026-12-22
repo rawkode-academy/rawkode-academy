@@ -6333,14 +6333,9 @@ async fn discovered_invites_take_role_and_expiry_from_the_membership_log() {
 
 #[tokio::test]
 async fn rotating_recovery_removes_expired_grants_instead_of_wrapping_them() {
-    use crate::passkey::{
-        PasskeyCreateRequest, PasskeyGetRequest, create_credential, get_assertion,
-    };
-    use crate::recovery_prf::Challenge;
-    use zeroize::Zeroizing;
     let net = MemoryNetwork::new();
     let did = "did:plc:alice";
-    let (rp, origin) = ("example.com", "https://example.com");
+    let rp = "example.com";
     let time = FixedClock(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
         SystemClock.now(),
     )));
@@ -6367,27 +6362,8 @@ async fn rotating_recovery_removes_expired_grants_instead_of_wrapping_them() {
     time.0
         .store(expires_at + 1, std::sync::atomic::Ordering::SeqCst);
 
-    let mut request = PasskeyCreateRequest::new(
-        rp,
-        origin,
-        Bytes(vec![42; 16]),
-        "alice",
-        Bytes(vec![55; 32]),
-    );
-    request.pub_key_cred_params = vec![-7];
-    let credential = create_credential(&request, 1_700_000_100).unwrap();
-    let challenge = Challenge::new(did, rp, origin);
-    let get = PasskeyGetRequest::new(rp, origin, Bytes::from(challenge.nonce()));
-    let assertion = get_assertion(&credential.credential, &get).unwrap();
-    let factor = challenge
-        .finish(
-            &credential.public_key_cose,
-            &assertion,
-            Zeroizing::new(vec![42; 32]),
-        )
-        .unwrap();
     let outcome = alice
-        .rotate_recovery(&keys, rp, &[factor], None)
+        .rotate_recovery(&keys, rp, &[recovery_factor(did, rp)], None)
         .await
         .unwrap();
     assert!(outcome.rotated.contains(&team), "{:?}", outcome.failed);
@@ -6399,38 +6375,170 @@ async fn rotating_recovery_removes_expired_grants_instead_of_wrapping_them() {
     assert!(bob.open_vault(&team).await.is_err());
 }
 
-#[tokio::test]
-async fn superseded_recovery_is_deleted_even_when_the_root_rotation_fails_late() {
+/// A recovery passkey of `did`, already checked.
+fn recovery_factor(did: &str, rp: &str) -> crate::recovery_prf::Factor {
     use crate::passkey::{
         PasskeyCreateRequest, PasskeyGetRequest, create_credential, get_assertion,
     };
-    use crate::recovery_prf::{Challenge, RecoverySet};
     use zeroize::Zeroizing;
+    let origin = format!("https://{rp}");
+    let mut request =
+        PasskeyCreateRequest::new(rp, &origin, Bytes(vec![42; 16]), did, Bytes(vec![55; 32]));
+    request.pub_key_cred_params = vec![-7];
+    let credential = create_credential(&request, 1_700_000_100).unwrap();
+    let challenge = crate::recovery_prf::Challenge::new(did, rp, &origin);
+    let get = PasskeyGetRequest::new(rp, &origin, Bytes::from(challenge.nonce()));
+    let assertion = get_assertion(&credential.credential, &get).unwrap();
+    challenge
+        .finish(
+            &credential.public_key_cose,
+            &assertion,
+            Zeroizing::new(vec![42; 32]),
+        )
+        .unwrap()
+}
+
+/// Which epochs of `vault` the account key `keys` opens, from every envelope
+/// the host stores.
+async fn epochs_opened_by(
+    engine: &TestEngine,
+    vault: &VaultRef,
+    did: &str,
+    keys: &AccountKeys,
+) -> BTreeSet<u64> {
+    let snapshot = engine.net.snapshot(vault, None).await.unwrap();
+    snapshot
+        .repos
+        .iter()
+        .flat_map(|repo| &repo.records)
+        .filter(|raw| raw.collection == nsid::ENVELOPE)
+        .map(|raw| raw.parse::<crate::records::EnvelopeRecord>().unwrap())
+        .filter(|env| env.recipient_did == did && env.recipient_device.is_none())
+        .filter(|env| crate::vault::open_envelope(env, keys.account()).is_ok())
+        .map(|env| env.epoch)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_replaced_account_key_opens_none_of_the_accounts_vaults() {
     let net = MemoryNetwork::new();
     let did = "did:plc:alice";
-    let (rp, origin) = ("example.com", "https://example.com");
-    let (alice, keys) = account(&net, did).await;
-    let factor = || {
-        let mut request = PasskeyCreateRequest::new(
-            rp,
-            origin,
-            Bytes(vec![42; 16]),
-            "alice",
-            Bytes(vec![55; 32]),
+    let (laptop, old) = account(&net, did).await;
+    let (root, certifier) = laptop.vouching_certifier().await.unwrap();
+    let phone = engine_for(&net, pair(&laptop, certifier, root, "phone").await.unwrap()).await;
+    let vault = laptop
+        .create_vault("Work", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    laptop
+        .put_item(&vault, login("aws", "first"))
+        .await
+        .unwrap();
+    // The phone wraps the second epoch, so not every envelope is the
+    // laptop's own to overwrite.
+    assert_eq!(phone.rotate(&vault).await.unwrap(), 2);
+    assert_eq!(
+        epochs_opened_by(&laptop, &vault, did, &old).await,
+        BTreeSet::from([1, 2])
+    );
+
+    let rp = "example.com";
+    let outcome = laptop
+        .rotate_recovery(&old, rp, &[recovery_factor(did, rp)], None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.failed, []);
+    assert_eq!(outcome.shared, []);
+    for vault in [&vault, &personal(did)] {
+        assert_eq!(
+            epochs_opened_by(&laptop, vault, did, &old).await,
+            BTreeSet::new()
         );
-        request.pub_key_cred_params = vec![-7];
-        let credential = create_credential(&request, 1_700_000_100).unwrap();
-        let challenge = Challenge::new(did, rp, origin);
-        let get = PasskeyGetRequest::new(rp, origin, Bytes::from(challenge.nonce()));
-        let assertion = get_assertion(&credential.credential, &get).unwrap();
-        challenge
-            .finish(
-                &credential.public_key_cose,
-                &assertion,
-                Zeroizing::new(vec![42; 32]),
-            )
-            .unwrap()
-    };
+    }
+
+    // Both devices still open every epoch, so no history was lost.
+    for device in [&laptop, &phone] {
+        let view = device.open_vault(&vault).await.unwrap();
+        assert_eq!(view.keys.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(view.replaced_account_keys.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_new_account_key_opens_the_epochs_before_it() {
+    let net = MemoryNetwork::new();
+    let did = "did:plc:alice";
+    let (alice, old) = account(&net, did).await;
+    let vault = personal(did);
+    alice.put_item(&vault, login("aws", "first")).await.unwrap();
+    alice.rotate(&vault).await.unwrap();
+    let new = AccountKeys::generate();
+    alice.rotate_root_key(&old, &new).await.unwrap();
+    assert_eq!(
+        epochs_opened_by(&alice, &vault, did, &new).await,
+        BTreeSet::from([1, 2])
+    );
+}
+
+#[tokio::test]
+async fn an_owner_learns_that_a_members_old_account_key_still_opens_the_vault() {
+    let net = MemoryNetwork::new();
+    let did = "did:plc:bob";
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let (bob, old) = account(&net, did).await;
+    introduce(&alice, &bob).await;
+    let team = alice
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice.put_item(&team, login("aws", "pw")).await.unwrap();
+    alice.share(&team, did, Role::Writer, None).await.unwrap();
+    bob.join_vault(&team, None).await.unwrap();
+    let view = alice.open_vault(&team).await.unwrap();
+    assert!(view.replaced_account_keys.is_empty());
+
+    let rp = "example.com";
+    let outcome = bob
+        .rotate_recovery(&old, rp, &[recovery_factor(did, rp)], None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.failed, []);
+    assert_eq!(outcome.shared, std::slice::from_ref(&team));
+
+    // Only the owner can replace the envelope in the owner's repo, and is
+    // told to; until then the vault stays usable.
+    let view = alice.open_vault(&team).await.unwrap();
+    assert_eq!(view.replaced_account_keys, BTreeSet::from([did.to_owned()]));
+    assert!(view.warnings.iter().any(|w| w.contains("sweep --auto")));
+    alice.put_item(&team, login("gcp", "pw")).await.unwrap();
+
+    let swept = alice.sweep_auto(&team).await.unwrap();
+    assert!(swept.rotated_for_replaced_keys && !swept.rotated_for_revocations);
+    assert_eq!(swept.new_epoch, Some(2));
+    assert!(
+        !epochs_opened_by(&alice, &team, did, &old)
+            .await
+            .contains(&2)
+    );
+    for engine in [&alice, &bob] {
+        let view = engine.open_vault(&team).await.unwrap();
+        assert!(view.replaced_account_keys.is_empty());
+        assert!(view.item("gcp").is_ok());
+    }
+    assert_eq!(
+        alice.sweep_auto(&team).await.unwrap(),
+        crate::engine::SweepOutcome::default()
+    );
+}
+
+#[tokio::test]
+async fn superseded_recovery_is_deleted_even_when_the_root_rotation_fails_late() {
+    use crate::recovery_prf::RecoverySet;
+    let net = MemoryNetwork::new();
+    let did = "did:plc:alice";
+    let rp = "example.com";
+    let (alice, keys) = account(&net, did).await;
+    let factor = || recovery_factor(did, rp);
     let personal = TestEngine::personal_vault(did).unwrap();
     let recovery_rkeys = || {
         let mut rkeys = Vec::new();

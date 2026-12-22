@@ -258,8 +258,8 @@ interface DocumentIo {
     suspend fun pickForOpen(mimeTypes: List<String>): BoundedBytes?
 
     companion object {
-        /** The largest document Dern reads: 50 MB. */
-        const val MAXIMUM_DOCUMENT_BYTES: Int = 50 * 1024 * 1024
+        /** The largest document Dern reads: 64 MB, the size limit of a phone's own backups. */
+        const val MAXIMUM_DOCUMENT_BYTES: Int = 64 * 1024 * 1024
     }
 }
 

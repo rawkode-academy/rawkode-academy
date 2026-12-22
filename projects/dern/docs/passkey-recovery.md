@@ -57,6 +57,8 @@ number. Keep the raw assertion and client data private.
 - Use `dern device rotate-root --credentials 2` to replace the whole
   recovery set. Verify a current credential and enrol replacements.
   Record the new anchor independently. Revoke compromised devices too.
+  Ask the owner of each shared vault Dern lists to rotate its key: the old
+  account key opens it until then.
 
 ## Managing recovery passkeys
 

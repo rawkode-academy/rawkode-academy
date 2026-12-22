@@ -241,7 +241,7 @@ dern passwd                                     # rekey local keyring passphrase
 dern account list
 dern account current
 dern account switch <did-or-label>
-dern account remove <did-or-label>
+dern account remove <did-or-label>              # asks first: deletes this device's keys for it
 dern account purge-pds --dry-run                # inspect Dern records/spaces on PDS
 dern account purge-pds --confirm <did>          # delete all Dern PDS data (or --handle on fresh device)
 dern anchor                                     # print <did>#<fingerprint> trust anchor
@@ -306,7 +306,7 @@ dern vault invite-link api-prod
 dern vault join-link "dern://join/..."
 dern vault invites
 dern vault members api-prod
-dern vault sweep --auto                         # remove expired grants & rotate for revocations
+dern vault sweep --auto                         # remove expired grants & rotate for revoked devices and replaced account keys
 dern vault unshare api-prod alice.example.com
 dern vault rotate api-prod
 dern vault compact api-prod --retention 30d

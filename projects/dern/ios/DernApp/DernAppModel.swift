@@ -1427,7 +1427,7 @@ public final class DernAppModel {
             return "Recovery updated. Save the new fingerprint independently."
         }
         return "Recovery updated. Save the new fingerprint independently. "
-            + "These vaults were not rotated; rotate them again: "
+            + "These vaults still need a key rotation: "
             + failedVaults.joined(separator: "; ")
     }
 

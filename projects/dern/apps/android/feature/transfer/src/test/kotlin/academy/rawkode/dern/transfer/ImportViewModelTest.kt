@@ -127,11 +127,11 @@ class ImportViewModelTest {
 
     @Test
     fun aFileOverFiftyMegabytesIsRefusedWithTheReadersError() {
-        harness.documents.openFailure = DernFailure.Failed("This file is larger than 50 MB.")
+        harness.documents.openFailure = DernFailure.Failed("This file is larger than 64 MB.")
 
         viewModel.chooseFile()
 
-        assertEquals("This file is larger than 50 MB.", viewModel.state.value.errorMessage)
+        assertEquals("This file is larger than 64 MB.", viewModel.state.value.errorMessage)
         assertNull(viewModel.state.value.selection)
         assertFalse(viewModel.holdsData)
     }

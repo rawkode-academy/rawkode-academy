@@ -124,6 +124,16 @@ credential. Each retained credential protects newly generated account keys
 after rotation. Replacing the sole credential requires proving it and enrolling
 a verified successor. Removing the sole credential is forbidden.
 
+After a root rotation the device wraps every vault key it holds, of past
+epochs too, to the new account key, rotates the vaults the account owns, and
+deletes the account's own envelopes for the old account key. An envelope for
+an epoch whose key the device does not hold stays, because nothing replaces
+it. In a vault another account owns, the owner's envelope for the old key
+opens the current epoch until the owner rotates. A member who can write leaves
+an envelope of their own there, which tells the owner: the vault warns, stays
+usable, and `dern vault sweep --auto` rotates it. A member who can only read
+cannot leave one, so Dern asks that member to tell the owner.
+
 On an enrolled device, `Engine::replace_passkeys` requires a fresh proof from
 the current set and at least one verified replacement. It rejects travel mode
 and requires authority over every known vault. It stages and verifies the

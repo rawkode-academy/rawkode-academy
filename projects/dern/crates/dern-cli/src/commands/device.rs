@@ -580,6 +580,13 @@ async fn rotate_root(ctx: &Ctx, credentials: u8) -> Result<i32> {
     println!("Rotated account root key (seq {}).", outcome.record.seq);
     let anchor = engine.trust_anchor().await?;
     println!("New trust anchor: {anchor}");
+    for vault in &outcome.shared {
+        eprintln!(
+            "note: the old account key still opens the shared vault {}; ask its owner ({}) to run `dern vault rotate` on it",
+            sanitize_terminal(vault.as_str()),
+            sanitize_terminal(vault.authority())
+        );
+    }
     for (vault, why) in &outcome.failed {
         eprintln!(
             "warning: {} was not rotated ({}); run `dern vault rotate` on it",

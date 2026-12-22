@@ -471,7 +471,7 @@ class ItemDetailViewModel(
     }
 
     /**
-     * Lets the user pick a file (at most 50 MB, read through a bounded
+     * Lets the user pick a file (at most 32 MB, read through a bounded
      * stream) and attaches it encrypted. Its bytes are zeroed afterwards.
      */
     override fun attachFile() {

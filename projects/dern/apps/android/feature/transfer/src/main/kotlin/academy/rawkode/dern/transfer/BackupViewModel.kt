@@ -166,7 +166,7 @@ class BackupViewModel(
         }
     }
 
-    /** Asks for a `.dern-backup` file (50 MB at most) and reads its header. */
+    /** Asks for a `.dern-backup` file (64 MB at most) and reads its header. */
     fun chooseBackupFile() {
         if (busy) return
         mutableState.update { it.copy(errorMessage = null, restored = null) }

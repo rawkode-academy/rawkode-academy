@@ -113,7 +113,7 @@ fun ImportScreen(viewModel: ImportViewModel) {
     TransferPage {
         TransferSection(
             title = "Choose what to import",
-            description = "Pick an export file (up to 50 MB), or paste CSV, JSON or .env text.",
+            description = "Pick an export file (up to 64 MB), or paste CSV, JSON or .env text.",
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { viewModel.chooseFile(preferOnePassword = true) }, enabled = !state.busy) {

@@ -11,6 +11,7 @@ struct ItemDetailView: View {
     @State private var showingEditor = false
     @State private var showingShare = false
     @State private var confirmTrash = false
+    @State private var attachmentToDelete: AttachmentSummary?
     @State private var showingAttachmentPicker = false
     @State private var previewedAttachment: (AttachmentSummary, Data)?
     @State private var exportAttachmentData: (String, Data)?
@@ -251,17 +252,12 @@ struct ItemDetailView: View {
                     }
                     .swipeActions(edge: .trailing) {
                         if canWrite {
-                            Button(role: .destructive) {
-                                Task {
-                                    await model.deleteAttachment(
-                                        vaultRef: vault.reference,
-                                        nameOrId: detail.itemId.isEmpty ? detail.name : detail.itemId,
-                                        blobId: att.blobId
-                                    )
-                                }
+                            Button {
+                                attachmentToDelete = att
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
+                            .tint(.red)
                         }
                     }
                 }
@@ -350,6 +346,27 @@ struct ItemDetailView: View {
             Button(detail.vault != vault.reference ? "Remove Link" : "Move to Trash", role: .destructive) {
                 Task { await model.trashOrUnlinkItem(vault: vault, detail: detail) }
             }
+        }
+        .confirmationDialog(
+            "Delete attachment?",
+            isPresented: Binding(
+                get: { attachmentToDelete != nil },
+                set: { if !$0 { attachmentToDelete = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: attachmentToDelete
+        ) { att in
+            Button("Delete", role: .destructive) {
+                Task {
+                    await model.deleteAttachment(
+                        vaultRef: vault.reference,
+                        nameOrId: detail.itemId.isEmpty ? detail.name : detail.itemId,
+                        blobId: att.blobId
+                    )
+                }
+            }
+        } message: { att in
+            Text("“\(att.filename)” will be removed from this item.")
         }
         .fileImporter(
             isPresented: $showingAttachmentPicker,

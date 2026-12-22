@@ -2046,8 +2046,9 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func shareVaultWithReauth(vault: String, did: String, role: String, expiresIn: UInt64?, reauth: ReauthTicket?) async throws  -> ShareInvite
     
     /**
-     * Removes members whose time is up, rotating the key if anyone was
-     * removed. Returns who was removed.
+     * Removes members whose time is up. Rotates the key if anyone was
+     * removed, or if a member's revoked device or replaced account key still
+     * opens the vault. Returns who was removed.
      */
     func sweepVault(vault: String) async throws  -> [String]
     
@@ -5222,8 +5223,9 @@ open func shareVaultWithReauth(vault: String, did: String, role: String, expires
 }
     
     /**
-     * Removes members whose time is up, rotating the key if anyone was
-     * removed. Returns who was removed.
+     * Removes members whose time is up. Rotates the key if anyone was
+     * removed, or if a member's revoked device or replaced account key still
+     * opens the vault. Returns who was removed.
      */
 open func sweepVault(vault: String)async throws  -> [String]  {
     return
@@ -13351,8 +13353,8 @@ public struct RecoveryPasskeyResult: Equatable, Hashable {
      */
     public var handle: String?
     /**
-     * Owned vaults whose keys could not be rotated after the change took
-     * effect (`vault: reason`). Rotate them again.
+     * Vaults whose keys still have to be rotated after the change took
+     * effect (`vault: reason`), by this account or by their owner.
      */
     public var failedVaults: [String]
 
@@ -13363,8 +13365,8 @@ public struct RecoveryPasskeyResult: Equatable, Hashable {
          * The verified passkey's handle, for a test. Edits return none.
          */handle: String?, 
         /**
-         * Owned vaults whose keys could not be rotated after the change took
-         * effect (`vault: reason`). Rotate them again.
+         * Vaults whose keys still have to be rotated after the change took
+         * effect (`vault: reason`), by this account or by their owner.
          */failedVaults: [String]) {
         self.handle = handle
         self.failedVaults = failedVaults
@@ -20491,7 +20493,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_share_vault_with_reauth() != 32102) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_sweep_vault() != 26128) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_sweep_vault() != 29472) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_unshare_vault() != 21973) {

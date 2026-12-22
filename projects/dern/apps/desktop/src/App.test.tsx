@@ -111,6 +111,19 @@ describe('Dern Desktop UI', () => {
     expect(screen.queryByText('Moved item to Trash')).not.toBeInTheDocument();
   });
 
+  it('asks before it deletes an attachment', async () => {
+    const api = createPreviewHost();
+    const remove = vi.spyOn(api, 'deleteAttachment');
+    await unlock(api);
+    fireEvent.click(await screen.findByText('GitHub'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete github-recovery-codes.txt' }));
+    expect(remove).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Delete' }));
+    await waitFor(() => expect(screen.queryByText('github-recovery-codes.txt')).not.toBeInTheDocument());
+    expect(remove).toHaveBeenCalledOnce();
+  });
+
   it('never shows a value revealed for one item on another', async () => {
     const api = createPreviewHost();
     let answer: (value: { value: string }) => void = () => {};
