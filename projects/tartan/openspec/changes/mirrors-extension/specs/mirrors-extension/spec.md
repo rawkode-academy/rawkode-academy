@@ -1,0 +1,40 @@
+## ADDED Requirements
+
+### Requirement: Mirrors are configured in the repository's CUE
+The extension SHALL read `settings.mirrors: <name>: {url, push?, host_key?}` from the repository's `tartan.cue`. `url` SHALL be an SSH remote. `push` SHALL be `"fast-forward"` or `"force"`, and `"fast-forward"` when left out. Invalid settings SHALL be refused with a message naming the mirror.
+
+#### Scenario: One line for GitHub
+- **WHEN** the settings are `mirrors: github: url: "git@github.com:acme/web.git"`
+- **THEN** the repository has one fast-forward mirror and no other configuration is needed
+
+### Requirement: Fast-forward mirrors reject conflicts
+With `push: "fast-forward"`, the extension SHALL push new branches and tags and move branches forward. It SHALL NOT overwrite or delete anything on the mirror.
+
+#### Scenario: Commit made on the mirror
+- **WHEN** GitHub's `main` has a commit Tartan's `main` lacks
+- **THEN** GitHub's `main` is unchanged, the mirror is `diverged` naming `main`, and other branches are still pushed
+
+#### Scenario: Branch deleted in Tartan
+- **WHEN** a branch is deleted in Tartan
+- **THEN** it stays on the mirror
+
+### Requirement: Force mirrors are exact copies
+With `push: "force"`, the extension SHALL overwrite the mirror's branches and tags with the repository's and delete those the repository lacks.
+
+#### Scenario: Commit made on the mirror
+- **WHEN** GitHub's `main` has a commit Tartan's `main` lacks
+- **THEN** GitHub's `main` becomes Tartan's
+
+### Requirement: Mirrors stay in step
+The extension SHALL push after every branch or tag update, and every 10 minutes SHALL push everything again to catch up.
+
+#### Scenario: Missed push
+- **WHEN** a branch moved while the forge was down
+- **THEN** the next sweep pushes it
+
+### Requirement: Status is in Settings
+The repository's Settings tab SHALL show each mirror's deploy key, push mode, state, last attempt, last time in step, and each refused branch with its time, reason and the server's error lines. A `status` tool SHALL return the same through the hosted MCP.
+
+#### Scenario: Deploy key missing
+- **WHEN** GitHub refuses the key
+- **THEN** the mirror is `failed` with a reminder to add the deploy key with write access
