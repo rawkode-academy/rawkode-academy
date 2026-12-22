@@ -91,12 +91,15 @@ impl std::fmt::Debug for SharedGrant {
 
 /// The OAuth scopes Dern asks for. The public repository is only ever
 /// touched to delete records a client from before the identity space left
-/// there, when the account is purged.
+/// there, when the account is purged. `blob:` admits
+/// `com.atproto.repo.uploadBlob` for encrypted attachment chunks, which Dern
+/// always sends as `application/octet-stream`.
 #[must_use]
 pub fn scope() -> String {
     format!(
         "atproto repo:{root}?action=delete repo:{root_rotation}?action=delete \
          repo:{device}?action=delete repo:{revocation}?action=delete \
+         blob:application/octet-stream \
          space:{identity}?authority=*&collection={root}&collection={root_rotation}\
          &collection={device}&collection={revocation}&collection={identity_head}\
          &manage=create&manage=update&manage=delete \
@@ -1588,6 +1591,15 @@ mod tests {
             "space:academy.rawkode.dern.introduction?authority=*\
              &collection=academy.rawkode.dern.introductionMessage"
         ));
+        assert!(
+            s.split_ascii_whitespace()
+                .any(|t| t == "blob:application/octet-stream"),
+            "missing blob upload scope: {s}"
+        );
+        assert!(
+            !s.contains("blob:*/*"),
+            "blob scope names only octet-stream"
+        );
         assert!(!s.contains("transition:"), "no blanket grants");
     }
 
@@ -1660,7 +1672,7 @@ mod tests {
         let mut reordered = ok;
         reordered["scope"] = json!(format!(
             "space:{}?manage=delete&manage=create&collection={} \
-             repo:{}?action=delete repo:{}?action=delete repo:{}?action=delete repo:{}?action=delete \
+             repo:{}?action=delete repo:{}?action=delete blob:application/octet-stream repo:{}?action=delete repo:{}?action=delete \
              space:{}?manage=delete&manage=update&manage=create&collection={}&collection={}&collection={}&collection={}&collection={}&authority=* \
              space:{}?manage=delete&manage=update&manage=create&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&authority=* \
              space:{}?manage=update&manage=delete&manage=create&authority=*&collection={} \

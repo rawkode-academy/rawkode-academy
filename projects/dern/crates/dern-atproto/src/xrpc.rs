@@ -327,7 +327,7 @@ fn map_error_response(nsid: &str, status: StatusCode, text: &str) -> Error {
     let code = err.error.unwrap_or_default();
     let message = err.message.unwrap_or_default();
     let mut detail = format!("{nsid}: {code} {message}");
-    if message.contains("Bad token scope") {
+    if message.contains("Bad token scope") || message.contains("Missing required scope") {
         detail.push_str(
             " (atproto spaces refuse app passwords: sign in with OAuth, \
              or with the account password on a test network; if you signed \
