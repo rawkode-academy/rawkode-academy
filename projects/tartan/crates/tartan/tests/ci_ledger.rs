@@ -16,9 +16,10 @@ use tartan::{GatewayState, RegistryStore, router};
 use tartan_config::deployment::{CiBackendConfig, CiDeploymentConfig, Readers};
 use tartan_forge::ci::{FakeRunnerBackend, FakeScript, FakeTaskResult};
 use tartan_forge::{
-    CiAdmissionsStatus, CiCheckView, CiRunDetail, CiRunSummary, DispatchCiReply, Extensions,
-    GitHost, IngestRefUpdate, ManualDispatchCi, ReadEvents, ReconcileCi, RecordRefEvents, RefEvent,
-    Services, ci_control_handle, ci_ledger_handle, install_services, register_actors, repo_handle,
+    AcquireCiSlot, CiAdmissionsStatus, CiCheckView, CiRunDetail, CiRunSummary, DispatchCiReply,
+    Extensions, GitHost, IngestRefUpdate, ManualDispatchCi, ReadEvents, ReconcileCi,
+    RecordRefEvents, RefEvent, ReleaseCiSlot, Services, SlotAcquireResult, ci_control_handle,
+    ci_ledger_handle, install_services, register_actors, repo_handle,
 };
 use tartan_identity_api::TokenScope;
 
@@ -1678,7 +1679,8 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv) {
         .expect("status");
     assert_eq!(ctrl_released.active_slots, 0);
 
-    // 4. Lost concurrency lease during renewal (`RenewCiSlot -> false`) must cancel/abort the
+    // 4. A ledger that stalls past its lease keeps the slot while no other attempt has taken
+    //    it; a lease another attempt displaced (`RenewCiSlot -> false`) must cancel/abort the
     //    running attempt and reap its instance rather than violating `max_concurrent`.
     env.fake.push_script(FakeScript::Hanging);
     let DispatchCiReply::Created(lost_detail) = ledger
@@ -1691,7 +1693,7 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv) {
             base_sha: None,
             no_base_reason: Some("manual".into()),
             idempotency_key: None,
-            deadline_secs: None,
+            deadline_secs: Some(1_800),
             policy_revision: None,
             trust_tier: None,
             requested_by: "alice".into(),
@@ -1703,10 +1705,41 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv) {
         panic!("expected Created for lease-lost");
     };
     env.reconcile(&env.repo_id, false).await; // queued -> running
-    // Advance clock past LEASE_TTL_MS (120s) without advancing past deadline_secs (300s), so
-    // CiControl prunes the expired lease and RenewCiSlot returns `Ok(false)`.
-    env.clock.advance(Duration::from_secs(130));
+    // The ledger misses its whole renewal window (LEASE_TTL_MS is 300s). Nothing else wanted
+    // the slot, so the next reconcile renews it and the build carries on.
+    env.clock.advance(Duration::from_secs(310));
     env.reconcile(&env.repo_id, false).await;
+    let stalled: CiRunDetail = env
+        .get_run(&env.writer_token, &lost_detail.run.run_id)
+        .await
+        .json()
+        .await
+        .expect("stalled");
+    assert_eq!(stalled.attempts[0].state, "running");
+
+    // Stalled again, and this time another attempt acquires a slot first: acquiring prunes the
+    // expired lease, so RenewCiSlot returns `Ok(false)` and the attempt is cancelled.
+    env.clock.advance(Duration::from_secs(310));
+    let control = ci_control_handle(&env.client).expect("ctrl");
+    let competitor = control
+        .send(AcquireCiSlot {
+            repo_id: env.repo_id.clone(),
+            run_id: "run_competitor".into(),
+            attempt_id: "att_competitor".into(),
+            lease_token: "lease_competitor".into(),
+            lease_ttl_ms: 300_000,
+            pool: None,
+        })
+        .await
+        .expect("acquire competitor");
+    assert!(matches!(competitor, SlotAcquireResult::Acquired { .. }));
+    env.reconcile(&env.repo_id, false).await;
+    control
+        .send(ReleaseCiSlot {
+            lease_token: "lease_competitor".into(),
+        })
+        .await
+        .expect("release competitor");
 
     let lost_done: CiRunDetail = env
         .get_run(&env.writer_token, &lost_detail.run.run_id)
