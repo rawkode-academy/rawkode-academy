@@ -1,16 +1,29 @@
 package tartan
 
-// Tartan's configuration for this repository: the Issues extension, with the repository's
-// GitHub labels as a `labels` property so imported issues keep them. Every cuenv project gets
-// the same Issues as its own (`projects`), so issues can be moved to the project they belong
-// to. The repository is already a CUE module (cuenv), so this spells the installation out
-// rather than importing tartan.rawkode.academy/issues.
+// Tartan's configuration for this repository: the Issues extension, with a `type` for every
+// issue, and the repository's GitHub labels as a `labels` property so imported issues keep
+// them. Every cuenv project gets the same Issues as its own (`projects`), so issues can be
+// moved to the project they belong to. The repository is already a CUE module (cuenv), so this
+// spells the installation out rather than importing tartan.rawkode.academy/issues.
 let issues = extensions."issues.tartan.rawkode.academy"
 
 extensions: "issues.tartan.rawkode.academy": {
 	id:      "issues.tartan.rawkode.academy"
 	version: "0.11.0"
 	settings: properties: {
+		// What an issue is. No default: an issue without one has not been sorted yet.
+		type: {
+			name:  "type"
+			kind:  "select"
+			label: "Type"
+			options: ["idea", "feature", "bug", "task"]
+			labels: {
+				idea:    "Idea"
+				feature: "Feature"
+				bug:     "Bug"
+				task:    "Task"
+			}
+		}
 		labels: {
 			name:  "labels"
 			kind:  "multiselect"
