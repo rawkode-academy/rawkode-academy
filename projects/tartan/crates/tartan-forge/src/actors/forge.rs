@@ -93,8 +93,9 @@ pub enum Recipient {
     Installation {
         /// The installation.
         installation_id: String,
-        /// The event types it receives.
-        pattern: EventPattern,
+        /// The event types it receives, in one delivery: it reads each source in order and
+        /// remembers one place in it.
+        patterns: Vec<EventPattern>,
         /// The repository it is installed on.
         repo_id: String,
         /// The pool its actor was created in.
@@ -114,10 +115,8 @@ impl Recipient {
         match self {
             Self::Store { subscriber } => subscriber.name.to_string(),
             Self::Installation {
-                installation_id,
-                pattern,
-                ..
-            } => format!("installation:{installation_id}:{pattern}"),
+                installation_id, ..
+            } => format!("installation:{installation_id}"),
             // Subscriber names are slugs, which cannot start with `_`.
             Self::Inbox => "_inbox".to_owned(),
         }
@@ -147,12 +146,10 @@ pub enum RecipientCursor {
         /// Last subscriber slug returned on the previous page.
         after_name: String,
     },
-    /// Continue scanning `installation_subscriptions` strictly after `(after_installation_id, after_pattern)`.
+    /// Continue scanning `installation_subscriptions` strictly after `after_installation_id`.
     Installations {
         /// Last installation id returned on the previous page.
         after_installation_id: String,
-        /// Last event pattern returned on the previous page.
-        after_pattern: String,
     },
 }
 
@@ -1036,110 +1033,69 @@ async fn scoped_recipients(
             recipients: list,
             next_cursor: Some(RecipientCursor::Installations {
                 after_installation_id: String::new(),
-                after_pattern: String::new(),
             }),
         });
     }
 
     let own_installation = query.source.strip_prefix("extension:");
-    let fetch = i64::try_from(remaining + 1)?;
-    let (sql, params) = match (own_installation, &stage) {
-        (
-            Some(own),
-            Some(RecipientCursor::Installations {
-                after_installation_id,
-                after_pattern,
-            }),
-        ) => (
-            "SELECT installation_id, pattern, repo_id, pool, project
-             FROM installation_subscriptions
-             WHERE repo_id = ? AND project = ? AND installation_id != ?
-               AND (installation_id > ? OR (installation_id = ? AND pattern > ?))
-             ORDER BY installation_id, pattern
-             LIMIT ?",
-            vec![
-                param_text(repo_id),
-                param_text(query.project.as_str()),
-                param_text(own),
-                param_text(after_installation_id.as_str()),
-                param_text(after_installation_id.as_str()),
-                param_text(after_pattern.as_str()),
-                param_integer(fetch),
-            ],
-        ),
-        (Some(own), _) => (
-            "SELECT installation_id, pattern, repo_id, pool, project
-             FROM installation_subscriptions
-             WHERE repo_id = ? AND project = ? AND installation_id != ?
-             ORDER BY installation_id, pattern
-             LIMIT ?",
-            vec![
-                param_text(repo_id),
-                param_text(query.project.as_str()),
-                param_text(own),
-                param_integer(fetch),
-            ],
-        ),
-        (
-            None,
-            Some(RecipientCursor::Installations {
-                after_installation_id,
-                after_pattern,
-            }),
-        ) => (
-            "SELECT installation_id, pattern, repo_id, pool, project
-             FROM installation_subscriptions
-             WHERE repo_id = ?
-               AND (installation_id > ? OR (installation_id = ? AND pattern > ?))
-             ORDER BY installation_id, pattern
-             LIMIT ?",
-            vec![
-                param_text(repo_id),
-                param_text(after_installation_id.as_str()),
-                param_text(after_installation_id.as_str()),
-                param_text(after_pattern.as_str()),
-                param_integer(fetch),
-            ],
-        ),
-        (None, _) => (
-            "SELECT installation_id, pattern, repo_id, pool, project
-             FROM installation_subscriptions
-             WHERE repo_id = ?
-             ORDER BY installation_id, pattern
-             LIMIT ?",
-            vec![param_text(repo_id), param_integer(fetch)],
-        ),
+    let after = match stage {
+        Some(RecipientCursor::Installations {
+            after_installation_id,
+        }) => after_installation_id,
+        _ => String::new(),
     };
-
-    let rows = ctx.sql().query(sql, Some(params)).await?.rows;
-    let has_more = rows.len() > remaining;
-    let mut last_key = None;
-    for row in rows.iter().take(remaining) {
-        let installation_id = text(row, 0)?;
-        let pattern_str = text(row, 1)?;
-        let pattern = pattern_str.parse()?;
-        last_key = Some((installation_id.clone(), pattern_str));
-        list.push(Recipient::Installation {
-            installation_id,
-            pattern,
-            repo_id: text(row, 2)?,
-            pool: optional_text(row, 3)?,
-            project: text(row, 4)?,
-        });
-    }
-    let next_cursor = if has_more {
-        last_key.map(
-            |(after_installation_id, after_pattern)| RecipientCursor::Installations {
-                after_installation_id,
-                after_pattern,
-            },
+    let rows = ctx
+        .sql()
+        .query(
+            &format!(
+                "{INSTALLATION_RECIPIENTS}
+                 WHERE repo_id = ?1 AND installation_id > ?2
+                   AND (?3 IS NULL OR (installation_id != ?3 AND project = ?4))
+                 GROUP BY installation_id ORDER BY installation_id LIMIT ?5"
+            ),
+            Some(vec![
+                param_text(repo_id),
+                param_text(after),
+                param_optional_text(own_installation.map(str::to_owned)),
+                param_text(query.project.as_str()),
+                param_integer(i64::try_from(remaining + 1)?),
+            ]),
         )
-    } else {
-        None
-    };
+        .await?
+        .rows;
+    let has_more = rows.len() > remaining;
+    let mut last = None;
+    for row in rows.iter().take(remaining) {
+        last = Some(text(row, 0)?);
+        list.push(installation_recipient(row)?);
+    }
+    let next_cursor =
+        last.filter(|_| has_more)
+            .map(|after_installation_id| RecipientCursor::Installations {
+                after_installation_id,
+            });
     Ok(ScopedRecipientsPage {
         recipients: list,
         next_cursor,
+    })
+}
+
+/// An installation with all its patterns; the columns [`installation_recipient`] reads.
+const INSTALLATION_RECIPIENTS: &str =
+    "SELECT installation_id, json_group_array(pattern), repo_id, pool, project
+     FROM installation_subscriptions";
+
+fn installation_recipient(row: &[rivetkit::ColumnValue]) -> Result<Recipient> {
+    let patterns: Vec<String> = serde_json::from_str(&text(row, 1)?)?;
+    Ok(Recipient::Installation {
+        installation_id: text(row, 0)?,
+        patterns: patterns
+            .iter()
+            .map(|pattern| Ok(pattern.parse()?))
+            .collect::<Result<_>>()?,
+        repo_id: text(row, 2)?,
+        pool: optional_text(row, 3)?,
+        project: text(row, 4)?,
     })
 }
 
@@ -1148,19 +1104,12 @@ async fn recipients(ctx: &Ctx<Forge>) -> Result<Vec<Recipient>> {
     let result = ctx
         .sql()
         .query(
-            "SELECT installation_id, pattern, repo_id, pool, project
-             FROM installation_subscriptions ORDER BY installation_id, pattern",
+            &format!("{INSTALLATION_RECIPIENTS} GROUP BY installation_id ORDER BY installation_id"),
             None,
         )
         .await?;
     for row in &result.rows {
-        list.push(Recipient::Installation {
-            installation_id: text(row, 0)?,
-            pattern: text(row, 1)?.parse()?,
-            repo_id: text(row, 2)?,
-            pool: optional_text(row, 3)?,
-            project: text(row, 4)?,
-        });
+        list.push(installation_recipient(row)?);
     }
     Ok(list)
 }

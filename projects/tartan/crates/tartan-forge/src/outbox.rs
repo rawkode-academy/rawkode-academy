@@ -287,12 +287,12 @@ impl Outbox {
 
     async fn deliver_to<A: Actor>(&self, ctx: &Ctx<A>, recipient: &Recipient) -> Result<()> {
         let every: EventPattern = ">".parse()?;
-        let (pattern, project) = match recipient {
-            Recipient::Inbox => (&every, ""),
-            Recipient::Store { subscriber } => (&subscriber.pattern, ""),
+        let (patterns, project) = match recipient {
+            Recipient::Inbox => (std::slice::from_ref(&every), ""),
+            Recipient::Store { subscriber } => (std::slice::from_ref(&subscriber.pattern), ""),
             Recipient::Installation {
                 installation_id,
-                pattern,
+                patterns,
                 repo_id,
                 project,
                 ..
@@ -300,7 +300,7 @@ impl Outbox {
                 if !self.reaches(installation_id, repo_id, project) {
                     return Ok(());
                 }
-                (pattern, project.as_str())
+                (patterns.as_slice(), project.as_str())
             }
         };
         let key = recipient.delivery_key();
@@ -312,7 +312,10 @@ impl Outbox {
             };
             let matching: Vec<_> = events
                 .into_iter()
-                .filter(|event| pattern.matches(&event.kind) && self.concerns(&event.data, project))
+                .filter(|event| {
+                    patterns.iter().any(|pattern| pattern.matches(&event.kind))
+                        && self.concerns(&event.data, project)
+                })
                 .collect();
             if !matching.is_empty() {
                 let recipient_kind = match recipient {
@@ -391,7 +394,13 @@ impl Outbox {
         let result = ctx
             .sql()
             .query(
-                "SELECT seq FROM _tartan_deliveries WHERE subscriber = ?",
+                // An installation had a place for each of its patterns, `<key>:<pattern>`,
+                // before it had one: it goes on from the earliest.
+                "SELECT COALESCE(
+                    (SELECT seq FROM _tartan_deliveries WHERE subscriber = ?1),
+                    (SELECT MIN(seq) FROM _tartan_deliveries
+                     WHERE substr(subscriber, 1, length(?1) + 1) = ?1 || ':'),
+                    0)",
                 Some(vec![param_text(subscriber)]),
             )
             .await?;
