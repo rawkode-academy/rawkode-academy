@@ -29,6 +29,17 @@ walgit_env() {
 	mkdir -p "${WALGIT__CACHE__DIR:-/var/lib/tartan/walgit-cache}"
 }
 
+# walgit serves clones with `git upload-pack` and lets it copy runs of stored packs as they are
+# (pack.allowPackReuse=multi in each repository's own configuration). Up to at least Git 2.47 that
+# also copies deltas against objects the client did not ask for, such as those of another branch,
+# and the clone fails with "pack has N unresolved deltas". Fixed by Git 2.56. Settings from the
+# environment win over the repository's.
+walgit_git_config=(
+	"GIT_CONFIG_COUNT=1"
+	"GIT_CONFIG_KEY_0=pack.allowPackReuse"
+	"GIT_CONFIG_VALUE_0=false"
+)
+
 forge_env() {
 	if [[ -n "${TARTAN_CONFIG:-}" && ! -e "$TARTAN_CONFIG" ]]; then
 		fail "TARTAN_CONFIG is $TARTAN_CONFIG, which does not exist; mount the deployment configuration (package forge) there"
@@ -78,7 +89,7 @@ secret() { od -An -tx1 -N32 /dev/urandom | tr -d ' \n'; }
 case "$mode" in
 walgit)
 	walgit_env
-	exec walgit-server
+	exec env "${walgit_git_config[@]}" walgit-server
 	;;
 gateway)
 	forge_env
@@ -145,6 +156,7 @@ all)
 		"TARTAN_GIT_HOST_TOKEN=$TARTAN_GIT_HOST_TOKEN"
 		"TARTAN_S3_ACCESS_KEY=$TARTAN_S3_ACCESS_KEY"
 		"TARTAN_S3_SECRET_KEY=$TARTAN_S3_SECRET_KEY"
+		"${walgit_git_config[@]}"
 	)
 	for var in RUST_LOG SSL_CERT_FILE SSL_CERT_DIR WALGIT_CONFIG; do
 		if [[ -n "${!var:-}" ]]; then

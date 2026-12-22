@@ -18,3 +18,9 @@ extensions: "delivery.tartan.rawkode.academy": {
 	version: "0.1.0"
 	settings: {}
 }
+
+// Tartan's own releases, tagged `tartan/v1.2.0`.
+extensions: "releases.tartan.rawkode.academy": {
+	version: "0.1.0"
+	settings: {}
+}

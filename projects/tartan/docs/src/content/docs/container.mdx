@@ -75,6 +75,8 @@ You set these:
 
 Any walgit setting can be changed with `WALGIT__SECTION__KEY`, such as `WALGIT__CACHE__MAX_BYTES=20GiB`.
 
+The image starts walgit with Git's `pack.allowPackReuse` off. With it on, the Git in this image can send a clone without some of the objects its deltas need, and the clone fails with `pack has N unresolved deltas`. Keep it off when you run walgit with a Git older than 2.56.
+
 ## Volumes
 
 Mount a persistent volume at `/var/lib/tartan`. It holds the Rivet engine's data, which is the forge's database: accounts, the group and repository tree, issues, boards and every other actor's state. Losing it loses all of that, so back it up. Beside it are the Git caches of the forge (`state/`) and walgit (`walgit-cache/`), which can be deleted at any time. Git objects, the CUE registry and extension packages live in the bucket.
