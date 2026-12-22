@@ -1216,6 +1216,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "data-encoding",
+ "der",
  "dern-atproto",
  "dern-core",
  "dern-cue",

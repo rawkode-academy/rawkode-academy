@@ -32,6 +32,7 @@ pub mod protectors;
 pub mod protocol;
 pub mod server;
 pub mod ssh;
+mod ssh_pem;
 
 pub use client::AgentClient;
 pub use clipboard::{

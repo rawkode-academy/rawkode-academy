@@ -252,6 +252,8 @@ printf 'Title,Url,Username,Password,Type\nForum,https://forum.example,carol,foru
 as carol-laptop carol import "$WORK/forum.csv" --format 1p-csv
 [ "$(as carol-laptop carol item get Personal Forum --field password)" = forum-pw ] ||
   fail "an import after a shared vault went away lost an item"
+DERN_BACKUP_PASSWORD=backup-pw as carol-laptop carol export -o "$WORK/carol.dern-backup" 2>&1 | tee "$WORK/export.txt"
+grep -q 'left out this vault' "$WORK/export.txt" || fail "the backup did not say what it lacks"
 
 step "alice: pair a phone through the PDS (the phone shows the code; the laptop vouches)"
 as_tty alice-phone alice device join --name phone > "$WORK/join.txt" 2>&1 &

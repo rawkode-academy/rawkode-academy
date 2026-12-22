@@ -10,6 +10,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+base64 = "0.22"
+dern-agent = { path = "../crates/dern-agent" }
 dern-atproto = { path = "../crates/dern-atproto" }
 dern-core = { path = "../crates/dern-core", features = ["test-support"] }
 dern-cue = { path = "../crates/dern-cue" }

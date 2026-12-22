@@ -46,6 +46,7 @@ use crate::error::{AgentError, Result};
 use crate::ipc::{PeerIdentity, PeerPolicy};
 use crate::protocol::ActionKind;
 use crate::server::{ApprovalHandler, DefaultApprovalHandler};
+use crate::ssh_pem::parse_private_key;
 
 /// Environment variable read by `OpenSSH` clients (`ssh`, `ssh-add`, `ssh-keygen`, `git`).
 pub const SSH_AGENT_ENV: &str = "SSH_AUTH_SOCK";
@@ -392,7 +393,7 @@ pub fn parse_openssh_public_key(line: &str) -> Result<(String, Vec<u8>, String)>
     Ok((pk.algorithm().as_str().to_owned(), blob, comment))
 }
 
-/// Parsed unencrypted `openssh-key-v1` private key holding all secret material
+/// Parsed unencrypted private key holding all secret material
 /// in zeroizing memory via `ssh-key`.
 pub struct SshPrivateKey {
     algorithm: SshKeyAlgorithm,
@@ -428,63 +429,31 @@ impl Drop for SshPrivateKey {
 impl ZeroizeOnDrop for SshPrivateKey {}
 
 impl SshPrivateKey {
-    /// Parses an unencrypted `openssh-key-v1` PEM private key (`ssh-mldsa44-ed25519`,
-    /// `ssh-ed25519`, or `ecdsa-sha2-nistp256`).
-    pub fn from_openssh_pem(pem: &str) -> Result<Self> {
-        let trimmed = Zeroizing::new(pem.trim().to_owned());
+    /// Parses an unencrypted PEM private key (`ssh-mldsa44-ed25519`,
+    /// `ssh-ed25519` or `ecdsa-sha2-nistp256`) in the `OpenSSH` or PKCS#8
+    /// format. PKCS#8 carries no comment.
+    pub fn from_pem(pem: &str) -> Result<Self> {
+        let trimmed = pem.trim();
         if trimmed.is_empty() {
             return Err(AgentError::InvalidRequest(
-                "empty OpenSSH private key PEM".into(),
+                "empty SSH private key PEM".into(),
             ));
         }
         if trimmed.len() > MAX_OPENSSH_PEM_BYTES {
             return Err(AgentError::InvalidRequest(
-                "OpenSSH private key exceeds maximum size".into(),
+                "SSH private key exceeds maximum size".into(),
             ));
         }
 
-        let private_key = PrivateKey::from_openssh(trimmed.as_bytes()).map_err(|err| match err {
-            ssh_key::Error::Encrypted => AgentError::Unsupported(
-                "passphrase-encrypted OpenSSH private keys are not supported; store an unencrypted openssh-key-v1 PEM"
-                    .into(),
-            ),
-            ssh_key::Error::AlgorithmUnsupported { algorithm } => {
-                if matches!(algorithm, Algorithm::Rsa { .. }) {
-                    AgentError::Unsupported(RSA_DEFERRED_MSG.into())
-                } else {
-                    AgentError::Unsupported(format!("unsupported OpenSSH key type {algorithm}"))
-                }
-            }
-            other => AgentError::InvalidRequest(format!("invalid OpenSSH private key: {other}")),
-        })?;
-
-        if private_key.is_encrypted() {
-            return Err(AgentError::Unsupported(
-                "passphrase-encrypted OpenSSH private keys are not supported; store an unencrypted openssh-key-v1 PEM"
-                    .into(),
-            ));
-        }
-
-        let algorithm = match private_key.algorithm() {
+        let inner = parse_private_key(trimmed)?;
+        let public = inner.public_key();
+        let algorithm = match public.algorithm() {
             Algorithm::MlDsa44Ed25519 => SshKeyAlgorithm::Mldsa44Ed25519,
             Algorithm::Ed25519 => SshKeyAlgorithm::Ed25519,
             Algorithm::Ecdsa {
                 curve: EcdsaCurve::NistP256,
             } => {
-                let Some(ssh_key::private::EcdsaKeypair::NistP256 { public, private }) =
-                    private_key.key_data().ecdsa()
-                else {
-                    return Err(AgentError::InvalidRequest(
-                        "malformed NIST P-256 private key".into(),
-                    ));
-                };
-                let signing = P256SigningKey::from_slice(private.as_slice())
-                    .map_err(|_| AgentError::Crypto("invalid NIST P-256 private scalar".into()))?;
-                if signing.verifying_key().to_sec1_point(false).as_bytes() != public.as_ref() {
-                    return Err(AgentError::Crypto(
-                        "P-256 public point does not match private scalar".into(),
-                    ));
-                }
+                check_p256_keypair(&inner)?;
                 SshKeyAlgorithm::EcdsaNistP256
             }
             Algorithm::Rsa { .. } => {
@@ -497,12 +466,12 @@ impl SshPrivateKey {
             }
         };
 
-        let comment_raw = private_key
+        let comment_raw = public
             .comment()
             .as_str()
             .map_err(|_| AgentError::InvalidRequest("SSH key comment is not valid UTF-8".into()))?;
         let comment = decode_comment_str(comment_raw)?;
-        let public_blob = private_key.public_key().to_bytes().map_err(|e| {
+        let public_blob = public.to_bytes().map_err(|e| {
             AgentError::InvalidRequest(format!("encoding SSH public key blob: {e}"))
         })?;
 
@@ -510,7 +479,7 @@ impl SshPrivateKey {
             algorithm,
             public_blob,
             comment,
-            inner: Some(private_key),
+            inner: Some(inner),
         })
     }
 
@@ -574,6 +543,24 @@ impl SshPrivateKey {
             .encode_vec()
             .map_err(|e| AgentError::Crypto(format!("encoding SSH signature blob: {e}")))
     }
+}
+
+/// Refuses a P-256 key whose stored public point is not its own.
+fn check_p256_keypair(key: &PrivateKey) -> Result<()> {
+    let Some(ssh_key::private::EcdsaKeypair::NistP256 { public, private }) = key.key_data().ecdsa()
+    else {
+        return Err(AgentError::InvalidRequest(
+            "malformed NIST P-256 private key".into(),
+        ));
+    };
+    let signing = P256SigningKey::from_slice(private.as_slice())
+        .map_err(|_| AgentError::Crypto("invalid NIST P-256 private scalar".into()))?;
+    if signing.verifying_key().to_sec1_point(false).as_bytes() != public.as_ref() {
+        return Err(AgentError::Crypto(
+            "P-256 public point does not match private scalar".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn decode_comment_str(raw: &str) -> Result<String> {
@@ -1584,7 +1571,7 @@ fn parse_sign_response(frame: &[u8]) -> Result<Vec<u8>> {
 /// Converts a decrypted [`SshKeyEntry`] into its public [`SshIdentity`] and
 /// validated [`SshPrivateKey`], verifying any optional `publicKey` field matches.
 pub(crate) fn parse_ssh_key_entry(entry: &SshKeyEntry) -> Result<(SshIdentity, SshPrivateKey)> {
-    let priv_key = SshPrivateKey::from_openssh_pem(&entry.private_key_pem)?;
+    let priv_key = SshPrivateKey::from_pem(&entry.private_key_pem)?;
     let mut comment = priv_key.comment().to_owned();
     if let Some(pub_field) = entry
         .public_key_field
@@ -1698,7 +1685,7 @@ mod tests {
     #[test]
     fn ed25519_openssh_pem_parses_signs_and_matches_core_fingerprint() {
         let (pem, pub_line, fp) = test_ed25519_pem("alice@dern");
-        let parsed = SshPrivateKey::from_openssh_pem(&pem).unwrap();
+        let parsed = SshPrivateKey::from_pem(&pem).unwrap();
         assert_eq!(parsed.algorithm(), SshKeyAlgorithm::Ed25519);
         assert_eq!(parsed.key_type(), "ssh-ed25519");
         assert_eq!(parsed.comment(), "alice@dern");
@@ -1719,7 +1706,7 @@ mod tests {
     fn ecdsa_p256_openssh_pem_parses_and_produces_canonical_mpint_signature() {
         let signing = P256SigningKey::from_slice(&[0x37u8; 32]).unwrap();
         let pem = encode_openssh_p256_pem(&signing, "ecdsa@dern");
-        let parsed = SshPrivateKey::from_openssh_pem(&pem).unwrap();
+        let parsed = SshPrivateKey::from_pem(&pem).unwrap();
         assert_eq!(parsed.algorithm(), SshKeyAlgorithm::EcdsaNistP256);
         assert_eq!(parsed.key_type(), "ecdsa-sha2-nistp256");
 
@@ -1744,7 +1731,7 @@ mod tests {
     #[test]
     fn mldsa44_ed25519_openssh_pem_parses_signs_and_verifies_sshsig() {
         let pem = encode_openssh_mldsa44_ed25519_pem([0x29u8; 64], "pqc@dern");
-        let parsed = SshPrivateKey::from_openssh_pem(&pem).unwrap();
+        let parsed = SshPrivateKey::from_pem(&pem).unwrap();
         assert_eq!(parsed.algorithm(), SshKeyAlgorithm::Mldsa44Ed25519);
         assert_eq!(parsed.key_type(), "ssh-mldsa44-ed25519");
         assert_eq!(parsed.comment(), "pqc@dern");
@@ -1781,7 +1768,7 @@ mod tests {
             comment: "phone@dern".into(),
         })
         .unwrap();
-        let parsed = SshPrivateKey::from_openssh_pem(&generated.private_key_pem).unwrap();
+        let parsed = SshPrivateKey::from_pem(&generated.private_key_pem).unwrap();
         assert_eq!(parsed.algorithm(), SshKeyAlgorithm::Mldsa44Ed25519);
         assert_eq!(parsed.public_key_line(None).unwrap(), generated.public_key);
         assert_eq!(parsed.fingerprint_sha256(), generated.fingerprint_sha256);
@@ -1795,7 +1782,7 @@ mod tests {
     #[test]
     fn rsa_openssh_pem_is_explicitly_rejected_under_no_rsa_policy() {
         let pem = encode_test_rsa_openssh_pem("rsa@dern");
-        let err = SshPrivateKey::from_openssh_pem(&pem).unwrap_err();
+        let err = SshPrivateKey::from_pem(&pem).unwrap_err();
         assert!(
             matches!(err, AgentError::Unsupported(ref msg) if msg.contains("no-rsa")),
             "expected explicit RSA deferral error, got {err:?}"
@@ -1805,7 +1792,7 @@ mod tests {
     #[test]
     fn sshsig_armor_round_trip_and_git_config_snippet() {
         let (pem, _, _) = test_ed25519_pem("git@dern");
-        let parsed = SshPrivateKey::from_openssh_pem(&pem).unwrap();
+        let parsed = SshPrivateKey::from_pem(&pem).unwrap();
         let payload = b"tree 0000\nauthor Alice <alice@example.com> 1700000000 +0000\n\ninit\n";
         let pk = PublicKey::from_bytes(parsed.ssh_public_blob()).unwrap();
 
@@ -1907,7 +1894,7 @@ mod tests {
     proptest! {
         #[test]
         fn openssh_pem_parser_never_panics_on_arbitrary_input(s in ".*") {
-            let _ = SshPrivateKey::from_openssh_pem(&s);
+            let _ = SshPrivateKey::from_pem(&s);
         }
 
         #[test]

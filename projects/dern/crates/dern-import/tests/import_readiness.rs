@@ -23,8 +23,8 @@ use dern_cue::CueEvaluator;
 use dern_cue::core_types;
 use dern_import::{
     ApplyOptions, DotEnvMode, DuplicatePolicy, ImportBatch, ImportError, ImportLimits,
-    ImportedItem, WarningCode, apply_import, import_1password_csv, import_1pux,
-    import_1pux_with_limits, import_dotenv, plan_import,
+    ImportedItem, WarningCode, apply_import, collect_engine_batch, collect_vault_batch,
+    import_1password_csv, import_1pux, import_1pux_with_limits, import_dotenv, plan_import,
 };
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -783,7 +783,7 @@ fn an_oversized_file_does_not_stop_the_rest_of_the_import() {
 
 /// An import names no destination, and a vault someone once shared is gone.
 #[tokio::test]
-async fn a_deleted_shared_vault_does_not_stop_an_import() {
+async fn a_deleted_shared_vault_does_not_stop_an_import_or_a_backup() {
     let batch = import_1pux(&onepux(&[document("note", "Lease", "lease.pdf")])).unwrap();
     let net = MemoryNetwork::new();
     let engine = make_engine(&net, "did:plc:alice").await;
@@ -795,6 +795,18 @@ async fn a_deleted_shared_vault_does_not_stop_an_import() {
         .await
         .unwrap();
     assert_eq!(report.written_items, 1);
+
+    // A backup of everything goes ahead too, and says what it lacks.
+    let backup = collect_engine_batch(&engine).await.unwrap();
+    assert_eq!(backup.total_items(), 1);
+    assert!(
+        backup
+            .warnings
+            .iter()
+            .any(|w| w.code == WarningCode::PossiblyIncomplete
+                && w.vault_name.as_deref() == Some(gone.as_str()))
+    );
+    assert!(collect_vault_batch(&engine, &gone).await.is_err());
 
     // Naming the unreadable vault as the destination is still refused.
     let options = ApplyOptions {
@@ -818,4 +830,5 @@ async fn a_deleted_shared_vault_does_not_stop_an_import() {
             .await
             .is_err()
     );
+    assert!(collect_engine_batch(&engine).await.is_err());
 }

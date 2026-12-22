@@ -586,10 +586,28 @@ fn record_batch_results(
 
 /// Collects all readable vaults, CUE configs, rich items, passkeys, and decrypted
 /// attachments from `engine` into an [`ImportBatch`] ready for `.dern-backup` export.
+///
+/// A vault of another account that cannot be read, because its owner deleted it
+/// for example, is left out with a warning, so that it cannot keep this
+/// account from backing up its own. An unreadable vault of its own is an error.
 pub async fn collect_engine_batch<N: Network, T: TrustStore, C: Clock>(
     engine: &Engine<N, T, C>,
 ) -> Result<ImportBatch> {
-    collect_selected(engine, engine.list_vaults().await?).await
+    let mut batch = ImportBatch::new(ImportSource::DernBackup);
+    for vref in engine.list_vaults().await? {
+        match collect_vault(engine, &vref, &mut batch).await {
+            Err(e) if vref.authority() != engine.identity().did => {
+                batch.warnings.push(ImportWarning::new(
+                    Some(vref.as_str()),
+                    None::<String>,
+                    WarningCode::PossiblyIncomplete,
+                    format!("left out this vault of another account: {e}"),
+                ));
+            }
+            other => other?,
+        }
+    }
+    Ok(batch)
 }
 
 /// Collect exactly one vault by reference, without opening unrelated vaults.
@@ -597,61 +615,62 @@ pub async fn collect_vault_batch<N: Network, T: TrustStore, C: Clock>(
     engine: &Engine<N, T, C>,
     target: &VaultRef,
 ) -> Result<ImportBatch> {
-    collect_selected(engine, vec![target.clone()]).await
+    let mut batch = ImportBatch::new(ImportSource::DernBackup);
+    collect_vault(engine, target, &mut batch).await?;
+    Ok(batch)
 }
 
-async fn collect_selected<N: Network, T: TrustStore, C: Clock>(
+/// Adds one vault to `batch`, whole or, on an error, not at all.
+async fn collect_vault<N: Network, T: TrustStore, C: Clock>(
     engine: &Engine<N, T, C>,
-    selected: Vec<VaultRef>,
-) -> Result<ImportBatch> {
-    let mut batch = ImportBatch::new(ImportSource::DernBackup);
-    for vref in selected {
-        let view = engine.open_vault(&vref).await?;
-        if view.vault != vref {
-            return Err(ImportError::security(
-                "backup",
-                "unexpected vault reference",
-            ));
-        }
-        // The caller must learn that an export may lack items: a missing one
-        // cannot be told from one that never existed once the copy is restored.
-        batch.warnings.extend(view.warnings.iter().map(|w| {
-            ImportWarning::new(
-                Some(view.name.as_str()),
-                None::<String>,
-                WarningCode::PossiblyIncomplete,
-                w.as_str(),
-            )
-        }));
-        let mut vault = ImportedVault::new(view.name.clone());
-        vault.config = Engine::<N, T, C>::config_of(&view).map(|c| c.module);
-
-        for view_item in view.latest.values() {
-            let pt = &view_item.plaintext;
-            if pt.deleted || pt.kind.is_internal() {
-                continue;
-            }
-            let mut clean_pt = pt.clone();
-            let att_refs = std::mem::take(&mut clean_pt.attachments);
-            let mut imported = ImportedItem::new(view.name.clone(), clean_pt);
-            if pt.has_passkey() {
-                imported.passkeys = item_passkeys(pt)?;
-            }
-            for att_ref in att_refs {
-                let (meta, bytes) = engine
-                    .download_attachment(&vref, &view_item.record.item_id, &att_ref.blob_id)
-                    .await?;
-                imported.attachments.push(ImportedAttachment::new(
-                    &meta.filename,
-                    Some(&meta.mime_type),
-                    bytes,
-                )?);
-            }
-            vault.items.push(imported);
-        }
-        batch.vaults.push(vault);
+    vref: &VaultRef,
+    batch: &mut ImportBatch,
+) -> Result<()> {
+    let view = engine.open_vault(vref).await?;
+    if view.vault != *vref {
+        return Err(ImportError::security(
+            "backup",
+            "unexpected vault reference",
+        ));
     }
-    Ok(batch)
+    // The caller must learn that an export may lack items: a missing one
+    // cannot be told from one that never existed once the copy is restored.
+    batch.warnings.extend(view.warnings.iter().map(|w| {
+        ImportWarning::new(
+            Some(view.name.as_str()),
+            None::<String>,
+            WarningCode::PossiblyIncomplete,
+            w.as_str(),
+        )
+    }));
+    let mut vault = ImportedVault::new(view.name.clone());
+    vault.config = Engine::<N, T, C>::config_of(&view).map(|c| c.module);
+
+    for view_item in view.latest.values() {
+        let pt = &view_item.plaintext;
+        if pt.deleted || pt.kind.is_internal() {
+            continue;
+        }
+        let mut clean_pt = pt.clone();
+        let att_refs = std::mem::take(&mut clean_pt.attachments);
+        let mut imported = ImportedItem::new(view.name.clone(), clean_pt);
+        if pt.has_passkey() {
+            imported.passkeys = item_passkeys(pt)?;
+        }
+        for att_ref in att_refs {
+            let (meta, bytes) = engine
+                .download_attachment(vref, &view_item.record.item_id, &att_ref.blob_id)
+                .await?;
+            imported.attachments.push(ImportedAttachment::new(
+                &meta.filename,
+                Some(&meta.mime_type),
+                bytes,
+            )?);
+        }
+        vault.items.push(imported);
+    }
+    batch.vaults.push(vault);
+    Ok(())
 }
 
 /// Exports the entire readable state of `engine` (vaults, configs, rich items,
