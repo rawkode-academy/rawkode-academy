@@ -68,7 +68,7 @@ Every failed request shows the gateway's own error, the extension's error kind w
 
 ## AsciiDoc
 
-Asciidoctor renders AsciiDoc in the browser. `include::` reads another file of the same repository, at the commit the page shows and with the reader's own access:
+Asciidoctor renders AsciiDoc in the browser, in a worker with no access to the page or the network. `include::` reads another file of the same repository, at the commit the page shows and with the reader's own access:
 
 ```adoc
 include::parts/setup.adoc[leveloffset=+1]
@@ -79,6 +79,8 @@ include::../src/lib.rs[tag=routes]
 - A missing file, an absolute path or a path outside the repository leaves an "Unresolved directive" line in its place. An include of a web address becomes a link; nothing is fetched from other sites.
 - One document expands at most 200 includes and 5 million characters of included text.
 - Relative links, `xref:` to other documents and relative images lead to the repository's files at the shown ref.
+- Scripts, frames, forms and other controls, inline styles, and video or audio from other sites are removed. Pictures from other sites show, without telling them which page they are on.
+- A document that takes over ten seconds to convert is stopped, and its source stays readable.
 - `env-tartan` is set, so a document can use `ifdef::env-tartan[]`. Admonitions have text labels whatever `:icons:` says, and an SVG image with `opts=inline` shows its alt text.
 
 ## Checks

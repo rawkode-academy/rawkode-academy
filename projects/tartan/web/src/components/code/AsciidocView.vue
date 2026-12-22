@@ -27,6 +27,7 @@ const html = useResource(async (signal) => {
 	const read = async (file: string) => (await client.code.blob(org, repo, at.sha, file, signal)).contents;
 	const source = props.source ?? (await read(path)) ?? "";
 	return renderAsciidoc({
+		signal,
 		source,
 		path,
 		read: (file) =>
@@ -70,8 +71,6 @@ const follow = (event: MouseEvent) => {
 };
 
 const document = css({
-	// Keeps whatever a document positions inside the document.
-	contain: "layout",
 	// Clear of the header when the page jumps to it.
 	"& [id]": { scrollMarginTop: "16" },
 	"& > * + *, & .sectionbody > * + *, & .content > * + *, & :is(.sect2, .sect3, .sect4, .sect5) > * + *": { mt: "3" },
