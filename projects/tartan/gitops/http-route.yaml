@@ -6,9 +6,9 @@ spec:
   parentRefs:
     - name: rawkode-cloud
       namespace: gateway
-      sectionName: code-rawkode-academy
+      sectionName: code-rawkode-dev
   hostnames:
-    - code.rawkode.academy
+    - code.rawkode.dev
   rules:
     # Git pushes and clones stream for as long as they take.
     - timeouts:

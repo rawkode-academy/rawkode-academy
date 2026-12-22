@@ -1,6 +1,6 @@
-# One container runs the gateway (with its Rivet engine and the web interface)
-# and walgit side by side. The engine is a single node on a ReadWriteOnce
-# volume, so there is exactly one replica and an update stops it first.
+# The forge: the gateway, the web interface and walgit side by side in one container. It keeps
+# nothing: actor data is in the engine (engine.yaml), and Git objects, the CUE registry and
+# extension packages are in R2. The Git caches start empty after a restart.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -19,25 +19,24 @@ spec:
       labels:
         app.kubernetes.io/name: tartan
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsUser: 10001
         runAsGroup: 10001
         runAsNonRoot: true
         fsGroup: 10001
-        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       terminationGracePeriodSeconds: 60
       initContainers:
-        # The forge's ES256 JWKS for linking ATProto accounts, from Infisical.
-        # The forge refuses a key file anyone but its owner can read, and a
-        # secret volume is group-readable under fsGroup, so copy it to 0600.
-        - name: oauth-keys
+        # The forge refuses a key file anyone but its owner can read, and a secret volume is
+        # group-readable under fsGroup, so copy the keys to 0600.
+        - name: keys
           image: ghcr.io/rawkode-academy/tartan:latest
           command:
             - sh
             - -c
-            - install -m 0600 /etc/tartan/secrets/oauth-keys.json /var/lib/tartan/oauth-keys.json
+            - install -m 0600 /etc/tartan/secrets/*.json /var/lib/tartan/
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -48,6 +47,18 @@ spec:
             - name: secrets
               mountPath: /etc/tartan/secrets
               readOnly: true
+        # Nothing here may touch the bucket before the engine serves: walgit records which pushes
+        # it has announced, and the forge would miss them.
+        - name: engine
+          image: ghcr.io/rawkode-academy/tartan:latest
+          command:
+            - sh
+            - -c
+            - until curl -fsS -m 5 -o /dev/null http://tartan-engine:6420/ready; do sleep 3; done
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
       containers:
         - name: tartan
           image: ghcr.io/rawkode-academy/tartan:latest
@@ -55,24 +66,15 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: tartan-env
           env:
-            - name: TARTAN_PUBLIC_URL
-              value: https://code.rawkode.academy
-            - name: TARTAN_CONFIG
-              value: /etc/tartan/config/forge.cue
-            - name: TARTAN_OAUTH_KEYS_FILE
-              value: /var/lib/tartan/oauth-keys.json
-            # Cilium's gateway proxies from the node; private ranges only.
-            - name: TARTAN_TRUSTED_PROXIES
-              value: 10.0.0.0/8,172.16.0.0/12
-            - name: TARTAN_S3_ENDPOINT
-              value: https://0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com
-            - name: TARTAN_S3_BUCKET
-              value: rawkode-academy-tartan
-            - name: TARTAN_S3_REGION
-              value: auto
-            - name: WALGIT__CACHE__MAX_BYTES
-              value: 5GiB
+            - name: RIVET_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: tartan
+                  key: TARTAN_ENGINE_TOKEN
             - name: TARTAN_S3_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
@@ -94,17 +96,19 @@ spec:
               path: /-/health
               port: http
             periodSeconds: 5
-            failureThreshold: 60
+            failureThreshold: 120
           readinessProbe:
             httpGet:
               path: /-/health
               port: http
             periodSeconds: 10
+            timeoutSeconds: 5
           livenessProbe:
             httpGet:
               path: /-/health
               port: http
             periodSeconds: 30
+            timeoutSeconds: 5
             failureThreshold: 5
           securityContext:
             allowPrivilegeEscalation: false
@@ -112,14 +116,13 @@ spec:
               drop: ["ALL"]
           resources:
             requests:
-              cpu: 250m
-              memory: 512Mi
+              cpu: "1"
+              memory: 1Gi
             limits:
-              memory: 2Gi
+              memory: 4Gi
       volumes:
         - name: data
-          persistentVolumeClaim:
-            claimName: tartan-data
+          emptyDir: {}
         - name: config
           configMap:
             name: tartan-config
@@ -129,3 +132,5 @@ spec:
             items:
               - key: oauth-keys.json
                 path: oauth-keys.json
+              - key: ci-oidc-key.json
+                path: ci-oidc-key.json
