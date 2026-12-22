@@ -8,6 +8,7 @@ resources:
   - deployment.yaml
   - service.yaml
   - http-route.yaml
+  - collector.yaml
 
 # A name's hash changes with its contents, so an edit restarts whatever reads it.
 #
@@ -37,7 +38,12 @@ configMapGenerator:
       # The push mirrors' keys already in the bucket are unsealed, and a sealing key would refuse
       # them.
       - TARTAN_ALLOW_UNSEALED_SECRETS=1
+      # Metrics and traces go to the collector (collector.yaml).
       - OTEL_SERVICE_NAME=tartan-gateway
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://tartan-collector:4317
+      - OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+      - OTEL_METRIC_EXPORT_INTERVAL=30000
+      - TARTAN_METRICS_LISTEN=0.0.0.0:9464
       - TARTAN_LOG_FORMAT=json
   - name: tartan-engine-env
     literals:
@@ -58,4 +64,17 @@ configMapGenerator:
       - RIVET__STORAGE__COMMAND_TIMEOUT_MS=30000
       - RIVET__STORAGE__ALARMS__MAX_CALLBACKS=1
       - RIVET__STORAGE__ALARMS__MAX_OPERATIONS=1
-      - OTEL_SERVICE_NAME=tartan-engine
+      # The engine's traces. It has its own names for these, and ignores OpenTelemetry's.
+      - RIVET_OTEL_ENABLED=1
+      - RIVET_OTEL_GRPC_ENDPOINT=http://tartan-collector:4317
+      - RIVET_OTEL_SAMPLER_RATIO=0.01
+  - name: tartan-collector
+    files:
+      - collector.yaml=collector-config.yaml
+  - name: tartan-collector-env
+    literals:
+      # Keeps the rehearsal's data apart from the live forge's: production once it moves here.
+      - DEPLOYMENT_ENVIRONMENT=rehearsal
+      - ENGINE_METRICS_HOST=tartan-engine-metrics
+      - FORGE_METRICS_HOST=tartan-metrics
+      - TELEMETRY_ENDPOINT=https://telemetry.rawkode.tools

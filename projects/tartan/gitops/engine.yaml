@@ -51,6 +51,8 @@ spec:
               containerPort: 6420
             - name: peer
               containerPort: 6421
+            - name: metrics
+              containerPort: 6430
           envFrom:
             - configMapRef:
                 name: tartan-engine-env
@@ -137,7 +139,8 @@ spec:
     matchLabels:
       app.kubernetes.io/name: tartan-engine
 ---
-# Only the forge uses the engine, and only instances talk to each other.
+# Only the forge uses the engine, only instances talk to each other, and the collector reads their
+# metrics.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -161,3 +164,9 @@ spec:
       ports:
         - port: api
         - port: peer
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tartan-collector
+      ports:
+        - port: metrics

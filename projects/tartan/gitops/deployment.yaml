@@ -66,10 +66,23 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            # Read by the collector (collector.yaml). The public route only reaches http.
+            - name: metrics
+              containerPort: 9464
           envFrom:
             - configMapRef:
                 name: tartan-env
           env:
+            # What the telemetry calls this release and this pod. A release replaces "latest", as
+            # in the image's name.
+            - name: TARTAN_REVISION
+              value: latest
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: service.instance.id=$(POD_NAME)
             - name: RIVET_TOKEN
               valueFrom:
                 secretKeyRef:
