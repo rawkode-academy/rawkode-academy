@@ -27,3 +27,9 @@ Only a write tool or an action, by somebody who holds `write` on the repository,
 ### D6: `merge-tree`, not a work tree
 
 The forge runs `git merge-tree --write-tree` in a bare copy, so there is no checkout and no hook runs.
+
+### D7: Gates fail closed, except for administrators
+
+A gate that fails, times out or is missing refuses the push, because a rule that disappears when it breaks is no rule. The configuration that installs the extension is on the branch it protects, so a broken gate would lock everybody out: people who hold `admin` may push when a gate cannot answer. A veto still binds them unless the extension decides otherwise. An MCP credential never carries `admin`.
+
+The gateway reads only the ref commands, at the start of the request, and forwards the rest as it arrives. It answers a refused push itself with Git's report format. A request whose commands it cannot read, such as one with a push certificate, is refused.

@@ -132,8 +132,11 @@ pub trait Extension {
 		Ok(())
 	}
 
-	/// A declared gate (`ref.advance`, `lane.open`, `push`); `input` is the
-	/// kernel's prefetched gate input as JSON.
+	/// A gate the manifest lists in `gates`. `ref.update` asks whether refs may
+	/// move: `input` is `{changes: [{ref, old, new}], via: {kind}}`, with
+	/// `old` null for a new ref, `new` null for a deleted one and `via.kind`
+	/// `push`, or `update` with the `extension` that asked for it. It may only
+	/// read. A veto's message is shown to whoever moves the ref.
 	fn gate(point: String, _input: Json, _ctx: SlotContext) -> Result<GateDecision, Error> {
 		Err(Error::not_found(format!("gate {point}")))
 	}

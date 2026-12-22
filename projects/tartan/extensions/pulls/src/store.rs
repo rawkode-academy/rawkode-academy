@@ -255,7 +255,8 @@ pub fn merge(input: Merge, ctx: &SlotContext) -> Result<Pull, Error> {
                 .filter(|m| !m.trim().is_empty())
                 .unwrap_or_else(|| pull.squash_message())
         }),
-        delete_source: input.delete_branch.unwrap_or(settings.delete_branch),
+        delete_source: input.delete_branch.unwrap_or(settings.delete_branch)
+            && !settings.protects(&pull.head),
     })?;
     pull.state = State::Merging;
     pull.head_sha = head;

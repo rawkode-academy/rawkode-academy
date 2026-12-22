@@ -18,6 +18,15 @@ The extension SHALL record a push to the head branch, close the pull request whe
 - **WHEN** a branch that other pull requests target lands
 - **THEN** those pull requests target the branch it landed on
 
+### Requirement: Protected branches take pull requests only
+
+The extension SHALL refuse a push that creates, moves or deletes a branch listed in its `protected` setting. People who hold `admin` are exempt unless `admins_may_push` is false.
+
+#### Scenario: An agent pushes to main
+
+- **WHEN** an agent signed in through MCP pushes to a protected `main`, acting for an administrator
+- **THEN** the push is refused with a message that asks for a pull request
+
 ### Requirement: What was reviewed is what lands
 
 The extension SHALL refuse to land a pull request whose head is not the commit the caller names, or not the one the pull request shows when none is named.

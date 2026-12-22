@@ -127,7 +127,7 @@ async fn authorize(
         crate::git_proxy::tartan_person(state, headers, &image.repo.path, &image.repo.id, write)
             .await;
     match person {
-        Ok(Some(account)) => Ok(Some(account)),
+        Ok(Some(person)) => Ok(Some(person.account)),
         Ok(None) if write => Err(RegistryError::unauthorized(
             "sign in with a Tartan access token to push",
         )),

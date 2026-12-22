@@ -12,7 +12,8 @@
 //! repository (write to push, read to fetch) and the token's repository limits, then forwards
 //! with the forge's own Git host credential and names the account in `X-Walgit-Principal`, so
 //! the Git host records who pushed. The Git host must list the forge's credential among its
-//! `trusted_forwarders`. The Git host's configured token is forwarded unchanged.
+//! `trusted_forwarders`. A person's push is put to the extensions that gate ref updates before
+//! any of it is forwarded (see [`crate::push_gate`]). The Git host's configured token is forwarded unchanged.
 
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -25,8 +26,9 @@ use base64::Engine as _;
 use tartan_forge::{NodePath, git_host_forwarding_token, git_host_url};
 use tartan_identity_api::{CLI_SESSION_PREFIX, TOKEN_PREFIX};
 
-use crate::access::PrincipalKind;
+use crate::access::{Principal, PrincipalKind};
 use crate::gateway::{GatewayState, HttpClientFactory};
+use crate::push_gate;
 use crate::tree_routes::repos_cover;
 
 /// Request headers forwarded to the Git host.
@@ -132,7 +134,7 @@ pub(crate) enum Refusal {
 }
 
 /// Who a request for the repository at `path` is from, when it presents a Tartan credential
-/// (an access token, a CLI session or an MCP Git token): their account, once their rights admit
+/// (an access token, a CLI session or an MCP Git token): the principal, once their rights admit
 /// the request (`write` to push, else read). `Ok(None)` when it presents no Tartan credential.
 pub(crate) async fn tartan_person(
     state: &GatewayState,
@@ -140,7 +142,7 @@ pub(crate) async fn tartan_person(
     path: &NodePath,
     repo_id: &str,
     write: bool,
-) -> Result<Option<String>, Refusal> {
+) -> Result<Option<Principal>, Refusal> {
     if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
         return Err(Refusal::Challenge("ambiguous credentials"));
     }
@@ -184,10 +186,10 @@ pub(crate) async fn tartan_person(
             "you may not read this repository"
         }));
     }
-    Ok(Some(principal.account))
+    Ok(Some(principal))
 }
 
-/// Who a Git request is from, when it is a Tartan person: their account, once their rights on
+/// Who a Git request is from, when it is a Tartan person, once their rights on
 /// `path` admit the request. `Ok(None)` for any other credential, which is forwarded unchanged.
 async fn person(
     state: &GatewayState,
@@ -195,7 +197,7 @@ async fn person(
     path: &NodePath,
     repo_id: &str,
     push: bool,
-) -> Result<Option<String>, Box<Response>> {
+) -> Result<Option<Principal>, Box<Response>> {
     tartan_person(state, headers, path, repo_id, push)
         .await
         .map_err(|refusal| {
@@ -227,12 +229,12 @@ pub(crate) async fn git_smart_http(
         Err(error) => return error.into_response(),
     };
     let push = is_push(suffix, request.uri().query());
-    let account = match person(&state, request.headers(), &path, &repo.id, push).await {
-        Ok(account) => account,
+    let pusher = match person(&state, request.headers(), &path, &repo.id, push).await {
+        Ok(person) => person,
         Err(response) => return *response,
     };
     let mut trusted_forwarder = false;
-    if account.is_none() {
+    if pusher.is_none() {
         // Only the configured Git host forwarding token may pass through without a Tartan
         // principal; never forward arbitrary client `Authorization` headers to walgit.
         trusted_forwarder = match (
@@ -273,7 +275,15 @@ pub(crate) async fn git_smart_http(
         url.push_str(query);
     }
 
-    let (parts, body) = request.into_parts();
+    let (parts, mut body) = request.into_parts();
+    if suffix == "git-receive-pack"
+        && let Some(pusher) = &pusher
+    {
+        body = match push_gate::ask(&state, &repo, pusher, &parts.headers, body).await {
+            Ok(body) => body,
+            Err(response) => return *response,
+        };
+    }
     let mut forwarded = reqwest::header::HeaderMap::new();
     for name in REQUEST_HEADERS {
         if name == header::AUTHORIZATION && !trusted_forwarder {
@@ -286,7 +296,7 @@ pub(crate) async fn git_smart_http(
     // Inject the active span's W3C trace context (overwriting any incoming header with this hop's
     // child span ID, while preserving an incoming header if no OTel subscriber is active).
     tartan_telemetry::inject_http_context(&mut forwarded);
-    if let Some(account) = account {
+    if let Some(pusher) = pusher {
         // The person's credential stays here; the Git host sees the forge's, and who it is for.
         let token = match git_host_forwarding_token() {
             Ok(Some(token)) => token,
@@ -300,7 +310,7 @@ pub(crate) async fn git_smart_http(
         };
         let (Ok(authorization), Ok(principal)) = (
             header::HeaderValue::from_str(&format!("Bearer {token}")),
-            header::HeaderValue::from_str(&account),
+            header::HeaderValue::from_str(&pusher.account),
         ) else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };

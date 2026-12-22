@@ -108,6 +108,8 @@ pub enum CallEntry {
     Event,
     /// `on-timer`.
     Timer,
+    /// `gate`.
+    Gate,
 }
 
 /// The resources one call may use.
@@ -318,6 +320,23 @@ impl ExtensionComponent {
                 })
             },
         )
+        .await
+    }
+
+    /// Calls `gate`, which may only read, as `render` does.
+    pub async fn gate(
+        &self,
+        env: CallEnvironment,
+        point: &str,
+        input: &str,
+        context: &types::SlotContext,
+    ) -> Result<CallOutcome<types::GateDecision>> {
+        let point = point.to_owned();
+        let input = input.to_owned();
+        let context = context.clone();
+        self.run_export(env, CallKind::ReadTool, "gate", move |extension, store| {
+            Box::pin(async move { extension.call_gate(store, &point, &input, &context).await })
+        })
         .await
     }
 

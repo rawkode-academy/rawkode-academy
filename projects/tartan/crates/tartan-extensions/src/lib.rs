@@ -36,8 +36,8 @@ pub use crate::contributions::{Contributes, Right, SLOT_CATALOGUE};
 pub use crate::host_state::{CallKind, Effect};
 pub use crate::migrations::apply_migrations;
 pub use crate::package::{
-    COMPONENT_FILE, ExtensionPackage, GitPermission, Manifest, ManifestLimits, PackageError,
-    Permissions, Storage, StorageScope, Subscription,
+    COMPONENT_FILE, ExtensionPackage, GatePoint, GitPermission, Manifest, ManifestLimits,
+    PackageError, Permissions, Storage, StorageScope, Subscription,
 };
 pub use crate::runtime::{
     CallEntry, CallEnvironment, CallLimits, CallOutcome, ExtensionComponent, ExtensionRuntime,

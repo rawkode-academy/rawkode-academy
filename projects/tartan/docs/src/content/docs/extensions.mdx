@@ -127,6 +127,22 @@ An update names the commit the extension saw on each branch, and nothing moves i
 
 [Pull requests](/pulls/) is built on this import.
 
+## Gates
+
+An extension can decide whether refs of its repository may move. It lists the gate in its manifest and answers through the `gate` export:
+
+```json
+{
+  "gates": ["ref.update"]
+}
+```
+
+The forge asks before it takes a push, and before it runs a branch update that another extension asked for. The input lists every ref with its old and new commit, and says whether it is a push or an update. The context holds who is asking and their rights. A gate may read its own database and the repository's refs but change nothing.
+
+If one extension answers `veto`, none of the push lands and `git push` shows the message beside each ref. If an extension fails or runs out of time, the push is refused too. Only people who administer the forge may push past a gate that fails, because the configuration that installs it lives in the repository.
+
+Moves the operator makes with the Git host's own credential, and imports, are not gated.
+
 ## Listing and calling installations
 
 ```sh

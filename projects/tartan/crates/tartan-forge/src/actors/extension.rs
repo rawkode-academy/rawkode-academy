@@ -2,6 +2,7 @@
 //! the host keeps its tables there under the `_tartan_` prefix, which the extension cannot reach.
 
 mod branch_updates;
+mod gates;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -421,6 +422,7 @@ impl Actor for Extension {
         DeliverEvents,
         Timer,
         RunBranchUpdates,
+        crate::ref_gates::GateRefs,
         ReadEvents,
         ReadRecentEvents,
         Flush,

@@ -6,8 +6,11 @@ mod store;
 mod view;
 
 use serde::Deserialize;
+use tartan_ext::gate::Decision;
 use tartan_ext::serde_json::{Value, json};
-use tartan_ext::{Error, Event, Extension, Json, SlotContext, export, parse_json, ui};
+use tartan_ext::{
+    Error, Event, Extension, GateDecision, Json, SlotContext, export, has_right, parse_json, ui,
+};
 
 use model::{Pull, State};
 use store::decode;
@@ -39,6 +42,18 @@ impl Extension for Pulls {
 
     fn on_timer(key: String) -> Result<(), Error> {
         store::on_timer(&key)
+    }
+
+    fn gate(point: String, input: Json, ctx: SlotContext) -> Result<GateDecision, Error> {
+        if point != "ref.update" {
+            return Err(Error::not_found(format!("gate {point}")));
+        }
+        let refusal = store::settings().refusal(&input, has_right(&ctx, "admin"))?;
+        Ok(match refusal {
+            Some(message) => Decision::veto(message),
+            None => Decision::allow(""),
+        }
+        .build())
     }
 
     fn call_tool(name: String, args: Json, ctx: SlotContext) -> Result<Json, Error> {

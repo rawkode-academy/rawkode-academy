@@ -5,6 +5,7 @@
 use super::*;
 use crate::branch_updates::{BranchOutcome, BranchStrategy, BranchUpdate, RefusalCode};
 use crate::clients::existing_repo_handle;
+use crate::ref_gates::{GateRefs, RefChange, RefVia, ask_ref_gates, ref_gates};
 use tartan_extensions::{GitAccess, GitPermission, GitStrategy, GitUpdate, Manifest};
 
 /// Attempts at one update, or at telling the extension its outcome, before giving up.
@@ -287,6 +288,12 @@ impl Extension {
                     let (spec, _) = self.installed(ctx).await?;
                     let location = git_location(&ctx.client()?, &spec.repo_id).await?;
                     let (owner, name) = split(&location)?;
+                    if let Some(message) = self.vetoed(ctx, &spec, &update).await? {
+                        return Ok(BranchOutcome::Refused {
+                            code: RefusalCode::Refused,
+                            message,
+                        });
+                    }
                     services()?.branch_updater.run(owner, name, &update).await
                 };
                 let outcome = match ran.await {
@@ -318,6 +325,43 @@ impl Extension {
             }
             told => told,
         }
+    }
+
+    /// Why another extension does not let the update happen, if one does not.
+    async fn vetoed(
+        &self,
+        ctx: &Ctx<Self>,
+        spec: &InstallationSpec,
+        update: &BranchUpdate,
+    ) -> Result<Option<String>> {
+        let client = ctx.client()?;
+        let mut gates = ref_gates(&client, &spec.repo_id).await?;
+        gates.retain(|gate| gate.installation_id != self.id);
+        if gates.is_empty() {
+            return Ok(None);
+        }
+        let mut changes = vec![RefChange {
+            ref_name: update.target.clone(),
+            old: Some(update.expected_target.clone()),
+            new: Some(update.expected_source.clone()),
+        }];
+        if update.delete_source {
+            changes.push(RefChange {
+                ref_name: update.source.clone(),
+                old: Some(update.expected_source.clone()),
+                new: None,
+            });
+        }
+        let ask = GateRefs {
+            changes,
+            via: RefVia::Update {
+                extension: spec.extension_id.clone(),
+            },
+            viewer: Caller::user(&update.principal),
+            // An update was only stored for somebody who may write.
+            rights: ["read", "participate", "write"].map(str::to_owned).to_vec(),
+        };
+        ask_ref_gates(&client, &gates, &ask).await
     }
 
     /// Delivers `git.updated` and forgets the update in one transaction.

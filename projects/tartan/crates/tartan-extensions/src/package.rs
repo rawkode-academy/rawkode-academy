@@ -30,6 +30,9 @@ pub struct Manifest {
     /// The events the extension receives through `on-event`.
     #[serde(default)]
     pub subscribe: Vec<Subscription>,
+    /// The decisions the extension takes part in through `gate`.
+    #[serde(default)]
+    pub gates: BTreeSet<GatePoint>,
     /// Capabilities requested by the extension (checked against component imports at publish
     /// time and enforced on calls).
     #[serde(default)]
@@ -55,6 +58,23 @@ pub struct Permissions {
     /// What the extension may do with the repository's Git refs.
     #[serde(default)]
     pub git: BTreeSet<GitPermission>,
+}
+
+/// A decision the forge asks extensions about before it acts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum GatePoint {
+    /// Whether refs of the repository may move.
+    #[serde(rename = "ref.update")]
+    RefUpdate,
+}
+
+impl GatePoint {
+    /// The `point` that `gate` receives.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RefUpdate => "ref.update",
+        }
+    }
 }
 
 /// One use of the `git` import a manifest's `permissions.git` allows.
@@ -95,6 +115,9 @@ pub struct ManifestLimits {
     /// CPU budget in milliseconds for `init`.
     #[serde(default)]
     pub init_cpu_ms: Option<u64>,
+    /// CPU budget in milliseconds for `gate`.
+    #[serde(default)]
+    pub gate_cpu_ms: Option<u64>,
     /// Linear memory limit in MiB.
     #[serde(default)]
     pub memory_mb: Option<u64>,
@@ -344,6 +367,7 @@ impl Manifest {
             CallEntry::Event => self.limits.event_cpu_ms,
             CallEntry::Timer => self.limits.timer_cpu_ms,
             CallEntry::Init => self.limits.init_cpu_ms,
+            CallEntry::Gate => self.limits.gate_cpu_ms,
         };
         if let Some(ms) = cpu_ms {
             limits.fuel = ms.saturating_mul(CallLimits::FUEL_PER_CPU_MS);

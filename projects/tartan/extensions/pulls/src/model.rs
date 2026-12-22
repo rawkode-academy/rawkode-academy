@@ -89,6 +89,42 @@ pub struct Settings {
     pub base: String,
     pub strategies: Vec<Strategy>,
     pub delete_branch: bool,
+    pub protected: Vec<String>,
+    pub admins_may_push: bool,
+}
+
+/// A ref the forge asks about before it moves.
+#[derive(Deserialize)]
+struct Change {
+    #[serde(rename = "ref")]
+    ref_name: String,
+}
+
+#[derive(Deserialize)]
+struct RefUpdate {
+    changes: Vec<Change>,
+}
+
+impl Settings {
+    pub fn protects(&self, branch: &str) -> bool {
+        self.protected.iter().any(|name| name == branch)
+    }
+
+    /// Why the refs of the gate's `input` may not move, if they may not. The forge does not ask
+    /// about what this extension lands itself.
+    pub fn refusal(&self, input: &str, admin: bool) -> Result<Option<String>, Error> {
+        if admin && self.admins_may_push {
+            return Ok(None);
+        }
+        let update: RefUpdate =
+            tartan_ext::serde_json::from_str(input).map_err(|e| Error::invalid(e.to_string()))?;
+        Ok(update
+            .changes
+            .iter()
+            .filter_map(|change| change.ref_name.strip_prefix("refs/heads/"))
+            .find(|branch| self.protects(branch))
+            .map(|branch| format!("{branch} only takes pull requests: push a branch and open one")))
+    }
 }
 
 impl Default for Settings {
@@ -97,6 +133,8 @@ impl Default for Settings {
             base: "main".into(),
             strategies: vec![Strategy::Rebase, Strategy::Squash],
             delete_branch: true,
+            protected: Vec::new(),
+            admins_may_push: true,
         }
     }
 }
@@ -313,6 +351,26 @@ mod tests {
         pull.number = 7;
         pull.state = state;
         pull
+    }
+
+    #[test]
+    fn a_protected_branch_takes_pull_requests_only() {
+        let mut settings = Settings {
+            protected: vec!["main".into()],
+            ..Settings::default()
+        };
+        let refused = |settings: &Settings, name: &str, admin: bool| {
+            let input =
+                format!(r#"{{"changes":[{{"ref":"refs/heads/topic"}},{{"ref":"{name}"}}]}}"#);
+            settings.refusal(&input, admin).expect("valid").is_some()
+        };
+        assert!(refused(&settings, "refs/heads/main", false));
+        assert!(!refused(&settings, "refs/heads/main", true));
+        assert!(!refused(&settings, "refs/heads/maintenance", false));
+        assert!(!refused(&settings, "refs/tags/main", false));
+        settings.admins_may_push = false;
+        assert!(refused(&settings, "refs/heads/main", true));
+        assert!(settings.refusal("{}", false).is_err());
     }
 
     #[test]

@@ -649,7 +649,7 @@ pub(crate) async fn git(
     path: &NodePath,
     repo_id: &str,
     push: bool,
-) -> Result<String, ApiError> {
+) -> Result<Principal, ApiError> {
     let auth = server(state)?;
     let user = auth.access(secret, Audience::Git, now(state))?;
     let principal = current(state, &user.session, user.credential).await?;
@@ -658,7 +658,7 @@ pub(crate) async fn git(
     {
         return Err(forbidden());
     }
-    Ok(principal.account)
+    Ok(narrow_mcp_principal(principal, &user))
 }
 
 /// The principal of an MCP API token on the tree API: the signed-in account's current rights,

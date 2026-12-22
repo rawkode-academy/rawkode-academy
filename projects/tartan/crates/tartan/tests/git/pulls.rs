@@ -13,7 +13,10 @@ use super::{DEADLINE, api, common, run, token};
 const ID: &str = "pulls.tartan.rawkode.academy";
 const REPO: &str = "/-/api/tree/acme/proposals/-";
 const CONFIG: &str = r#"package tartan
-extensions: "pulls.tartan.rawkode.academy": version: "0.1.0"
+extensions: "pulls.tartan.rawkode.academy": {
+	version: "0.2.0"
+	settings: protected: ["main"]
+}
 "#;
 
 struct World<'a> {
@@ -83,6 +86,7 @@ pub(super) async fn pulls(
     http: &Client,
     base: &str,
     dir: &Path,
+    writer: &str,
     sync: impl AsyncFn(&common::ModuleSource) -> SyncReport,
 ) {
     let modules = common::ModuleSource::default();
@@ -91,7 +95,7 @@ pub(super) async fn pulls(
     modules.publish(&package, &package.manifest.raw, None).await;
     let report = sync(&modules).await;
     assert!(
-        report.registered.contains(&format!("{ID}@0.1.0")),
+        report.registered.contains(&format!("{ID}@0.2.0")),
         "{report:?}"
     );
 
@@ -172,6 +176,54 @@ pub(super) async fn pulls(
             json!({"head": "stacked", "base": "topic", "title": "On top"}),
         )
         .await;
+
+    // Only an administrator pushes to main, and what else such a push carries stays out too.
+    for refspecs in [
+        &["topic:main"][..],
+        &["topic:main", "topic:other"],
+        &[":main"],
+    ] {
+        let output = tokio::process::Command::new("git")
+            .arg("-c")
+            .arg(format!("http.extraHeader=Authorization: Bearer {writer}"))
+            .args(["push", &world.url])
+            .args(refspecs)
+            .current_dir(&work)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .await
+            .expect("run git");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{said}");
+        assert!(
+            said.contains("[remote rejected]") && said.contains("main only takes pull requests"),
+            "{said}"
+        );
+    }
+    assert_eq!(world.tip("main").await, first);
+    assert_eq!(world.tip("other").await, "");
+    // Something large, so that Git sends it in parts after an empty request.
+    let noise: String = (0..200_000_u64)
+        .map(|n| format!("{:x}", n.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+        .collect();
+    world
+        .git(&["checkout", "--quiet", "-b", "large", "main"])
+        .await;
+    let large = world.commit("large.txt", &noise, "large").await;
+    run(
+        &work,
+        "git",
+        &[
+            "-c",
+            &format!("http.extraHeader=Authorization: Bearer {writer}"),
+            "push",
+            "--quiet",
+            &world.url,
+            "large",
+        ],
+    )
+    .await;
+    assert_eq!(world.tip("large").await, large);
 
     // Main moves, so landing replays both commits on it. The commit reviewed must be the one
     // that lands.

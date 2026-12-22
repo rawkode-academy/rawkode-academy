@@ -25,6 +25,7 @@ use tartan::{GatewayState, RegistryStore, router};
 use tartan_forge::{
     Extensions, GitHost, Services, WalgitClient, install_services, register_actors,
 };
+use tartan_identity_api::TokenScope;
 use tokio::process::{Child, Command};
 
 const WEBHOOK_SECRET: &str = "git-test-webhook-secret";
@@ -1219,7 +1220,13 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         "the new repository has none of the old history"
     );
 
-    pulls::pulls(&http, &base, dir, async |modules| {
+    let writer = common::admin_token(
+        &client,
+        &identity.owner,
+        vec![TokenScope::Read, TokenScope::Write],
+    )
+    .await;
+    pulls::pulls(&http, &base, dir, &writer, async |modules| {
         common::sync(&modules.deployment(), &registry, &client, &extensions).await
     })
     .await;

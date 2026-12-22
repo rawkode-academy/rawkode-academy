@@ -9,6 +9,20 @@ The forge SHALL let an extension whose manifest lists `read` in `permissions.git
 - **WHEN** a component imports `git` and its manifest does not ask for any Git permission
 - **THEN** the package is refused
 
+### Requirement: Extensions gate ref updates
+
+The forge SHALL ask each extension on the repository whose manifest lists `ref.update` in `gates` before it forwards a push and before it runs another extension's branch update. A veto SHALL refuse every ref of the push and its message SHALL reach the Git client.
+
+#### Scenario: One ref of several is refused
+
+- **WHEN** a push moves two branches and an extension vetoes it for one of them
+- **THEN** neither branch moves
+
+#### Scenario: A gate fails
+
+- **WHEN** an extension that gates ref updates cannot answer
+- **THEN** the push is refused, unless the person pushing holds `admin`
+
 ### Requirement: Extensions ask for a branch update
 
 The forge SHALL let an extension whose manifest lists `update` in `permissions.git` ask, from a write tool or an action, for one branch to land on another by rebase, squash or fast-forward. The person calling MUST hold `write` on the repository and the installation MUST be on the repository.

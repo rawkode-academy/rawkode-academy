@@ -10,7 +10,7 @@ import "list"
 // An installation of Pull requests on a repository.
 #Extension: {
 	id:       "pulls.tartan.rawkode.academy"
-	version:  "0.1.0"
+	version:  "0.2.0"
 	settings: #Settings
 }
 
@@ -27,4 +27,9 @@ import "list"
 	strategies?: [...#Strategy] & list.MinItems(1) & list.UniqueItems()
 	// Whether landing a pull request deletes its branch.
 	delete_branch?: bool
+	// Branches that only a pull request moves, such as "main". A push to one is refused.
+	protected?: [...string & !=""] & list.UniqueItems()
+	// Whether people who administer the forge may push to a protected branch anyway. An agent
+	// signed in through MCP never holds that right.
+	admins_may_push?: bool
 }

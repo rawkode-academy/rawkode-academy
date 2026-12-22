@@ -44,6 +44,7 @@ pub mod oidc;
 mod people_routes;
 mod project_routes;
 mod pull_routes;
+mod push_gate;
 pub mod registry;
 mod registry_images;
 pub mod secrets;
