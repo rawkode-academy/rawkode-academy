@@ -1,0 +1,129 @@
+# The collector's configuration (collector.yaml). ${env:…} values come from the config map
+# tartan-collector-env.
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  # The pod's own service account token, which Kubernetes renews in place.
+  bearertokenauth/telemetry:
+    filename: /var/run/secrets/telemetry/token
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+  prometheus:
+    config:
+      global:
+        scrape_interval: 30s
+        scrape_timeout: 10s
+      scrape_configs:
+        # The Rivet engine: CPU, storage latency, queues. Every instance on its own.
+        - job_name: tartan-engine
+          dns_sd_configs:
+            - names: ["${env:ENGINE_METRICS_HOST}"]
+              type: A
+              port: 6430
+        # The actor runtime inside the forge: SQLite commits, actor starts, queue depths.
+        - job_name: tartan-actors
+          dns_sd_configs:
+            - names: ["${env:FORGE_METRICS_HOST}"]
+              type: A
+              port: 9464
+        # walgit, through the forge: lock waits, storage, event lag.
+        - job_name: walgit
+          metrics_path: /git-host/metrics
+          dns_sd_configs:
+            - names: ["${env:FORGE_METRICS_HOST}"]
+              type: A
+              port: 9464
+
+connectors:
+  # What the actor runtime does for each call, such as opening an actor's database, which it
+  # traces and doesn't measure.
+  span_metrics:
+    namespace: tartan.span
+    histogram:
+      unit: s
+      explicit:
+        buckets: [1ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s, 30s, 60s]
+    metrics_flush_interval: 30s
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  resource:
+    attributes:
+      - key: deployment.environment.name
+        value: ${env:DEPLOYMENT_ENVIRONMENT}
+        action: upsert
+      - key: service.namespace
+        value: tartan
+        action: upsert
+  # Only the actor runtime's own spans, which all name their actor: the forge measures the rest.
+  filter/rivet:
+    error_mode: ignore
+    traces:
+      span:
+        - attributes["rivet.actor.name"] == nil
+  # Every trace is kept but the health checks', which come every few seconds, and those too when
+  # they fail or are slow.
+  tail_sampling:
+    decision_wait: 30s
+    num_traces: 20000
+    policies:
+      - name: failed
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: slow
+        type: latency
+        latency:
+          threshold_ms: 1000
+      - name: not-a-health-check
+        type: string_attribute
+        string_attribute:
+          key: http.route
+          values: [/-/health, /healthz, /readyz]
+          invert_match: true
+  # Basin adds points up itself, and the telemetry collector drops the ones that didn't move,
+  # which most of the Prometheus series don't.
+  cumulativetodelta: {}
+  # The telemetry collector takes 4 MiB of JSON at a time.
+  batch:
+    send_batch_size: 1000
+    send_batch_max_size: 2000
+    timeout: 5s
+
+exporters:
+  otlp_http/telemetry:
+    endpoint: ${env:TELEMETRY_ENDPOINT}
+    encoding: json
+    auth:
+      authenticator: bearertokenauth/telemetry
+    retry_on_failure:
+      max_elapsed_time: 10m
+
+service:
+  extensions: [health_check, bearertokenauth/telemetry]
+  telemetry:
+    logs:
+      level: warn
+      encoding: json
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, tail_sampling, batch]
+      exporters: [otlp_http/telemetry]
+    traces/rivet:
+      receivers: [otlp]
+      processors: [memory_limiter, filter/rivet]
+      exporters: [span_metrics]
+    metrics:
+      receivers: [otlp, prometheus, span_metrics]
+      processors: [memory_limiter, resource, cumulativetodelta, batch]
+      exporters: [otlp_http/telemetry]

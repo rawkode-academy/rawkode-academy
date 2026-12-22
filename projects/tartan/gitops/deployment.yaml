@@ -66,6 +66,9 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            # Read by the collector (collector.yaml). The public route only reaches http.
+            - name: metrics
+              containerPort: 9464
           envFrom:
             - configMapRef:
                 name: tartan-env
