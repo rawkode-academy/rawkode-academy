@@ -2885,6 +2885,7 @@ async fn crash_resumable_rotation_resumes_at_every_stage_and_captures_concurrent
     let view = alice.open_vault(&team).await.unwrap();
     let plan = Rotation::plan(
         team.clone(),
+        view.log.head().digest(),
         view.epoch(),
         view.log.members(),
         view.log.expiries(),
@@ -2947,6 +2948,7 @@ async fn crash_resumable_rotation_resumes_at_every_stage_and_captures_concurrent
     let view2 = alice_restarted.open_vault(&team).await.unwrap();
     let plan3 = Rotation::plan(
         team.clone(),
+        view2.log.head().digest(),
         view2.epoch(),
         view2.log.members(),
         view2.log.expiries(),
@@ -2978,8 +2980,12 @@ async fn crash_resumable_rotation_resumes_at_every_stage_and_captures_concurrent
                     alice_restarted.identity().device.signer(),
                 )
                 .unwrap();
-                let rkey =
-                    crate::records::EnvelopeRecord::rkey_for(epoch, did, Some(&dev.public.id));
+                let rkey = crate::records::EnvelopeRecord::rkey_for(
+                    epoch,
+                    did,
+                    Some(&dev.public.id),
+                    &env.author.device,
+                );
                 alice_restarted
                     .network()
                     .put_record(
@@ -5951,6 +5957,7 @@ async fn a_writer_whose_host_fails_during_a_resumed_rotation_can_still_be_remove
     let view = alice.open_vault(&team).await.unwrap();
     let plan = Rotation::plan(
         team.clone(),
+        view.log.head().digest(),
         view.epoch(),
         view.log.members(),
         view.log.expiries(),
@@ -6621,4 +6628,241 @@ async fn a_vault_member_whose_identity_vanishes_blocks_writes_but_one_never_read
         alice.put_item(&team, login("aws", "rotated")).await,
         Err(Error::NotFound(_))
     ));
+}
+
+/// Drives a rotation of `v` that removes `removed` up to, but not including,
+/// the entry that makes the new epoch current, as a device that stopped at
+/// that point would have.
+async fn rotate_until_activation(engine: &TestEngine, v: &VaultRef, removed: &[&str]) {
+    use crate::rotation::{Rotation, RotationEvent};
+
+    let view = engine.open_vault(v).await.unwrap();
+    let mut machine = Rotation::plan(
+        v.clone(),
+        view.log.head().digest(),
+        view.epoch(),
+        view.log.members(),
+        view.log.expiries(),
+        removed.iter().map(ToString::to_string).collect(),
+        false,
+    );
+    let mut latest = view.latest.clone();
+    let mut sealed = BTreeMap::new();
+    let mut event = RotationEvent::Start;
+    loop {
+        let (next, effects) = machine.handle(event).unwrap();
+        machine = next;
+        engine.trust.save_rotation(v, &machine).await.unwrap();
+        if matches!(machine, Rotation::Activating(_)) {
+            return;
+        }
+        for effect in effects {
+            engine
+                .execute_rotation_step(&machine, effect, &mut latest, &mut sealed, &[])
+                .await
+                .unwrap();
+        }
+        event = RotationEvent::Applied;
+    }
+}
+
+fn is_conflict<T: std::fmt::Debug>(result: &Result<T>) -> bool {
+    matches!(
+        result,
+        Err(Error::Port {
+            port: "conflict",
+            ..
+        })
+    )
+}
+
+#[tokio::test]
+async fn devices_rotating_at_once_never_lock_the_vault() {
+    for laptop_wins in [true, false] {
+        let net = MemoryNetwork::new();
+        let (laptop, phone, v, _) = two_devices_with_bank(&net).await;
+        rotate_until_activation(&laptop, &v, &[]).await;
+        rotate_until_activation(&phone, &v, &[]).await;
+        let (winner, loser) = if laptop_wins {
+            (&laptop, &phone)
+        } else {
+            (&phone, &laptop)
+        };
+
+        assert_eq!(winner.resume_rotation(&v).await.unwrap(), Some(2));
+        let lost = loser.resume_rotation(&v).await;
+        assert!(is_conflict(&lost), "{lost:?}");
+        assert!(loser.trust.pending_rotation(&v).await.unwrap().is_none());
+
+        // Both still read everything, and can edit an item for which the
+        // rotation that lost left versions behind.
+        for (device, password) in [(&laptop, "two"), (&phone, "three")] {
+            let view = device.open_vault(&v).await.unwrap();
+            assert_eq!(view.epoch(), 2);
+            assert!(view.item("bank").is_ok());
+            device.put_item(&v, login("bank", password)).await.unwrap();
+        }
+        assert_eq!(loser.rotate(&v).await.unwrap(), 3);
+        for device in [&laptop, &phone] {
+            let view = device.open_vault(&v).await.unwrap();
+            assert_eq!(view.epoch(), 3);
+            assert_eq!(
+                view.item("bank").unwrap().plaintext.fields["password"],
+                "three"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn another_device_can_take_over_an_abandoned_rotation() {
+    let net = MemoryNetwork::new();
+    let (laptop, phone, v, _) = two_devices_with_bank(&net).await;
+    rotate_until_activation(&laptop, &v, &[]).await;
+
+    // The laptop may still finish, so an edit behind its back is refused.
+    let edit = phone.put_item(&v, login("bank", "two")).await;
+    assert!(is_conflict(&edit), "{edit:?}");
+    assert!(edit.unwrap_err().to_string().contains("dern vault rotate"));
+
+    // It never does. The phone rotates instead, and edits work again.
+    assert_eq!(phone.rotate(&v).await.unwrap(), 2);
+    phone.put_item(&v, login("bank", "two")).await.unwrap();
+    let view = phone.open_vault(&v).await.unwrap();
+    assert_eq!(
+        view.item("bank").unwrap().plaintext.fields["password"],
+        "two"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_membership_change_never_replaces_a_newer_one() {
+    let net = MemoryNetwork::new();
+    let (laptop, phone, v, _) = two_devices_with_bank(&net).await;
+    let stale = phone.open_vault(&v).await.unwrap();
+    laptop.rotate(&v).await.unwrap();
+    laptop.open_vault(&v).await.unwrap();
+    let late = phone
+        .append_entry(
+            &stale,
+            stale.epoch(),
+            stale.current_key().unwrap(),
+            stale.log.members(),
+            stale.log.expiries(),
+        )
+        .await;
+    assert!(is_conflict(&late), "{late:?}");
+    for device in [&laptop, &phone] {
+        assert_eq!(device.open_vault(&v).await.unwrap().epoch(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_removal_that_lost_a_race_is_not_reported_as_done() {
+    let net = MemoryNetwork::new();
+    let (laptop, phone, _, _) = two_devices_with_bank(&net).await;
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    introduce(&laptop, &bob).await;
+    let team = laptop
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    laptop
+        .share(&team, "did:plc:bob", Role::Writer, None)
+        .await
+        .unwrap();
+    let anchor = bob.trust_anchor().await.unwrap();
+    phone.confirm_account(&anchor).await.unwrap();
+
+    rotate_until_activation(&laptop, &team, &["did:plc:bob"]).await;
+    // The phone rotates with Bob still a member, and gets there first.
+    phone.rotate(&team).await.unwrap();
+
+    let removal = laptop.unshare(&team, "did:plc:bob").await;
+    assert!(is_conflict(&removal), "{removal:?}");
+    laptop.unshare(&team, "did:plc:bob").await.unwrap();
+    let members = laptop.open_vault(&team).await.unwrap().log.members();
+    assert!(!members.contains_key("did:plc:bob"));
+}
+
+#[tokio::test]
+async fn a_revoked_device_cannot_block_the_next_membership_entry() {
+    let net = MemoryNetwork::new();
+    let (laptop, kit) = account(&net, "did:plc:alice").await;
+    let v = personal("did:plc:alice");
+    laptop.put_item(&v, login("bank", "one")).await.unwrap();
+    let (root, _) = laptop.my_records().await.unwrap();
+    let paired = pair(&laptop, Certifier::Root(kit.clone()), root, "phone")
+        .await
+        .unwrap();
+    let phone = engine_for(&net, paired).await;
+    let old = phone.open_vault(&v).await.unwrap();
+    laptop
+        .revoke_device(&kit, &phone.identity().device.id())
+        .await
+        .unwrap();
+    let view = laptop.open_vault(&v).await.unwrap();
+    // The stolen phone keeps its host session and takes the next position
+    // with an entry of its own, which the log rejects.
+    let entry = membership::sign_entry(
+        NewEntry {
+            vault: &v,
+            seq: view.log.head().seq + 1,
+            epoch: old.epoch(),
+            key: old.current_key().unwrap(),
+            name: "Personal",
+            members: old.log.members(),
+            expiries: BTreeMap::new(),
+            prev: Some(view.log.head()),
+            author: &phone.author(),
+        },
+        phone.identity().device.signer(),
+    );
+    phone
+        .network()
+        .put_record(
+            &v,
+            &TestEngine::record(
+                nsid::META,
+                crate::records::MetaRecord::rkey_for(entry.seq),
+                &entry,
+            ),
+        )
+        .await
+        .unwrap();
+    let epoch = laptop.rotate(&v).await.unwrap();
+    assert!(epoch > view.epoch());
+    assert!(laptop.open_vault(&v).await.unwrap().item("bank").is_ok());
+}
+
+#[tokio::test]
+async fn an_identity_change_leaves_another_devices_pending_record_alone() {
+    let net = MemoryNetwork::new();
+    let (alice, kit) = account(&net, "did:plc:alice").await;
+    // Another device has written a certificate and is about to publish the
+    // head that covers it.
+    let tablet = cert::certify_device(
+        "did:plc:alice",
+        kit.root(),
+        &DeviceKeys::generate().public(),
+        "tablet",
+        DeviceKind::Full,
+        1,
+    )
+    .unwrap();
+    let pending = cert::AccountRecords {
+        devices: vec![tablet],
+        ..cert::AccountRecords::default()
+    };
+    let raw = crate::identity::raws("did:plc:alice", &pending).remove(0);
+    crate::ports::Publisher::put_identity_record(alice.network(), &raw)
+        .await
+        .unwrap();
+
+    alice.publish_identity(Ok).await.unwrap();
+    assert!(
+        net.identity_of("did:plc:alice")
+            .iter()
+            .any(|r| r.rkey == raw.rkey)
+    );
 }

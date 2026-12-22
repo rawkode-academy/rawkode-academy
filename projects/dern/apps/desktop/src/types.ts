@@ -668,6 +668,8 @@ export interface BackupExportSummary {
   vaultCount: number;
   itemCount: number;
   attachmentCount: number;
+  /** Problems found while reading the vaults: the archive may lack items. */
+  warnings: ImportWarning[];
 }
 
 export interface SignInSession {

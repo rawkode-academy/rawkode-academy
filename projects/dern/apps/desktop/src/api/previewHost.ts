@@ -2778,6 +2778,7 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
         vaultCount: activeVaults.length,
         itemCount: count,
         attachmentCount: 0,
+        warnings: [],
       };
     },
 

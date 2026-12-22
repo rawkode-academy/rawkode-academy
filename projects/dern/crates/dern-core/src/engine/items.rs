@@ -388,6 +388,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     ) -> Result<(ItemRecord, Option<VaultView>)> {
         let mut fresh: Option<VaultView> = None;
         let mut conflicts = 0usize;
+        let mut free = None;
         loop {
             let current = fresh.as_ref().unwrap_or(view);
             self.require_item_writer(current)?;
@@ -396,7 +397,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             }
             let now = self.clock.now();
             let (version, prev) = match current.latest.get(item_id) {
-                Some(cur) => (next_version(cur.record.version)?, Some(cur.record.digest())),
+                Some(cur) => (
+                    free.take()
+                        .map_or_else(|| next_version(cur.record.version), Ok)?,
+                    Some(cur.record.digest()),
+                ),
                 None => (1, None),
             };
             let rec = item::seal(
@@ -447,6 +452,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                                 .await?;
                         }
                         return Ok((rec, Some(synced)));
+                    }
+                    if let Some(cur) = synced.latest.get(item_id) {
+                        let own = self.own_records(&synced.vault).await?;
+                        Self::refuse_edit_under_rotation(&synced, &own, cur)?;
+                        free = self.version_past_abandoned(&synced, &own, cur).await?;
                     }
                     fresh = Some(synced);
                 }

@@ -376,17 +376,24 @@ pub struct EnvelopeRecord {
 }
 
 impl EnvelopeRecord {
-    /// Record key, unique per vault, epoch and recipient.
+    /// Record key, unique per vault, epoch, recipient and wrapping device.
+    ///
+    /// Two devices of one account that rotate a vault at the same time each
+    /// choose a key for the same epoch. The wrapping device is part of the
+    /// record key so that neither replaces the other's envelopes: whichever
+    /// key the membership log ends up using can still be unwrapped.
     #[must_use]
     pub fn rkey_for(
         epoch: u64,
         recipient_did: &str,
         recipient_device: Option<&DeviceId>,
+        author_device: &DeviceId,
     ) -> String {
-        let mut t = Transcript::new("dern/v1/envelope-rkey");
+        let mut t = Transcript::new("dern/v2/envelope-rkey");
         t.append_u64("epoch", epoch)
             .append_str("did", recipient_did)
-            .append_opt("device", recipient_device.map(|d| d.0.as_bytes()));
+            .append_opt("device", recipient_device.map(|d| d.0.as_bytes()))
+            .append("authorDevice", author_device.0.as_bytes());
         crate::encoding::hex(&t.digest()[..16])
     }
 

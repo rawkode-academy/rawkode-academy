@@ -15,6 +15,12 @@
 //!    `needs_rotation`.
 //! 4. Append the membership entry that makes the new epoch current. Until this
 //!    lands, readers ignore the new epoch's records and keep using the old one.
+//!
+//! Two devices of one account may rotate the same vault at once. Neither
+//! replaces a record the other wrote: envelopes are keyed by the wrapping
+//! device, item versions step over the other attempt's, and the entry in
+//! step 4 is create-only, so exactly one attempt takes effect. The other
+//! stops with an error, and never reports a removal that did not happen.
 
 use std::collections::BTreeMap;
 
@@ -55,6 +61,10 @@ mod vault_key_serde {
 pub struct Plan {
     /// Vault being rotated.
     pub vault: VaultRef,
+    /// Digest of the membership entry this plan was made from. The new
+    /// epoch is only ever chained onto exactly this entry, so a change
+    /// another device made meanwhile is never undone.
+    pub base: [u8; 32],
     /// The epoch being created.
     pub new_epoch: u64,
     /// Its key.
@@ -151,12 +161,14 @@ pub enum RotationEffect {
 }
 
 impl Rotation {
-    /// Plans a rotation from the current epoch. Items are flagged for
-    /// rotation if anyone is removed, or if `compromised` (a device that
-    /// could read them was revoked).
+    /// Plans a rotation from the current epoch, whose newest membership
+    /// entry has the digest `base`. Items are flagged for rotation if anyone
+    /// is removed, or if `compromised` (a device that could read them was
+    /// revoked).
     #[must_use]
     pub fn plan(
         vault: VaultRef,
+        base: [u8; 32],
         current_epoch: u64,
         members: BTreeMap<String, Role>,
         expiries: BTreeMap<String, u64>,
@@ -169,6 +181,7 @@ impl Rotation {
         let expiries = expiries.into_iter().filter(|(d, _)| keep(d)).collect();
         Self::Planned(Plan {
             vault,
+            base,
             new_epoch: current_epoch.saturating_add(1),
             new_key: VaultKey::generate(),
             removed,
@@ -320,6 +333,7 @@ mod tests {
         ]);
         let rot = Rotation::plan(
             vault,
+            [0; 32],
             1,
             members,
             BTreeMap::new(),
@@ -372,6 +386,7 @@ mod tests {
         ]);
         let mut rot = Rotation::plan(
             vault,
+            [0; 32],
             2,
             members,
             BTreeMap::from([("did:plc:bbbbbbbbbbbbbbbbbbbbbbbb".to_owned(), 5_000)]),

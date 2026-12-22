@@ -6,8 +6,9 @@
  * Models both fresh devices (`seen = None`) and returning devices (`seen = Some`),
  * failed post-revocation vault rotations (leaving the log head signed by a
  * revoked device until an active device chains over it), PDS prefix/entry
- * withholding (`pdsServed`), and `rkey = s<seq>` overwrite races in Alice's
- * repo when `laptop` and `phone` race at the same `seq`.
+ * withholding (`pdsServed`), and `laptop` and `phone` racing for the same
+ * `rkey = s<seq>` in Alice's repo. The key is written create-only, so the
+ * loser's entry is refused; before that it replaced the winner's.
  *
  * Run:
  *   quint run specs/membershiplog.qnt --main=membershipLog --invariant=safety --max-steps=10 --max-samples=20000
@@ -16,6 +17,8 @@
 module membershipLogSpec {
   // true: the rule as built now. false: the rule up to 07d154d.
   const HARDENED: bool
+  // true: entries are create-only. false: a later write replaces the entry.
+  const CREATE_ONLY: bool
 
   pure val AUTHORITY = "alice"
   pure val ACCOUNT_OF = Map("laptop" -> "alice", "phone" -> "alice", "bobdev" -> "bob")
@@ -256,22 +259,35 @@ module membershipLogSpec {
     },
   }
 
-  // Alice's two devices race on the same rkey `s<seq>`, overwriting the previous one.
-  action rkeyOverwriteRace = all {
+  // `phone` writes from a view that is one entry behind, so it aims at an
+  // `s<seq>` that is already taken. Create-only refuses the write and changes
+  // nothing; otherwise the older write replaces the newer entry.
+  action staleWrite = all {
     honestHead > 0,
     not(revoked.contains("phone")),
-    nondet digest = DIGESTS.oneOf()
-    val parent = entry(honestHead).parent
-    val id = entries.keys().size()
-    all {
-      parent != NONE,
-      appendEntry(parent, "phone", entry(honestHead).owners, digest, true),
-      honestHead' = id,
+    entry(honestHead).parent != NONE,
+    if (CREATE_ONLY) all {
+      entries' = entries,
+      activeIds' = activeIds,
+      pdsServed' = pdsServed,
+      honestHead' = honestHead,
       revoked' = revoked,
       bobOwner' = bobOwner,
       seen' = seen,
       prevSeen' = prevSeen,
-      lastAction' = "rkey_overwrite",
+      lastAction' = "stale_write_refused",
+    } else all {
+      nondet digest = DIGESTS.oneOf()
+      val id = entries.keys().size()
+      all {
+        appendEntry(entry(honestHead).parent, "phone", entry(honestHead).owners, digest, true),
+        honestHead' = id,
+        revoked' = revoked,
+        bobOwner' = bobOwner,
+        seen' = seen,
+        prevSeen' = prevSeen,
+        lastAction' = "stale_write_replaced",
+      },
     },
   }
 
@@ -331,7 +347,7 @@ module membershipLogSpec {
     nondet ok = Set(true, false).oneOf()
     revokeLaptop(ok),
     recoverRotation,
-    rkeyOverwriteRace,
+    staleWrite,
     forge,
     pdsWithhold,
     readerOpen,
@@ -372,25 +388,38 @@ module membershipLogSpec {
       entry(seen).path.foldl(true, (ok, j) => ok and pdsServed.contains(j) and locallyValid(j))
         implies verifyOk(pdsServed, seen)
 
+  // When the host serves every live entry, a returning device's log still
+  // verifies: Alice's own devices never remove an entry one of them accepted.
+  val ownWritesNeverRollBack =
+    (seen != NONE and pdsServed == activeIds) implies verifyOk(pdsServed, seen)
+
   val safety = and {
     noForkAccepted,
     seenNeverRollsBack,
     freshDeviceSeesHead,
     returningDeviceSurvivesFailedRotation,
+    ownWritesNeverRollBack,
   }
 
   // Non-vacuity witnesses (expected to FAIL):
   val witnessNoSeenProgress = seen == NONE
   val witnessNoFailedRotation = lastAction != "revoke_failed_rotation"
+  val witnessNoStaleWrite = lastAction != "stale_write_refused"
 }
 
 // Dern as built.
 module membershipLog {
-  import membershipLogSpec(HARDENED = true).*
+  import membershipLogSpec(HARDENED = true, CREATE_ONLY = true).*
+}
+
+// Entries as they were written before: a device with an older view replaced a
+// newer entry, and devices that had accepted it refused the vault for good.
+module membershipLogOverwriting {
+  import membershipLogSpec(HARDENED = true, CREATE_ONLY = false).*
 }
 
 // The rule up to 07d154d: Bob's ground fork wins on fresh devices, and a
 // revoked laptop's entries leave fresh devices without a head.
 module membershipLogAsBefore {
-  import membershipLogSpec(HARDENED = false).*
+  import membershipLogSpec(HARDENED = false, CREATE_ONLY = false).*
 }

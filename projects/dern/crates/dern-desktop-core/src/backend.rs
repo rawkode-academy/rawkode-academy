@@ -4985,6 +4985,7 @@ impl DesktopBackend {
         let vault_count = batch.vaults.len();
         let item_count = batch.total_items();
         let attachment_count = batch.total_attachments();
+        let warnings = batch.warnings.iter().map(map_warning_dto).collect();
         let bytes = export_backup(
             &batch,
             &pw,
@@ -5011,6 +5012,7 @@ impl DesktopBackend {
             vault_count,
             item_count,
             attachment_count,
+            warnings,
         })
     }
 
@@ -7154,6 +7156,7 @@ const fn map_warning_code(code: WarningCode) -> &'static str {
         WarningCode::FallbackType => "fallbackType",
         WarningCode::DuplicateInBatch => "duplicateInBatch",
         WarningCode::EmptySecret => "emptySecret",
+        WarningCode::PossiblyIncomplete => "possiblyIncomplete",
     }
 }
 

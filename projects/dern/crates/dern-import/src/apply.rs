@@ -606,6 +606,16 @@ async fn collect_selected<N: Network, T: TrustStore, C: Clock>(
                 "unexpected vault reference",
             ));
         }
+        // The caller must learn that an export may lack items: a missing one
+        // cannot be told from one that never existed once the copy is restored.
+        batch.warnings.extend(view.warnings.iter().map(|w| {
+            ImportWarning::new(
+                Some(view.name.as_str()),
+                None::<String>,
+                WarningCode::PossiblyIncomplete,
+                w.as_str(),
+            )
+        }));
         let mut vault = ImportedVault::new(view.name.clone());
         vault.config = Engine::<N, T, C>::config_of(&view).map(|c| c.module);
 

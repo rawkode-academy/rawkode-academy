@@ -19,11 +19,16 @@ use crate::ports::{
     RollbackStore, RotationStore, SpacePolicy, SyncCursor, TravelStore, TrustStore,
     VaultCacheStore, VaultSnapshot,
 };
-use crate::records::{InviteRecord, RawRecord};
+use crate::records::{InviteRecord, ItemRecord, MetaRecord, RawRecord};
 use crate::rotation::{Plan, Rotation, RotationEffect, RotationEvent};
 use crate::vault::{self, Recipient, VaultKey, VaultRef};
 use crate::view::{self, VaultView, ViewContext, ViewItem};
 use crate::{Error, Result};
+
+const MEMBERSHIP_RACE: &str = "another of your devices changed this vault's members or key \
+    first, so this change was not made; run it again if it is still needed";
+const ROTATION_UNDER_WAY: &str = "another of your devices is rotating this vault's key; let it \
+    finish, or if it stopped, run `dern vault rotate` here, then try again";
 
 /// What [`Engine::sweep_auto`] did on one vault.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -241,11 +246,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             },
             self.me.device.signer(),
         );
-        self.put_record(
-            &vault,
-            &Self::record(nsid::META, crate::records::MetaRecord::rkey_for(0), &entry),
-        )
-        .await?;
+        self.create_entry(&vault, &entry).await?;
         Ok(vault)
     }
 
@@ -900,7 +901,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             &self.author(),
             self.me.device.signer(),
         )?;
-        let rkey = crate::records::EnvelopeRecord::rkey_for(epoch, did, device_id);
+        let rkey =
+            crate::records::EnvelopeRecord::rkey_for(epoch, did, device_id, &env.author.device);
         self.put_record(vault, &Self::record(nsid::ENVELOPE, rkey, &env))
             .await
     }
@@ -1186,15 +1188,66 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             },
             self.me.device.signer(),
         );
-        self.put_record(
-            &view.vault,
-            &Self::record(
-                nsid::META,
-                crate::records::MetaRecord::rkey_for(seq),
-                &entry,
-            ),
+        self.create_entry(&view.vault, &entry).await
+    }
+
+    /// Writes a membership entry without ever replacing one that counts.
+    ///
+    /// Every entry sits at a record key made from its position in the log,
+    /// so two devices of this account that extend the log at once compete
+    /// for one key. Replacing the entry that got there first would make
+    /// every device that already accepted it refuse the vault as rolled
+    /// back, for good. The write is create-only instead, and the second
+    /// device gets a `conflict` error. Only an entry the verified log
+    /// rejects (such as one a revoked device left there to block this
+    /// position) is removed to make room.
+    async fn create_entry(&self, vault: &VaultRef, entry: &MetaRecord) -> Result<()> {
+        let raw = Self::record(nsid::META, MetaRecord::rkey_for(entry.seq), entry);
+        let conflict = match self
+            .put_record_if_match(vault, &raw, RecordPrecondition::MustNotExist)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(
+                e @ Error::Port {
+                    port: "conflict", ..
+                },
+            ) => e,
+            Err(e) => return Err(e),
+        };
+        let own = self.own_records(vault).await?;
+        let Some(existing) = own
+            .iter()
+            .find(|r| r.collection == nsid::META && r.rkey == raw.rkey)
+        else {
+            return Err(conflict);
+        };
+        // A retried request can land and then report a conflict on itself.
+        if existing.value == raw.value {
+            return Ok(());
+        }
+        if entry.seq == 0 || self.open_while_rotating(vault).await?.log.head().seq >= entry.seq {
+            return Err(Error::port("conflict", MEMBERSHIP_RACE));
+        }
+        self.delete_record(vault, nsid::META, &raw.rkey).await?;
+        self.put_record_if_match(vault, &raw, RecordPrecondition::MustNotExist)
+            .await
+            .map(|_| ())
+    }
+
+    /// Everything this account's own repo of `vault` holds, as served now.
+    pub(super) async fn own_records(&self, vault: &VaultRef) -> Result<Vec<RawRecord>> {
+        Ok(
+            match self
+                .net
+                .list_space_records_since(vault, &self.me.did, None, None)
+                .await?
+            {
+                RepoDelta::Full { records, .. } => records,
+                RepoDelta::Incremental { upserted, .. } => upserted,
+                RepoDelta::Unchanged { .. } => vec![],
+            },
         )
-        .await
     }
 
     /// Shares a vault with another account, optionally until `expires_at`
@@ -1434,6 +1487,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         }
         let machine = Rotation::plan(
             view.vault.clone(),
+            view.log.head().digest(),
             view.epoch(),
             members,
             expiries,
@@ -1475,11 +1529,12 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         };
         let mut sealed_sources: BTreeMap<String, (u64, [u8; 32])> = BTreeMap::new();
         let mut event = if let Some(effect) = machine.resume_effect() {
-            if let Some(plan) = machine.plan_ref()
-                && self.is_rotation_already_active(vault, plan).await?
-            {
-                self.trust.clear_rotation(vault).await?;
-                return Ok(plan.new_epoch);
+            if let Some(plan) = machine.plan_ref() {
+                let view = self.open_while_rotating(vault).await?;
+                if self.is_rotation_active(&view, plan).await? {
+                    self.trust.clear_rotation(vault).await?;
+                    return Ok(plan.new_epoch);
+                }
             }
             if let Some(plan) = machine.plan_ref() {
                 for did in plan.members.keys().filter(|d| !departing.contains(d)) {
@@ -1526,17 +1581,28 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         }
     }
 
-    async fn is_rotation_already_active(&self, vault: &VaultRef, plan: &Plan) -> Result<bool> {
-        let view = self.open_while_rotating(vault).await?;
-        Ok(view.epoch() >= plan.new_epoch)
+    /// Whether `view` already is in the epoch `plan` creates, with its key.
+    /// If another device extended the log first instead, the plan can never
+    /// take effect: it is dropped, and the caller gets an error rather than
+    /// a success, since the members it was to remove may still be there.
+    async fn is_rotation_active(&self, view: &VaultView, plan: &Plan) -> Result<bool> {
+        if view.log.encrypted_under(plan.new_epoch, &plan.new_key) {
+            return Ok(true);
+        }
+        if view.log.head().digest() == plan.base {
+            return Ok(false);
+        }
+        self.trust.clear_rotation(&view.vault).await?;
+        Err(Error::port("conflict", MEMBERSHIP_RACE))
     }
 
     /// Re-encrypts every item in `items` not yet sealed from its current
     /// source into `epoch`. Each write is create-only, so a version another
     /// device of this account wrote meanwhile is never replaced: the vault is
-    /// synced again and the item re-encrypted on top of it. A record that
-    /// already holds exactly this re-encryption (a resumed rotation) counts
-    /// as written. A version a non-owner wrote keeps that account in its
+    /// synced again and the item re-encrypted on top of it. A version that
+    /// another rotation left behind is stepped over. A record that already
+    /// holds exactly this re-encryption (a resumed rotation) counts as
+    /// written. A version a non-owner wrote keeps that account in its
     /// `origin`. Returns how many items were written, or stops early once
     /// the vault is already in `epoch`.
     pub(super) async fn reencrypt_delta_items(
@@ -1551,11 +1617,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         // The log of any view of the vault says who could write each
         // earlier epoch, which is all the source versions need.
         let (vault, log) = (&source.vault, &source.log);
+        let view = source;
         let now = self.clock.now();
         let mut count = 0usize;
         let ids: Vec<String> = items.keys().cloned().collect();
         for id in ids {
             let mut conflicts = 0usize;
+            let mut free = None;
             loop {
                 let Some(cur) = items.get(&id).cloned() else {
                     break;
@@ -1585,7 +1653,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                         item_id: &cur.record.item_id,
                         epoch,
                         key,
-                        version: next_version(cur.record.version)?,
+                        version: free
+                            .take()
+                            .map_or_else(|| next_version(cur.record.version), Ok)?,
                         prev: Some(cur.record.digest()),
                         created_at: Some(now),
                         author: &self.author(),
@@ -1605,13 +1675,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                             port: "conflict", ..
                         },
                     ) => {
-                        if !self
-                            .holds_reencryption(vault, &raw.rkey, &rec, &cur, key, &plaintext)
-                            .await?
-                        {
+                        let own = self.own_records(vault).await?;
+                        if !self.holds_reencryption(&own, &rec, &cur, key, &plaintext) {
                             conflicts += 1;
                             if conflicts > super::items::MAX_WRITE_CONFLICT_RETRIES {
                                 return Err(e);
+                            }
+                            free = self.version_past_abandoned(view, &own, &cur).await?;
+                            if free.is_some() {
+                                continue;
                             }
                             let view = self.open_while_rotating(vault).await?;
                             if view.epoch() >= epoch {
@@ -1631,46 +1703,89 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(count)
     }
 
-    /// Whether this account's repo already holds, at `rkey`, the
-    /// re-encryption `rec` stands for: the same item, epoch, version and
-    /// predecessor, decrypting under the new `key` to the same plaintext.
-    /// The record is still verified in full when the next view is built.
-    async fn holds_reencryption(
+    /// Whether `own`, the records of this account's repo, already holds the
+    /// re-encryption `rec` stands for: the same item, epoch and predecessor,
+    /// decrypting under the new `key` to the same plaintext. The record is
+    /// still verified in full when the next view is built.
+    fn holds_reencryption(
         &self,
-        vault: &VaultRef,
-        rkey: &str,
-        rec: &crate::records::ItemRecord,
+        own: &[RawRecord],
+        rec: &ItemRecord,
         source: &ViewItem,
         key: &VaultKey,
         plaintext: &item::ItemPlaintext,
-    ) -> Result<bool> {
-        let records = match self
-            .net
-            .list_space_records_since(vault, &self.me.did, None, None)
-            .await?
-        {
-            RepoDelta::Full { records, .. } => records,
-            RepoDelta::Incremental { upserted, .. } => upserted,
-            RepoDelta::Unchanged { .. } => return Ok(false),
-        };
-        let Some(existing) = records
-            .iter()
-            .find(|r| r.collection == nsid::ITEM && r.rkey == rkey)
-            .and_then(|r| r.parse::<crate::records::ItemRecord>().ok())
-        else {
-            return Ok(false);
-        };
+    ) -> bool {
         let source_digest = source.record.digest();
-        Ok(existing.vault == rec.vault
-            && existing.item_id == rec.item_id
-            && existing.epoch == rec.epoch
-            && existing.version == rec.version
-            && existing.author.did == self.me.did
-            && existing
-                .prev
-                .as_ref()
-                .is_some_and(|p| p.as_slice() == source_digest.as_slice())
-            && item::open(&existing, key).is_ok_and(|opened| opened == *plaintext))
+        own_versions(own, &rec.item_id).any(|existing| {
+            existing.vault == rec.vault
+                && existing.epoch == rec.epoch
+                && existing.version > source.record.version
+                && existing.author.did == self.me.did
+                && existing
+                    .prev
+                    .as_ref()
+                    .is_some_and(|p| p.as_slice() == source_digest.as_slice())
+                && item::open(&existing, key).is_ok_and(|opened| opened == *plaintext)
+        })
+    }
+
+    /// Refuses an edit of an item that a rotation which is not yet in force
+    /// has already re-encrypted. An edit slipped in behind the rotation could
+    /// be left out of the new epoch.
+    pub(super) fn refuse_edit_under_rotation(
+        view: &VaultView,
+        own: &[RawRecord],
+        cur: &ViewItem,
+    ) -> Result<()> {
+        if view.vault.authority() == cur.record.author.did
+            && own_versions(own, &cur.record.item_id)
+                .any(|r| r.version > cur.record.version && r.epoch > view.epoch())
+        {
+            return Err(Error::port("conflict", ROTATION_UNDER_WAY));
+        }
+        Ok(())
+    }
+
+    /// The first free version after `cur` when the ones in between were
+    /// written by a rotation that did not take effect, or `None` if the next
+    /// version is an ordinary write (or is free). Such a version is one in
+    /// an epoch after the current one, or one that a device of this account
+    /// signed in the current epoch under a key the log does not use. It is
+    /// left where it is, since the rotation may still be under way.
+    pub(super) async fn version_past_abandoned(
+        &self,
+        view: &VaultView,
+        own: &[RawRecord],
+        cur: &ViewItem,
+    ) -> Result<Option<u64>> {
+        // Only an owner may leave a gap in an item's versions, and only the
+        // authority rotates, so only its repo holds such records.
+        if view.vault.authority() != self.me.did {
+            return Ok(None);
+        }
+        let taken: BTreeMap<u64, ItemRecord> = own_versions(own, &cur.record.item_id)
+            .map(|r| (r.version, r))
+            .collect();
+        let me = self.verified_account(&self.me.did).await?;
+        let abandoned = |r: &ItemRecord| {
+            r.epoch > view.epoch()
+                || (r.epoch == view.epoch()
+                    && me
+                        .any_device(&r.author.device)
+                        .is_some_and(|d| item::verify(r, &d.public.sign).is_ok())
+                    && view
+                        .current_key()
+                        .is_ok_and(|key| item::open(r, key).is_err()))
+        };
+        let first = next_version(cur.record.version)?;
+        let mut version = first;
+        while let Some(rec) = taken.get(&version) {
+            if !abandoned(rec) {
+                return Ok(None);
+            }
+            version = next_version(version)?;
+        }
+        Ok((version > first).then_some(version))
     }
 
     pub(super) async fn execute_rotation_step(
@@ -1709,7 +1824,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 let view = self
                     .open_rotation_source(&vault, machine, departing)
                     .await?;
-                if view.epoch() >= epoch {
+                if let Some(plan) = machine.plan_ref()
+                    && self.is_rotation_active(&view, plan).await?
+                {
                     return Ok(());
                 }
                 *preserved_latest = merge_latest_items(Some(preserved_latest), &view.latest);
@@ -1738,7 +1855,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 let mut fresh_view = self
                     .open_rotation_source(&vault, machine, departing)
                     .await?;
-                if fresh_view.epoch() >= epoch {
+                let plan = machine
+                    .plan_ref()
+                    .ok_or_else(|| Error::Protocol("rotation has no plan".into()))?;
+                if self.is_rotation_active(&fresh_view, plan).await? {
                     return Ok(());
                 }
                 for _ in 0..2 {
@@ -1760,15 +1880,46 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     fresh_view = self
                         .open_rotation_source(&vault, machine, departing)
                         .await?;
-                    if fresh_view.epoch() >= epoch {
+                    if self.is_rotation_active(&fresh_view, plan).await? {
                         return Ok(());
                     }
                 }
-                self.append_entry(&fresh_view, epoch, &key, members, expiries)
-                    .await
+                let appended = self
+                    .append_entry(&fresh_view, epoch, &key, members, expiries)
+                    .await;
+                self.settle_activation(&vault, plan, appended).await
             }
         }
     }
+
+    /// Another device's entry may have taken the place of the one that ends
+    /// `plan`. That is success only if the log uses the plan's key.
+    async fn settle_activation(
+        &self,
+        vault: &VaultRef,
+        plan: &Plan,
+        appended: Result<()>,
+    ) -> Result<()> {
+        if let Err(Error::Port {
+            port: "conflict", ..
+        }) = &appended
+        {
+            let view = self.open_while_rotating(vault).await?;
+            if self.is_rotation_active(&view, plan).await? {
+                return Ok(());
+            }
+        }
+        appended
+    }
+}
+
+/// Every version of `item_id` among `records`, unverified.
+fn own_versions(records: &[RawRecord], item_id: &str) -> impl Iterator<Item = ItemRecord> {
+    records
+        .iter()
+        .filter(|r| r.collection == nsid::ITEM)
+        .filter_map(|r| r.parse::<ItemRecord>().ok())
+        .filter(move |r| r.item_id == item_id)
 }
 
 fn merge_latest_items(

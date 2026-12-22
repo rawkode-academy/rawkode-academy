@@ -730,6 +730,19 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
                 <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 4 }}>
                   Saved: {exportSummary.savedPath}
                 </div>
+                {exportSummary.warnings.length > 0 && (
+                  <div role="alert" style={{ fontSize: 12, marginTop: 8 }}>
+                    <strong>This backup may not hold everything.</strong>
+                    <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                      {exportSummary.warnings.map((w, idx) => (
+                        <li key={idx}>
+                          {w.vaultName ? `${w.vaultName}: ` : ''}
+                          {w.message}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
                 <button
                   type="button"
                   className="btn btn-sm"

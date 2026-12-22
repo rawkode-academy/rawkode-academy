@@ -3357,3 +3357,51 @@ fn onepux_never_url_is_not_copied_into_the_primary_url() {
     assert_eq!(item.plaintext.urls[0].mode, UrlMatchMode::Never);
     assert!(!item.plaintext.fields.contains_key("url"));
 }
+
+/// A host can hide an item. An export then lacks it, and must say so.
+#[tokio::test]
+async fn an_export_says_when_an_item_is_missing() {
+    use dern_core::ports::VaultTransport as _;
+    let (_net, engine, personal, batch) = seed_github_engine().await;
+    apply_import(&engine, &batch, &ApplyOptions::default())
+        .await
+        .unwrap();
+    let whole = dern_import::collect_vault_batch(&engine, &personal)
+        .await
+        .unwrap();
+    assert!(whole.warnings.is_empty(), "{:?}", whole.warnings);
+
+    let view = engine.open_vault(&personal).await.unwrap();
+    let (id, versions) = view
+        .history
+        .iter()
+        .find(|(id, _)| {
+            view.latest
+                .get(*id)
+                .is_some_and(|i| i.plaintext.name == "GitHub")
+        })
+        .unwrap();
+    for version in versions {
+        engine
+            .network()
+            .delete_record(
+                &personal,
+                dern_core::nsid::ITEM,
+                &dern_core::records::ItemRecord::rkey_for(id, version.record.version),
+            )
+            .await
+            .unwrap();
+    }
+    let partial = dern_import::collect_vault_batch(&engine, &personal)
+        .await
+        .unwrap();
+    assert!(partial.total_items() < whole.total_items());
+    assert!(
+        partial
+            .warnings
+            .iter()
+            .any(|w| w.code == WarningCode::PossiblyIncomplete && w.message.contains(id.as_str())),
+        "{:?}",
+        partial.warnings
+    );
+}

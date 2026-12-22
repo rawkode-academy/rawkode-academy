@@ -41,7 +41,7 @@ use dern_agent::{
 };
 use dern_core::crypto::{MlDsaKey, Signer as _};
 use dern_core::device::DeviceState;
-use dern_core::engine::Engine;
+use dern_core::engine::{Engine, RichItemInput};
 use dern_core::generate::{SshKeyOptions, generate_ssh_ed25519};
 use dern_core::item::{ItemPlaintext, ItemType};
 use dern_core::keys::{DeviceKeys, DeviceKind, LocalIdentity};
@@ -3874,4 +3874,115 @@ async fn agent_name_lookup_does_not_pass_over_a_vault_that_fails_to_open() {
         backend.resolve_vault(bobs.as_str()).await.unwrap().vault,
         bobs.as_str()
     );
+}
+
+/// The agent's copy of a vault can be older than an edit from another device.
+/// Signing in with a passkey must not write that older copy back.
+#[tokio::test]
+async fn agent_writes_keep_newer_edits_and_attachments() {
+    let did = "did:plc:alice000000000000000001";
+    let net = MemoryNetwork::new();
+    let agent = init_test_engine(&net, MemoryTrust::default(), did, "alice.test", "laptop")
+        .await
+        .unwrap();
+    let account = PersistedTestAccount {
+        did: did.to_owned(),
+        handle: "alice.test".to_owned(),
+        identity: agent.identity().clone(),
+        trust: MemoryTrust::default(),
+    };
+    let elsewhere = reopen_test_engine(&net, &account);
+    let vault = agent.list_vaults().await.unwrap()[0].clone();
+    let login = |password: &str| PutItemPayload {
+        name: "app_login".into(),
+        kind: "#Login".into(),
+        fields: BTreeMap::from([
+            ("username".into(), "alice".into()),
+            ("password".into(), password.into()),
+        ]),
+        notes: None,
+        tags: Vec::new(),
+        favorite: false,
+        archived: false,
+        urls: Vec::new(),
+        sections: Vec::new(),
+    };
+    let backend = EngineBackend::new(KeyringContents::fresh(), agent);
+    backend
+        .put_item(vault.as_str(), login("first"))
+        .await
+        .unwrap();
+    elsewhere
+        .upload_attachment(
+            &vault,
+            "app_login",
+            "codes.txt",
+            "text/plain",
+            b"recovery codes",
+        )
+        .await
+        .unwrap();
+
+    // An edit through the agent carries no files, and must not drop them.
+    backend
+        .put_item(vault.as_str(), login("second"))
+        .await
+        .unwrap();
+    let saved = elsewhere.get_item(&vault, "app_login").await.unwrap();
+    assert_eq!(saved.plaintext.fields["password"], "second");
+    assert_eq!(saved.plaintext.attachments.len(), 1);
+
+    let challenge_b64 = BASE64_URL.encode([0x44u8; 32]);
+    let created = backend
+        .create_passkey(
+            vault.as_str(),
+            PasskeyCreatePayload {
+                rp_id: "example.com".into(),
+                rp_name: None,
+                user_name: "alice".into(),
+                user_display_name: None,
+                user_handle_b64: BASE64_URL.encode(b"alice-user-id"),
+                challenge_b64: challenge_b64.clone(),
+                origin: "https://example.com".into(),
+                alg: None,
+                exclude_credentials: Vec::new(),
+                target_login_name: Some("app_login".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+    // The agent holds this copy; then another device changes the password.
+    for _ in 0..2 {
+        let held = backend.get_item(vault.as_str(), "app_login").await.unwrap();
+        assert_eq!(held.fields["password"], "second");
+    }
+    let mut edited = elsewhere
+        .get_item(&vault, "app_login")
+        .await
+        .unwrap()
+        .plaintext;
+    edited.fields.insert("password".into(), "third".into());
+    let mut input = RichItemInput::new(&edited.name, edited.kind.clone());
+    input.fields.clone_from(&edited.fields);
+    input.sections.clone_from(&edited.sections);
+    elsewhere.edit_rich_item(&vault, input).await.unwrap();
+
+    let assertion = backend
+        .get_passkey_assertion(
+            None,
+            PasskeyAssertionPayload {
+                rp_id: "example.com".into(),
+                origin: "https://example.com".into(),
+                challenge_b64,
+                allow_credentials: vec![created.credential_id_b64.clone()],
+                item_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(assertion.sign_count, 1);
+    let saved = elsewhere.get_item(&vault, "app_login").await.unwrap();
+    assert_eq!(saved.plaintext.fields["password"], "third");
+    assert_eq!(saved.plaintext.attachments.len(), 1);
 }
