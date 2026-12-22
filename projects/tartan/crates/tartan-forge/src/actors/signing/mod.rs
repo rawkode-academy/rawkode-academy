@@ -37,8 +37,8 @@ use crate::git_objects::{ObjectKind, ObjectNotServed, RawObject, WALK_LIMIT};
 use crate::outbox::SubscriberSource;
 use crate::services::services;
 use crate::sql::{
-    integer, now_ms, optional_integer, optional_text, param_integer, param_optional_text,
-    param_text, text,
+    insert_rows, integer, now_ms, optional_integer, optional_text, param_integer,
+    param_optional_text, param_text, text,
 };
 
 pub use api::{
@@ -985,20 +985,24 @@ impl Repo {
                 Some(vec![param_integer(seq), param_text(ref_name.as_str())]),
             )
             .await?;
-            for (position, (oid, kind)) in listed.iter().enumerate() {
-                tx.execute(
-                    "INSERT INTO check_objects (seq, ref_name, position, oid, kind)
-                     VALUES (?, ?, ?, ?, ?)",
-                    Some(vec![
+            let rows = (0_i64..)
+                .zip(&listed)
+                .map(|(position, (oid, kind))| {
+                    vec![
                         param_integer(seq),
                         param_text(ref_name.as_str()),
-                        param_integer(i64::try_from(position)?),
+                        param_integer(position),
                         param_text(oid.as_str()),
                         param_text(kind.as_str()),
-                    ]),
-                )
-                .await?;
-            }
+                    ]
+                })
+                .collect();
+            insert_rows(
+                &tx,
+                "INSERT INTO check_objects (seq, ref_name, position, oid, kind) VALUES",
+                rows,
+            )
+            .await?;
             tx.execute(
                 "UPDATE signature_checks SET walked = 1, truncated = ?, tip_not_commit = ?,
                    host_failed_at = NULL
@@ -1096,10 +1100,7 @@ impl Repo {
         let now = now_ms();
         let rows = results.clone();
         crate::sql::run_tx(ctx.sql(), "store_signature_results", move |tx| async move {
-            for result in rows {
-                insert_result(&tx, &result, now).await?;
-            }
-            Ok(())
+            insert_results(&tx, &rows, now).await
         })
         .await?;
         self.record_verified(ctx, results.iter().filter(|r| r.status == Status::Verified))
@@ -1403,9 +1404,7 @@ impl Repo {
                     if current != Some(row.generation) {
                         return Ok(false);
                     }
-                    for result in &unverifiable {
-                        insert_result(&tx, result, now).await?;
-                    }
+                    insert_results(&tx, &unverifiable, now).await?;
                     tx.execute(
                         "INSERT INTO update_signing
                            (seq, ref_name, old, new, rule, compliant, problem, violations,
@@ -1433,19 +1432,23 @@ impl Repo {
                         Some(vec![param_integer(row.seq), param_text(row.ref_name.as_str())]),
                     )
                     .await?;
-                    for (oid, deferred) in &update_objects {
-                        tx.execute(
-                            "INSERT OR REPLACE INTO update_objects (seq, ref_name, oid, deferred)
-                             VALUES (?, ?, ?, ?)",
-                            Some(vec![
+                    let objects = update_objects
+                        .iter()
+                        .map(|(oid, deferred)| {
+                            vec![
                                 param_integer(row.seq),
                                 param_text(row.ref_name.as_str()),
                                 param_text(oid.as_str()),
                                 param_optional_text(deferred.clone()),
-                            ]),
-                        )
-                        .await?;
-                    }
+                            ]
+                        })
+                        .collect();
+                    insert_rows(
+                        &tx,
+                        "INSERT OR REPLACE INTO update_objects (seq, ref_name, oid, deferred) VALUES",
+                        objects,
+                    )
+                    .await?;
                     let violation = (covered && !compliant).then_some(row.seq);
                     tx.execute(
                         "INSERT INTO ref_signing (ref_name, seq, head, compliant, violation_seq, checked_at)
@@ -1669,13 +1672,9 @@ pub(crate) fn stored_row(row: &[ColumnValue]) -> Result<StoredRow> {
     })
 }
 
-async fn insert_result(tx: &SqliteTransaction, result: &Stored, now: i64) -> Result<()> {
-    tx.execute(
-        "INSERT OR REPLACE INTO object_signatures
-           (oid, kind, status, did, rkey, record_cid, record_rev, proof_sha256, detail,
-            committed_at, checked_at, recorded, idents)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
-        Some(vec![
+async fn insert_results(tx: &SqliteTransaction, results: &[Stored], now: i64) -> Result<()> {
+    let rows = results.iter().map(|result| {
+        vec![
             param_text(result.oid.as_str()),
             param_text(result.kind.as_str()),
             param_text(result.status.as_str()),
@@ -1687,11 +1686,18 @@ async fn insert_result(tx: &SqliteTransaction, result: &Stored, now: i64) -> Res
             param_optional_text(result.detail.clone()),
             result.committed_at.map_or(BindParam::Null, param_integer),
             param_integer(now),
+            param_integer(0),
             param_optional_text(result.idents.clone()),
-        ]),
+        ]
+    });
+    insert_rows(
+        tx,
+        "INSERT OR REPLACE INTO object_signatures
+           (oid, kind, status, did, rkey, record_cid, record_rev, proof_sha256, detail,
+            committed_at, checked_at, recorded, idents) VALUES",
+        rows.collect(),
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 #[cfg(test)]

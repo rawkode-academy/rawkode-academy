@@ -88,21 +88,25 @@ impl Repo {
         let ref_name = ref_name.to_owned();
         let seen_at = now_ms();
         crate::sql::run_tx(ctx.sql(), "record_revisions", move |tx| async move {
-            for (change, oid) in found {
-                tx.execute(
-                    "INSERT OR IGNORE INTO change_revisions
-                       (change_id, oid, seq, ref_name, seen_at) VALUES (?, ?, ?, ?, ?)",
-                    Some(vec![
+            let rows = found
+                .into_iter()
+                .map(|(change, oid)| {
+                    vec![
                         param_text(change),
                         param_text(oid),
                         param_integer(seq),
                         param_text(ref_name.as_str()),
                         param_integer(seen_at),
-                    ]),
-                )
-                .await?;
-            }
-            Ok(())
+                    ]
+                })
+                .collect();
+            crate::sql::insert_rows(
+                &tx,
+                "INSERT OR IGNORE INTO change_revisions
+                   (change_id, oid, seq, ref_name, seen_at) VALUES",
+                rows,
+            )
+            .await
         })
         .await
     }

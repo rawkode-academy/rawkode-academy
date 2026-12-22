@@ -64,6 +64,34 @@ where
     result
 }
 
+/// Runs `insert` (an `INSERT ... VALUES` without its values) for `rows`, all of one length,
+/// many rows to a statement. Each statement is a call to the actor engine, so a statement for
+/// each of a thousand rows takes a slow engine longer than a transaction may last.
+pub(crate) async fn insert_rows(
+    tx: &SqliteTransaction,
+    insert: &str,
+    rows: Vec<Vec<BindParam>>,
+) -> Result<()> {
+    let Some(columns) = rows.first().map(Vec::len).filter(|columns| *columns > 0) else {
+        return Ok(());
+    };
+    let tuple = format!("({})", placeholders(columns));
+    let mut rows = rows.into_iter().peekable();
+    while rows.peek().is_some() {
+        let chunk: Vec<_> = rows
+            .by_ref()
+            .take((SQL_VAR_CHUNK / columns).max(1))
+            .collect();
+        let values = vec![tuple.as_str(); chunk.len()].join(", ");
+        tx.execute(
+            &format!("{insert} {values}"),
+            Some(chunk.into_iter().flatten().collect()),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Builds a comma-separated placeholder list `"?, ?, ?"` of length `count`.
 pub(crate) fn placeholders(count: usize) -> String {
     if count == 0 {
