@@ -43,7 +43,9 @@ use dern_desktop_core::state::{
     PutCustomFieldInput, PutItemInput, PutSectionInput, ReauthInput, SavedFilesFolderDto,
     SignInSessionDto, UnlockInput,
 };
-use dern_pairing::{MailboxChannel, PairingTicket, SponsorHooks, drive_sponsor};
+use dern_pairing::{
+    JoinerHooks, MailboxChannel, PairingTicket, SponsorHooks, drive_joiner, drive_sponsor,
+};
 use dern_store::{AccountProfile, KeyringContents, SessionConfig};
 use dern_watchtower::hibp::{BreachChecker, BreachStatus};
 use zeroize::Zeroizing;
@@ -610,31 +612,26 @@ async fn security_invariant_never_leaks_secrets_across_ipc_dtos() {
         .await;
     assert!(pk_err.is_err());
 
-    // A passkey attached to a Login lives in its "Passkey" section: neither
-    // reveal nor copy may hand out its private key.
-    let section_scope = format!("section:{}", dern_core::item::PASSKEY_SECTION_TITLE);
-    assert!(matches!(
-        rig.backend
-            .reveal_item_field(
-                &rig.personal_vault,
-                &github.item_id,
-                &section_scope,
-                "privateKey"
-            )
-            .await,
-        Err(DesktopError::Unauthorized(_))
-    ));
-    assert!(matches!(
-        rig.backend
-            .copy_item_field(
-                &rig.personal_vault,
-                &github.item_id,
-                &section_scope,
-                "privateKey"
-            )
-            .await,
-        Err(DesktopError::Unauthorized(_))
-    ));
+    // A passkey attached to a Login lives in its "Passkey" section: no scope
+    // names it, so neither reveal nor copy may hand out its private key.
+    for scope in [
+        "section:0:0",
+        "section:1:0",
+        "section:1:1",
+        "section:Passkey",
+    ] {
+        let vault = &rig.personal_vault;
+        let reveal = rig
+            .backend
+            .reveal_item_field(vault, &github.item_id, scope, "privateKey")
+            .await;
+        assert!(matches!(reveal, Err(DesktopError::NotFound(_))), "{scope}");
+        let copy = rig
+            .backend
+            .copy_item_field(vault, &github.item_id, scope, "privateKey")
+            .await;
+        assert!(matches!(copy, Err(DesktopError::NotFound(_))), "{scope}");
+    }
     assert!(!rig.backend.clipboard_status().active);
 }
 
@@ -921,6 +918,61 @@ fn windows_protector_is_named_for_dpapi_not_windows_hello() {
     );
 }
 
+/// A new device that accepts the code it is shown and reports it.
+struct NewDevice {
+    code: Mutex<Option<tokio::sync::oneshot::Sender<String>>>,
+}
+
+#[async_trait::async_trait]
+impl JoinerHooks for NewDevice {
+    async fn approve(&self, sas: &str) -> bool {
+        if let Some(code) = self.code.lock().expect("lock").take() {
+            let _ = code.send(sas.to_owned());
+        }
+        true
+    }
+
+    async fn store_identity(
+        &self,
+        _identity: &LocalIdentity,
+        _root: &dern_core::records::RootRecord,
+    ) -> dern_core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Joins a new device to the rig's personal account with `ticket`. Returns
+/// the code it shows and the running task.
+async fn join_new_device(
+    rig: &TestRig,
+    ticket: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<String>,
+    tokio::task::JoinHandle<dern_core::Result<LocalIdentity>>,
+) {
+    let secret = PairingTicket::decode(ticket).expect("ticket").secret;
+    let machine = dern_core::pairing::Joiner::new(dern_core::pairing::JoinerContext {
+        secret: secret.clone(),
+        expected_did: rig.personal_did.clone(),
+        keys: DeviceKeys::generate(),
+        name: "Paired Laptop".into(),
+        kind: DeviceKind::Full,
+    });
+    let mut channel = MailboxChannel::open_shared(
+        Arc::new(rig.net.client(&rig.personal_did, "alice.test")),
+        &secret,
+        dern_core::pairing::PairingRole::Joiner,
+    )
+    .await
+    .expect("joiner channel");
+    let (code, shown) = tokio::sync::oneshot::channel();
+    let hooks = NewDevice {
+        code: Mutex::new(Some(code)),
+    };
+    let task = tokio::spawn(async move { drive_joiner(machine, &mut channel, &hooks).await });
+    (shown, task)
+}
+
 #[tokio::test]
 async fn sponsor_pairing_cannot_be_approved_after_lock() {
     let rig = build_rig().await;
@@ -940,15 +992,7 @@ async fn sponsor_pairing_cannot_be_approved_after_lock() {
         .start_pairing_sponsor(None, None, Some(passphrase_reauth()))
         .await
         .expect("sponsor");
-    let joiner = rig
-        .backend
-        .start_pairing_joiner(
-            "Late Laptop".into(),
-            "full",
-            Some(sponsor.ticket.clone().expect("ticket")),
-        )
-        .await
-        .expect("joiner");
+    let (_code, joiner) = join_new_device(&rig, &sponsor.ticket.clone().expect("ticket")).await;
 
     let mut awaiting = false;
     for _ in 0..100 {
@@ -974,7 +1018,6 @@ async fn sponsor_pairing_cannot_be_approved_after_lock() {
         rig.backend.respond_pairing(&sponsor.session_id, true).await,
         Err(DesktopError::Locked)
     ));
-    let _ = rig.backend.respond_pairing(&joiner.session_id, true).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let s = rig
         .backend
@@ -988,6 +1031,7 @@ async fn sponsor_pairing_cannot_be_approved_after_lock() {
         .respond_pairing(&sponsor.session_id, false)
         .await
         .expect("deny while locked");
+    joiner.abort();
 }
 
 #[tokio::test]
@@ -1026,64 +1070,43 @@ async fn device_vouch_tree_cascade_revoke_qr_pairing_team() {
     assert!(qr.is_dark(0, 0));
     let ticket = sponsor.ticket.clone().expect("ticket");
 
-    let joiner = rig
-        .backend
-        .start_pairing_joiner("Paired Laptop".into(), "full", Some(ticket))
-        .await
-        .expect("joiner");
+    let (code, joiner) = join_new_device(&rig, &ticket).await;
 
-    // Poll until both reach AwaitingApproval
-    let mut sp_sas = None;
-    let mut jn_sas = None;
+    // Both sides show the same code.
+    let mut sponsor_code = None;
     for _ in 0..100 {
-        let s = rig
+        let status = rig
             .backend
             .pairing_status(&sponsor.session_id)
             .await
             .unwrap();
-        let j = rig
-            .backend
-            .pairing_status(&joiner.session_id)
-            .await
-            .unwrap();
-        if s.state == "AwaitingApproval" && j.state == "AwaitingApproval" {
-            sp_sas = s.sas_code;
-            jn_sas = j.sas_code;
+        if status.state == "AwaitingApproval" {
+            sponsor_code = status.sas_code;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(sp_sas.is_some());
-    assert_eq!(sp_sas, jn_sas);
+    assert_eq!(sponsor_code, Some(code.await.expect("code")));
 
     rig.backend
         .respond_pairing(&sponsor.session_id, true)
         .await
         .expect("approve sponsor");
-    rig.backend
-        .respond_pairing(&joiner.session_id, true)
-        .await
-        .expect("approve joiner");
-
-    let mut enrolled = false;
+    let paired = joiner.await.expect("join").expect("enrolled");
+    let mut enrolled = None;
     for _ in 0..100 {
-        let s = rig
+        let status = rig
             .backend
             .pairing_status(&sponsor.session_id)
             .await
             .unwrap();
-        let j = rig
-            .backend
-            .pairing_status(&joiner.session_id)
-            .await
-            .unwrap();
-        if s.state == "Done" && j.state == "Done" {
-            enrolled = true;
+        if status.state == "Done" {
+            enrolled = status.peer_device_id;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(enrolled, "pairing did not complete");
+    assert_eq!(enrolled, Some(paired.device.id().0));
 
     // Revoke Device B -> cascade revokes Device C too
     let rotated = rig
@@ -2606,7 +2629,7 @@ async fn secret_field_rule_is_default_deny() {
         .copy_item_field(
             &rig.personal_vault,
             &github.item_id,
-            "section:Backup",
+            "section:0:0",
             "RecoveryCode",
         )
         .await

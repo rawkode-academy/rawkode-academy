@@ -930,7 +930,6 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
             onGetDeviceTree={() => api.getDeviceTree()}
             onRevokeDevice={(id, auth) => api.revokeDevice(id, auth)}
             onStartPairingSponsor={(t, auth, reauth) => api.startPairingSponsor(t, auth, reauth)}
-            onStartPairingJoiner={(name, kind, t) => api.startPairingJoiner(name, kind, t)}
             onPairingStatus={(sid) => api.pairingStatus(sid)}
             onRespondPairing={(sid, ok) => api.respondPairing(sid, ok)}
             onListMembers={(v) => api.listMembers(v)}

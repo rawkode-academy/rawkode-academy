@@ -1322,10 +1322,9 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
         return { vault, itemId: it.itemId, scope, key, value: val };
       }
       if (scope.startsWith('section:')) {
-        const title = scope.slice('section:'.length);
-        const sec = it.sections.find((s) => s.title === title);
-        const f = sec?.fields.find((x) => x.label === key);
-        if (!f) throw new Error(`field ${key} not found`);
+        const [section, field] = scope.slice('section:'.length).split(':').map(Number);
+        const f = it.sections[section]?.fields[field];
+        if (f?.label !== key) throw new Error(`field ${key} not found`);
         return { vault, itemId: it.itemId, scope, key, value: f.value };
       }
       throw new Error('invalid reveal scope');
@@ -1801,25 +1800,6 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
         peerDeviceName: 'New MacBook Air',
         peerDeviceKind: 'full',
         peerDeviceId: 'dev-new-air-91',
-        error: null,
-      };
-      pairingSessions[sessionId] = session;
-      return session;
-    },
-
-    async startPairingJoiner(deviceName: string, kind: string, ticket?: string) {
-      requireUnlocked();
-      const sessionId = randomPreviewId('pair-jn');
-      const session: PairingSession = {
-        sessionId,
-        mode: 'joiner',
-        state: 'AwaitingApproval',
-        ticket: ticket ? null : `dernpair:joiner-${sessionId}`,
-        qrSvg: ticket ? null : SAMPLE_QR_SVG,
-        sasCode: '4829 1037',
-        peerDeviceName: deviceName,
-        peerDeviceKind: kind,
-        peerDeviceId: null,
         error: null,
       };
       pairingSessions[sessionId] = session;

@@ -454,20 +454,6 @@ pub async fn dispatch_start_pairing_sponsor(
     )
 }
 
-/// Starts Joiner-side QR device pairing.
-pub async fn dispatch_start_pairing_joiner(
-    backend: &DesktopBackend,
-    device_name: String,
-    kind: String,
-    ticket: Option<String>,
-) -> std::result::Result<PairingSessionDto, String> {
-    map_err(
-        backend
-            .start_pairing_joiner(device_name, &kind, ticket)
-            .await,
-    )
-}
-
 /// Polls active pairing session status.
 pub async fn dispatch_pairing_status(
     backend: &DesktopBackend,

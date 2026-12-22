@@ -166,6 +166,11 @@ describe('Dern Desktop UI', () => {
     expect(await screen.findByText('MacBook Pro (M4 Max)')).toBeInTheDocument();
     expect(screen.getByText('Pixel 9 Pro')).toBeInTheDocument();
 
+    // This desktop is already a device: it can add one, never enrol again.
+    expect(screen.queryByRole('button', { name: /Enroll This Device/i })).toBeNull();
+    fireEvent.change(screen.getByPlaceholderText(/Keyring passphrase/i), {
+      target: { value: 'test-passphrase' },
+    });
     fireEvent.click(screen.getByRole('button', { name: /Start Pairing/i }));
     expect(await screen.findByText('4829 1037')).toBeInTheDocument();
     expect(screen.getByLabelText('Pairing QR Code')).toBeInTheDocument();

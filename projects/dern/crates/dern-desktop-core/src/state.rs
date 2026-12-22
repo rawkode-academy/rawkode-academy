@@ -546,7 +546,8 @@ pub struct RevealedFieldDto {
     pub vault: String,
     /// Item identifier.
     pub item_id: String,
-    /// Field scope (`"field"` or `"section:<title>"`).
+    /// Field scope (`"field"`, `"derived"` or `"section:<section>:<field>"`, by
+    /// position).
     pub scope: String,
     /// Field key or label.
     pub key: String,

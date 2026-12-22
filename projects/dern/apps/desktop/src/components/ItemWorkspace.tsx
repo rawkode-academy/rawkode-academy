@@ -597,17 +597,18 @@ export const ItemWorkspace: React.FC<ItemWorkspaceProps> = ({
           )}
 
           {/* Custom Sections */}
-          {item.sections.map((sec) => (
-            <div key={sec.title} className="card">
+          {item.sections.map((sec, sectionIndex) => (
+            <div key={sectionIndex} className="card">
               <div className="card-header">
                 <div className="card-title">{sec.title}</div>
               </div>
-              {sec.fields.map((cf) => {
-                const scope = `section:${sec.title}`;
+              {sec.fields.map((cf, fieldIndex) => {
+                // By position: titles and labels can repeat.
+                const scope = `section:${sectionIndex}:${fieldIndex}`;
                 const revKey = `${scope}:${cf.label}`;
                 const isRev = revealed[revKey] !== undefined;
                 return (
-                  <div key={cf.label} className="field-row">
+                  <div key={scope} className="field-row">
                     <div className="field-key">
                       {cf.label}
                       <div style={{ fontSize: 10, color: 'var(--text-muted)', textTransform: 'none' }}>

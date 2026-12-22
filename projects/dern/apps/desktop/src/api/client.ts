@@ -118,7 +118,6 @@ export interface DesktopApi {
     rootAuth?: RootAuthInput,
     reauth?: ReauthInput,
   ): Promise<PairingSession>;
-  startPairingJoiner(deviceName: string, kind: string, ticket?: string): Promise<PairingSession>;
   pairingStatus(sessionId: string): Promise<PairingSession>;
   respondPairing(sessionId: string, approved: boolean): Promise<PairingSession>;
 
@@ -324,8 +323,6 @@ export function createTauriApi(): DesktopApi {
     revokeDevice: (deviceId, auth) => tauriInvoke('revoke_device', { deviceId, auth }),
     startPairingSponsor: (ticket, rootAuth, reauth) =>
       tauriInvoke('start_pairing_sponsor', { ticket, rootAuth, reauth }),
-    startPairingJoiner: (deviceName, kind, ticket) =>
-      tauriInvoke('start_pairing_joiner', { deviceName, kind, ticket }),
     pairingStatus: (sessionId) => tauriInvoke('pairing_status', { sessionId }),
     respondPairing: (sessionId, approved) =>
       tauriInvoke('respond_pairing', { sessionId, approved }),
