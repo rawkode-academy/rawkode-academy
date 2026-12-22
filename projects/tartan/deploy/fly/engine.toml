@@ -40,6 +40,12 @@ TARTAN_S3_REGION = "auto"
 # to ship engine spans and metrics alongside the Tartan gateway.
 OTEL_SERVICE_NAME = "tartan-engine"
 OTEL_EXPORTER_OTLP_PROTOCOL = "http/protobuf"
+# Scans over the history of runner heartbeats can use an instance's whole CPU, so that runners
+# cannot register and actors time out (rivet-dev/rivet#5990, engine 3.0). Longer storage commands
+# finish instead of being retried, and due alarms no longer crowd them out.
+RIVET__STORAGE__COMMAND_TIMEOUT_MS = "30000"
+RIVET__STORAGE__ALARMS__MAX_CALLBACKS = "1"
+RIVET__STORAGE__ALARMS__MAX_OPERATIONS = "1"
 
 [[mounts]]
 source = "engine_log"
