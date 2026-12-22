@@ -1418,6 +1418,15 @@ async fn test_image_lane_quarantine_and_promotion(env: &CiTestEnv) {
         .expect("login");
     assert_eq!(login.status().as_u16(), 200);
     let quarantined = format!("{repo}/ci/{attempt}/tartan");
+    // BuildKit signs in only once a push without a credential is challenged.
+    let unsigned = env
+        .http
+        .post(format!("{}/v2/{quarantined}/blobs/uploads/", env.base))
+        .send()
+        .await
+        .expect("unsigned push");
+    assert_eq!(unsigned.status().as_u16(), 401);
+    assert!(unsigned.headers().contains_key("www-authenticate"));
     let (status, digest) = push_image(env, &grant, &quarantined, SHA_E, SHA_E).await;
     assert_eq!(status, 201, "a grant pushes to its quarantine image");
     let wrong_revision = format!("{repo}/ci/{attempt}/other");

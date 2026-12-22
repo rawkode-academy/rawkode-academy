@@ -119,9 +119,13 @@ async fn authorize(
         };
     }
     if write && tartan_forge::ci::registry::is_quarantine(&image.name) {
-        return Err(RegistryError::denied(
-            "only a CI attempt's grant may push to a ci/ image",
-        ));
+        // BuildKit sends its first request without the login it holds, and presents it only when
+        // challenged.
+        return Err(if crate::git_proxy::presented_secret(headers).is_none() {
+            RegistryError::unauthorized("sign in with a CI attempt's grant to push to a ci/ image")
+        } else {
+            RegistryError::denied("only a CI attempt's grant may push to a ci/ image")
+        });
     }
     let person =
         crate::git_proxy::tartan_person(state, headers, &image.repo.path, &image.repo.id, write)
