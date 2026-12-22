@@ -1,0 +1,87 @@
+---
+title: Mirrors
+description: Copy a repository's main branch, or any others you name, to GitHub, GitLab or any other Git host after every push.
+sidebar:
+  order: 9.47
+---
+
+Mirrors (`mirrors.tartan.rawkode.academy`) keeps copies of a repository on other Git hosts, so their CI runs and their users see every change. Copies go one way: the repository is the source of truth and nothing comes back. The forge keeps the keys and runs the pushes; everything else is this extension.
+
+## Install it
+
+Add it to the repository's `tartan.cue` with the SSH remote of each mirror. The operator must publish the module and list it in the forge's `modules`.
+
+```cue
+package tartan
+
+extensions: "mirrors.tartan.rawkode.academy": {
+	version: "0.1.0"
+	settings: mirrors: {
+		github: {
+			url:  "git@github.com:acme/web.git"
+			push: "force-with-lease"
+		}
+		backup: {
+			url:      "git@gitlab.com:acme/web.git"
+			branches: ["main", "release/*"]
+		}
+	}
+}
+```
+
+Then, once the configuration has applied:
+
+1. Open the repository's **Settings** and select **Create deploy key** on the mirror.
+2. Add the key to the mirror as a deploy key with write access. On GitHub that is **Settings → Deploy keys → Add deploy key**, with **Allow write access** ticked.
+3. Select **Push now**, or wait for the next push.
+
+Each mirror has its own key, which can push to that one repository only. There is no token or account to set up. A mirror's key goes by its name, so renaming a mirror means adding a new key. Uninstalling Mirrors deletes the keys.
+
+| Setting | Default | Does |
+| --- | --- | --- |
+| `url` | required | the SSH remote: `user@host:path` or `ssh://[user@]host[:port]/path` |
+| `push` | `"fast-forward"` | how branches and tags are pushed, see below |
+| `branches` | `["main"]` | the branches to copy, see below |
+| `host_key` | none | the server's public host key, such as `ssh-ed25519 AAAA…`. Needed for a host other than GitHub, GitLab, Bitbucket or Codeberg, unless the operator [lists it](/deploying/#push-mirrors) |
+
+The hosts in these URLs are the only ones the extension can have the forge push to, so there is no list of allowed domains to keep. Hosts on a private network are refused unless the operator lists them.
+
+Mirrors copies a whole repository, so it cannot be installed on a [project](/projects/).
+
+## Choose the branches
+
+A mirror copies only `main`, the default branch, unless `branches` lists others. An entry is a branch, or the start of some followed by `*`: `"release/*"`, or `"*"` for every branch.
+
+Tags go along when their commit is on a branch that is copied. With `"*"`, every tag does.
+
+Everything else stays in Tartan. A branch or tag that is not copied is also left alone if the mirror has one by that name, whatever `push` says. So taking a branch off the list stops the copying and does not delete it on the mirror.
+
+## Choose how it pushes
+
+| `push` | A rebased branch or moved tag | A deleted branch or tag | A commit made on the mirror |
+| --- | --- | --- | --- |
+| `"fast-forward"` | is rejected | stays on the mirror | is kept |
+| `"force-with-lease"` | is copied | is deleted on the mirror | is kept |
+| `"force"` | is copied | is deleted on the mirror | is overwritten |
+
+With `"force-with-lease"` a branch is only rewritten or deleted while the mirror still holds the commit the forge last pushed there. If somebody else changed it, the branch is rejected. A branch the forge has not pushed yet only moves forward.
+
+`"force"` also deletes tags, and branches that `branches` covers, that exist only on the mirror.
+
+## When it pushes
+
+After every push to a tag or a branch it copies, and every ten minutes to catch up.
+
+## See how it is doing
+
+The repository's **Settings** show each mirror, for people who administer the forge. The `status` tool answers the same to agents with write access.
+
+| State | Meaning |
+| --- | --- |
+| `pending` | not pushed yet, or waiting for its deploy key |
+| `synced` | every branch and tag it copies is there |
+| `diverged` | the mirror rejected the refs listed because it has commits the repository lacks; the others were pushed |
+| `blocked` | the mirror's own rules declined the refs listed, such as a ruleset, a protected branch or secret scanning |
+| `failed` | nothing was pushed, for example because the deploy key is not added yet |
+
+Each refused ref has a `code` (`fetch_first`, `non_fast_forward`, `stale_lease`, `declined` or `other`) and Git's reason, and `remote` keeps what the mirror printed. A host that declines one ref often declines the whole push, so the forge pushes each declined ref again on its own: one branch that breaks a rule does not hold back `main`.

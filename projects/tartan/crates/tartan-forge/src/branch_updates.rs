@@ -1,10 +1,12 @@
 //! Moving a branch or creating a tag for an extension: the request, what came of it, and who
-//! carries it out.
+//! carries it out. Pushes to other Git hosts ([`crate::remotes`]) wait in the same queue.
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::remotes::{PushOutcome, RemotePush};
 
 /// How the source's commits reach the target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +71,8 @@ pub enum RefRequest {
     Update(BranchUpdate),
     /// Create a tag.
     Tag(TagCreation),
+    /// Push the repository to another Git host.
+    Push(RemotePush),
 }
 
 impl RefRequest {
@@ -77,22 +81,16 @@ impl RefRequest {
         match self {
             Self::Update(update) => &update.job,
             Self::Tag(tag) => &tag.job,
+            Self::Push(push) => &push.job,
         }
     }
 
-    /// The full ref it is about.
-    pub fn ref_name(&self) -> &str {
+    /// The full ref it is about, or the remote a push goes to.
+    pub fn target(&self) -> &str {
         match self {
             Self::Update(update) => &update.target,
             Self::Tag(tag) => &tag.name,
-        }
-    }
-
-    /// The account the push is recorded for.
-    pub fn principal(&self) -> &str {
-        match self {
-            Self::Update(update) => &update.principal,
-            Self::Tag(tag) => &tag.principal,
+            Self::Push(push) => &push.url,
         }
     }
 
@@ -101,6 +99,7 @@ impl RefRequest {
         match self {
             Self::Update(_) => "git.updated",
             Self::Tag(_) => "git.tagged",
+            Self::Push(_) => "git.pushed",
         }
     }
 
@@ -113,6 +112,7 @@ impl RefRequest {
                 "source": update.source,
             }),
             Self::Tag(tag) => json!({"job": tag.job, "name": tag.name, "commit": tag.commit}),
+            Self::Push(push) => json!({"job": push.job}),
         };
         match outcome {
             BranchOutcome::Landed {
@@ -126,6 +126,7 @@ impl RefRequest {
                 data["sourceDeleted"] = json!(source_deleted);
             }
             BranchOutcome::Tagged => data["ok"] = json!(true),
+            BranchOutcome::Pushed(outcome) => data = outcome.event_data(self.job()),
             BranchOutcome::Refused { code, message } => {
                 data["ok"] = json!(false);
                 data["code"] = json!(code);
@@ -151,6 +152,8 @@ pub enum BranchOutcome {
     },
     /// The tag exists at its commit, made by this run or by one before it.
     Tagged,
+    /// A push to another Git host ran, or was refused.
+    Pushed(PushOutcome),
     /// Nothing moved.
     Refused {
         /// Why.
@@ -180,6 +183,16 @@ pub enum RefusalCode {
     TagExists,
     /// The repository does not have the commit to tag.
     CommitMissing,
+    /// The configuration names no remote on that host.
+    EgressDenied,
+    /// The remote's host is on a private network.
+    PrivateAddress,
+    /// Nothing says which host key the remote has.
+    HostKeyUnknown,
+    /// The installation has no such deploy key.
+    DeployKeyMissing,
+    /// The remote does not accept the deploy key.
+    Unauthorized,
     /// The Git host refused the push.
     Refused,
     /// The forge could not carry it out.

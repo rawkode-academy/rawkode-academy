@@ -237,6 +237,7 @@ async fn forge_end_to_end() {
         objects: store.clone(),
         state_dir: std::env::temp_dir().join(format!("tartan-forge-test-{nanos}")),
         branch_updater: Arc::new(tartan_forge::NoBranchUpdates),
+        remotes: Arc::new(tartan_forge::NoRemotes),
         ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
         ci_config: None,
     })

@@ -27,6 +27,7 @@ pub mod oidc_source;
 mod outbox;
 pub mod proof_cache;
 mod ref_gates;
+mod remotes;
 mod rollup;
 mod services;
 mod slug;
@@ -101,6 +102,9 @@ pub use crate::git_objects::{
 };
 pub use crate::outbox::{Flush, FlushTree};
 pub use crate::ref_gates::{GateRefs, GateReply, RefChange, RefVia, ask_ref_gates, ref_gates};
+pub use crate::remotes::{
+    KeyOwner, NoRemotes, PushMode, PushOutcome, PushReport, RefusedRef, RemotePush, Remotes,
+};
 pub use crate::rollup::{PushOpenIssues, ReportOpenIssues};
 pub use crate::services::{
     BrowseReply, GitHost, IdentityLimits, Services, git_host_browse, git_host_changed_paths,

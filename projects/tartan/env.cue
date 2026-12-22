@@ -120,7 +120,7 @@ tasks: {
 		env:         _env
 		command:     "bash"
 		args: ["-euo", "pipefail", "-c", """
-			for extension in issues kanban openspec adr reviews delivery cuenv-build pulls releases fixture; do
+			for extension in issues kanban openspec adr reviews delivery cuenv-build pulls releases mirrors fixture; do
 			  (cd "extensions/$extension" && cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked)
 			done
 			"""]

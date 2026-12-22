@@ -2,14 +2,17 @@
 //! `git` CLI.
 //!
 //! Needs `WALGIT_BIN`, `RIVET_ENGINE_BINARY_PATH`, the first-party modules
-//! (`TARTAN_EXTENSION_MODULES`, `TARTAN_MODULE_SOURCE`, `CUE_REGISTRY`), `TARTAN_PULLS_PACKAGE`, `TARTAN_RELEASES_PACKAGE`, and `rustfs`, `rclone`
-//! and `git` on `PATH`; `scripts/e2e.sh` provides them.
+//! (`TARTAN_EXTENSION_MODULES`, `TARTAN_MODULE_SOURCE`, `CUE_REGISTRY`), `TARTAN_PULLS_PACKAGE`,
+//! `TARTAN_RELEASES_PACKAGE`, `TARTAN_MIRRORS_PACKAGE`, and `rustfs`, `rclone` and `git` on
+//! `PATH`; `scripts/e2e.sh` provides them.
 
 mod common;
 #[path = "git/imports.rs"]
 mod imports;
 #[path = "git/mirrors.rs"]
 mod mirrors;
+#[path = "git/mirrors_extension.rs"]
+mod mirrors_extension;
 #[path = "git/pulls.rs"]
 mod pulls;
 #[path = "git/releases.rs"]
@@ -316,6 +319,14 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     let runner = Arc::new(tartan_forge::ci::FakeRunnerBackend::new());
     let identity = common::IdentityWorld::start().await;
     let clock = Arc::new(common::TestClock::default());
+    let secrets: Arc<dyn tartan::secrets::SecretStore> = Arc::new(
+        tartan::secrets::ObjectSecrets::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            Some(mirrors::SECRETS_KEY),
+        )
+        .expect("secrets key"),
+    );
+    let fake_ssh = mirrors::fake_ssh(dir).display().to_string();
     install_services(Services {
         public_url: base.clone(),
         extensions: extensions.clone(),
@@ -341,6 +352,15 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         branch_updater: Arc::new(tartan::branch_updates::GitBranchUpdater::new(
             &dir.join("state"),
         )),
+        // Mirrors push over a stand-in for ssh to repositories on this machine.
+        remotes: Arc::new(
+            tartan::remotes::GitRemotes::new(
+                secrets.clone(),
+                vec![mirrors::KNOWN_HOST.to_owned()],
+                &dir.join("state"),
+            )
+            .with_ssh(fake_ssh.clone()),
+        ),
         ci_runner: runner.clone(),
         ci_config: Some(tartan_config::deployment::CiDeploymentConfig {
             max_concurrent: 2,
@@ -366,20 +386,13 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         tree: Arc::default(),
         web_dir: None,
         imports: Arc::new(tartan::import::Imports::with_github_api(base.clone())),
-        // The mirror test pushes over a stand-in for ssh to a repository on this machine.
         mirrors: Arc::new(
             tartan::mirror::Mirrors::new(
-                Arc::new(
-                    tartan::secrets::ObjectSecrets::new(
-                        Arc::new(object_store::memory::InMemory::new()),
-                        Some(mirrors::SECRETS_KEY),
-                    )
-                    .expect("secrets key"),
-                ),
+                secrets,
                 vec![mirrors::KNOWN_HOST.to_owned()],
                 dir.join("mirrors-state"),
             )
-            .with_ssh(mirrors::fake_ssh(dir).display().to_string()),
+            .with_ssh(fake_ssh),
         ),
         ci_self_issuer: None,
     };
@@ -1246,5 +1259,9 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     .await;
     imports::refresh(&http, &base, dir).await;
     mirrors::mirrors(&http, &base, dir).await;
+    mirrors_extension::mirrors(&http, &base, dir, async |modules| {
+        common::sync(&modules.deployment(), &registry, &client, &extensions).await
+    })
+    .await;
     actors.shutdown().await;
 }

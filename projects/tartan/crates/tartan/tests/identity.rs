@@ -410,6 +410,7 @@ async fn identity_actor() {
         objects: store,
         state_dir: std::env::temp_dir().join(format!("tartan-identity-test-{nanos}")),
         branch_updater: Arc::new(tartan_forge::NoBranchUpdates),
+        remotes: Arc::new(tartan_forge::NoRemotes),
         ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
         ci_config: None,
     })

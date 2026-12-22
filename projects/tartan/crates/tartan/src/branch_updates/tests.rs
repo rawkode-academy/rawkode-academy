@@ -104,7 +104,7 @@ fn path(path: &Path) -> String {
 fn code(outcome: &BranchOutcome) -> Option<RefusalCode> {
     match outcome {
         BranchOutcome::Refused { code, .. } => Some(*code),
-        BranchOutcome::Landed { .. } | BranchOutcome::Tagged => None,
+        BranchOutcome::Landed { .. } | BranchOutcome::Tagged | BranchOutcome::Pushed(_) => None,
     }
 }
 

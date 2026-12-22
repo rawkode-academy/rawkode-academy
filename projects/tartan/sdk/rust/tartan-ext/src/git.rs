@@ -1,10 +1,14 @@
-//! The `git` import: where the repository's refs point, and moving a branch. The manifest
-//! declares what it uses in `permissions.git`: `read`, `update`, `tag`.
+//! The `git` import: where the repository's refs point, moving a branch, and pushing to other Git
+//! hosts. The manifest declares what it uses in `permissions.git`: `read`, `update`, `tag`,
+//! `push`.
 
 use crate::Error;
 use crate::bindings::tartan::ext::git as raw;
 
-pub use raw::{Commit, CommitList, CommitQuery, Strategy, TagRequest, UpdateRequest};
+pub use raw::{
+	Commit, CommitList, CommitQuery, Lease, PushMode, PushRequest, Strategy, TagRequest,
+	UpdateRequest,
+};
 
 /// The commit a full ref (`refs/heads/main`, `refs/tags/v1`) points to now, or `None`.
 pub fn resolve(ref_name: &str) -> Result<Option<String>, Error> {
@@ -33,4 +37,23 @@ pub fn create_tag(request: &TagRequest) -> Result<(), Error> {
 /// The commits `query.until` has and `query.since` lacks, newest first.
 pub fn commits(query: &CommitQuery) -> Result<CommitList, Error> {
 	raw::commits(query)
+}
+
+/// The public half of the installation's deploy key `name`, or `None` before one is made.
+pub fn deploy_key(name: &str) -> Result<Option<String>, Error> {
+	raw::deploy_key(name)
+}
+
+/// Makes the deploy key `name` unless it exists, for a caller with the `admin` right, and
+/// returns its public half, which the admins of a Git host add there with write access.
+pub fn make_deploy_key(name: &str) -> Result<String, Error> {
+	raw::make_deploy_key(name)
+}
+
+/// Asks the host to push `request.branches` and their tags to `request.url` once this call has succeeded.
+/// The host reaches only remotes on hosts that the configuration names in a setting the
+/// manifest's `egress.from` lists. What came of it arrives as a `git.pushed` event, without
+/// subscribing: `{job, ok, held, deleted, refused, …}`.
+pub fn push(request: &PushRequest) -> Result<(), Error> {
+	raw::push(request)
 }

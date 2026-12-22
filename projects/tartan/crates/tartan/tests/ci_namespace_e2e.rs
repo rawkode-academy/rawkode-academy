@@ -944,6 +944,7 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
         objects: store.clone(),
         state_dir: tmp.path().join("state"),
         branch_updater: Arc::new(tartan_forge::NoBranchUpdates),
+        remotes: Arc::new(tartan_forge::NoRemotes),
         ci_runner: ci_runtime.runner.clone(),
         ci_config: Some(ci_config.clone()),
     })

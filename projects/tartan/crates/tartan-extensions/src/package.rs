@@ -37,6 +37,9 @@ pub struct Manifest {
     /// time and enforced on calls).
     #[serde(default)]
     pub permissions: Permissions,
+    /// Where the extension may push the repository to.
+    #[serde(default)]
+    pub egress: Egress,
     /// Optional per-call resource limits (clamped to host maxima).
     #[serde(default)]
     pub limits: ManifestLimits,
@@ -58,6 +61,40 @@ pub struct Permissions {
     /// What the extension may do with the repository's Git refs.
     #[serde(default)]
     pub git: BTreeSet<GitPermission>,
+}
+
+/// The Git hosts an installation may reach, worked out from its configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Egress {
+    /// The settings that hold Git remotes, as dot-separated paths in which `*` stands for every
+    /// field of a struct, such as `mirrors.*.url`.
+    #[serde(default)]
+    pub from: Vec<String>,
+}
+
+impl Egress {
+    /// The remotes that `settings` names.
+    pub fn remotes<'a>(&self, settings: &'a serde_json::Value) -> Vec<&'a str> {
+        self.from
+            .iter()
+            .flat_map(|path| {
+                path.split('.').fold(vec![settings], |found, part| {
+                    found
+                        .into_iter()
+                        .filter_map(serde_json::Value::as_object)
+                        .flat_map(|fields| {
+                            fields
+                                .iter()
+                                .filter(move |(name, _)| part == "*" || *name == part)
+                                .map(|(_, value)| value)
+                        })
+                        .collect()
+                })
+            })
+            .filter_map(serde_json::Value::as_str)
+            .collect()
+    }
 }
 
 /// A decision the forge asks extensions about before it acts.
@@ -87,6 +124,8 @@ pub enum GitPermission {
     Update,
     /// Create a tag, as the person a call acts for.
     Tag,
+    /// Push the repository to the remotes its configuration names (see [`Egress`]).
+    Push,
 }
 
 impl Permissions {
@@ -344,6 +383,18 @@ impl Manifest {
                         "permissions.calls[{target:?}]: duplicate tool {tool:?}"
                     )));
                 }
+            }
+        }
+        if manifest.permissions.git.contains(&GitPermission::Push)
+            == manifest.egress.from.is_empty()
+        {
+            return Err(PackageError::Manifest(
+                "permissions.git push and egress.from need each other".to_owned(),
+            ));
+        }
+        for path in &manifest.egress.from {
+            if path.split('.').any(str::is_empty) {
+                return Err(PackageError::Manifest(format!("egress.from {path:?}")));
             }
         }
         check_limits(&manifest.limits)?;
@@ -630,6 +681,10 @@ mod tests {
             (
                 "releases",
                 include_str!("../../../extensions/releases/tartan.json"),
+            ),
+            (
+                "mirrors",
+                include_str!("../../../extensions/mirrors/tartan.json"),
             ),
         ] {
             let parsed = Manifest::parse(manifest.as_bytes())

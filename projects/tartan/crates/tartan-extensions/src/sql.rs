@@ -94,6 +94,18 @@ pub trait GitAccess: Send + Sync {
 
     /// Why this call may not create a tag, or `None` when it may.
     fn tag_refusal(&self) -> Option<String>;
+
+    /// Why this call may not push to `url`, or `None` when it may.
+    fn push_refusal(&self, url: &str) -> Option<String>;
+
+    /// The public half of the installation's deploy key `name`, if it has one.
+    async fn deploy_key(&self, name: &str) -> Result<Option<String>>;
+
+    /// Why this call may not make a deploy key, or `None` when it may.
+    fn deploy_key_refusal(&self) -> Option<String>;
+
+    /// Makes the deploy key `name` unless it exists, and returns its public half.
+    async fn make_deploy_key(&self, name: &str) -> Result<String>;
 }
 
 /// The prefix of every table the host keeps in an installation's database.

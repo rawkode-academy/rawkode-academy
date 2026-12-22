@@ -94,7 +94,7 @@ When the forge syncs a module that holds `tartan.json`, it checks the package be
 | `host` | its configuration, the repository or project it is on, logging, a clock, randomness and ULIDs |
 | `effects` | emitting events and setting timers, applied only if the call succeeds |
 | `calls` | another installation's tools, when the manifest permits them |
-| `git` | reading refs and commits, and asking the forge to move a branch or create a tag, when the manifest permits it |
+| `git` | reading refs and commits, and asking the forge to move a branch, create a tag or push to another Git host, when the manifest permits it |
 
 It exports `init`, `on-event`, `on-timer`, `render`, `badges`, `on-action`, `call-tool` and the rest of the world; the Rust SDK (`sdk/rust/tartan-ext`) supplies defaults.
 
@@ -128,7 +128,31 @@ An update names the commit the extension saw on each branch, and nothing moves i
 
 A tag is queued in the same way. Its outcome reaches `on-event` once as `git.tagged`, with the `job`, the tag's `name` and `commit`, and `ok` or a refusal `code` and `message`.
 
-[Pull requests](/pulls/) and [Releases](/releases/) are built on this import.
+### Pushing to other Git hosts
+
+An extension on a repository, not on a project, can have the forge copy branches and tags to another Git host over SSH. The manifest asks for `push` and names the settings that hold the remotes. Each needs the other:
+
+```json
+{
+  "permissions": { "git": ["push"] },
+  "egress": { "from": ["mirrors.*.url"] }
+}
+```
+
+`*` stands for every key or item. The hosts and ports found there, in the configuration as applied, are the only ones the installation can push to. A host that resolves to a private address is refused unless the operator [lists it](/deploying/#push-mirrors).
+
+- `make-deploy-key` makes an SSH key under a name of the extension's choosing and returns its public half. Only an action or tool called by an admin may make one. `deploy-key` reads the public half. The private half never reaches the extension, and uninstalling deletes it.
+- `push` asks for one push of the `branches` it names, and the tags of commits on them, as `fast-forward`, `force-with-lease` or `force`. With `force-with-lease` the extension passes the commit it last saw the remote confirm for each ref; a ref without one only moves forward. Refs the repository has and the push leaves out are never touched on the remote.
+
+A push is queued only if the call succeeds. Its outcome reaches `on-event` once as `git.pushed`, with the `job` and either `ok: false` with a `code` and `message`, or `ok: true` with:
+
+- `updated`, how many refs changed;
+- `held`, the commit the remote now has for each ref that is in step;
+- `deleted`, the refs that are gone there;
+- `refused`, the `ref`, `code` and `reason` of each one the remote rejected;
+- `remote`, the lines the remote printed.
+
+[Pull requests](/pulls/), [Releases](/releases/) and [Mirrors](/mirrors/) are built on this import.
 
 ## Gates
 

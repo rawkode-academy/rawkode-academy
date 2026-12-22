@@ -704,6 +704,8 @@ pub struct Services {
     pub state_dir: PathBuf,
     /// Carries out the branch updates extensions ask for.
     pub branch_updater: Arc<dyn crate::BranchUpdater>,
+    /// Keeps extensions' deploy keys and pushes repositories to other Git hosts for them.
+    pub remotes: Arc<dyn crate::Remotes>,
     /// Native CI runner backend (`DisabledRunnerBackend` when CI execution is disabled).
     pub ci_runner: Arc<dyn RunnerBackend>,
     /// Optional native CI deployment configuration from `TARTAN_CONFIG` (`ci:` block).

@@ -43,6 +43,7 @@ use rivetkit::client::{Client, ClientConfig};
 use rivetkit::{Registry, ServeConfig};
 use tartan::branch_updates::GitBranchUpdater;
 use tartan::oidc::OidcProviders;
+use tartan::remotes::GitRemotes;
 use tartan::settings::{self, Settings};
 use tartan::{Access, AccessConfig, GatewayState, RegistryStore, SyncTargets, router};
 use tartan_atproto::Mode;
@@ -215,6 +216,11 @@ async fn main() -> Result<()> {
         objects: store,
         state_dir: settings.state_dir.clone(),
         branch_updater: Arc::new(GitBranchUpdater::new(&settings.state_dir)),
+        remotes: Arc::new(GitRemotes::new(
+            secrets.clone(),
+            deployment.mirror_known_hosts.clone(),
+            &settings.state_dir,
+        )),
         ci_runner: ci_runtime.runner.clone(),
         ci_config: deployment.ci.clone(),
     })?;

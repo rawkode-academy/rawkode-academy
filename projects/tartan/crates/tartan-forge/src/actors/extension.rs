@@ -723,6 +723,9 @@ impl Extension {
                 Effect::GitTag(tag) => {
                     updates.push(RefRequest::Tag(branch_updates::requested_tag(tag, viewer)?));
                 }
+                Effect::GitPush(push) => {
+                    updates.push(RefRequest::Push(branch_updates::requested_push(push)));
+                }
             }
         }
         Ok(PreparedEffects {
@@ -1104,49 +1107,51 @@ impl Handler<Init> for Extension {
             )
             .await?;
 
-            // A new package (or none yet) runs its migrations and `init` atomically inside `tx`;
+            // A new package (or none yet) runs its migrations and `init` atomically inside `tx`,
+            // as does one installed again, whose timers were lost while it was disabled;
             // a configuration change alone updates only `_tartan_installation`.
-            let staged =
-                if current.as_ref().map(|c| c.digest.as_str()) != Some(spec.digest.as_str()) {
-                    let sql = self.tx_sql(&ctx, tx.clone());
-                    let migrations = apply_migrations(sql.as_ref(), &loaded.package.migrations);
-                    if let Err(error) = step(INIT, "migrate", migrations).await {
+            let staged = if disabled
+                || current.as_ref().map(|c| c.digest.as_str()) != Some(spec.digest.as_str())
+            {
+                let sql = self.tx_sql(&ctx, tx.clone());
+                let migrations = apply_migrations(sql.as_ref(), &loaded.package.migrations);
+                if let Err(error) = step(INIT, "migrate", migrations).await {
+                    let _ = tx.rollback().await;
+                    return Err(error);
+                }
+                let env = self.environment(&spec, &loaded, CallEntry::Init, sql);
+                let outcome = match step(INIT, "call_init", loaded.component.init(env)).await {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
                         let _ = tx.rollback().await;
                         return Err(error);
                     }
-                    let env = self.environment(&spec, &loaded, CallEntry::Init, sql);
-                    let outcome = match step(INIT, "call_init", loaded.component.init(env)).await {
-                        Ok(outcome) => outcome,
-                        Err(error) => {
-                            let _ = tx.rollback().await;
-                            return Err(error);
-                        }
-                    };
-                    if let Err(error) = outcome.result {
-                        let _ = tx.rollback().await;
-                        let CallReply::Failed { kind, message } = failed(error) else {
-                            unreachable!("failed() returns Failed");
-                        };
-                        bail!("{} init failed ({kind}): {message}", spec.extension_id);
-                    }
-                    let prepared = match self.prepare_effects(&spec, None, outcome.effects) {
-                        Ok(prepared) => prepared,
-                        Err(error) => {
-                            let _ = tx.rollback().await;
-                            return Err(error);
-                        }
-                    };
-                    let staging = self.stage_effects_in_tx(&tx, &spec, prepared);
-                    match step(INIT, "stage_effects", staging).await {
-                        Ok(staged) => Some(staged),
-                        Err(error) => {
-                            let _ = tx.rollback().await;
-                            return Err(error);
-                        }
-                    }
-                } else {
-                    None
                 };
+                if let Err(error) = outcome.result {
+                    let _ = tx.rollback().await;
+                    let CallReply::Failed { kind, message } = failed(error) else {
+                        unreachable!("failed() returns Failed");
+                    };
+                    bail!("{} init failed ({kind}): {message}", spec.extension_id);
+                }
+                let prepared = match self.prepare_effects(&spec, None, outcome.effects) {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        let _ = tx.rollback().await;
+                        return Err(error);
+                    }
+                };
+                let staging = self.stage_effects_in_tx(&tx, &spec, prepared);
+                match step(INIT, "stage_effects", staging).await {
+                    Ok(staged) => Some(staged),
+                    Err(error) => {
+                        let _ = tx.rollback().await;
+                        return Err(error);
+                    }
+                }
+            } else {
+                None
+            };
 
             if let Err(error) = tx
                 .execute(
@@ -1202,6 +1207,7 @@ impl Handler<Disable> for Extension {
                 .execute("UPDATE _tartan_installation SET disabled = 1", None)
                 .await?;
             branch_updates::forget_all(&ctx).await?;
+            self.forget_deploy_keys(&ctx).await?;
             // A removed installation's issues no longer count toward its repository.
             if !rollup::counted(ctx.sql()).await?
                 && let Some(spec) = self.spec(&ctx).await?
@@ -1223,6 +1229,10 @@ impl Handler<Destroy> for Extension {
         trace_actor_rpc(caller, "extension", Destroy::NAME, async move {
             // Waits for a call in progress, so none is cut short.
             let _call = self.write_calls("destroy").await;
+            if let Err(error) = self.forget_deploy_keys(&ctx).await {
+                tracing::error!(installation = %self.id, error = %format!("{error:#}"),
+                    "deploy keys were not deleted");
+            }
             ctx.destroy()
         })
         .await

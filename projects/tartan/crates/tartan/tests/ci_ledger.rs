@@ -265,6 +265,7 @@ async fn m1_ci_ledger_end_to_end() {
         objects: store.clone(),
         state_dir: std::env::temp_dir().join(format!("tartan-ci-test-{nanos}")),
         branch_updater: Arc::new(tartan_forge::NoBranchUpdates),
+        remotes: Arc::new(tartan_forge::NoRemotes),
         ci_runner: fake.clone(),
         ci_config: Some(ci_config),
     })

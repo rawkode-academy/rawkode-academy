@@ -131,6 +131,9 @@ describe("repository Settings tab and direct navigation", () => {
 			expect(tabHrefs).toContain("/acme/api/-/settings");
 			expect(wrapper.find("[data-testid=repo-settings-restricted]").exists()).toBe(false);
 			expect(wrapper.text()).toContain("Mirrors");
+			// What the repository's extensions show there comes first.
+			await settleUntil(() => wrapper.text().includes("Fixture settings"));
+			expect(wrapper.text()).toContain("Fixture settings");
 			expect(calls).toContain("GET /-/api/tree/acme/api/-/mirrors");
 		} finally {
 			wrapper.unmount();

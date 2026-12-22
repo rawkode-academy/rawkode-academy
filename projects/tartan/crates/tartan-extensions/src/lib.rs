@@ -11,8 +11,8 @@
 //! - the installation's configuration, a clock, randomness and ULIDs;
 //! - a [`ToolCaller`] for calls to other installations' tools, which the caller checks against
 //!   the manifest's `permissions.calls`;
-//! - a [`GitAccess`] for reading and moving the repository's branches, as the manifest's
-//!   `permissions.git` allows;
+//! - a [`GitAccess`] for reading and moving the repository's branches and pushing them to other
+//!   Git hosts, as the manifest's `permissions.git` allows;
 //! - an effects buffer: events the call emits, timers it sets and branch updates it requests are
 //!   returned with its result, so the caller applies them only when the call succeeds.
 //!
@@ -29,7 +29,8 @@ mod sql;
 
 pub use crate::bindings::git::{
     Commit as GitCommit, CommitList as GitCommitList, CommitQuery as GitCommitQuery,
-    Strategy as GitStrategy, TagRequest as GitTag, UpdateRequest as GitUpdate,
+    PushMode as GitPushMode, PushRequest as GitPush, Strategy as GitStrategy, TagRequest as GitTag,
+    UpdateRequest as GitUpdate,
 };
 pub use crate::bindings::types::{
     Actor, ActorKind, EntityRef, Error as ExtensionError, Event, GateDecision, InstallMode,
@@ -39,7 +40,7 @@ pub use crate::contributions::{Contributes, Right, SLOT_CATALOGUE};
 pub use crate::host_state::{CallKind, Effect};
 pub use crate::migrations::apply_migrations;
 pub use crate::package::{
-    COMPONENT_FILE, ExtensionPackage, GatePoint, GitPermission, Manifest, ManifestLimits,
+    COMPONENT_FILE, Egress, ExtensionPackage, GatePoint, GitPermission, Manifest, ManifestLimits,
     PackageError, Permissions, Storage, StorageScope, Subscription,
 };
 pub use crate::runtime::{

@@ -105,7 +105,7 @@ The file is evaluated as `cue export` evaluates it, without a registry, and may 
 
 ### Push mirrors
 
-[Push mirrors](/configuration/#push-mirrors) push over SSH with a key the forge makes for each mirror, so a deployment needs no credentials for them. The forge trusts GitHub's published host keys; list the `known_hosts` lines of any other host repositories may mirror to:
+[Push mirrors](/configuration/#push-mirrors) and the [Mirrors](/mirrors/) extension push over SSH with a key the forge makes for each mirror, so a deployment needs no credentials for them. The forge trusts the published host keys of GitHub, GitLab, Bitbucket and Codeberg; list the `known_hosts` lines of any other host repositories may mirror to. An extension may push to a host on a private network only if it is listed here:
 
 ```cue
 mirrors: known_hosts: [

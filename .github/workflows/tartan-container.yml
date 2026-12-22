@@ -23,6 +23,8 @@ on:
     paths:
       - .github/workflows/tartan-container.yml
       - projects/tartan/**
+      # Specifications change nothing that is deployed.
+      - "!projects/tartan/openspec/**"
       - cuenv.lock
   workflow_dispatch:
     inputs:

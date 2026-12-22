@@ -36,12 +36,19 @@ The host SHALL make and keep an Ed25519 key per installation and name, and give 
 - **WHEN** the card renders before a key exists
 - **THEN** it gets no key and none is made
 
-### Requirement: Extensions push through an effect
-The host SHALL run a requested push in the background, only if the requesting call succeeds, and report it to the installation as `git.pushed`. A push SHALL be plain, forced, or forced with a lease per ref. The event SHALL list the sha the server now holds for each ref updated or already up to date and, for each ref refused, the reason, with the server's own error lines.
+### Requirement: Extensions ask the host to push
+The host SHALL run a requested push in the background, only if the requesting call succeeds, and report it to the installation as `git.pushed`. The event SHALL list the sha the server now holds for each ref updated or already up to date and, for each ref refused, the reason, with the server's own error lines. An installation on a project SHALL NOT push.
 
 #### Scenario: Rule on the server
 - **WHEN** GitHub declines a branch because of a repository rule
 - **THEN** `git.pushed` names the branch, the reason `declined` and GitHub's error lines
+
+### Requirement: A push covers the branches it names
+A push SHALL cover the branches the extension names and the tags of commits on them, plain, forced, or forced with a lease per ref. It SHALL NOT touch refs that the repository has and the push leaves out.
+
+#### Scenario: Forced push of one branch
+- **WHEN** an extension forces `main` to a server that also has a branch `feature` the repository has
+- **THEN** `main` is overwritten and `feature` stays as it is
 
 ### Requirement: One refused branch does not block the rest
 When a server declines a whole push, the host SHALL push each declined ref again on its own.
@@ -49,10 +56,3 @@ When a server declines a whole push, the host SHALL push each declined ref again
 #### Scenario: One bad branch
 - **WHEN** GitHub declines `main` and `feature/x` because of a commit in `feature/x`
 - **THEN** `main` is updated and only `feature/x` is reported
-
-### Requirement: Extensions can list refs
-The host SHALL give an installation with the `git.read` permission the names and shas of its repository's branches and tags.
-
-#### Scenario: Sweep
-- **WHEN** a timer handler lists refs
-- **THEN** it gets every branch and tag

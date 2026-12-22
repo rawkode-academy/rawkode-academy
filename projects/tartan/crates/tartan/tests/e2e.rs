@@ -316,6 +316,7 @@ async fn sign_in_sign_push_and_protect_main() {
         objects: store,
         state_dir: dir.join("state"),
         branch_updater: Arc::new(tartan_forge::NoBranchUpdates),
+        remotes: Arc::new(tartan_forge::NoRemotes),
         ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
         ci_config: None,
     })

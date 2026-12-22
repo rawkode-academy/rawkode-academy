@@ -179,9 +179,9 @@ interface calls {
 
 // Git in the installation's repository. `permissions.git` in the manifest names what it may do:
 // `read` for `resolve`, `is-ancestor` and `commits`, `update` for `update`, `tag` for
-// `create-tag`. Only a repository's own installation gets `update`; a project's does not,
-// because a branch belongs to the whole repository. A project may create tags: a new one
-// changes nothing that others rely on.
+// `create-tag`, `push` for `push` and the deploy keys. Only a repository's own installation gets
+// `update` and `push`; a project's does not, because a branch belongs to the whole repository. A
+// project may create tags: a new one changes nothing that others rely on.
 interface git {
   use types.{error};
 
@@ -264,6 +264,52 @@ interface git {
 
   // Newest first. `since` and `until` are full commit ids.
   commits: func(query: commit-query) -> result<commit-list, error>;
+
+  // The host keeps an Ed25519 key pair per installation and `name` (lower case letters, digits
+  // and `-`) for pushing to other Git hosts, and shows only the public half, as an
+  // `authorized_keys` line. None when there is no key of that name.
+  deploy-key: func(name: string) -> result<option<string>, error>;
+
+  // Makes the key unless it exists, and returns its public half. For somebody with the `admin`
+  // right (`denied("admin")` otherwise, and in events and timers).
+  make-deploy-key: func(name: string) -> result<string, error>;
+
+  // `fast-forward` adds refs and moves branches forward; it overwrites and deletes nothing.
+  // `force-with-lease` also rewrites refs, and deletes those the repository lacks, while the
+  // remote still holds the commit its lease names; a ref without a lease only moves forward.
+  // `force` makes the remote's refs the repository's, whatever it holds.
+  enum push-mode { fast-forward, force-with-lease, force }
+
+  record lease {
+    ref-name: string,
+    commit: string,
+  }
+
+  // Pushes the branches that `branches` names, and the tags of commits on them. An entry is a
+  // branch such as `main`, or the start of some followed by `*`: `release/*`, or `*` for all
+  // branches and tags. What the repository has and `branches` leaves out is never touched on the
+  // remote. `job` is as in `update-request`, and `deploy-key` the name of the
+  // key to sign in with. `url` is an SSH remote whose host the installation's configuration names
+  // in a setting listed under `egress` in the manifest; no other host is reached. `host-key` is
+  // the remote's public host key (`ssh-ed25519 AAAA…`), for hosts the forge does not know.
+  record push-request {
+    job: string,
+    deploy-key: string,
+    url: string,
+    host-key: option<string>,
+    mode: push-mode,
+    branches: list<string>,
+    leases: list<lease>,
+  }
+
+  // Buffered like `update`, also in events and timers. The host then sends this installation
+  // `git.pushed`, at least once per job: {job, ok: true, updated, held: {ref: commit}, deleted:
+  // [ref], refused: [{ref, code, reason}], remote: [line]} or {job, ok: false, code, message}.
+  // `held` has every ref the remote now holds as the repository does, `remote` what the remote
+  // printed. A refused ref's `code` is `fetch_first`, `non_fast_forward`, `stale_lease`,
+  // `declined` (the remote's own rules) or `other`; a failed push's is `egress_denied`,
+  // `private_address`, `host_key_unknown`, `deploy_key_missing`, `unauthorized` or `failed`.
+  push: func(request: push-request) -> result<_, error>;
 }
 
 world extension {

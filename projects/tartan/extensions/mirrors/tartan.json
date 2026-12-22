@@ -1,0 +1,114 @@
+{
+	"schema": 1,
+	"id": "mirrors.tartan.rawkode.academy",
+	"name": "Mirrors",
+	"description": "Copy a repository's branches and tags to other Git hosts after every push.",
+	"version": "0.1.0",
+	"api": "tartan:ext@0.2.0",
+	"runtime": "wasm",
+	"requires": [],
+	"storage": {
+		"scope": "repo",
+		"migrations": [
+			"migrations/0001_mirrors.sql"
+		]
+	},
+	"subscribe": [
+		{
+			"event": "ref.updated"
+		}
+	],
+	"permissions": {
+		"git": [
+			"push"
+		]
+	},
+	"egress": {
+		"from": [
+			"mirrors.*.url"
+		]
+	},
+	"contributes": {
+		"slots": [
+			{
+				"slot": "settings.repo",
+				"id": "mirrors",
+				"render": "mirrors",
+				"title": "Mirrors",
+				"right": "admin"
+			}
+		],
+		"actions": [
+			{
+				"id": "create_key",
+				"right": "admin",
+				"description": "Make the deploy key of a mirror, for its admins to add there with write access.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"mirror": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 32
+						}
+					},
+					"required": [
+						"mirror"
+					]
+				},
+				"invalidates": [
+					"mirrors"
+				]
+			},
+			{
+				"id": "push",
+				"right": "admin",
+				"description": "Push to a mirror now instead of waiting for the next change.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"mirror": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 32
+						}
+					},
+					"required": [
+						"mirror"
+					]
+				},
+				"invalidates": [
+					"mirrors"
+				]
+			}
+		],
+		"tools": [
+			{
+				"name": "status",
+				"access": "read",
+				"description": "Get each mirror's branches, push mode, deploy key and state (`pending`, `synced`, `diverged`, `blocked` or `failed`), when it was last pushed to and last in step (Unix ms), and the branches and tags it refused, with the reason and what the mirror printed. Needs write access.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {}
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"mirrors": {
+							"type": "array",
+							"items": {
+								"type": "object"
+							}
+						}
+					},
+					"required": [
+						"mirrors"
+					]
+				}
+			}
+		]
+	}
+}

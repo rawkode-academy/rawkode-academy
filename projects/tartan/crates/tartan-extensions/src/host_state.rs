@@ -43,6 +43,8 @@ pub enum Effect {
     GitUpdate(git::UpdateRequest),
     /// Create a tag in the installation's repository, then deliver `git.tagged`.
     GitTag(git::TagRequest),
+    /// Push the installation's repository to another Git host, then deliver `git.pushed`.
+    GitPush(git::PushRequest),
 }
 
 /// The largest buffer `host.random` returns.
@@ -73,6 +75,12 @@ pub(crate) const EFFECTS_TOTAL_MAX_BYTES: usize = 2 * 1024 * 1024;
 const GIT_NAME_MAX_BYTES: usize = 512;
 /// Maximum length in bytes of the message of a squash commit or a tag.
 const GIT_MESSAGE_MAX_BYTES: usize = 64 * 1024;
+/// Maximum length in bytes of a deploy key's name.
+const DEPLOY_KEY_NAME_MAX_BYTES: usize = 32;
+/// Maximum number of branch names a push may list.
+const GIT_PUSH_MAX_BRANCHES: usize = 64;
+/// Maximum length in bytes of a remote's host key.
+const GIT_HOST_KEY_MAX_BYTES: usize = 2048;
 /// The most commits one `git.commits` call lists.
 const GIT_COMMITS_MAX: u32 = 500;
 /// Maximum timer key length in bytes.
@@ -617,6 +625,70 @@ fn check_tag(request: &git::TagRequest) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `name` can name a deploy key.
+fn valid_key_name(name: &str) -> bool {
+    name.len() <= DEPLOY_KEY_NAME_MAX_BYTES
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// What is wrong with a push, before anything runs. The host's egress check covers the URL.
+fn check_push(request: &git::PushRequest) -> Result<(), String> {
+    if request.job.is_empty() || request.job.len() > GIT_NAME_MAX_BYTES {
+        return Err(format!("job must be 1..={GIT_NAME_MAX_BYTES} bytes"));
+    }
+    if !valid_key_name(&request.deploy_key) {
+        return Err(format!("{:?} is not a deploy key name", request.deploy_key));
+    }
+    if let Some(key) = &request.host_key
+        && !valid_host_key(key)
+    {
+        return Err("host-key is not a public host key such as \"ssh-ed25519 AAAA…\"".to_owned());
+    }
+    if request.branches.is_empty() || request.branches.len() > GIT_PUSH_MAX_BRANCHES {
+        return Err(format!("branches must name 1..={GIT_PUSH_MAX_BRANCHES}"));
+    }
+    for branch in &request.branches {
+        let name = branch.strip_suffix('*').unwrap_or(branch);
+        if branch.is_empty()
+            || branch.len() > GIT_NAME_MAX_BYTES
+            || name.contains(|c: char| c == '*' || c == ':' || c.is_whitespace() || c.is_control())
+        {
+            return Err(format!("{branch:?} does not name branches"));
+        }
+    }
+    for lease in &request.leases {
+        let mirrored = ["refs/heads/", "refs/tags/"]
+            .iter()
+            .any(|prefix| lease.ref_name.starts_with(prefix));
+        // `:` separates the ref from its commit in the lease Git is given.
+        if !mirrored || lease.ref_name.contains([':', '\0', '\n']) || !valid_commit(&lease.commit) {
+            return Err(format!("the lease on {:?} is not valid", lease.ref_name));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `key` is an algorithm and a base64 public key, as in a `known_hosts` line.
+fn valid_host_key(key: &str) -> bool {
+    key.len() <= GIT_HOST_KEY_MAX_BYTES
+        && key.split_once(' ').is_some_and(|(algorithm, data)| {
+            matches!(
+                algorithm,
+                "ssh-ed25519"
+                    | "ssh-rsa"
+                    | "ecdsa-sha2-nistp256"
+                    | "ecdsa-sha2-nistp384"
+                    | "ecdsa-sha2-nistp521"
+            ) && data.starts_with("AAAA")
+                && data
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+        })
+}
+
 /// What is wrong with a query for commits, before anything runs.
 fn check_commit_query(query: &git::CommitQuery) -> Result<(), String> {
     for sha in query.since.iter().chain([&query.until]) {
@@ -754,6 +826,75 @@ impl git::Host for HostState {
             .commits(&query)
             .await
             .map_err(|error| types::Error::Unavailable(format!("{error:#}"))))
+    }
+
+    async fn deploy_key(
+        &mut self,
+        name: String,
+    ) -> wasmtime::Result<Result<Option<String>, types::Error>> {
+        if !valid_key_name(&name) {
+            return Ok(Err(types::Error::Invalid(format!(
+                "{name:?} is not a deploy key name"
+            ))));
+        }
+        let Some(git) = self.git.clone() else {
+            return Ok(Err(types::Error::Denied("grant".to_owned())));
+        };
+        Ok(git
+            .deploy_key(&name)
+            .await
+            .map_err(|error| types::Error::Unavailable(format!("{error:#}"))))
+    }
+
+    async fn make_deploy_key(
+        &mut self,
+        name: String,
+    ) -> wasmtime::Result<Result<String, types::Error>> {
+        if self.read_only() {
+            return Ok(Err(types::Error::Denied("read-only".to_owned())));
+        }
+        if !valid_key_name(&name) {
+            return Ok(Err(types::Error::Invalid(format!(
+                "{name:?} is not a deploy key name"
+            ))));
+        }
+        let Some(git) = self.git.clone() else {
+            return Ok(Err(types::Error::Denied("grant".to_owned())));
+        };
+        if let Some(reason) = git.deploy_key_refusal() {
+            return Ok(Err(types::Error::Denied(reason)));
+        }
+        Ok(git
+            .make_deploy_key(&name)
+            .await
+            .map_err(|error| types::Error::Unavailable(format!("{error:#}"))))
+    }
+
+    async fn push(
+        &mut self,
+        request: git::PushRequest,
+    ) -> wasmtime::Result<Result<(), types::Error>> {
+        if self.read_only() {
+            return Ok(Err(types::Error::Denied("read-only".to_owned())));
+        }
+        if let Err(problem) = check_push(&request) {
+            return Ok(Err(types::Error::Invalid(problem)));
+        }
+        let refusal = match &self.git {
+            Some(git) => git.push_refusal(&request.url),
+            None => Some("grant".to_owned()),
+        };
+        if let Some(reason) = refusal {
+            return Ok(Err(types::Error::Denied(reason)));
+        }
+        let leases: usize = request
+            .leases
+            .iter()
+            .map(|lease| lease.ref_name.len() + lease.commit.len())
+            .sum();
+        let branches: usize = request.branches.iter().map(String::len).sum();
+        let size = leases + branches + request.url.len() + 2 * GIT_NAME_MAX_BYTES;
+        Ok(self.push_git(Effect::GitPush(request), size))
     }
 }
 
@@ -906,6 +1047,22 @@ mod tests {
         fn tag_refusal(&self) -> Option<String> {
             self.0.clone()
         }
+
+        fn push_refusal(&self, url: &str) -> Option<String> {
+            (!url.contains("@github.com:")).then(|| "egress_denied".to_owned())
+        }
+
+        async fn deploy_key(&self, name: &str) -> Result<Option<String>> {
+            Ok((name == "github").then(|| "ssh-ed25519 AAAA".to_owned()))
+        }
+
+        fn deploy_key_refusal(&self) -> Option<String> {
+            self.0.clone()
+        }
+
+        async fn make_deploy_key(&self, name: &str) -> Result<String> {
+            Ok(format!("ssh-ed25519 {name}"))
+        }
     }
 
     fn rebase() -> git::UpdateRequest {
@@ -918,6 +1075,100 @@ mod tests {
             strategy: git::Strategy::Rebase,
             message: None,
             delete_source: false,
+        }
+    }
+
+    fn push() -> git::PushRequest {
+        git::PushRequest {
+            job: "1".to_owned(),
+            deploy_key: "github".to_owned(),
+            url: "git@github.com:acme/web.git".to_owned(),
+            host_key: None,
+            mode: git::PushMode::ForceWithLease,
+            branches: vec!["main".to_owned(), "release/*".to_owned()],
+            leases: vec![git::Lease {
+                ref_name: "refs/heads/main".to_owned(),
+                commit: "a".repeat(40),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn pushes_are_buffered_only_when_allowed_and_well_formed() {
+        let memory = Memory::new(rusqlite::Connection::open_in_memory().expect("open"));
+        let mut call = state(&memory, CallKind::ReadWrite);
+        let refused = call.push(push()).await.expect("no trap");
+        assert!(
+            matches!(refused, Err(types::Error::Denied(reason)) if reason == "grant"),
+            "no git access"
+        );
+        call.git = Some(Arc::new(Refs(None)));
+        assert!(call.push(push()).await.expect("no trap").is_ok());
+        assert!(matches!(
+            call.effects.as_slice(),
+            [super::Effect::GitPush(_)]
+        ));
+        let elsewhere = git::PushRequest {
+            url: "git@example.com:acme/web.git".to_owned(),
+            ..push()
+        };
+        let refused = call.push(elsewhere).await.expect("no trap");
+        assert!(matches!(refused, Err(types::Error::Denied(reason)) if reason == "egress_denied"));
+        for wrong in [
+            git::PushRequest {
+                deploy_key: "../other".to_owned(),
+                ..push()
+            },
+            git::PushRequest {
+                branches: Vec::new(),
+                ..push()
+            },
+            git::PushRequest {
+                branches: vec!["re*/x".to_owned()],
+                ..push()
+            },
+            git::PushRequest {
+                host_key: Some("ssh-ed25519 AAAA\nevil ssh-ed25519 AAAA".to_owned()),
+                ..push()
+            },
+            git::PushRequest {
+                leases: vec![git::Lease {
+                    ref_name: "refs/heads/main:x".to_owned(),
+                    commit: "a".repeat(40),
+                }],
+                ..push()
+            },
+        ] {
+            let refused = call.push(wrong).await.expect("no trap");
+            assert!(matches!(refused, Err(types::Error::Invalid(_))));
+        }
+        let mut reading = state(&memory, CallKind::ReadTool);
+        reading.git = Some(Arc::new(Refs(None)));
+        assert!(matches!(
+            reading.push(push()).await.expect("no trap"),
+            Err(types::Error::Denied(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn deploy_keys_are_read_freely_and_made_only_when_allowed() {
+        let memory = Memory::new(rusqlite::Connection::open_in_memory().expect("open"));
+        let mut call = state(&memory, CallKind::ReadWrite);
+        call.git = Some(Arc::new(Refs(Some("admin".to_owned()))));
+        let read = call.deploy_key("github".to_owned()).await.expect("no trap");
+        assert!(matches!(read, Ok(Some(_))));
+        let refused = call
+            .make_deploy_key("github".to_owned())
+            .await
+            .expect("no trap");
+        assert!(matches!(refused, Err(types::Error::Denied(reason)) if reason == "admin"));
+        call.git = Some(Arc::new(Refs(None)));
+        for (name, valid) in [("github", true), ("GitHub", false), ("a/b", false)] {
+            let made = call
+                .make_deploy_key(name.to_owned())
+                .await
+                .expect("no trap");
+            assert_eq!(made.is_ok(), valid, "{name}");
         }
     }
 

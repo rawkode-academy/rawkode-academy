@@ -1,9 +1,9 @@
 <script setup lang="ts">
 /**
  * A repository's overview: its installed extensions, what they contribute here (overview
- * widgets, sidebar entries and, for admins, settings sections), and the files and commands
- * that configure it. Extensions are installed only by the repository's committed CUE, so the
- * onboarding shows what to commit rather than offering an install button.
+ * widgets and sidebar entries), and the files and commands that configure it. Extensions are
+ * installed only by the repository's committed CUE, so the onboarding shows what to commit
+ * rather than offering an install button.
  */
 import { computed, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
@@ -123,8 +123,6 @@ const styles = {
 		"& dt": { color: "fg.muted" },
 		"& dd": { fontFamily: "mono", fontSize: "sm", color: "fg.default", minW: 0, overflowWrap: "anywhere", alignSelf: "center", textAlign: "right" },
 	}),
-	settings: css({ display: "grid", gap: "3" }),
-	settingsTitle: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "md", fontWeight: "semibold", color: "fg.default", "& svg": { color: "fg.muted" } }),
 	registry: css({
 		display: "flex",
 		alignItems: "center",
@@ -213,11 +211,6 @@ const styles = {
 						</p>
 					</div>
 				</div>
-			</section>
-
-			<section v-if="has('settings.repo')" :class="styles.settings" aria-labelledby="repo-settings-title">
-				<h2 id="repo-settings-title" :class="styles.settingsTitle"><Icon name="settings" :size="15" /> Repository settings</h2>
-				<ExtSlot :org="org" :repo="repo" slot="settings.repo" />
 			</section>
 		</div>
 

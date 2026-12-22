@@ -1,6 +1,7 @@
-//! The `git` import: reading refs and commits, and the queue of branch updates and tags that
-//! calls asked for. An update is stored in the transaction of the call that asked for it, runs once the call
-//! has committed, and stays stored until the extension has been told what came of it.
+//! The `git` import: reading refs and commits, deploy keys, and the queue of branch updates, tags
+//! and pushes to other Git hosts that calls asked for. A request is stored in the transaction of
+//! the call that made it, runs once the call has committed, and stays stored until the extension
+//! has been told what came of it.
 
 use super::*;
 use crate::branch_updates::{
@@ -8,9 +9,11 @@ use crate::branch_updates::{
 };
 use crate::clients::existing_repo_handle;
 use crate::ref_gates::{GateRefs, RefChange, RefVia, ask_ref_gates, ref_gates};
+use crate::remotes::{KeyOwner, PushMode, RemotePush};
+use tartan_config::mirrors::{known_hosts_name, valid_url};
 use tartan_extensions::{
-    GitAccess, GitCommit, GitCommitList, GitCommitQuery, GitPermission, GitStrategy, GitTag,
-    GitUpdate, Manifest,
+    GitAccess, GitCommit, GitCommitList, GitCommitQuery, GitPermission, GitPush, GitPushMode,
+    GitStrategy, GitTag, GitUpdate, Manifest,
 };
 
 /// Attempts at one update, or at telling the extension its outcome, before giving up.
@@ -57,6 +60,10 @@ struct RepoGit {
     may_read: bool,
     update_refusal: Option<String>,
     tag_refusal: Option<String>,
+    deploy_key_refusal: Option<String>,
+    keys: KeyOwner,
+    spec: InstallationSpec,
+    manifest: Manifest,
 }
 
 impl RepoGit {
@@ -127,6 +134,22 @@ impl GitAccess for RepoGit {
     fn tag_refusal(&self) -> Option<String> {
         self.tag_refusal.clone()
     }
+
+    fn push_refusal(&self, url: &str) -> Option<String> {
+        push_refusal(&self.spec, &self.manifest, url)
+    }
+
+    async fn deploy_key(&self, name: &str) -> Result<Option<String>> {
+        services()?.remotes.deploy_key(&self.keys, name).await
+    }
+
+    fn deploy_key_refusal(&self) -> Option<String> {
+        self.deploy_key_refusal.clone()
+    }
+
+    async fn make_deploy_key(&self, name: &str) -> Result<String> {
+        services()?.remotes.make_deploy_key(&self.keys, name).await
+    }
 }
 
 async fn git_location(client: &rivetkit::client::Client, repo_id: &str) -> Result<String> {
@@ -166,6 +189,49 @@ fn tag_refusal(manifest: &Manifest, grant: Option<&GitGrant<'_>>) -> Option<Stri
         return Some("grant".to_owned());
     }
     (!writes(grant)).then(|| "write".to_owned())
+}
+
+/// The reason of a push to a host the configuration does not name.
+const EGRESS_DENIED: &str = "egress_denied";
+
+/// Why an installation may not push to `url`, if it may not. The hosts it reaches are those of
+/// the remotes in its configuration, which was applied from the repository's main branch.
+fn push_refusal(spec: &InstallationSpec, manifest: &Manifest, url: &str) -> Option<String> {
+    if !manifest.permissions.git.contains(&GitPermission::Push) {
+        return Some("grant".to_owned());
+    }
+    if spec.project.is_some() {
+        return Some(
+            "branches belong to the repository: install this on the repository".to_owned(),
+        );
+    }
+    let settings: Value = serde_json::from_str(&spec.config).unwrap_or_default();
+    let named = valid_url(url)
+        && manifest
+            .egress
+            .remotes(&settings)
+            .into_iter()
+            .any(|remote| valid_url(remote) && known_hosts_name(remote) == known_hosts_name(url));
+    (!named).then(|| EGRESS_DENIED.to_owned())
+}
+
+/// Why a call may not make a deploy key, if it may not.
+fn deploy_key_refusal(manifest: &Manifest, grant: Option<&GitGrant<'_>>) -> Option<String> {
+    if !manifest.permissions.git.contains(&GitPermission::Push) {
+        return Some("grant".to_owned());
+    }
+    let admin = grant.is_some_and(|grant| {
+        grant.viewer.kind != CallerKind::Ext && Right::set(grant.rights).contains(&Right::Admin)
+    });
+    (!admin).then(|| "admin".to_owned())
+}
+
+fn key_owner(spec: &InstallationSpec) -> KeyOwner {
+    KeyOwner {
+        installation_id: spec.installation_id.clone(),
+        extension_id: spec.extension_id.clone(),
+        repo_id: spec.repo_id.clone(),
+    }
 }
 
 /// Whether the call acts for a person who may write.
@@ -211,6 +277,27 @@ pub(super) fn requested_tag(tag: GitTag, viewer: Option<&Caller>) -> Result<TagC
         principal: principal(viewer),
         at_ms: crate::sql::now_ms(),
     })
+}
+
+/// The stored form of the push a call asked for.
+pub(super) fn requested_push(push: GitPush) -> RemotePush {
+    RemotePush {
+        job: push.job,
+        deploy_key: push.deploy_key,
+        url: push.url,
+        host_key: push.host_key,
+        mode: match push.mode {
+            GitPushMode::FastForward => PushMode::FastForward,
+            GitPushMode::ForceWithLease => PushMode::ForceWithLease,
+            GitPushMode::Force => PushMode::Force,
+        },
+        branches: push.branches,
+        leases: push
+            .leases
+            .into_iter()
+            .map(|lease| (lease.ref_name, lease.commit))
+            .collect(),
+    }
 }
 
 /// The person `viewer` is or acts for.
@@ -281,7 +368,31 @@ impl Extension {
             may_read: manifest.permissions.git.contains(&GitPermission::Read),
             update_refusal: update_refusal(spec, manifest, grant),
             tag_refusal: tag_refusal(manifest, grant),
+            deploy_key_refusal: deploy_key_refusal(manifest, grant),
+            keys: key_owner(spec),
+            spec: spec.clone(),
+            manifest: manifest.clone(),
         }))
+    }
+
+    /// Deletes the installation's deploy keys, if its extension may have any.
+    pub(super) async fn forget_deploy_keys(&self, ctx: &Ctx<Self>) -> Result<()> {
+        let Some(spec) = self.spec(ctx).await? else {
+            return Ok(());
+        };
+        let services = services()?;
+        let loaded = services
+            .extensions
+            .load(&spec.extension_id, &spec.version, &spec.digest)
+            .await;
+        // A package that no longer loads may have made some.
+        if loaded.is_ok_and(|loaded| {
+            let git = &loaded.package.manifest.permissions.git;
+            !git.contains(&GitPermission::Push)
+        }) {
+            return Ok(());
+        }
+        services.remotes.forget_deploy_keys(&self.id).await
     }
 
     /// Runs the queue in the background, keeping the actor awake until it has been worked off.
@@ -332,7 +443,7 @@ impl Extension {
 
     /// Carries out one update unless an earlier attempt did, then tells the extension.
     #[tracing::instrument(name = "extension.branch_update", skip_all,
-        fields(installation = %self.id, job = %pending.update.job(), target = %pending.update.ref_name()))]
+        fields(installation = %self.id, job = %pending.update.job(), target = %pending.update.target()))]
     async fn run_branch_update(&self, ctx: &Ctx<Self>, pending: Pending) -> Result<()> {
         let update = pending.update;
         let last = pending.attempts + 1 >= MAX_ATTEMPTS;
@@ -341,8 +452,21 @@ impl Extension {
             Some(outcome) => outcome,
             None => {
                 let ran = async {
-                    let (spec, _) = self.installed(ctx).await?;
+                    let (spec, loaded) = self.installed(ctx).await?;
                     let location = git_location(&ctx.client()?, &spec.repo_id).await?;
+                    if let RefRequest::Push(push) = &update {
+                        // The configuration may have changed since the call asked.
+                        let manifest = &loaded.package.manifest;
+                        if let Some(message) = push_refusal(&spec, manifest, &push.url) {
+                            return Ok(BranchOutcome::Refused {
+                                code: RefusalCode::EgressDenied,
+                                message,
+                            });
+                        }
+                        let remotes = &services()?.remotes;
+                        let pushed = remotes.push(&location, &key_owner(&spec), push).await?;
+                        return Ok(BranchOutcome::Pushed(pushed));
+                    }
                     let (owner, name) = split(&location)?;
                     if let Some(message) = self.vetoed(ctx, &spec, &update).await? {
                         return Ok(BranchOutcome::Refused {
@@ -354,6 +478,7 @@ impl Extension {
                     match &update {
                         RefRequest::Update(update) => updater.run(owner, name, update).await,
                         RefRequest::Tag(tag) => updater.tag(owner, name, tag).await,
+                        RefRequest::Push(_) => bail!("a push does not move refs here"),
                     }
                 };
                 let outcome = match ran.await {
@@ -400,7 +525,7 @@ impl Extension {
         if gates.is_empty() {
             return Ok(None);
         }
-        let changes = match request {
+        let (changes, principal) = match request {
             RefRequest::Update(update) => {
                 let mut changes = vec![RefChange {
                     ref_name: update.target.clone(),
@@ -414,27 +539,33 @@ impl Extension {
                         new: None,
                     });
                 }
-                changes
+                (changes, &update.principal)
             }
-            RefRequest::Tag(tag) => vec![RefChange {
-                ref_name: tag.name.clone(),
-                old: None,
-                new: Some(tag.commit.clone()),
-            }],
+            RefRequest::Tag(tag) => {
+                let change = RefChange {
+                    ref_name: tag.name.clone(),
+                    old: None,
+                    new: Some(tag.commit.clone()),
+                };
+                (vec![change], &tag.principal)
+            }
+            // It moves nothing in this repository.
+            RefRequest::Push(_) => return Ok(None),
         };
         let ask = GateRefs {
             changes,
             via: RefVia::Update {
                 extension: spec.extension_id.clone(),
             },
-            viewer: Caller::user(request.principal()),
+            viewer: Caller::user(principal),
             // An update was only stored for somebody who may write.
             rights: ["read", "participate", "write"].map(str::to_owned).to_vec(),
         };
         ask_ref_gates(&client, &gates, &ask).await
     }
 
-    /// Delivers `git.updated` or `git.tagged` and forgets the request in one transaction.
+    /// Delivers `git.updated`, `git.tagged` or `git.pushed` and forgets the request in one
+    /// transaction.
     async fn tell(
         &self,
         ctx: &Ctx<Self>,
@@ -620,6 +751,75 @@ mod tests {
             root: "web".into(),
         });
         assert!(update_refusal(&spec, &update, Some(&grant(&write))).is_some());
+    }
+
+    #[test]
+    fn an_installation_reaches_only_the_hosts_its_configuration_names() {
+        let manifest = Manifest::parse(
+            br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.2.0",
+                "storage":{"scope":"repo"},"permissions":{"git":["push"]},
+                "egress":{"from":["mirrors.*.url"]}}"#,
+        )
+        .expect("valid");
+        let mut spec = InstallationSpec {
+            installation_id: "i".into(),
+            extension_id: "a".into(),
+            version: "1.0.0".into(),
+            digest: "d".into(),
+            config: json!({
+                "note": "git@example.com:acme/web.git",
+                "mirrors": {
+                    "gitlab": {"url": "git@gitlab.com:acme/web.git"},
+                    "other": {"url": "ssh://git@git.example.org:2222/web.git"},
+                },
+            })
+            .to_string(),
+            parent_id: "g".into(),
+            repo_id: "r".into(),
+            path: "acme/api".into(),
+            project: None,
+        };
+        for (url, reached) in [
+            ("git@gitlab.com:acme/web.git", true),
+            ("ssh://git@gitlab.com:22/acme/other.git", true),
+            ("ssh://git@git.example.org:2222/web.git", true),
+            ("ssh://git@git.example.org/web.git", false),
+            ("git@example.com:acme/web.git", false),
+            ("https://gitlab.com/acme/web.git", false),
+        ] {
+            let refusal = push_refusal(&spec, &manifest, url);
+            assert_eq!(refusal.is_none(), reached, "{url}: {refusal:?}");
+        }
+        spec.config = "{}".into();
+        assert_eq!(
+            push_refusal(&spec, &manifest, "git@gitlab.com:acme/web.git").as_deref(),
+            Some(EGRESS_DENIED)
+        );
+    }
+
+    #[test]
+    fn only_an_admin_makes_deploy_keys() {
+        let manifest = Manifest::parse(
+            br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.2.0",
+                "storage":{"scope":"repo"},"permissions":{"git":["push"]},
+                "egress":{"from":["url"]}}"#,
+        )
+        .expect("valid");
+        let person = Caller::user("acct_1");
+        let refusal = |rights: &[&str]| {
+            let rights: Vec<String> = rights.iter().map(|r| (*r).to_owned()).collect();
+            let grant = GitGrant {
+                viewer: &person,
+                rights: &rights,
+            };
+            deploy_key_refusal(&manifest, Some(&grant))
+        };
+        assert_eq!(refusal(&["read", "write"]).as_deref(), Some("admin"));
+        assert_eq!(refusal(&["read", "write", "admin"]), None);
+        assert_eq!(
+            deploy_key_refusal(&manifest, None).as_deref(),
+            Some("admin")
+        );
     }
 
     #[test]
