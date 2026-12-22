@@ -34,6 +34,12 @@ pub fn config() -> serde_json::Value {
 	serde_json::from_str(&raw::config()).unwrap_or_else(|_| serde_json::json!({}))
 }
 
+/// Where this is installed: `{repositoryPath, project: {name, root} | null}`. Unlike a call's
+/// context it is there for events and timers too.
+pub fn installation() -> serde_json::Value {
+	serde_json::from_str(&raw::installation()).unwrap_or_else(|_| serde_json::json!({}))
+}
+
 /// Milliseconds since the Unix epoch, from the host clock.
 pub fn now_ms() -> u64 {
 	raw::now_ms()

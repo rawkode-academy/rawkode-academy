@@ -41,6 +41,8 @@ pub enum Effect {
     },
     /// Move a branch of the installation's repository, then deliver `git.updated`.
     GitUpdate(git::UpdateRequest),
+    /// Create a tag in the installation's repository, then deliver `git.tagged`.
+    GitTag(git::TagRequest),
 }
 
 /// The largest buffer `host.random` returns.
@@ -69,8 +71,10 @@ pub(crate) const EFFECT_DATA_MAX_BYTES: usize = 256 * 1024;
 pub(crate) const EFFECTS_TOTAL_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum length in bytes of a branch update's job name and of a ref name.
 const GIT_NAME_MAX_BYTES: usize = 512;
-/// Maximum length in bytes of a squash commit's message.
+/// Maximum length in bytes of the message of a squash commit or a tag.
 const GIT_MESSAGE_MAX_BYTES: usize = 64 * 1024;
+/// The most commits one `git.commits` call lists.
+const GIT_COMMITS_MAX: u32 = 500;
 /// Maximum timer key length in bytes.
 pub(crate) const TIMER_KEY_MAX_BYTES: usize = 256;
 
@@ -78,6 +82,8 @@ pub(crate) const TIMER_KEY_MAX_BYTES: usize = 256;
 pub(crate) struct HostState {
     pub(crate) sql: Arc<dyn SqlBackend>,
     pub(crate) config: String,
+    /// Where the extension is installed, as JSON.
+    pub(crate) installation: String,
     pub(crate) kind: CallKind,
     pub(crate) effects: Vec<Effect>,
     effects_bytes: usize,
@@ -104,6 +110,7 @@ impl HostState {
         Self {
             sql,
             config,
+            installation: "{}".to_owned(),
             kind,
             effects: Vec::new(),
             effects_bytes: 0,
@@ -406,6 +413,10 @@ impl host::Host for HostState {
         Ok(self.config.clone())
     }
 
+    async fn installation(&mut self) -> wasmtime::Result<String> {
+        Ok(self.installation.clone())
+    }
+
     async fn now_ms(&mut self) -> wasmtime::Result<u64> {
         Ok(u64::try_from(now_ms()).unwrap_or_default())
     }
@@ -583,6 +594,70 @@ fn check_update(request: &git::UpdateRequest) -> Result<(), String> {
     Ok(())
 }
 
+/// What is wrong with a tag, before anything runs.
+fn check_tag(request: &git::TagRequest) -> Result<(), String> {
+    if request.job.is_empty() || request.job.len() > GIT_NAME_MAX_BYTES {
+        return Err(format!("job must be 1..={GIT_NAME_MAX_BYTES} bytes"));
+    }
+    if !valid_ref(&request.name, "refs/tags/") {
+        return Err(format!("{:?} is not a full tag ref", request.name));
+    }
+    if !valid_commit(&request.commit) {
+        return Err(format!("{:?} is not a full commit id", request.commit));
+    }
+    if let Some(message) = &request.message
+        && (message.len() > GIT_MESSAGE_MAX_BYTES
+            || message.contains('\0')
+            || message.trim().is_empty())
+    {
+        return Err(format!(
+            "message must be 1..={GIT_MESSAGE_MAX_BYTES} bytes without NUL"
+        ));
+    }
+    Ok(())
+}
+
+/// What is wrong with a query for commits, before anything runs.
+fn check_commit_query(query: &git::CommitQuery) -> Result<(), String> {
+    for sha in query.since.iter().chain([&query.until]) {
+        if !valid_commit(sha) {
+            return Err(format!("{sha:?} is not a full commit id"));
+        }
+    }
+    if let Some(path) = &query.path
+        && (path.len() > GIT_NAME_MAX_BYTES
+            || path.contains('\0')
+            || path
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == ".."))
+    {
+        return Err(format!("{path:?} is not a path in the repository"));
+    }
+    if query.limit == 0 || query.limit > GIT_COMMITS_MAX {
+        return Err(format!("limit must be 1..={GIT_COMMITS_MAX}"));
+    }
+    Ok(())
+}
+
+impl HostState {
+    /// Buffers a Git effect of about `size` bytes.
+    fn push_git(&mut self, effect: Effect, size: usize) -> Result<(), types::Error> {
+        if self.effects.len() >= EFFECTS_MAX_COUNT {
+            return Err(types::Error::Invalid(format!(
+                "call exceeded maximum of {EFFECTS_MAX_COUNT} effects"
+            )));
+        }
+        if self.effects_bytes.saturating_add(size) > EFFECTS_TOTAL_MAX_BYTES {
+            return Err(types::Error::Invalid(format!(
+                "buffered effects exceed {EFFECTS_TOTAL_MAX_BYTES} bytes"
+            )));
+        }
+        self.effects_bytes += size;
+        self.effects.push(effect);
+        Ok(())
+    }
+}
+
 impl git::Host for HostState {
     async fn resolve(
         &mut self,
@@ -640,20 +715,45 @@ impl git::Host for HostState {
         if let Err(problem) = check_update(&request) {
             return Ok(Err(types::Error::Invalid(problem)));
         }
-        if self.effects.len() >= EFFECTS_MAX_COUNT {
-            return Ok(Err(types::Error::Invalid(format!(
-                "call exceeded maximum of {EFFECTS_MAX_COUNT} effects"
-            ))));
-        }
         let size = request.message.as_ref().map_or(0, String::len) + 4 * GIT_NAME_MAX_BYTES;
-        if self.effects_bytes.saturating_add(size) > EFFECTS_TOTAL_MAX_BYTES {
-            return Ok(Err(types::Error::Invalid(format!(
-                "buffered effects exceed {EFFECTS_TOTAL_MAX_BYTES} bytes"
-            ))));
+        Ok(self.push_git(Effect::GitUpdate(request), size))
+    }
+
+    async fn create_tag(
+        &mut self,
+        request: git::TagRequest,
+    ) -> wasmtime::Result<Result<(), types::Error>> {
+        if self.read_only() {
+            return Ok(Err(types::Error::Denied("read-only".to_owned())));
         }
-        self.effects_bytes += size;
-        self.effects.push(Effect::GitUpdate(request));
-        Ok(Ok(()))
+        let refusal = match &self.git {
+            Some(git) => git.tag_refusal(),
+            None => Some("grant".to_owned()),
+        };
+        if let Some(reason) = refusal {
+            return Ok(Err(types::Error::Denied(reason)));
+        }
+        if let Err(problem) = check_tag(&request) {
+            return Ok(Err(types::Error::Invalid(problem)));
+        }
+        let size = request.message.as_ref().map_or(0, String::len) + 2 * GIT_NAME_MAX_BYTES;
+        Ok(self.push_git(Effect::GitTag(request), size))
+    }
+
+    async fn commits(
+        &mut self,
+        query: git::CommitQuery,
+    ) -> wasmtime::Result<Result<git::CommitList, types::Error>> {
+        if let Err(problem) = check_commit_query(&query) {
+            return Ok(Err(types::Error::Invalid(problem)));
+        }
+        let Some(git) = self.git.clone() else {
+            return Ok(Err(types::Error::Denied("grant".to_owned())));
+        };
+        Ok(git
+            .commits(&query)
+            .await
+            .map_err(|error| types::Error::Unavailable(format!("{error:#}"))))
     }
 }
 
@@ -792,7 +892,18 @@ mod tests {
             Ok(ancestor == commit)
         }
 
+        async fn commits(&self, query: &git::CommitQuery) -> Result<git::CommitList> {
+            Ok(git::CommitList {
+                commits: Vec::new(),
+                truncated: query.path.is_some(),
+            })
+        }
+
         fn update_refusal(&self) -> Option<String> {
+            self.0.clone()
+        }
+
+        fn tag_refusal(&self) -> Option<String> {
             self.0.clone()
         }
     }
@@ -852,6 +963,84 @@ mod tests {
             .expect("no trap")
             .expect("allowed");
         assert!(matches!(host.effects[..], [super::Effect::GitUpdate(_)]));
+    }
+
+    #[tokio::test]
+    async fn tags_are_buffered_only_when_allowed_and_well_formed() {
+        let memory = Memory::new(rusqlite::Connection::open_in_memory().expect("open SQLite"));
+        let tag = || git::TagRequest {
+            job: "1".to_owned(),
+            name: "refs/tags/web/v1.0.0".to_owned(),
+            commit: "a".repeat(40),
+            message: Some("web 1.0.0".to_owned()),
+        };
+        let mut host = state(&memory, CallKind::ReadWrite);
+        for (git, reason) in [(None, "grant"), (Some("write"), "write")] {
+            host.git =
+                git.map(|why| Arc::new(Refs(Some(str::to_owned(why)))) as Arc<dyn GitAccess>);
+            let answer = host.create_tag(tag()).await.expect("no trap");
+            assert!(matches!(answer, Err(types::Error::Denied(ref why)) if why == reason));
+        }
+        let mut reader = state(&memory, CallKind::ReadTool);
+        reader.git = Some(Arc::new(Refs(None)));
+        let answer = reader.create_tag(tag()).await.expect("no trap");
+        assert!(matches!(answer, Err(types::Error::Denied(ref why)) if why == "read-only"));
+
+        host.git = Some(Arc::new(Refs(None)));
+        let broken: [fn(&mut git::TagRequest); 5] = [
+            |r| r.job.clear(),
+            |r| r.name = "refs/heads/main".to_owned(),
+            |r| r.name = "refs/tags/v1 0".to_owned(),
+            |r| r.commit = "HEAD".to_owned(),
+            |r| r.message = Some(" ".to_owned()),
+        ];
+        for (index, change) in broken.iter().enumerate() {
+            let mut request = tag();
+            change(&mut request);
+            let answer = host.create_tag(request).await.expect("no trap");
+            assert!(
+                matches!(answer, Err(types::Error::Invalid(_))),
+                "request {index} was {answer:?}"
+            );
+        }
+        assert!(host.effects.is_empty());
+        host.create_tag(tag())
+            .await
+            .expect("no trap")
+            .expect("allowed");
+        assert!(matches!(host.effects[..], [super::Effect::GitTag(_)]));
+    }
+
+    #[tokio::test]
+    async fn commit_queries_are_checked() {
+        let memory = Memory::new(rusqlite::Connection::open_in_memory().expect("open SQLite"));
+        let mut host = state(&memory, CallKind::ReadTool);
+        let query = || git::CommitQuery {
+            since: None,
+            until: "a".repeat(40),
+            path: Some("projects/web".to_owned()),
+            limit: 10,
+        };
+        let answer = host.commits(query()).await.expect("no trap");
+        assert!(matches!(answer, Err(types::Error::Denied(_))));
+        host.git = Some(Arc::new(Refs(None)));
+        assert!(host.commits(query()).await.expect("no trap").is_ok());
+        let broken: [fn(&mut git::CommitQuery); 5] = [
+            |q| q.since = Some("main".to_owned()),
+            |q| q.until.clear(),
+            |q| q.path = Some("../x".to_owned()),
+            |q| q.path = Some("/x".to_owned()),
+            |q| q.limit = 501,
+        ];
+        for (index, change) in broken.iter().enumerate() {
+            let mut query = query();
+            change(&mut query);
+            let answer = host.commits(query).await.expect("no trap");
+            assert!(
+                matches!(answer, Err(types::Error::Invalid(_))),
+                "query {index} was {answer:?}"
+            );
+        }
     }
 
     #[tokio::test]

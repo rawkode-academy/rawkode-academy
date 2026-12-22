@@ -1,5 +1,6 @@
 //! Moves branches on the Git host for extensions: fast-forward, rebase or squash, computed in a
-//! bare copy under the state directory and pushed with a lease on every ref it touches.
+//! bare copy under the state directory and pushed with a lease on every ref it touches. It
+//! creates their tags the same way.
 //!
 //! New commits are a function of the request alone, so an update run twice makes the same
 //! commits and the second run sees that they landed.
@@ -13,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use tartan_forge::{
-    BranchOutcome, BranchStrategy, BranchUpdate, BranchUpdater, RefusalCode,
+    BranchOutcome, BranchStrategy, BranchUpdate, BranchUpdater, RefusalCode, TagCreation,
     git_host_forwarding_token, git_host_url,
 };
 use tokio::io::AsyncWriteExt as _;
@@ -52,35 +53,45 @@ impl GitBranchUpdater {
             .or_default()
             .clone()
     }
-}
 
-#[async_trait]
-impl BranchUpdater for GitBranchUpdater {
-    #[tracing::instrument(name = "branch_update.run", skip_all, fields(owner, name, target = %update.target))]
-    async fn run(&self, owner: &str, name: &str, update: &BranchUpdate) -> Result<BranchOutcome> {
+    /// The copy of the Git host location `owner/name`, pushing as `principal`.
+    fn copy(&self, owner: &str, name: &str, principal: &str) -> Result<Copy> {
         for part in [owner, name] {
             ensure!(
                 !part.is_empty() && !part.starts_with('.') && !part.contains(['/', '\\']),
                 "invalid Git host location"
             );
         }
+        ensure!(!principal.contains(char::is_control), "invalid principal");
         let mut headers = Vec::new();
         if let Some(token) = git_host_forwarding_token()? {
             headers.push(format!("Authorization: Bearer {token}"));
-            headers.push(format!("X-Walgit-Principal: {}", update.principal));
+            headers.push(format!("X-Walgit-Principal: {principal}"));
         }
-        ensure!(
-            !update.principal.contains(char::is_control),
-            "invalid principal"
-        );
-        let copy = Copy {
+        Ok(Copy {
             dir: self.dir.join(owner).join(format!("{name}.git")),
             url: git_host_url(owner, name)?,
             headers,
-        };
+        })
+    }
+}
+
+#[async_trait]
+impl BranchUpdater for GitBranchUpdater {
+    #[tracing::instrument(name = "branch_update.run", skip_all, fields(owner, name, target = %update.target))]
+    async fn run(&self, owner: &str, name: &str, update: &BranchUpdate) -> Result<BranchOutcome> {
+        let copy = self.copy(owner, name, &update.principal)?;
         let lock = self.lock(&format!("{owner}/{name}"));
         let _running = lock.lock().await;
         copy.run(update).await
+    }
+
+    #[tracing::instrument(name = "branch_update.tag", skip_all, fields(owner, name, tag = %tag.name))]
+    async fn tag(&self, owner: &str, name: &str, tag: &TagCreation) -> Result<BranchOutcome> {
+        let copy = self.copy(owner, name, &tag.principal)?;
+        let lock = self.lock(&format!("{owner}/{name}"));
+        let _running = lock.lock().await;
+        copy.tag(tag).await
     }
 }
 
@@ -332,16 +343,98 @@ impl Copy {
         if update.delete_source && now.source.as_deref() != Some(&update.expected_source) {
             return Ok(source_moved());
         }
-        let answer = pushed?;
-        let said = String::from_utf8_lossy(&answer.stdout);
-        let rejected: Vec<&str> = said.lines().filter(|line| line.starts_with('!')).collect();
-        if rejected.is_empty() {
-            bail!("the push failed: {}", reason(&answer.stderr));
+        rejected(&pushed?)
+    }
+
+    /// The commit `tag` names on the Git host, or `None` when there is no such tag.
+    async fn tagged(&self, tag: &str) -> Result<Option<String>> {
+        let peeled = format!("{tag}^{{}}");
+        let listed = self
+            .remote(&["ls-remote", "--", &self.url, tag, &peeled])
+            .await?;
+        ensure!(
+            listed.code == Some(0),
+            "could not read the tag: {}",
+            reason(&listed.stderr)
+        );
+        let mut found = None;
+        for line in String::from_utf8_lossy(&listed.stdout).lines() {
+            match line.split_once('\t') {
+                // An annotated tag is listed as itself, then as what it names.
+                Some((sha, name)) if name == peeled => return Ok(Some(sha.to_owned())),
+                Some((sha, name)) if name == tag => found = Some(sha.to_owned()),
+                _ => {}
+            }
         }
-        Ok(refused(
-            RefusalCode::Refused,
-            format!("the Git host refused the push: {}", rejected.join("; ")),
-        ))
+        Ok(found)
+    }
+
+    async fn tag(&self, tag: &TagCreation) -> Result<BranchOutcome> {
+        self.open().await?;
+        let exists = |at: &str| {
+            if at == tag.commit {
+                BranchOutcome::Tagged
+            } else {
+                let at = at.get(..10).unwrap_or(at);
+                refused(
+                    RefusalCode::TagExists,
+                    format!("{} already exists, at {at}", short_tag(&tag.name)),
+                )
+            }
+        };
+        if let Some(at) = self.tagged(&tag.name).await? {
+            return Ok(exists(&at));
+        }
+        if !self.has_commit(&tag.commit).await? {
+            let fetched = self
+                .remote(&[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--",
+                    &self.url,
+                    &tag.commit,
+                ])
+                .await?;
+            if fetched.code != Some(0) {
+                let why = reason(&fetched.stderr);
+                if why.contains("not our ref") || why.contains("unadvertised object") {
+                    return Ok(commit_missing(&tag.commit));
+                }
+                bail!("could not fetch the commit: {why}");
+            }
+            if !self.has_commit(&tag.commit).await? {
+                return Ok(commit_missing(&tag.commit));
+            }
+        }
+        let object = match &tag.message {
+            Some(message) => self.write("tag", &annotated(tag, message)).await?,
+            None => tag.commit.clone(),
+        };
+        // An empty lease: the push fails if the tag has appeared since.
+        let lease = format!("--force-with-lease={}:", tag.name);
+        let create = format!("{object}:{}", tag.name);
+        let pushed = self
+            .remote(&[
+                "push",
+                "--porcelain",
+                "--no-verify",
+                &lease,
+                "--",
+                &self.url,
+                &create,
+            ])
+            .await;
+        if let Ok(answer) = &pushed
+            && answer.code == Some(0)
+        {
+            return Ok(BranchOutcome::Tagged);
+        }
+        // The push may have landed even so, or lost a race: the ref says which.
+        if let Some(at) = self.tagged(&tag.name).await? {
+            return Ok(exists(&at));
+        }
+        rejected(&pushed?)
     }
 
     /// The outcome of an update that landed. A deleted source's ref goes from the copy too.
@@ -408,7 +501,7 @@ impl Copy {
         ensure!(raw.code == Some(0), "could not read {source}");
         let message = update.message.as_deref().unwrap_or_default();
         let commit = squashed(&raw.stdout, &tree, target, update.at_ms, message)?;
-        Ok(Ok(self.write(&commit).await?))
+        Ok(Ok(self.write("commit", &commit).await?))
     }
 
     async fn rebase(&self, update: &BranchUpdate) -> Result<Made> {
@@ -464,7 +557,7 @@ impl Copy {
                     format!("commit {commit} has an unresolved Jujutsu conflict"),
                 )));
             };
-            onto = self.write(&replayed).await?;
+            onto = self.write("commit", &replayed).await?;
             onto_tree = tree;
         }
         Ok(Ok(onto))
@@ -509,20 +602,61 @@ impl Copy {
         }
     }
 
-    async fn write(&self, commit: &[u8]) -> Result<String> {
+    /// Writes a commit or a tag to the copy.
+    async fn write(&self, kind: &str, object: &[u8]) -> Result<String> {
         let written = self
-            .git(
-                &["hash-object", "-t", "commit", "-w", "--stdin"],
-                Some(commit),
-            )
+            .git(&["hash-object", "-t", kind, "-w", "--stdin"], Some(object))
             .await?;
         ensure!(
             written.code == Some(0),
-            "could not write a commit: {}",
+            "could not write a {kind}: {}",
             reason(&written.stderr)
         );
         Ok(written.line())
     }
+}
+
+fn short_tag(ref_name: &str) -> &str {
+    ref_name.strip_prefix("refs/tags/").unwrap_or(ref_name)
+}
+
+fn commit_missing(commit: &str) -> BranchOutcome {
+    refused(
+        RefusalCode::CommitMissing,
+        format!("the repository has no commit {commit}"),
+    )
+}
+
+/// The outcome of a push that did not land although nothing moved: a refusal when the Git host
+/// rejected it, otherwise an error, because it may work later.
+fn rejected(push: &Answer) -> Result<BranchOutcome> {
+    let said = String::from_utf8_lossy(&push.stdout);
+    let rejected: Vec<&str> = said.lines().filter(|line| line.starts_with('!')).collect();
+    if rejected.is_empty() {
+        bail!("the push failed: {}", reason(&push.stderr));
+    }
+    Ok(refused(
+        RefusalCode::Refused,
+        format!("the Git host refused the push: {}", rejected.join("; ")),
+    ))
+}
+
+/// An annotated tag's object. The forge makes the tag, for the account it names in the
+/// address: it knows no name or email address that the person signs commits with.
+fn annotated(tag: &TagCreation, message: &str) -> Vec<u8> {
+    let account: String = tag
+        .principal
+        .chars()
+        .filter(|c| !matches!(c, '<' | '>') && !c.is_whitespace())
+        .collect();
+    format!(
+        "object {}\ntype commit\ntag {}\ntagger Tartan <{account}@tartan.invalid> {} +0000\n\n{}\n",
+        tag.commit,
+        short_tag(&tag.name),
+        tag.at_ms.div_euclid(1000),
+        message.trim_end(),
+    )
+    .into_bytes()
 }
 
 fn unrelated() -> BranchOutcome {

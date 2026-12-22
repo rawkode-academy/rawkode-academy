@@ -29,7 +29,7 @@ use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::Envelope;
 use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::actors::{Destroy, apply_schema, key_id};
-use crate::branch_updates::BranchUpdate;
+use crate::branch_updates::RefRequest;
 use crate::clients::TypedClientExt;
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent};
 use crate::extensions::Loaded;
@@ -502,7 +502,7 @@ impl Actor for Extension {
 struct PreparedEffects {
     emitted: Vec<(String, Value)>,
     timers: BTreeMap<String, i64>,
-    branch_updates: Vec<BranchUpdate>,
+    branch_updates: Vec<RefRequest>,
 }
 
 /// Post-commit follow-up flags computed while appending events inside the call transaction.
@@ -613,6 +613,7 @@ impl Extension {
         CallEnvironment {
             sql,
             config: spec.config.clone(),
+            installation: installed_at(spec),
             limits: loaded.package.manifest.limits_for(entry),
             label: format!("{}@{}", spec.extension_id, self.id),
             caller: None,
@@ -715,7 +716,12 @@ impl Extension {
                     timers.insert(key, at_ms);
                 }
                 Effect::GitUpdate(update) => {
-                    updates.push(branch_updates::requested(update, viewer)?);
+                    updates.push(RefRequest::Update(branch_updates::requested(
+                        update, viewer,
+                    )?));
+                }
+                Effect::GitTag(tag) => {
+                    updates.push(RefRequest::Tag(branch_updates::requested_tag(tag, viewer)?));
                 }
             }
         }
@@ -2006,6 +2012,11 @@ fn to_extension_event(envelope: &Envelope, spec: &InstallationSpec) -> tartan_ex
     }
 }
 
+/// Where an installation is, as extensions read it.
+fn installed_at(spec: &InstallationSpec) -> String {
+    json!({"repositoryPath": spec.path, "project": spec.project}).to_string()
+}
+
 /// The context of a call: the installation's repository and the principal calling.
 fn slot_context(spec: &InstallationSpec, viewer: &Caller) -> SlotContext {
     SlotContext {
@@ -2021,13 +2032,7 @@ fn slot_context(spec: &InstallationSpec, viewer: &Caller) -> SlotContext {
         route: Vec::new(),
         mode: InstallMode::Enforce,
         // Extension links must come from the installed path, never a caller's view props.
-        extra: Some(
-            serde_json::json!({
-                "repositoryPath": spec.path,
-                "project": spec.project,
-            })
-            .to_string(),
-        ),
+        extra: Some(installed_at(spec)),
     }
 }
 

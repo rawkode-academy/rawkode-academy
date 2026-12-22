@@ -1,0 +1,878 @@
+{
+	"schema": 1,
+	"id": "releases.tartan.rawkode.academy",
+	"name": "Releases",
+	"description": "Version a repository or one of its projects: notes written from the commits, a Git tag and the files that go with it.",
+	"version": "0.1.0",
+	"api": "tartan:ext@0.2.0",
+	"runtime": "wasm",
+	"requires": [],
+	"storage": {
+		"scope": "repo",
+		"migrations": [
+			"migrations/0001_releases.sql"
+		]
+	},
+	"subscribe": [
+		{
+			"event": "ref.updated"
+		}
+	],
+	"permissions": {
+		"git": [
+			"read",
+			"tag"
+		]
+	},
+	"contributes": {
+		"pages": [
+			{
+				"id": "releases",
+				"route": "",
+				"title": "Releases",
+				"render": "releases"
+			},
+			{
+				"id": "new",
+				"route": "new",
+				"title": "New release",
+				"render": "new"
+			},
+			{
+				"id": "release",
+				"route": ":version",
+				"title": "Release",
+				"render": "release"
+			},
+			{
+				"id": "attach",
+				"route": ":version/attach",
+				"title": "Add file",
+				"render": "attach"
+			},
+			{
+				"id": "withdraw",
+				"route": ":version/withdraw",
+				"title": "Withdraw release",
+				"render": "withdraw"
+			}
+		],
+		"slots": [
+			{
+				"slot": "repo.tab",
+				"id": "releases-tab",
+				"page": "releases",
+				"icon": "tag",
+				"right": "read"
+			},
+			{
+				"slot": "repo.page",
+				"id": "release-page",
+				"page": "release",
+				"right": "read"
+			},
+			{
+				"slot": "repo.page",
+				"id": "new-page",
+				"page": "new",
+				"right": "write"
+			},
+			{
+				"slot": "repo.page",
+				"id": "attach-page",
+				"page": "attach",
+				"right": "write"
+			},
+			{
+				"slot": "repo.page",
+				"id": "withdraw-page",
+				"page": "withdraw",
+				"right": "write"
+			},
+			{
+				"slot": "repo.overview.widget",
+				"id": "latest-release",
+				"render": "latest",
+				"title": "Latest release",
+				"icon": "tag",
+				"right": "read"
+			}
+		],
+		"actions": [
+			{
+				"id": "draft",
+				"right": "write",
+				"description": "Start a release from a branch or a full commit id in `ref` (the release branch when left out). Without `version` it is the next one the commits call for; without `notes` they are written from the commits. A version whose tag exists already is recorded as published.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"maxLength": 130
+						},
+						"ref": {
+							"type": "string",
+							"maxLength": 500
+						},
+						"notes": {
+							"type": "string",
+							"maxLength": 60000
+						}
+					}
+				},
+				"invalidates": [
+					"releases",
+					"release",
+					"latest-release"
+				]
+			},
+			{
+				"id": "edit",
+				"right": "write",
+				"description": "Change a release's notes, in Markdown. The message of a tag that exists stays as it is.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						},
+						"notes": {
+							"type": "string",
+							"maxLength": 60000
+						}
+					},
+					"required": [
+						"version",
+						"notes"
+					]
+				},
+				"invalidates": [
+					"releases",
+					"release",
+					"latest-release"
+				]
+			},
+			{
+				"id": "write_notes",
+				"right": "write",
+				"description": "Replace a release's notes with ones written from its commits.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						}
+					},
+					"required": [
+						"version"
+					]
+				},
+				"invalidates": [
+					"releases",
+					"release",
+					"latest-release"
+				]
+			},
+			{
+				"id": "update",
+				"right": "write",
+				"description": "Move a draft to the tip of its branch. Notes nobody has edited are written again.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						}
+					},
+					"required": [
+						"version"
+					]
+				},
+				"invalidates": [
+					"releases",
+					"release",
+					"latest-release"
+				]
+			},
+			{
+				"id": "publish",
+				"right": "write",
+				"description": "Publish a draft: the forge creates its tag in the background. Call `get` until its state is `published`, or `draft` with a `problem` that says why not. `expected_commit` refuses if the draft has moved from the commit you looked at.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						},
+						"expected_commit": {
+							"type": "string",
+							"pattern": "^[a-f0-9]{40}$"
+						}
+					},
+					"required": [
+						"version"
+					]
+				},
+				"invalidates": [
+					"releases",
+					"release",
+					"latest-release"
+				]
+			},
+			{
+				"id": "discard",
+				"right": "write",
+				"description": "Delete a draft. A published release can only be withdrawn.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						}
+					},
+					"required": [
+						"version"
+					]
+				},
+				"invalidates": [
+					"releases",
+					"release",
+					"latest-release"
+				]
+			},
+			{
+				"id": "withdraw",
+				"right": "write",
+				"description": "Mark a published release as not to be used, and say why. Its tag stays.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						},
+						"reason": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 2000
+						}
+					},
+					"required": [
+						"version",
+						"reason"
+					]
+				},
+				"invalidates": [
+					"releases",
+					"release",
+					"latest-release"
+				]
+			},
+			{
+				"id": "restore",
+				"right": "write",
+				"description": "Undo a withdrawal.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						}
+					},
+					"required": [
+						"version"
+					]
+				},
+				"invalidates": [
+					"releases",
+					"release",
+					"latest-release"
+				]
+			},
+			{
+				"id": "attach",
+				"right": "write",
+				"description": "Add a file to a release, or replace the one with its name. The file stays where it is: `url` is its https address and `digest` its `sha256:…`.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						},
+						"name": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 200
+						},
+						"url": {
+							"type": "string",
+							"pattern": "^https://",
+							"maxLength": 2000
+						},
+						"digest": {
+							"type": "string",
+							"maxLength": 71
+						}
+					},
+					"required": [
+						"version",
+						"name",
+						"url"
+					]
+				},
+				"invalidates": [
+					"releases",
+					"release",
+					"latest-release"
+				]
+			},
+			{
+				"id": "detach",
+				"right": "write",
+				"description": "Remove a file from a release.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						},
+						"name": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 200
+						}
+					},
+					"required": [
+						"version",
+						"name"
+					]
+				},
+				"invalidates": [
+					"releases",
+					"release",
+					"latest-release"
+				]
+			}
+		],
+		"tools": [
+			{
+				"name": "list",
+				"access": "read",
+				"description": "List releases, newest version first, drafts included unless `state` says otherwise. Pass `before` from one page to get the next.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"state": {
+							"type": "string",
+							"enum": [
+								"all",
+								"draft",
+								"published",
+								"withdrawn"
+							]
+						},
+						"before": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						}
+					}
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"releases": {
+							"type": "array",
+							"items": {
+								"type": "object"
+							}
+						},
+						"before": {
+							"type": [
+								"string",
+								"null"
+							]
+						}
+					},
+					"required": [
+						"releases",
+						"before"
+					]
+				}
+			},
+			{
+				"name": "get",
+				"access": "read",
+				"description": "Get a release, its notes and files, and its history, oldest first.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						}
+					},
+					"required": [
+						"version"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"release": {
+							"type": "object"
+						},
+						"history": {
+							"type": "array",
+							"items": {
+								"type": "object"
+							}
+						}
+					},
+					"required": [
+						"release",
+						"history"
+					]
+				}
+			},
+			{
+				"name": "latest",
+				"access": "read",
+				"description": "Get the release to use: the newest version that is neither a pre-release nor withdrawn, or null.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {}
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"release": {
+							"type": [
+								"object",
+								"null"
+							]
+						}
+					},
+					"required": [
+						"release"
+					]
+				}
+			},
+			{
+				"name": "unreleased",
+				"access": "write",
+				"description": "List the commits since the newest full release, with the version they call for next.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {}
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"since": {
+							"type": [
+								"string",
+								"null"
+							]
+						},
+						"head": {
+							"type": "string"
+						},
+						"next": {
+							"type": "string"
+						},
+						"commits": {
+							"type": "array",
+							"items": {
+								"type": "object"
+							}
+						},
+						"truncated": {
+							"type": "boolean"
+						}
+					},
+					"required": [
+						"since",
+						"head",
+						"next",
+						"commits",
+						"truncated"
+					]
+				}
+			},
+			{
+				"name": "draft",
+				"access": "write",
+				"description": "Start a release from a branch or a full commit id in `ref` (the release branch when left out). Without `version` it is the next one the commits call for; without `notes` they are written from the commits. A version whose tag exists already is recorded as published.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"maxLength": 130
+						},
+						"ref": {
+							"type": "string",
+							"maxLength": 500
+						},
+						"notes": {
+							"type": "string",
+							"maxLength": 60000
+						}
+					}
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"release": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"release"
+					]
+				}
+			},
+			{
+				"name": "edit",
+				"access": "write",
+				"description": "Change a release's notes, in Markdown. The message of a tag that exists stays as it is.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						},
+						"notes": {
+							"type": "string",
+							"maxLength": 60000
+						}
+					},
+					"required": [
+						"version",
+						"notes"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"release": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"release"
+					]
+				}
+			},
+			{
+				"name": "write_notes",
+				"access": "write",
+				"description": "Replace a release's notes with ones written from its commits.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						}
+					},
+					"required": [
+						"version"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"release": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"release"
+					]
+				}
+			},
+			{
+				"name": "update",
+				"access": "write",
+				"description": "Move a draft to the tip of its branch. Notes nobody has edited are written again.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						}
+					},
+					"required": [
+						"version"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"release": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"release"
+					]
+				}
+			},
+			{
+				"name": "publish",
+				"access": "write",
+				"description": "Publish a draft: the forge creates its tag in the background. Call `get` until its state is `published`, or `draft` with a `problem` that says why not. `expected_commit` refuses if the draft has moved from the commit you looked at.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						},
+						"expected_commit": {
+							"type": "string",
+							"pattern": "^[a-f0-9]{40}$"
+						}
+					},
+					"required": [
+						"version"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"release": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"release"
+					]
+				}
+			},
+			{
+				"name": "discard",
+				"access": "write",
+				"description": "Delete a draft. A published release can only be withdrawn.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						}
+					},
+					"required": [
+						"version"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"release": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"release"
+					]
+				}
+			},
+			{
+				"name": "withdraw",
+				"access": "write",
+				"description": "Mark a published release as not to be used, and say why. Its tag stays.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						},
+						"reason": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 2000
+						}
+					},
+					"required": [
+						"version",
+						"reason"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"release": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"release"
+					]
+				}
+			},
+			{
+				"name": "restore",
+				"access": "write",
+				"description": "Undo a withdrawal.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						}
+					},
+					"required": [
+						"version"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"release": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"release"
+					]
+				}
+			},
+			{
+				"name": "attach",
+				"access": "write",
+				"description": "Add a file to a release, or replace the one with its name. The file stays where it is: `url` is its https address and `digest` its `sha256:…`.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						},
+						"name": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 200
+						},
+						"url": {
+							"type": "string",
+							"pattern": "^https://",
+							"maxLength": 2000
+						},
+						"digest": {
+							"type": "string",
+							"maxLength": 71
+						}
+					},
+					"required": [
+						"version",
+						"name",
+						"url"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"release": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"release"
+					]
+				}
+			},
+			{
+				"name": "detach",
+				"access": "write",
+				"description": "Remove a file from a release.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						},
+						"name": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 200
+						}
+					},
+					"required": [
+						"version",
+						"name"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"release": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"release"
+					]
+				}
+			}
+		]
+	}
+}

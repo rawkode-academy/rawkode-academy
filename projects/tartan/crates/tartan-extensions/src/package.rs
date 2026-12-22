@@ -85,6 +85,8 @@ pub enum GitPermission {
     Read,
     /// Move a branch, as the person a call acts for.
     Update,
+    /// Create a tag, as the person a call acts for.
+    Tag,
 }
 
 impl Permissions {
@@ -624,6 +626,10 @@ mod tests {
             (
                 "pulls",
                 include_str!("../../../extensions/pulls/tartan.json"),
+            ),
+            (
+                "releases",
+                include_str!("../../../extensions/releases/tartan.json"),
             ),
         ] {
             let parsed = Manifest::parse(manifest.as_bytes())

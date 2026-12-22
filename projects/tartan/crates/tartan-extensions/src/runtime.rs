@@ -177,6 +177,8 @@ pub struct CallEnvironment {
     pub sql: Arc<dyn SqlBackend>,
     /// The installation's configuration, as JSON.
     pub config: String,
+    /// Where the extension is installed, as JSON, for `host.installation`.
+    pub installation: String,
     /// The call's limits.
     pub limits: CallLimits,
     /// Names the installation in logs and traces, as `<extension>@<installation>` or just the
@@ -537,9 +539,10 @@ impl ExtensionComponent {
             .tables(16)
             .memories(4)
             .build();
-        let state = HostState::new(
+        let mut state = HostState::new(
             env.sql, env.config, kind, limits, env.label, env.caller, env.git,
         );
+        state.installation = env.installation;
         let mut store = Store::new(self.pre.engine(), state);
         store.limiter(|state| &mut state.limits);
         store.set_fuel(clamped.fuel)?;

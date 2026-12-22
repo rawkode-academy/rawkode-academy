@@ -1,12 +1,17 @@
-//! The `git` import: reading where refs point, and the queue of branch updates that calls asked
-//! for. An update is stored in the transaction of the call that asked for it, runs once the call
+//! The `git` import: reading refs and commits, and the queue of branch updates and tags that
+//! calls asked for. An update is stored in the transaction of the call that asked for it, runs once the call
 //! has committed, and stays stored until the extension has been told what came of it.
 
 use super::*;
-use crate::branch_updates::{BranchOutcome, BranchStrategy, BranchUpdate, RefusalCode};
+use crate::branch_updates::{
+    BranchOutcome, BranchStrategy, BranchUpdate, RefRequest, RefusalCode, TagCreation,
+};
 use crate::clients::existing_repo_handle;
 use crate::ref_gates::{GateRefs, RefChange, RefVia, ask_ref_gates, ref_gates};
-use tartan_extensions::{GitAccess, GitPermission, GitStrategy, GitUpdate, Manifest};
+use tartan_extensions::{
+    GitAccess, GitCommit, GitCommitList, GitCommitQuery, GitPermission, GitStrategy, GitTag,
+    GitUpdate, Manifest,
+};
 
 /// Attempts at one update, or at telling the extension its outcome, before giving up.
 const MAX_ATTEMPTS: i64 = 5;
@@ -50,7 +55,8 @@ struct RepoGit {
     client: rivetkit::client::Client,
     repo_id: String,
     may_read: bool,
-    refusal: Option<String>,
+    update_refusal: Option<String>,
+    tag_refusal: Option<String>,
 }
 
 impl RepoGit {
@@ -102,8 +108,45 @@ impl GitAccess for RepoGit {
             .await
     }
 
+    async fn commits(&self, query: &GitCommitQuery) -> Result<GitCommitList> {
+        self.readable()?;
+        let location = git_location(&self.client, &self.repo_id).await?;
+        let (owner, name) = split(&location)?;
+        let found = services()?
+            .git_objects()
+            .commits(
+                owner,
+                name,
+                &crate::CommitRange {
+                    since: query.since.clone(),
+                    until: query.until.clone(),
+                    path: query.path.clone(),
+                    limit: usize::try_from(query.limit)?,
+                },
+            )
+            .await?;
+        Ok(GitCommitList {
+            commits: found
+                .commits
+                .into_iter()
+                .map(|commit| GitCommit {
+                    id: commit.id,
+                    change_id: commit.change_id,
+                    author: commit.author,
+                    time_ms: commit.time_ms,
+                    message: commit.message,
+                })
+                .collect(),
+            truncated: found.truncated,
+        })
+    }
+
     fn update_refusal(&self) -> Option<String> {
-        self.refusal.clone()
+        self.update_refusal.clone()
+    }
+
+    fn tag_refusal(&self) -> Option<String> {
+        self.tag_refusal.clone()
     }
 }
 
@@ -134,10 +177,23 @@ fn update_refusal(
             "branches belong to the repository: install this on the repository".to_owned(),
         );
     }
-    let write = grant.is_some_and(|grant| {
+    (!writes(grant)).then(|| "write".to_owned())
+}
+
+/// Why a call may not create tags, if it may not. A project's installation may: a new tag
+/// changes nothing that the rest of the repository relies on.
+fn tag_refusal(manifest: &Manifest, grant: Option<&GitGrant<'_>>) -> Option<String> {
+    if !manifest.permissions.git.contains(&GitPermission::Tag) {
+        return Some("grant".to_owned());
+    }
+    (!writes(grant)).then(|| "write".to_owned())
+}
+
+/// Whether the call acts for a person who may write.
+fn writes(grant: Option<&GitGrant<'_>>) -> bool {
+    grant.is_some_and(|grant| {
         grant.viewer.kind != CallerKind::Ext && Right::set(grant.rights).contains(&Right::Write)
-    });
-    (!write).then(|| "write".to_owned())
+    })
 }
 
 /// The stored form of the update a call asked for.
@@ -158,16 +214,36 @@ pub(super) fn requested(update: GitUpdate, viewer: Option<&Caller>) -> Result<Br
         },
         message: update.message,
         delete_source: update.delete_source,
-        principal: viewer
-            .on_behalf_of
-            .clone()
-            .unwrap_or_else(|| viewer.id.clone()),
+        principal: principal(viewer),
         at_ms: crate::sql::now_ms(),
     })
 }
 
+/// The stored form of the tag a call asked for.
+pub(super) fn requested_tag(tag: GitTag, viewer: Option<&Caller>) -> Result<TagCreation> {
+    let Some(viewer) = viewer else {
+        bail!("a tag needs a person to act for");
+    };
+    Ok(TagCreation {
+        job: tag.job,
+        name: tag.name,
+        commit: tag.commit,
+        message: tag.message,
+        principal: principal(viewer),
+        at_ms: crate::sql::now_ms(),
+    })
+}
+
+/// The person `viewer` is or acts for.
+fn principal(viewer: &Caller) -> String {
+    viewer
+        .on_behalf_of
+        .clone()
+        .unwrap_or_else(|| viewer.id.clone())
+}
+
 /// Stores the updates a call asked for, in the call's transaction.
-pub(super) async fn store(tx: &SqliteTransaction, updates: &[BranchUpdate]) -> Result<()> {
+pub(super) async fn store(tx: &SqliteTransaction, updates: &[RefRequest]) -> Result<()> {
     if updates.is_empty() {
         return Ok(());
     }
@@ -187,13 +263,13 @@ pub(super) async fn store(tx: &SqliteTransaction, updates: &[BranchUpdate]) -> R
                 "INSERT INTO _tartan_branch_updates (job, request) VALUES (?, ?)
                  ON CONFLICT (job) DO NOTHING",
                 Some(vec![
-                    param_text(update.job.as_str()),
+                    param_text(update.job()),
                     param_text(serde_json::to_string(update)?),
                 ]),
             )
             .await?;
         if stored.changes != 1 {
-            bail!("branch update {:?} is still pending", update.job);
+            bail!("branch update {:?} is still pending", update.job());
         }
     }
     Ok(())
@@ -201,7 +277,7 @@ pub(super) async fn store(tx: &SqliteTransaction, updates: &[BranchUpdate]) -> R
 
 /// A row of the queue.
 struct Pending {
-    update: BranchUpdate,
+    update: RefRequest,
     outcome: Option<BranchOutcome>,
     attempts: i64,
 }
@@ -224,7 +300,8 @@ impl Extension {
             client,
             repo_id: spec.repo_id.clone(),
             may_read: manifest.permissions.git.contains(&GitPermission::Read),
-            refusal: update_refusal(spec, manifest, grant),
+            update_refusal: update_refusal(spec, manifest, grant),
+            tag_refusal: tag_refusal(manifest, grant),
         }))
     }
 
@@ -276,7 +353,7 @@ impl Extension {
 
     /// Carries out one update unless an earlier attempt did, then tells the extension.
     #[tracing::instrument(name = "extension.branch_update", skip_all,
-        fields(installation = %self.id, job = %pending.update.job, target = %pending.update.target))]
+        fields(installation = %self.id, job = %pending.update.job(), target = %pending.update.ref_name()))]
     async fn run_branch_update(&self, ctx: &Ctx<Self>, pending: Pending) -> Result<()> {
         let update = pending.update;
         let last = pending.attempts + 1 >= MAX_ATTEMPTS;
@@ -294,7 +371,11 @@ impl Extension {
                             message,
                         });
                     }
-                    services()?.branch_updater.run(owner, name, &update).await
+                    let updater = &services()?.branch_updater;
+                    match &update {
+                        RefRequest::Update(update) => updater.run(owner, name, update).await,
+                        RefRequest::Tag(tag) => updater.tag(owner, name, tag).await,
+                    }
                 };
                 let outcome = match ran.await {
                     Ok(outcome) => outcome,
@@ -310,7 +391,7 @@ impl Extension {
                         "UPDATE _tartan_branch_updates SET outcome = ?, attempts = 0 WHERE job = ?",
                         Some(vec![
                             param_text(serde_json::to_string(&outcome)?),
-                            param_text(update.job.as_str()),
+                            param_text(update.job()),
                         ]),
                     )
                     .await?;
@@ -319,9 +400,9 @@ impl Extension {
         };
         match self.tell(ctx, &update, &outcome).await {
             Err(error) if last && ran_before => {
-                tracing::error!(installation = %self.id, job = %update.job,
+                tracing::error!(installation = %self.id, job = %update.job(),
                     error = %format!("{error:#}"), "gave up telling the extension about a branch update");
-                forget(ctx, &update.job).await
+                forget(ctx, update.job()).await
             }
             told => told,
         }
@@ -332,7 +413,7 @@ impl Extension {
         &self,
         ctx: &Ctx<Self>,
         spec: &InstallationSpec,
-        update: &BranchUpdate,
+        request: &RefRequest,
     ) -> Result<Option<String>> {
         let client = ctx.client()?;
         let mut gates = ref_gates(&client, &spec.repo_id).await?;
@@ -340,46 +421,56 @@ impl Extension {
         if gates.is_empty() {
             return Ok(None);
         }
-        let mut changes = vec![RefChange {
-            ref_name: update.target.clone(),
-            old: Some(update.expected_target.clone()),
-            new: Some(update.expected_source.clone()),
-        }];
-        if update.delete_source {
-            changes.push(RefChange {
-                ref_name: update.source.clone(),
-                old: Some(update.expected_source.clone()),
-                new: None,
-            });
-        }
+        let changes = match request {
+            RefRequest::Update(update) => {
+                let mut changes = vec![RefChange {
+                    ref_name: update.target.clone(),
+                    old: Some(update.expected_target.clone()),
+                    new: Some(update.expected_source.clone()),
+                }];
+                if update.delete_source {
+                    changes.push(RefChange {
+                        ref_name: update.source.clone(),
+                        old: Some(update.expected_source.clone()),
+                        new: None,
+                    });
+                }
+                changes
+            }
+            RefRequest::Tag(tag) => vec![RefChange {
+                ref_name: tag.name.clone(),
+                old: None,
+                new: Some(tag.commit.clone()),
+            }],
+        };
         let ask = GateRefs {
             changes,
             via: RefVia::Update {
                 extension: spec.extension_id.clone(),
             },
-            viewer: Caller::user(&update.principal),
+            viewer: Caller::user(request.principal()),
             // An update was only stored for somebody who may write.
             rights: ["read", "participate", "write"].map(str::to_owned).to_vec(),
         };
         ask_ref_gates(&client, &gates, &ask).await
     }
 
-    /// Delivers `git.updated` and forgets the update in one transaction.
+    /// Delivers `git.updated` or `git.tagged` and forgets the request in one transaction.
     async fn tell(
         &self,
         ctx: &Ctx<Self>,
-        update: &BranchUpdate,
+        update: &RefRequest,
         outcome: &BranchOutcome,
     ) -> Result<()> {
         let _call = self.calls.write().await;
         let (spec, loaded) = self.installed(ctx).await?;
         let envelope = Envelope {
-            id: format!("{}:{}", self.id, update.job),
+            id: format!("{}:{}", self.id, update.job()),
             seq: 0,
             source: "host:git".to_owned(),
-            kind: "git.updated".to_owned(),
+            kind: update.event_kind().to_owned(),
             at_ms: crate::sql::now_ms(),
-            data: outcome.event_data(update),
+            data: update.event_data(outcome),
             traceparent: None,
             tracestate: None,
         };
@@ -396,13 +487,13 @@ impl Extension {
             let event = to_extension_event(&envelope, &spec);
             let called = loaded.component.on_event(env, &event).await?;
             if let Err(error) = called.result {
-                bail!("on-event refused git.updated: {error:?}");
+                bail!("on-event refused {}: {error:?}", update.event_kind());
             }
             let prepared = self.prepare_effects(&spec, None, called.effects)?;
             let staged = self.stage_effects_in_tx(&tx, &spec, prepared).await?;
             tx.execute(
                 "DELETE FROM _tartan_branch_updates WHERE job = ?",
-                Some(vec![param_text(update.job.as_str())]),
+                Some(vec![param_text(update.job())]),
             )
             .await?;
             Ok(staged)
@@ -532,6 +623,17 @@ mod tests {
         );
         assert_eq!(
             update_refusal(&spec, &manifest(r#"["read"]"#), Some(&grant(&write))).as_deref(),
+            Some("grant")
+        );
+        let tags = manifest(r#"["tag"]"#);
+        assert_eq!(tag_refusal(&tags, Some(&grant(&write))), None);
+        assert_eq!(
+            tag_refusal(&tags, Some(&grant(&read))).as_deref(),
+            Some("write")
+        );
+        assert_eq!(tag_refusal(&tags, None).as_deref(), Some("write"));
+        assert_eq!(
+            tag_refusal(&update, Some(&grant(&write))).as_deref(),
             Some("grant")
         );
         spec.project = Some(crate::actors::installations::ProjectRef {

@@ -44,6 +44,7 @@ const KNOWN: Record<string, IconName> = {
 	"arrow-right": "move",
 	"git-branch": "repo",
 	"git-pull-request": "pull",
+	tag: "tag",
 	"git-merge": "merged",
 	organization: "org",
 	copy: "copy",

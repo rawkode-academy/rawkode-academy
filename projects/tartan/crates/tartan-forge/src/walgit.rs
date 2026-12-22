@@ -350,6 +350,21 @@ impl GitHost for WalgitClient {
         .await?
     }
 
+    async fn commits(
+        &self,
+        owner: &str,
+        name: &str,
+        range: &crate::CommitRange,
+    ) -> Result<crate::CommitPage> {
+        let cache = self.cache()?;
+        let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
+        let (token, range) = (self.token.clone(), range.clone());
+        tartan_telemetry::spawn_blocking_instrumented(move || {
+            cache.commits(&key, &url, token.as_deref(), &range)
+        })
+        .await?
+    }
+
     #[tracing::instrument(skip(self), fields(owner, name, rest))]
     async fn browse(
         &self,

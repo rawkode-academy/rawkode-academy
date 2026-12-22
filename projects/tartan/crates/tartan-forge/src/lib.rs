@@ -81,7 +81,8 @@ pub use crate::actors::signing::{
 };
 pub use crate::actors::subscriber::{Received, ReceivedEvent, Subscriber};
 pub use crate::branch_updates::{
-    BranchOutcome, BranchStrategy, BranchUpdate, BranchUpdater, NoBranchUpdates, RefusalCode,
+    BranchOutcome, BranchStrategy, BranchUpdate, BranchUpdater, NoBranchUpdates, RefRequest,
+    RefusalCode, TagCreation,
 };
 pub use crate::clients::TypedActorHandle;
 pub use crate::clients::{
@@ -94,9 +95,9 @@ pub use crate::event_log::{ReadEvents, ReadRecentEvents};
 pub use crate::event_pattern::{EventPattern, EventPatternError};
 pub use crate::extensions::{Extensions, Loaded, RegisterError, register_package};
 pub use crate::git_objects::{
-    ConflictPath, ConflictTerm, Conflicts, GIT_CACHE_MAX_BYTES, GitCache, JjCommit, MemoryObjects,
-    ObjectKind, ObjectNotServed, RawObject, SearchLimits, SearchMatch, SearchResult, WALK_LIMIT,
-    Walk,
+    CommitPage, CommitRange, ConflictPath, ConflictTerm, Conflicts, GIT_CACHE_MAX_BYTES, GitCache,
+    JjCommit, ListedCommit, MemoryObjects, ObjectKind, ObjectNotServed, RawObject, SearchLimits,
+    SearchMatch, SearchResult, WALK_LIMIT, Walk,
 };
 pub use crate::outbox::{Flush, FlushTree};
 pub use crate::ref_gates::{GateRefs, GateReply, RefChange, RefVia, ask_ref_gates, ref_gates};

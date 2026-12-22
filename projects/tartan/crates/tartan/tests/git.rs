@@ -2,7 +2,7 @@
 //! `git` CLI.
 //!
 //! Needs `WALGIT_BIN`, `RIVET_ENGINE_BINARY_PATH`, the first-party modules
-//! (`TARTAN_EXTENSION_MODULES`, `TARTAN_MODULE_SOURCE`, `CUE_REGISTRY`), `TARTAN_PULLS_PACKAGE`, and `rustfs`, `rclone`
+//! (`TARTAN_EXTENSION_MODULES`, `TARTAN_MODULE_SOURCE`, `CUE_REGISTRY`), `TARTAN_PULLS_PACKAGE`, `TARTAN_RELEASES_PACKAGE`, and `rustfs`, `rclone`
 //! and `git` on `PATH`; `scripts/e2e.sh` provides them.
 
 mod common;
@@ -12,6 +12,8 @@ mod imports;
 mod mirrors;
 #[path = "git/pulls.rs"]
 mod pulls;
+#[path = "git/releases.rs"]
+mod releases;
 
 use std::net::TcpListener as StdListener;
 use std::path::{Path, PathBuf};
@@ -1227,6 +1229,10 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     )
     .await;
     pulls::pulls(&http, &base, dir, &writer, async |modules| {
+        common::sync(&modules.deployment(), &registry, &client, &extensions).await
+    })
+    .await;
+    releases::releases(&http, &base, dir, async |modules| {
         common::sync(&modules.deployment(), &registry, &client, &extensions).await
     })
     .await;

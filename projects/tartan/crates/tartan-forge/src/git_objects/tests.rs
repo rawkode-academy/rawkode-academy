@@ -736,3 +736,87 @@ fn files_keep_their_full_paths_in_nested_directories() {
     assert!(all.paths.contains(&"projects/a/codegen/gen.cue".to_owned()));
     assert!(all.paths.contains(&"projects/b/env.cue".to_owned()));
 }
+
+/// Commits `text` to `file` on the source's checked-out branch, a second after the last one.
+fn commit_file(source: &Source, file: &str, text: &str, message: &str) -> String {
+    let path = source.path.join(file);
+    std::fs::create_dir_all(path.parent().expect("a directory")).expect("mkdir");
+    std::fs::write(path, text).expect("write");
+    git(&source.path, &["add", "."]);
+    let tree = git(&source.path, &["write-tree"]);
+    let parent = Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .current_dir(&source.path)
+        .output()
+        .expect("git runs");
+    let parent = String::from_utf8(parent.stdout).expect("utf-8");
+    let time = source.clock.get() + 1;
+    source.clock.set(time);
+    let mut args = vec!["commit-tree", tree.as_str(), "-m", message];
+    if !parent.trim().is_empty() {
+        args.extend(["-p", parent.trim()]);
+    }
+    let output = Command::new("git")
+        .args(&args)
+        .current_dir(&source.path)
+        .env("GIT_AUTHOR_NAME", "Ada")
+        .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+        .env("GIT_COMMITTER_NAME", "Tests")
+        .env("GIT_COMMITTER_EMAIL", "tests@example.com")
+        .env("GIT_COMMITTER_DATE", format!("{time} +0000"))
+        .output()
+        .expect("git runs");
+    assert!(output.status.success());
+    let oid = String::from_utf8(output.stdout)
+        .expect("utf-8")
+        .trim()
+        .to_owned();
+    git(&source.path, &["update-ref", "HEAD", &oid]);
+    oid
+}
+
+#[test]
+fn commits_are_listed_between_two_and_under_a_path() {
+    let source = Source::new();
+    let first = commit_file(&source, "web/a.txt", "1", "feat: start");
+    let api = commit_file(&source, "api/a.txt", "1", "feat(api): start");
+    let web = commit_file(&source, "web/a.txt", "2", "fix(web): more\n\nWhy.");
+    let sibling = commit_file(&source, "website/a.txt", "1", "chore: website");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cache = GitCache::new(dir.path(), GIT_CACHE_MAX_BYTES);
+    let list = |since: Option<&str>, path: Option<&str>, limit: usize| {
+        let range = CommitRange {
+            since: since.map(str::to_owned),
+            until: sibling.clone(),
+            path: path.map(str::to_owned),
+            limit,
+        };
+        let page = cache
+            .commits("acme/api", &source.url(), None, &range)
+            .expect("lists");
+        let ids: Vec<String> = page.commits.iter().map(|c| c.id.clone()).collect();
+        (ids, page)
+    };
+    let (ids, page) = list(None, None, 10);
+    assert_eq!(ids, [&sibling, &web, &api, &first].map(Clone::clone));
+    assert!(!page.truncated);
+    assert_eq!(page.commits[1].author, "Ada");
+    assert_eq!(page.commits[1].message, "fix(web): more\n\nWhy.\n");
+    assert_eq!(page.commits[1].time_ms, 1_700_000_003_000);
+
+    assert_eq!(
+        list(Some(&first), None, 10).0,
+        [&sibling, &web, &api].map(Clone::clone)
+    );
+    assert_eq!(
+        list(None, Some("web"), 10).0,
+        [&web, &first].map(Clone::clone)
+    );
+    assert_eq!(
+        list(Some(&first), Some("web"), 10).0,
+        std::slice::from_ref(&web)
+    );
+    assert!(list(Some(&first), Some("gone"), 10).0.is_empty());
+    let (ids, page) = list(None, Some("web"), 1);
+    assert_eq!((ids, page.truncated), (vec![web], true));
+}
