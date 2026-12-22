@@ -1531,7 +1531,7 @@ pub enum GeneratorInput {
         prefix: Option<String>,
     },
     /// `OpenSSH` keypair (`private_key_pem` + `ssh-ed25519` public key, or
-    /// explicit `ssh-mldsa44-ed25519` / `no-rsa` policy feedback).
+    /// explicit `ssh-mldsa44-ed25519` / a refusal of `ssh-rsa`).
     #[serde(rename_all = "camelCase")]
     SshKey {
         /// Optional key comment (e.g. `"alice@desktop"`).

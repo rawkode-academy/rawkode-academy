@@ -6982,8 +6982,7 @@ fn to_ssh_generator_request(comment: String, algorithm: Option<&str>) -> Result<
         Ok(GeneratorRequest::SshKey(SshKeyOptions { comment }))
     } else if normalized.eq_ignore_ascii_case("ssh-rsa") || normalized.eq_ignore_ascii_case("rsa") {
         Err(DesktopError::Unsupported(
-            "RSA SSH keys are deferred under Dern's no-rsa policy; use ssh-mldsa44-ed25519 or ssh-ed25519"
-                .into(),
+            "Dern does not generate RSA SSH keys; use ssh-mldsa44-ed25519 or ssh-ed25519".into(),
         ))
     } else if normalized.eq_ignore_ascii_case("ssh-mldsa44-ed25519")
         || normalized.eq_ignore_ascii_case("mldsa44-ed25519")

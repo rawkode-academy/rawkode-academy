@@ -1037,6 +1037,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "dern-agent"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "crypto-bigint",
+ "data-encoding",
+ "der",
+ "dern-atproto",
+ "dern-core",
+ "dern-cue",
+ "dern-session",
+ "dern-store",
+ "hkdf",
+ "hmac 0.12.1",
+ "p256",
+ "rand 0.8.8",
+ "ring",
+ "rustix 1.1.6",
+ "security-framework",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "ssh-key",
+ "thiserror",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "dern-atproto"
 version = "0.1.0"
 dependencies = [
@@ -1119,6 +1150,8 @@ dependencies = [
 name = "dern-fuzz"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
+ "dern-agent",
  "dern-atproto",
  "dern-core",
  "dern-cue",

@@ -46,10 +46,9 @@ use crate::protocol::{
 };
 use crate::ssh::{
     ApprovalHandlerSshPolicy, SSH_AGENT_RSA_SHA2_256, SSH_AGENT_RSA_SHA2_512, SshAgentBackend,
-    SshAgentServer, SshIdentity, SshKeyAlgorithm, SshKeyEntry, SshPrivateKey, SshSigHashAlgorithm,
-    SshSignPolicy, SshSignPolicyRequest, build_sshsig_signed_data, create_ssh_sig_armor,
-    inspect_sshsig_namespace, parse_ssh_key_entry, resolve_unique_identity,
-    ssh_socket_path_for_home,
+    SshAgentServer, SshIdentity, SshKeyEntry, SshPrivateKey, SshSigHashAlgorithm, SshSignPolicy,
+    SshSignPolicyRequest, build_sshsig_signed_data, create_ssh_sig_armor, inspect_sshsig_namespace,
+    parse_ssh_key_entry, resolve_unique_identity, ssh_socket_path_for_home,
 };
 
 /// Default idle auto-lock TTL (15 minutes).
@@ -1883,22 +1882,13 @@ fn resolve_ssh_signing_key(
             .ok_or_else(|| AgentError::NotFound("SSH key for requested public blob".into()))?,
     };
 
-    let effective_flags = explicit_flags.unwrap_or(match priv_key.algorithm() {
-        SshKeyAlgorithm::Rsa => {
-            return Err(AgentError::Unsupported(crate::ssh::RSA_DEFERRED_MSG.into()));
-        }
-        SshKeyAlgorithm::Mldsa44Ed25519
-        | SshKeyAlgorithm::Ed25519
-        | SshKeyAlgorithm::EcdsaNistP256 => 0,
-    });
+    let effective_flags =
+        explicit_flags.unwrap_or_else(|| priv_key.algorithm().default_sign_flags());
     let unsupported_flags = effective_flags & !(SSH_AGENT_RSA_SHA2_256 | SSH_AGENT_RSA_SHA2_512);
     if unsupported_flags != 0 {
         return Err(AgentError::Unsupported(format!(
             "unsupported SSH agent sign flags: 0x{effective_flags:x}"
         )));
-    }
-    if priv_key.algorithm() == SshKeyAlgorithm::Rsa {
-        return Err(AgentError::Unsupported(crate::ssh::RSA_DEFERRED_MSG.into()));
     }
 
     Ok((identity, priv_key, effective_flags))

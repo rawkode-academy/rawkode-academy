@@ -1,11 +1,14 @@
 //! Every parser of untrusted text and wire envelopes: tickets, Keyring wire/AAD,
 //! `LocalIdentity::from_secret_json`, `totp`, `env_policy`, `validate_module_path`,
 //! registration data, `passkey` (CBOR/COSE/PKCS#8/ML-DSA/CXF), `shamir` (`vsss-rs`),
-//! `export_auth`, `inspect_dern_backup`, and all ATProto record types.
+//! `export_auth`, `inspect_dern_backup`, SSH private keys, and all ATProto record types.
 #![no_main]
 
 use std::sync::OnceLock;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use dern_agent::SshPrivateKey;
 use dern_core::audit_log::AuditEntry;
 use dern_core::bundle::{MachinePublic, SignedCrl, TrustAnchor};
 use dern_core::encoding::{Bytes, unb64};
@@ -316,11 +319,26 @@ fn fuzz_export_auth_and_backup(rest: &[u8]) {
     }
 }
 
+/// Any vault member can write an `#SshKey` item. Its DER is fuzzed directly,
+/// because the base64 around it would hide it from the fuzzer.
+fn fuzz_ssh_private_key(rest: &[u8]) {
+    if let Ok(text) = std::str::from_utf8(rest) {
+        let _ = SshPrivateKey::from_pem(text);
+    }
+    for label in ["PRIVATE KEY", "RSA PRIVATE KEY"] {
+        let body = STANDARD.encode(rest);
+        let text = format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----");
+        if let Ok(key) = SshPrivateKey::from_pem(&text) {
+            let _ = key.sign_wire(b"fuzz", key.algorithm().default_sign_flags());
+        }
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     let Some((&which, rest)) = data.split_first() else {
         return;
     };
-    match which % 19 {
+    match which % 20 {
         0 => {
             if let Ok(s) = std::str::from_utf8(rest)
                 && let Ok(v) = VaultRef::parse(s)
@@ -430,6 +448,7 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         17 => fuzz_export_auth_and_backup(rest),
+        18 => fuzz_ssh_private_key(rest),
         _ => {
             let Ok(value) = serde_json::from_slice::<serde_json::Value>(rest) else {
                 return;

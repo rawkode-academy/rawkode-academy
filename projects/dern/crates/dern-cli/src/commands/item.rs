@@ -54,7 +54,7 @@ pub enum GenerateKindArg {
     Token,
     /// Unencrypted `OpenSSH` keypair (`privateKey` + `publicKey`; generates
     /// `ssh-ed25519` — `dern ssh-agent` supports `ssh-mldsa44-ed25519` and
-    /// `ssh-ed25519`, while `ssh-rsa` is deferred under Dern's `no-rsa` policy).
+    /// `ssh-ed25519`, and existing `ssh-rsa` keys, but Dern generates no `ssh-rsa`).
     #[value(name = "ssh", alias = "ssh-key")]
     Ssh,
 }
@@ -70,7 +70,7 @@ pub enum SshAlgorithmArg {
     #[default]
     #[value(name = "ssh-ed25519", alias = "ed25519")]
     Ed25519,
-    /// Legacy RSA (`ssh-rsa`) — explicitly deferred under Dern's `no-rsa` policy.
+    /// Legacy RSA (`ssh-rsa`): refused, because Dern does not generate RSA keys.
     #[value(name = "ssh-rsa", alias = "rsa")]
     Rsa,
 }
@@ -192,7 +192,7 @@ pub struct GenerateArgs {
     #[arg(long, default_value = "")]
     pub comment: String,
     /// SSH algorithm (`ssh-ed25519` default; `ssh-mldsa44-ed25519` is supported in
-    /// `dern ssh-agent`, and `ssh-rsa` is deferred under Dern's `no-rsa` policy).
+    /// `dern ssh-agent`, and `ssh-rsa` is refused: Dern does not generate RSA keys).
     #[arg(long = "ssh-algorithm", alias = "algorithm", value_enum)]
     pub ssh_algorithm: Option<SshAlgorithmArg>,
 
@@ -1951,7 +1951,7 @@ fn build_generator_request(args: &GenerateArgs) -> Result<(GenerateKindArg, Gene
             }),
             SshAlgorithmArg::Rsa => {
                 bail!(
-                    "RSA SSH keys are deferred under Dern's no-rsa policy; use ssh-mldsa44-ed25519 or ssh-ed25519"
+                    "Dern does not generate RSA SSH keys; use ssh-mldsa44-ed25519 or ssh-ed25519"
                 );
             }
             SshAlgorithmArg::Mldsa44Ed25519 => {
@@ -3247,7 +3247,7 @@ mod tests {
 
         args.ssh_algorithm = Some(super::SshAlgorithmArg::Rsa);
         let rsa_err = build_generator_request(&args).unwrap_err().to_string();
-        assert!(rsa_err.contains("no-rsa"));
+        assert!(rsa_err.contains("does not generate RSA"));
         assert!(rsa_err.contains("ssh-mldsa44-ed25519"));
         assert!(rsa_err.contains("ssh-ed25519"));
 

@@ -2,8 +2,7 @@
 //! Git commit signing setup (`gpg.format = ssh`), and `SSHSIG` signing.
 //!
 //! Supports `ssh-mldsa44-ed25519` (post-quantum hybrid), `ssh-ed25519`, and
-//! `ecdsa-sha2-nistp256`. RSA SSH keys (`ssh-rsa`) are explicitly deferred
-//! under Dern's `no-rsa` policy.
+//! `ecdsa-sha2-nistp256`, and `ssh-rsa` with SHA-2 signatures.
 
 use std::io::{IsTerminal as _, Read as _};
 use std::path::{Path, PathBuf};
@@ -49,7 +48,7 @@ impl SshHashArg {
 /// SSH agent subcommands (`dern ssh-agent ...`).
 ///
 /// Supports `ssh-mldsa44-ed25519` (post-quantum hybrid), `ssh-ed25519`, and
-/// `ecdsa-sha2-nistp256`; RSA keys (`ssh-rsa`) are deferred under `no-rsa`.
+/// `ecdsa-sha2-nistp256`, and `ssh-rsa` with SHA-2 signatures.
 #[derive(Subcommand)]
 pub enum SshAgentCommand {
     /// Start Dern's `OpenSSH` `SSH_AUTH_SOCK` agent (starting `dern-agent` if needed).
@@ -410,7 +409,7 @@ where
             let Some(priv_pem) = item.plaintext.fields.get("privateKey") else {
                 continue;
             };
-            match SshPrivateKey::from_openssh_pem(priv_pem) {
+            match SshPrivateKey::from_pem(priv_pem) {
                 Ok(parsed) => {
                     if let Ok(public_key) = parsed.public_key_line(None) {
                         let comment = if parsed.comment().is_empty() {
@@ -485,7 +484,7 @@ async fn find_deferred_ssh_key_via_agent(
         }
         if let Ok(detail) = client.get_item(&hit.vault, &hit.item_id).await
             && let Some(priv_pem) = detail.fields.get("privateKey")
-            && let Err(err) = SshPrivateKey::from_openssh_pem(priv_pem)
+            && let Err(err) = SshPrivateKey::from_pem(priv_pem)
         {
             return Ok(Some(err.to_string()));
         }
@@ -694,7 +693,7 @@ async fn sign_commit_bytes(
             Ok(chosen) => chosen.fingerprint_sha256.clone(),
             Err(orig_err) => {
                 if let Some(sel) = key_selector {
-                    // Forward selector directly so AgentServer resolves deferred RSA
+                    // Forward selector directly so AgentServer resolves unusable
                     // keys via `direct_parse_err` or check agent items.
                     let sign_res = if namespace == "git" {
                         client
@@ -798,7 +797,7 @@ where
         .fields
         .get("privateKey")
         .context("selected #SshKey item is missing privateKey")?;
-    let parsed_key = SshPrivateKey::from_openssh_pem(priv_pem)?;
+    let parsed_key = SshPrivateKey::from_pem(priv_pem)?;
     let signature = sign_sshsig_with_key(&parsed_key, namespace, hash_alg, payload)?;
     emit_signature_json(json, &signature, &chosen.fingerprint_sha256, namespace)
 }
@@ -926,7 +925,7 @@ mod tests {
             comment: "alice@dern".into(),
         }))
         .unwrap();
-        let priv_key = SshPrivateKey::from_openssh_pem(&gen_out.value).unwrap();
+        let priv_key = SshPrivateKey::from_pem(&gen_out.value).unwrap();
         let pub_line = priv_key.public_key_line(None).unwrap();
         let fp = priv_key.fingerprint_sha256();
 
@@ -1112,7 +1111,7 @@ mod tests {
             comment: "alice@dern".into(),
         }))
         .unwrap();
-        let priv_key = SshPrivateKey::from_openssh_pem(&gen_out.value).unwrap();
+        let priv_key = SshPrivateKey::from_pem(&gen_out.value).unwrap();
         let pub_line = priv_key.public_key_line(None).unwrap();
         let pub_blob = priv_key.ssh_public_blob().to_vec();
 
@@ -1245,7 +1244,7 @@ UVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRAAAADXBxY0BkZXJuLnRlc3Q=
 -----END OPENSSH PRIVATE KEY-----
 ";
 
-    // Minimal structural RSA keypair fixture for verifying explicit `no-rsa` deferral.
+    // An RSA key far too small to sign with, so the agent must say why it is left out.
     const TEST_RSA_PEM: &str = "\
 -----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAGQAAAAdzc2gtcn
@@ -1255,8 +1254,8 @@ AAAAAQMAAAABBQAAAAEHAAAAAQsAAAANcnNhQGRlcm4udGVzdAEC
 ";
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)] // tests PQC, Ed25519, and RSA deferral across list, git-config, and sign-commit
-    async fn ssh_engine_supports_mldsa44_ed25519_and_ed25519_and_surfaces_rsa_deferral() {
+    #[allow(clippy::too_many_lines)] // tests PQC, Ed25519, and unusable RSA keys across list, git-config, and sign-commit
+    async fn ssh_engine_supports_mldsa44_ed25519_and_ed25519_and_says_why_an_rsa_key_is_unusable() {
         use dern_core::engine::{Engine, ItemInput, PERSONAL_SKEY};
         use dern_core::item::ItemType;
         use dern_core::nsid;
@@ -1339,7 +1338,7 @@ AAAAAQMAAAABBQAAAAEHAAAAAQsAAAANcnNhQGRlcm4udGVzdAEC
         assert!(ids.iter().any(|i| i.algorithm == SshKeyAlgorithm::Ed25519));
         assert_eq!(deferred.len(), 1);
         assert_eq!(deferred[0].item_name, "rsa-key");
-        assert!(deferred[0].reason.contains("no-rsa"));
+        assert!(deferred[0].reason.contains("2048"));
         assert!(deferred[0].reason.contains("ssh-mldsa44-ed25519"));
         assert!(deferred[0].reason.contains("ssh-ed25519"));
 
@@ -1389,7 +1388,7 @@ AAAAAQMAAAABBQAAAAEHAAAAAQsAAAANcnNhQGRlcm4udGVzdAEC
             0
         );
 
-        // Selecting the stored RSA key explicitly surfaces Dern's no-rsa deferral.
+        // Selecting the stored RSA key explicitly says why it cannot sign.
         let rsa_sign_err = super::sign_commit_with_engine(
             &engine,
             false,
@@ -1401,16 +1400,16 @@ AAAAAQMAAAABBQAAAAEHAAAAAQsAAAANcnNhQGRlcm4udGVzdAEC
         .await
         .unwrap_err()
         .to_string();
-        assert!(rsa_sign_err.contains("no-rsa"));
+        assert!(rsa_sign_err.contains("2048"));
         assert!(rsa_sign_err.contains("ssh-mldsa44-ed25519"));
 
         let rsa_git_err = super::resolve_git_config_identity_from_engine(&engine, "rsa-key")
             .await
             .unwrap_err()
             .to_string();
-        assert!(rsa_git_err.contains("no-rsa"));
+        assert!(rsa_git_err.contains("2048"));
 
-        // When only an RSA key exists and `--key` is omitted, explicit deferral still surfaces.
+        // When only an unusable RSA key exists and `--key` is omitted, the reason still surfaces.
         let (rsa_only_engine, _) = Engine::test_account(
             net.client("did:plc:bob", "bob.test"),
             MemoryTrust::default(),
@@ -1448,12 +1447,12 @@ AAAAAQMAAAABBQAAAAEHAAAAAQsAAAANcnNhQGRlcm4udGVzdAEC
         .await
         .unwrap_err()
         .to_string();
-        assert!(rsa_only_err.contains("no-rsa"));
+        assert!(rsa_only_err.contains("2048"));
     }
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // includes inline MultiSshBackend fixture for live AgentClient PQC + RSA tests
-    async fn ssh_agent_cli_signs_pqc_and_surfaces_rsa_deferral_over_ipc() {
+    async fn ssh_agent_cli_signs_pqc_and_says_why_an_rsa_key_is_unusable_over_ipc() {
         struct MultiSshFactory {
             entries: Vec<(SshKeyEntry, String)>,
         }
@@ -1601,7 +1600,7 @@ AAAAAQMAAAABBQAAAAEHAAAAAQsAAAANcnNhQGRlcm4udGVzdAEC
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let pqc_parsed = SshPrivateKey::from_openssh_pem(TEST_MLDSA44_ED25519_PEM).unwrap();
+        let pqc_parsed = SshPrivateKey::from_pem(TEST_MLDSA44_ED25519_PEM).unwrap();
         let pqc_pub = pqc_parsed.public_key_line(None).unwrap();
         let ed_gen = generate(&GeneratorRequest::SshKey(SshKeyOptions {
             comment: "ed@dern.test".into(),
@@ -1667,7 +1666,7 @@ AAAAAQMAAAABBQAAAAEHAAAAAQsAAAANcnNhQGRlcm4udGVzdAEC
 
         let ctx = crate::context::Ctx::with_test_passphrase(dir.path().to_path_buf(), "pw");
         // Verify CLI `sign_commit_bytes` via live `AgentClient` signs PQC & Ed25519 cleanly
-        // and surfaces RSA deferral explicitly.
+        // and surfaces unusable RSA keys explicitly.
         assert_eq!(
             super::sign_commit_bytes(
                 &ctx,
@@ -1702,14 +1701,14 @@ AAAAAQMAAAABBQAAAAEHAAAAAQsAAAANcnNhQGRlcm4udGVzdAEC
         .await
         .unwrap_err()
         .to_string();
-        assert!(rsa_sign_err.contains("no-rsa"));
+        assert!(rsa_sign_err.contains("2048"));
         assert!(rsa_sign_err.contains("ssh-mldsa44-ed25519"));
 
         let rsa_git_err = super::git_config(&ctx, "rsa-key", None, None, false)
             .await
             .unwrap_err()
             .to_string();
-        assert!(rsa_git_err.contains("no-rsa"));
+        assert!(rsa_git_err.contains("2048"));
         assert_eq!(
             super::git_config(&ctx, "pqc-key", Some("pqc@dern.test"), None, false)
                 .await

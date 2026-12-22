@@ -295,8 +295,8 @@ The property tests in `crates/dern-session/tests/properties.rs` and the `session
 
 ### 8.1 OpenSSH `SSH_AUTH_SOCK` Agent & Git `SSHSIG` (`dern-agent::ssh`)
 
-- Parses and signs `openssh-key-v1` keys and `SSHSIG` PEM armor using RustCrypto `ssh-key` (`0.7`) strictly inside `Zeroizing` buffers (`MAX_OPENSSH_PEM_BYTES = 512 KiB`).
-- Supports post-quantum hybrid **`ssh-mldsa44-ed25519`** (`ML-DSA-44` + `Ed25519`), `ssh-ed25519`, and `ecdsa-sha2-nistp256`; **`ssh-rsa` is explicitly deferred** under Dern's `no-rsa` policy (`AgentError::Unsupported`).
+- Parses unencrypted `openssh-key-v1`, PKCS#8 and PKCS#1 private keys strictly inside `Zeroizing` buffers (`MAX_OPENSSH_PEM_BYTES = 512 KiB`) and writes `SSHSIG` PEM armor using RustCrypto `ssh-key` (`0.7`). PKCS#8 is what a 1Password export holds; the public key is always derived, because 1Password tags the one it appends wrongly.
+- Supports post-quantum hybrid **`ssh-mldsa44-ed25519`** (`ML-DSA-44` + `Ed25519`), `ssh-ed25519`, `ecdsa-sha2-nistp256`, and existing **`ssh-rsa`** keys of 2048, 3072 or 4096 bits. Dern never generates RSA keys. It signs with them only as `rsa-sha2-256` or `rsa-sha2-512` and refuses `ssh-rsa` (SHA-1) requests. RSA uses `ring`, which computes in constant time, and not the `rsa` crate, whose timing leak (RUSTSEC-2023-0071) could expose a key. `ring` does not wipe its copy of an RSA key on drop, so Dern makes that copy for each signature and not to list keys; its bytes can stay in the agent's freed memory after a signature.
 - Listens on a `0600` UID-checked Unix socket (`~/.local/state/dern/ssh-agent.sock` or `DERN_SSH_AUTH_SOCK`), bounding frames to `1 MiB` (`MAX_SSH_AGENT_FRAME_BYTES`).
 - Returns `0` identities on `SSH_AGENTC_REQUEST_IDENTITIES` while `dern-agent` is locked, gates every `SSH_AGENTC_SIGN_REQUEST` through `SshSignPolicy` (`ApprovalHandler`), and supports `git config gpg.format = ssh` plus `SSHSIG` commit/payload signing (`dern ssh-agent git-config` / `sign-commit`).
 

@@ -14,7 +14,9 @@ path = "src/bin/dern-nmh.rs"
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
+crypto-bigint.workspace = true
 data-encoding.workspace = true
+der.workspace = true
 dern-atproto.workspace = true
 dern-core.workspace = true
 dern-cue.workspace = true
