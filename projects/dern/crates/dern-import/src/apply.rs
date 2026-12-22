@@ -196,12 +196,19 @@ async fn preflight<N: Network, T: TrustStore, C: Clock>(
             if explicit.values().any(|v| *v == vref) {
                 continue;
             }
-            let view = engine.open_for_write(&vref).await?;
+            let own = vref.authority() == engine.identity().did;
+            let view = match engine.open_for_write(&vref).await {
+                Ok(view) => view,
+                // Another account's vault never receives items unless it was
+                // named as the destination, so one that its owner deleted, or
+                // whose host is down, does not stop the import.
+                Err(_) if !own => continue,
+                Err(e) => return Err(e.into()),
+            };
             let key = view.name.to_ascii_lowercase();
             let Some(source) = names.get(&key).filter(|_| !explicit.contains_key(&key)) else {
                 continue;
             };
-            let own = vref.authority() == engine.identity().did;
             let shared = !own || view.log.members().len() != 1;
             if view.vault != vref
                 || !view.revocation_alerts.is_empty()

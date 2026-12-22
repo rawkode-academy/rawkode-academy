@@ -266,6 +266,7 @@ dern outbox flush
 dern item list Personal
 dern item set Personal github -t '#Login' -f username=you -f password=-
 dern item get Personal github --field password
+dern item get Personal bank --field 'Security:Memorable word'  # a custom field, by label or Section:Label
 dern item edit Personal github --tag dev --favorite --url https://github.com
 dern item edit Personal github --editor         # 0600 zero-wiped $EDITOR session
 dern item search github

@@ -248,6 +248,10 @@ sleep 16
 as alice-laptop alice vault sweep
 if as carol-laptop carol item get "$SHARED" github 2>/dev/null; then fail "carol kept access"; fi
 echo "carol's grant expired and was swept"
+printf 'Title,Url,Username,Password,Type\nForum,https://forum.example,carol,forum-pw,Login\n' > "$WORK/forum.csv"
+as carol-laptop carol import "$WORK/forum.csv" --format 1p-csv
+[ "$(as carol-laptop carol item get Personal Forum --field password)" = forum-pw ] ||
+  fail "an import after a shared vault went away lost an item"
 
 step "alice: pair a phone through the PDS (the phone shows the code; the laptop vouches)"
 as_tty alice-phone alice device join --name phone > "$WORK/join.txt" 2>&1 &
