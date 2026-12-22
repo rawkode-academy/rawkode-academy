@@ -3,6 +3,8 @@
 package cuenv
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"encoding/yaml"
 	"list"
 
@@ -10,6 +12,9 @@ import (
 	"registry.terraform.io/cloudflare/cloudflare:cloudflare_provider"
 	"registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_dns_record"
 	"registry.terraform.io/infisical/infisical:infisical_provider"
+	"registry.terraform.io/infisical/infisical/resources/infisical_identity_kubernetes_auth"
+	"registry.terraform.io/infisical/infisical/resources/infisical_project_role"
+	"registry.terraform.io/infisical/infisical/resources/infisical_project_scoped_identity"
 	"registry.terraform.io/infisical/infisical/resources/infisical_secret"
 	"registry.terraform.io/netbirdio/netbird:netbird_provider"
 	"registry.terraform.io/netbirdio/netbird/resources/netbird_group"
@@ -35,6 +40,7 @@ _zoneID:  "74966f6182319530ff6e643516300350" // rawkode.cloud
 // and GitOps. Regenerate the Cilium file with `cuenv t cilium`.
 _ciliumManifest: string @embed(file=manifests/cilium.yaml, type=text)
 _fluxSync:       string @embed(file=manifests/flux-sync.yaml, type=text)
+_kubeconfig:     _      @embed(file=kubeconfig.yaml)
 // Match the Gateway API version to the one Cilium is built with.
 _extraManifests: [
 	"https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.3/experimental-install.yaml",
@@ -58,6 +64,14 @@ _netbirdDomain: "rka.internal" // Set in the NetBird account
 // Public addresses allowed to use the Talos API without NetBird. Set them in
 // operator.cue, which Git ignores.
 _operatorCIDRs: *[] | [...string]
+
+_infisical: {
+	projectId:   "6575a392d7a5ef0555ade86b"
+	environment: "production"
+	// The only folders the cluster can read. gitops/config/secrets.yaml lists the namespaces
+	// that may ask for them.
+	clusterReads: ["/projects/tartan"]
+}
 
 // The cluster, on Scaleway Elastic Metal.
 _scaleway: {
@@ -99,6 +113,7 @@ _scaleway: {
 
 	// Elastic Metal has no firewall in front of it, so this one is all there is.
 	networkRules: [
+		{name: "web", protocol: "tcp", ports: [80, 443], ingress: [{subnet: "0.0.0.0/0"}]},
 		{name: "kubernetes", protocol: "tcp", ports: [6443], ingress: [{subnet: "0.0.0.0/0"}]},
 		{
 			name:     "talos"
@@ -253,6 +268,26 @@ infrastructure: environments: production: {
 								"\n",
 							]
 						},
+						// The whole second disk, for volumes that stay on their node (gitops/storage.yaml).
+						yaml.Marshal({
+							apiVersion: "v1alpha1"
+							kind:       "UserVolumeConfig"
+							name:       "local-path-provisioner"
+							provisioning: {
+								diskSelector: match: "!system_disk"
+								minSize: "100GB"
+								grow:    true
+							}
+						}),
+						// Names the identity External Secrets signs in to Infisical as. The ID is no
+						// secret, but the store only takes it from one.
+						schema.#Format & {
+							parts: [
+								"cluster:\n  inlineManifests:\n    - name: infisical-identity\n      contents: |\n        apiVersion: v1\n        kind: Namespace\n        metadata:\n          name: external-secrets\n        ---\n        apiVersion: v1\n        kind: Secret\n        metadata:\n          name: infisical-identity\n          namespace: external-secrets\n        stringData:\n          identityId: ",
+								_scw.resources.cluster_identity.outputs.id,
+								"\n",
+							]
+						},
 						yaml.Marshal({
 							apiVersion: "v1alpha1"
 							kind:       "NetworkDefaultActionConfig"
@@ -348,10 +383,50 @@ infrastructure: environments: production: {
 			}
 		}
 
+		// What the cluster can read from Infisical.
+		cluster_role: infisical_project_role.#Resource & {
+			configuration: {
+				project_id: _infisical.projectId
+				name:       "Rawkode Cloud"
+				slug:       "rawkode-cloud"
+				permissions_v2: [
+					for path in _infisical.clusterReads {
+						subject: "secrets"
+						action:  ["describeSecret", "readValue"]
+						conditions: json.Marshal({
+							environment: "$eq": _infisical.environment
+							secretPath: "$eq":  path
+						})
+					},
+				]
+			}
+		}
+		cluster_identity: infisical_project_scoped_identity.#Resource & {
+			configuration: {
+				project_id: _infisical.projectId
+				name:       "rawkode-cloud"
+				roles:      [{role_slug: _scw.resources.cluster_role.outputs.slug}]
+			}
+		}
+		// Infisical asks the cluster's API who a token belongs to, and lets in only the service
+		// account External Secrets uses for this.
+		cluster_login: infisical_identity_kubernetes_auth.#Resource & {
+			configuration: {
+				identity_id:                   _scw.resources.cluster_identity.outputs.id
+				kubernetes_host:               "https://\(_scaleway.apiHost):6443"
+				kubernetes_ca_certificate:     "\(base64.Decode(null, _kubeconfig.clusters[0].cluster["certificate-authority-data"]))"
+				token_reviewer_mode:           "api"
+				allowed_namespaces:            ["external-secrets"]
+				allowed_service_account_names: ["infisical"]
+				access_token_ttl:              3600
+				access_token_max_ttl:          3600
+			}
+		}
+
 		talosconfig_secret: infisical_secret.#Resource & {
 			configuration: {
-				workspace_id: "6575a392d7a5ef0555ade86b"
-				env_slug:     "production"
+				workspace_id: _infisical.projectId
+				env_slug:     _infisical.environment
 				folder_path:  "/projects/rawkode-cloud"
 				name:         "SCALEWAY_TALOSCONFIG_YAML"
 				value:        _scw.data.talos_client_config.outputs.talos_config
@@ -361,8 +436,8 @@ infrastructure: environments: production: {
 		// Admin certificate for emergencies. People sign in with kubeconfig.yaml.
 		kubeconfig_secret: infisical_secret.#Resource & {
 			configuration: {
-				workspace_id: "6575a392d7a5ef0555ade86b"
-				env_slug:     "production"
+				workspace_id: _infisical.projectId
+				env_slug:     _infisical.environment
 				folder_path:  "/projects/rawkode-cloud"
 				name:         "SCALEWAY_KUBECONFIG_YAML"
 				value: schema.#Format & {

@@ -81,6 +81,7 @@ jobs:
         working-directory: projects/rawkode.cloud
         run: |
           kubectl kustomize gitops > "$RUNNER_TEMP/cluster.yaml"
+          kubectl kustomize gitops/config > "$RUNNER_TEMP/config.yaml"
           curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 180 --retry 2 \
             https://github.com/warp-tech/warpgate/releases/download/v0.32.0/warpgate-v0.32.0-x86_64-linux -o "$RUNNER_TEMP/warpgate"
           echo "a38edbd7f4a60fb64d2924992cc575190ef918b76601997f6b6dc84e9200e257  $RUNNER_TEMP/warpgate" | sha256sum --check
@@ -121,6 +122,7 @@ jobs:
             --source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --revision="main@sha1:$GITHUB_SHA" --output json | jq -er '.digest')
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          mkdir "$RUNNER_TEMP/released"
           "$RUNNER_TEMP/flux" pull artifact "$REPOSITORY@$digest" --output "$RUNNER_TEMP/released"
           diff -r --no-dereference projects/rawkode.cloud/gitops "$RUNNER_TEMP/released"
           printf 'Verified %s at %s@%s\n' "$GITHUB_SHA" "$REPOSITORY" "$digest" >> "$GITHUB_STEP_SUMMARY"
