@@ -8,14 +8,14 @@ import { computed, watch } from "vue";
 import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
 import { card } from "styled-system/recipes";
-import MarkdownView from "../issues/MarkdownView.vue";
+import DocumentView from "./DocumentView.vue";
 import { Avatar, Button } from "../ds/index.ts";
 import Icon from "../ui/Icon.vue";
 import Id from "../ui/Id.vue";
 import Skeleton from "../ui/Skeleton.vue";
 import { client } from "../../lib/client.ts";
 import { directoryAt, refsRead } from "../../lib/page-reads.ts";
-import { shortChange, type Refs } from "../../lib/code.ts";
+import { readmeOf, shortChange, type Refs } from "../../lib/code.ts";
 import { settings } from "../../lib/settings.ts";
 import { useResource, type Resource } from "../../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../../lib/time.ts";
@@ -55,9 +55,9 @@ const changeLink = (sha: string) => route("change", { sha });
 const codeLink = computed(() =>
 	route("code-tree", { rest: head.value ? [head.value.name, ...rootParts.value] : [] })
 );
+const readme = computed(() => (listing.data.value ? readmeOf(listing.data.value) : undefined));
 const readmeLink = computed(() => {
-	const readme = listing.data.value?.readme;
-	return head.value && readme ? route("code-blob", { rest: [head.value.name, ...rootParts.value, readme.name] }) : null;
+	return head.value && readme.value ? route("code-blob", { rest: [head.value.name, ...rootParts.value, readme.value.name] }) : null;
 });
 
 const cardStyles = card();
@@ -130,7 +130,7 @@ const styles = {
 		<section :class="cardStyles.root" aria-label="README">
 			<div :class="cardStyles.header">
 				<h2 :class="[cardStyles.title, styles.head]">
-					<Icon name="file" :size="15" /> {{ listing.data.value?.readme?.name ?? "Files" }}
+					<Icon name="file" :size="15" /> {{ readme?.name ?? "Files" }}
 				</h2>
 				<span :class="styles.links">
 					<Button v-if="readmeLink" :to="readmeLink" size="xs" variant="ghost">View file</Button>
@@ -139,8 +139,14 @@ const styles = {
 			</div>
 			<Skeleton v-if="listing.loading.value" :rows="3" />
 			<p v-else-if="listing.error.value" :class="styles.empty">The files could not be loaded.</p>
-			<div v-else-if="listing.data.value?.readme" :class="styles.readme">
-				<MarkdownView :source="listing.data.value.readme.contents" />
+			<div v-else-if="listing.data.value && readme" :class="styles.readme">
+				<DocumentView
+					:org="props.org"
+					:repo="props.repo"
+					:at="{ ref: head.name, sha: listing.data.value.sha }"
+					:path="[...rootParts, readme.name].join('/')"
+					:source="readme.contents"
+				/>
 			</div>
 			<p v-else-if="listing.data.value" :class="styles.empty">
 				No README in {{ props.root ? `${props.root} on ` : "the root of " }}{{ head.name }}.

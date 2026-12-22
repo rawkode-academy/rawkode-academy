@@ -141,7 +141,11 @@ const onOverview = computed(() => (focused.value && project.value ? route.name =
 const tabNav = ref<HTMLElement>();
 watch(
 	() => [route.fullPath, tabs.value.length],
-	() => void nextTick(() => tabNav.value?.querySelector("[aria-current=page]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" })),
+	() => {
+		// An address naming a spot on the page scrolls there instead.
+		if (route.hash) return;
+		void nextTick(() => tabNav.value?.querySelector("[aria-current=page]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" }));
+	},
 	{ flush: "post" },
 );
 

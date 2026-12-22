@@ -250,6 +250,42 @@ export const parentOf = (path: string): string => {
 /** A path's last segment. */
 export const baseName = (path: string): string => path.slice(path.lastIndexOf("/") + 1);
 
+/**
+ * Where a document in directory `dir` points with `target`: a path from the repository's root,
+ * which a leading slash also starts from. Null when it leaves the repository.
+ */
+export const resolveRepoPath = (dir: string, target: string): string | null => {
+	const parts = target.startsWith("/") ? [] : dir.split("/").filter(Boolean);
+	for (const part of target.split("/")) {
+		if (part === "" || part === ".") continue;
+		if (part !== "..") parts.push(part);
+		else if (parts.pop() === undefined) return null;
+	}
+	return parts.join("/");
+};
+
+/** Whether a file is AsciiDoc, by its name. */
+export const isAsciidoc = (name: string): boolean => /\.(adoc|asciidoc|asc)$/i.test(name);
+
+/** Whether a file is Markdown, by its name. */
+export const isMarkdown = (name: string): boolean => /\.(md|markdown)$/i.test(name);
+
+/** A directory's README; `contents` is missing when the listing did not carry it. */
+export interface Readme {
+	name: string;
+	contents?: string;
+}
+
+/**
+ * The README to show for a directory. The Git host finds Markdown and plain ones; an AsciiDoc
+ * one comes before plain text, after Markdown.
+ */
+export const readmeOf = (listing: TreeListing): Readme | undefined => {
+	if (listing.readme && isMarkdown(listing.readme.name)) return listing.readme;
+	const asciidoc = listing.entries.find((entry) => entry.type === "blob" && /^readme\.(adoc|asciidoc|asc)$/i.test(entry.name));
+	return asciidoc ? { name: asciidoc.name } : listing.readme;
+};
+
 /** The breadcrumb of a path: each ancestor directory, then the path itself. */
 export const crumbs = (path: string): { name: string; path: string }[] => {
 	const parts = path.split("/").filter((s) => s.length > 0);

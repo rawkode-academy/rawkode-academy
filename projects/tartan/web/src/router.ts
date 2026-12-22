@@ -144,7 +144,8 @@ if (typeof window !== "undefined") {
 export const router = createRouter({
 	history: createWebHistory(),
 	routes,
-	scrollBehavior: (_to, _from, saved) => saved ?? { top: 0 },
+	// A spot on the page already open is scrolled to by whatever shows it.
+	scrollBehavior: (to, from, saved) => saved ?? (to.hash && to.path === from.path ? false : { top: 0 }),
 });
 
 guard(router);
