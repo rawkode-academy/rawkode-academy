@@ -109,37 +109,23 @@ fn restore_passkey_private_keys(
     }
 }
 
-/// Which stored item an edit replaces, so its passkey private keys can be
-/// put back before the edit is written.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum EditedItem<'a> {
-    /// The item with this id, written in place (an outbox upsert).
-    Id(&'a str),
-    /// The active or archived item with this name in the vault itself (an
-    /// outbox draft, which never follows shared links).
-    Name(&'a str),
-    /// The item with this name, following a shared link to its source as a
-    /// direct write does.
-    NameFollowingLinks(&'a str),
-}
-
-/// Puts back the passkey private keys of the stored item `edited` into
-/// `input`, which the app built from an [`ItemDetail`] without them. Every
-/// path that saves an app-edited item calls this before writing, so an edit,
-/// a rename, a tag change or an offline save never drops a stored key.
+/// Puts back the passkey private keys of the stored item `item_id` into
+/// `input`, which the app built from an [`ItemDetail`] without them, so an
+/// edit, a rename or a tag change never drops a stored key.
 pub(crate) async fn restore_stored_passkey_keys(
     engine: &MobileEngine,
     vault: &VaultRef,
-    edited: EditedItem<'_>,
+    item_id: &str,
     input: &mut CoreRichItemInput,
-) {
-    let stored = stored_plaintext(engine, vault, edited).await;
+) -> Result<()> {
+    let view = engine.local_items(vault).await?;
     restore_passkey_private_keys(
-        stored.as_ref(),
+        view.latest.get(item_id).map(|i| &i.plaintext),
         &input.kind,
         &mut input.fields,
         &mut input.sections,
     );
+    Ok(())
 }
 
 /// `input`, which the app built from an [`ItemDetail`], as the next version of
@@ -157,37 +143,6 @@ pub(crate) fn edited_item(
     );
     input.attachments.clone_from(&stored.attachments);
     input
-}
-
-async fn stored_plaintext(
-    engine: &MobileEngine,
-    vault: &VaultRef,
-    edited: EditedItem<'_>,
-) -> Option<dern_core::item::ItemPlaintext> {
-    let view = engine.local_items(vault).await.ok()?;
-    let by_name = |name: &str| {
-        view.items().get(name).copied().or_else(|| {
-            view.archived_items()
-                .into_iter()
-                .find(|i| i.plaintext.name == name)
-        })
-    };
-    match edited {
-        EditedItem::Id(id) => view.latest.get(id).map(|i| i.plaintext.clone()),
-        EditedItem::Name(name) => by_name(name).map(|i| i.plaintext.clone()),
-        EditedItem::NameFollowingLinks(name) => {
-            let item = by_name(name)?;
-            if item.plaintext.kind.as_str() == ItemType::LINK {
-                engine
-                    .local_item(vault, name)
-                    .await
-                    .ok()
-                    .map(|resolved| resolved.plaintext)
-            } else {
-                Some(item.plaintext.clone())
-            }
-        }
-    }
 }
 
 /// Display priority tier for a field within an item type.
@@ -423,34 +378,9 @@ impl DernClient {
             return Err(DernError::new("expected login"));
         }
         engine
-            .stage_item(&VaultRef::parse(&vault)?, input.into(), None, true, false)
+            .stage_item(&VaultRef::parse(&vault)?, input.into(), None, false)
             .await?;
         Ok(())
-    }
-
-    /// Creates or updates an item. The vault's config must accept it.
-    pub async fn put_item(&self, vault: String, input: ItemInput) -> Result<ItemDetail> {
-        let engine = self.engine().await?;
-        let vref = VaultRef::parse(&vault)?;
-        let name = input.name.trim().to_owned();
-        let input = to_core(input)?;
-        let mut rich: CoreRichItemInput = input.into();
-        restore_stored_passkey_keys(
-            &engine,
-            &vref,
-            EditedItem::NameFollowingLinks(&name),
-            &mut rich,
-        )
-        .await;
-        let input = CoreItemInput {
-            name: rich.name,
-            kind: rich.kind,
-            fields: rich.fields,
-            notes: rich.notes,
-        };
-        engine.put_item(&vref, input).await?;
-        drop(engine);
-        self.item(vault, name).await
     }
 
     /// Creates a full rich item (tags, multi-URLs, favourite, archived,
@@ -465,37 +395,24 @@ impl DernClient {
         self.item(vault, name).await
     }
 
-    /// Saves `input` as the new version of the item called `original_name`,
-    /// which may give that item a new name. It stays the same item, so it keeps its
-    /// history, attachments and passkey private keys. A name already in use
-    /// is refused.
-    pub async fn put_renamed_rich_item(
+    /// Saves `input` as the next version of the item `item_id`, which may
+    /// give it a new name. It stays the same item, so it keeps its history,
+    /// attachments and passkey private keys. `vault`, `item_id` and `version`
+    /// are those of the [`ItemDetail`] the edit was made from: an item that
+    /// changed since is not overwritten but refused, as is a name already in
+    /// use.
+    pub async fn update_rich_item(
         &self,
         vault: String,
-        original_name: String,
+        item_id: String,
+        version: u64,
         input: RichItemInput,
     ) -> Result<ItemDetail> {
         let engine = self.engine().await?;
         let name = input.name.trim().to_owned();
-        let mut vref = VaultRef::parse(&vault)?;
-        let mut stored_name = original_name.trim().to_owned();
-        if let Some((target, target_name)) = engine.trusted_link_target(&vref, &stored_name).await?
-        {
-            // A shared item is renamed where it lives; its link then points
-            // at a name that is gone, so refuse instead.
-            if target_name != name {
-                return Err(DernError::new(
-                    "a shared item cannot be renamed; stop sharing it first",
-                ));
-            }
-            (vref, stored_name) = (target, target_name);
-        }
-        let view = engine.open_vault(&vref).await?;
-        let item = find_item_including_archived_trashed(&view, &stored_name)
-            .ok_or_else(|| DernError::new(format!("item {stored_name:?} not found")))?;
         let input = to_core_rich(input)?;
         engine
-            .update_rich_item(&vref, &item.record.item_id, item.record.version, |stored| {
+            .update_rich_item(&VaultRef::parse(&vault)?, &item_id, version, |stored| {
                 Ok(edited_item(stored, input))
             })
             .await?;

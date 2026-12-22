@@ -7,6 +7,7 @@ import academy.rawkode.dern.data.AutofillCaches
 import academy.rawkode.dern.data.ClientHandle
 import academy.rawkode.dern.data.DernRepository
 import academy.rawkode.dern.data.DeviceKeyStorage
+import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.data.PendingApprovals
 import academy.rawkode.dern.data.RecoveryCeremonies
 import academy.rawkode.dern.data.SignInLauncher
@@ -34,7 +35,7 @@ class RepositoryItemEditorSourceTest {
         val name = method.name.substringBefore('-')
         events += name
         check(name == "queueOfflineWrite") { "unexpected client call $name" }
-        events += "opKind=${arguments[2]} itemId=${arguments[1]}"
+        events += "opKind=${arguments[3]} itemId=${arguments[1]} version=${arguments[2]}"
         PendingWriteSummary("write", VAULT, "Personal", "forge", "Forge", "save", null, 0uL, null)
     } as DernClientInterface
 
@@ -72,10 +73,10 @@ class RepositoryItemEditorSourceTest {
 
     @Test
     fun aSaveQueuesAnOfflineWriteThenSchedulesTheSyncAndClearsTheLoginIndex() {
-        runBlocking { RepositoryItemEditorSource(repository).save(VAULT, "forge", input) }
+        runBlocking { RepositoryItemEditorSource(repository).save("at:space/other", EditedItem(VAULT, "forge", 3uL), input) }
 
         assertEquals(
-            listOf("queueOfflineWrite", "opKind=save itemId=forge", "LoginIndex.clear", "scheduleSync"),
+            listOf("queueOfflineWrite", "opKind=save itemId=forge version=3", "LoginIndex.clear", "scheduleSync"),
             events,
         )
     }
@@ -84,6 +85,6 @@ class RepositoryItemEditorSourceTest {
     fun aNewItemIsQueuedWithoutAnIdentifier() {
         runBlocking { RepositoryItemEditorSource(repository).save(VAULT, null, input) }
 
-        assertEquals("opKind=save itemId=null", events[1])
+        assertEquals("opKind=save itemId=null version=null", events[1])
     }
 }

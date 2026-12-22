@@ -6,6 +6,7 @@ import academy.rawkode.dern.core.ItemTypeInfo
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.data.DernRepository
+import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.data.FieldSecrecy
 import kotlinx.coroutines.flow.StateFlow
 
@@ -31,10 +32,11 @@ interface ItemEditorSource {
     /**
      * Saves the item through the offline outbox (`queueOfflineWrite`, then
      * the repository schedules the sync and clears the autofill login
-     * index). With [itemId] the save replaces that item; without, it
-     * creates the item named as [input] is.
+     * index). With [edited] the save replaces that version of the item, and
+     * fails if the item changed since; without, it creates an item, and
+     * fails if the name is in use.
      */
-    suspend fun save(vault: String, itemId: String?, input: RichItemInput)
+    suspend fun save(vault: String, edited: EditedItem?, input: RichItemInput)
 }
 
 /** [ItemEditorSource] over the app's [DernRepository]. */
@@ -48,13 +50,8 @@ class RepositoryItemEditorSource(private val repository: DernRepository) : ItemE
     override suspend fun secretKeys(vault: String, kind: String, keys: Collection<String>): Set<String> =
         secrecy.secretKeys(vault, kind, keys)
 
-    override suspend fun save(vault: String, itemId: String?, input: RichItemInput) {
-        repository.queueOfflineWrite(vault, itemId, SAVE_OPERATION, input)
-    }
-
-    private companion object {
-        /** The outbox operation that creates or replaces an item. */
-        const val SAVE_OPERATION = "save"
+    override suspend fun save(vault: String, edited: EditedItem?, input: RichItemInput) {
+        repository.saveItem(vault, edited, input)
     }
 }
 

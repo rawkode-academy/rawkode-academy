@@ -9,6 +9,8 @@ import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.core.UrlBindingEntry
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.EditedItem
+import academy.rawkode.dern.data.edited
 import academy.rawkode.dern.ui.text.SecretFieldState
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -104,6 +106,7 @@ class ItemEditorViewModel(
     private var nextId = 0L
     private var locked = false
     private var loaded = false
+    private var edited: EditedItem? = null
 
     /** What the screen shows. Holds no secret value. */
     val state: StateFlow<ItemEditorUiState> = mutableState.asStateFlow()
@@ -282,7 +285,7 @@ class ItemEditorViewModel(
         mutableState.update { it.copy(saving = true) }
         viewModelScope.launch {
             val name = current.name.trim()
-            val saved = guarded(lockEpoch, ::fail) { source.save(vault, itemId, input(current)) }
+            val saved = guarded(lockEpoch, ::fail) { source.save(vault, edited, input(current)) }
             if (locked) return@launch
             if (saved?.isSuccess != true) {
                 mutableState.update { it.copy(saving = false) }
@@ -315,6 +318,7 @@ class ItemEditorViewModel(
             emptyList()
         }
         val item = itemId?.let { source.item(vault, it) }
+        edited = item?.edited()
         val kind = item?.kind ?: (types.firstOrNull { it.kind == DEFAULT_KIND } ?: types.firstOrNull())?.kind
             ?: throw DernFailure.Failed("This vault defines no item types.")
         val type = types.firstOrNull { it.kind == kind }

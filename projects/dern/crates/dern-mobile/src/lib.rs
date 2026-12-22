@@ -3514,6 +3514,7 @@ mod tests {
             .queue_offline_write(
                 vref.to_string(),
                 Some(detail.item_id.clone()),
+                None,
                 "trash".into(),
                 None,
             )
@@ -3549,8 +3550,8 @@ mod tests {
     }
 
     /// The private keys an edit of a passkey item, or of a login with a
-    /// passkey section, keeps on every save path the apps use: the Android
-    /// outbox draft, the iOS offline upsert and a rename.
+    /// passkey section, keeps on every save path the apps use: the outbox
+    /// draft and the direct edit.
     async fn saves_keep_passkey_private_keys(client: &DernClient, vref: &VaultRef) {
         use dern_core::ports::OfflineWriteOp;
 
@@ -3574,11 +3575,29 @@ mod tests {
             );
         }
 
-        // Android saves every edit as an outbox draft, found by name.
+        // Android saves every edit as an outbox draft. A new item never
+        // replaces one that has its name, and an edit never replaces a
+        // version the user has not seen.
+        for edited in [None, Some((passkey.item_id.clone(), passkey.version - 1))] {
+            let (item_id, item_version) = edited.unzip();
+            assert!(
+                client
+                    .queue_offline_write(
+                        vault.clone(),
+                        item_id,
+                        item_version,
+                        "save".into(),
+                        Some(edited_input(&passkey, "Example passkey", "tagged")),
+                    )
+                    .await
+                    .is_err()
+            );
+        }
         client
             .queue_offline_write(
                 vault.clone(),
-                None,
+                Some(passkey.item_id.clone()),
+                Some(passkey.version),
                 "save".into(),
                 Some(edited_input(&passkey, "Example passkey", "tagged")),
             )
@@ -3589,12 +3608,13 @@ mod tests {
         assert_eq!(staged.plaintext.tags, vec!["tagged"]);
         assert_eq!(staged.plaintext.fields["privateKey"], "item-private-key");
 
-        // iOS queues an offline upsert by id, here also renaming the item.
+        // An edit may rename the item.
         client
             .queue_offline_write(
                 vault.clone(),
                 Some(login.item_id.clone()),
-                "upsert".into(),
+                Some(login.version),
+                "save".into(),
                 Some(edited_input(&login, "Forge login renamed", "offline")),
             )
             .await

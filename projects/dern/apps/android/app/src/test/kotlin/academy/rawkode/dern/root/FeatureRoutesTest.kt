@@ -10,6 +10,7 @@ import academy.rawkode.dern.core.VaultItemSummary
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.data.ContactPicker
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.data.VaultList
 import academy.rawkode.dern.feature.vaults.ContactCardLink
 import academy.rawkode.dern.feature.vaults.ContactCardLinkStore
@@ -72,7 +73,7 @@ class FeatureRoutesTest {
         override suspend fun checkVaultOwner(reference: String): AccountCheck = throw DernFailure.Failed("no")
         override suspend fun joinVault(reference: String, fingerprint: String): VaultSummary = throw DernFailure.Failed("no")
         override suspend fun item(vault: String, itemId: String): ItemDetail = throw DernFailure.Failed("no")
-        override suspend fun saveItem(vault: String, itemId: String?, input: RichItemInput): ItemDetail =
+        override suspend fun saveItem(vault: String, edited: EditedItem?, input: RichItemInput): ItemDetail =
             throw DernFailure.Failed("no")
     }
 

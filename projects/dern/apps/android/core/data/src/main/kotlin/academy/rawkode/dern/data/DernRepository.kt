@@ -644,13 +644,13 @@ class DernRepository(
         function(CallKind.Read) { it.isSecretField(kind, key) }
 
     /**
-     * Saves an item through the offline outbox, then reads it back. The
-     * write is queued locally and published in the background.
+     * Saves an item through the offline outbox: the write is queued locally
+     * and published in the background. With [edited] it replaces the version
+     * the user edited, and Rust refuses an item that changed since; without,
+     * it creates an item in [vault], and Rust refuses a name already in use.
      */
-    suspend fun saveItem(vault: String, input: RichItemInput): ItemDetail {
-        queueOfflineWrite(vault, itemId = null, opKind = "save", item = input)
-        return item(vault, input.name.trim())
-    }
+    suspend fun saveItem(vault: String, edited: EditedItem?, input: RichItemInput): PendingWriteSummary =
+        queueOfflineWrite(edited?.vault ?: vault, edited?.itemId, edited?.version, "save", input)
 
     /** Deletes an item outright (the app's UI uses Trash instead). */
     suspend fun deleteItem(vault: String, name: String) =
@@ -724,10 +724,11 @@ class DernRepository(
     suspend fun queueOfflineWrite(
         vault: String,
         itemId: String?,
+        itemVersion: ULong?,
         opKind: String,
         item: RichItemInput?,
     ): PendingWriteSummary = call(CallKind.change(PostOperation.ClearLoginIndex, PostOperation.ScheduleSync)) {
-        it.queueOfflineWrite(vault, itemId, opKind, item)
+        it.queueOfflineWrite(vault, itemId, itemVersion, opKind, item)
     }
 
     /** Publishes the outbox now ("Sync now"). */

@@ -625,8 +625,10 @@ cannot retrieve a change that has only been saved locally.
 
 Dern retries while unlocked and resumes on unlock. Publication checks current
 membership, key rotation and the original item version. Conflicting drafts
-stay in the outbox. Shared links must be edited in the source vault. Opening
-a new vault, changing membership and registering passkeys still require the
+stay in the outbox. Shared links must be edited in the source vault. Saving an
+edit is refused when the item has changed since you opened it, and so is a
+name another item in the vault already has: neither replaces what is there.
+Opening a new vault, changing membership and registering passkeys still require the
 network.
 
 On a phone with a screen lock, set-up protects the keyring with a Keystore

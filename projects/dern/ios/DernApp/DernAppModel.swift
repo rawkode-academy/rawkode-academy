@@ -804,17 +804,17 @@ public final class DernAppModel {
         }
     }
 
-    public func saveRichItem(vault: VaultSummary, originalName: String?, input: RichItemInput) async -> Bool {
+    public func saveRichItem(vault: VaultSummary, edited: ItemDetail?, input: RichItemInput) async -> Bool {
         recordUserActivity()
         busy = true
         defer { busy = false }
-        let existingId = selectedItem?.itemId.isEmpty == false ? selectedItem?.itemId : nil
         do {
             // An edit, a rename included, changes the item in place, so its
-            // history, attachments and passkey private keys are kept.
+            // history, attachments and passkey private keys are kept. An item
+            // that changed since it was opened is refused, not overwritten.
             let saved: ItemDetail
-            if let originalName {
-                saved = try await client.putRenamedRichItem(vault: vault.reference, originalName: originalName, input: input)
+            if let edited {
+                saved = try await client.updateRichItem(vault: edited.vault, itemId: edited.itemId, version: edited.version, input: input)
             } else {
                 saved = try await client.putRichItem(vault: vault.reference, input: input)
             }
@@ -827,9 +827,10 @@ public final class DernAppModel {
             if DernBridge.isOfflineNetworkError(error) {
                 do {
                     _ = try await client.queueOfflineWrite(
-                        vault: vault.reference,
-                        itemId: existingId,
-                        opKind: "upsert",
+                        vault: edited?.vault ?? vault.reference,
+                        itemId: edited?.itemId,
+                        itemVersion: edited?.version,
+                        opKind: "save",
                         item: input
                     )
                     await refreshOutboxAndConflicts()
@@ -888,6 +889,7 @@ public final class DernAppModel {
                     _ = try await client.queueOfflineWrite(
                         vault: vault.reference,
                         itemId: idOrName,
+                        itemVersion: nil,
                         opKind: "trash",
                         item: nil
                     )

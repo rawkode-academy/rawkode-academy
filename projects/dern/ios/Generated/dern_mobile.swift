@@ -1569,19 +1569,6 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func purgeTrashedItem(vault: String, nameOrId: String) async throws 
     
     /**
-     * Creates or updates an item. The vault's config must accept it.
-     */
-    func putItem(vault: String, input: ItemInput) async throws  -> ItemDetail
-    
-    /**
-     * Saves `input` as the new version of the item called `original_name`,
-     * which may give that item a new name. It stays the same item, so it keeps its
-     * history, attachments and passkey private keys. A name already in use
-     * is refused.
-     */
-    func putRenamedRichItem(vault: String, originalName: String, input: RichItemInput) async throws  -> ItemDetail
-    
-    /**
      * Creates a full rich item (tags, multi-URLs, favourite, archived,
      * custom sections). A name already in use is refused.
      */
@@ -1626,6 +1613,16 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func trashedItems(vault: String) async throws  -> [ItemSummary]
     
     /**
+     * Saves `input` as the next version of the item `item_id`, which may
+     * give it a new name. It stays the same item, so it keeps its history,
+     * attachments and passkey private keys. `vault`, `item_id` and `version`
+     * are those of the [`ItemDetail`] the edit was made from: an item that
+     * changed since is not overwritten but refused, as is a name already in
+     * use.
+     */
+    func updateRichItem(vault: String, itemId: String, version: UInt64, input: RichItemInput) async throws  -> ItemDetail
+    
+    /**
      * Encrypts and uploads a file attachment onto an item.
      */
     func uploadAttachment(vault: String, nameOrId: String, filename: String, mimeType: String, data: Data) async throws  -> AttachmentSummary
@@ -1648,8 +1645,13 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     
     /**
      * Queues an item mutation in the encrypted offline outbox for `vault`.
+     *
+     * The operation `save` creates an item, or, with `item_id` and
+     * `item_version`, replaces the version of it that the user edited: an
+     * item that changed since is refused rather than overwritten. The other
+     * operations need no version.
      */
-    func queueOfflineWrite(vault: String, itemId: String?, opKind: String, item: RichItemInput?) async throws  -> PendingWriteSummary
+    func queueOfflineWrite(vault: String, itemId: String?, itemVersion: UInt64?, opKind: String, item: RichItemInput?) async throws  -> PendingWriteSummary
     
     /**
      * Resolves a conflicting outbox entry by either applying the local change
@@ -3817,47 +3819,6 @@ open func purgeTrashedItem(vault: String, nameOrId: String)async throws   {
 }
     
     /**
-     * Creates or updates an item. The vault's config must accept it.
-     */
-open func putItem(vault: String, input: ItemInput)async throws  -> ItemDetail  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_dern_mobile_fn_method_dernclient_put_item(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterTypeItemInput_lower(input)
-                )
-            },
-            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeItemDetail_lift,
-            errorHandler: FfiConverterTypeDernError_lift
-        )
-}
-    
-    /**
-     * Saves `input` as the new version of the item called `original_name`,
-     * which may give that item a new name. It stays the same item, so it keeps its
-     * history, attachments and passkey private keys. A name already in use
-     * is refused.
-     */
-open func putRenamedRichItem(vault: String, originalName: String, input: RichItemInput)async throws  -> ItemDetail  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_dern_mobile_fn_method_dernclient_put_renamed_rich_item(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(originalName),FfiConverterTypeRichItemInput_lower(input)
-                )
-            },
-            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeItemDetail_lift,
-            errorHandler: FfiConverterTypeDernError_lift
-        )
-}
-    
-    /**
      * Creates a full rich item (tags, multi-URLs, favourite, archived,
      * custom sections). A name already in use is refused.
      */
@@ -4014,6 +3975,30 @@ open func trashedItems(vault: String)async throws  -> [ItemSummary]  {
 }
     
     /**
+     * Saves `input` as the next version of the item `item_id`, which may
+     * give it a new name. It stays the same item, so it keeps its history,
+     * attachments and passkey private keys. `vault`, `item_id` and `version`
+     * are those of the [`ItemDetail`] the edit was made from: an item that
+     * changed since is not overwritten but refused, as is a name already in
+     * use.
+     */
+open func updateRichItem(vault: String, itemId: String, version: UInt64, input: RichItemInput)async throws  -> ItemDetail  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_update_rich_item(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(itemId),FfiConverterUInt64.lower(version),FfiConverterTypeRichItemInput_lower(input)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeItemDetail_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Encrypts and uploads a file attachment onto an item.
      */
 open func uploadAttachment(vault: String, nameOrId: String, filename: String, mimeType: String, data: Data)async throws  -> AttachmentSummary  {
@@ -4092,13 +4077,18 @@ open func pendingWrites(vault: String?)async throws  -> [PendingWriteSummary]  {
     
     /**
      * Queues an item mutation in the encrypted offline outbox for `vault`.
+     *
+     * The operation `save` creates an item, or, with `item_id` and
+     * `item_version`, replaces the version of it that the user edited: an
+     * item that changed since is refused rather than overwritten. The other
+     * operations need no version.
      */
-open func queueOfflineWrite(vault: String, itemId: String?, opKind: String, item: RichItemInput?)async throws  -> PendingWriteSummary  {
+open func queueOfflineWrite(vault: String, itemId: String?, itemVersion: UInt64?, opKind: String, item: RichItemInput?)async throws  -> PendingWriteSummary  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_queue_offline_write(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterOptionString.lower(itemId),FfiConverterString.lower(opKind),FfiConverterOptionTypeRichItemInput.lower(item)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterOptionString.lower(itemId),FfiConverterOptionUInt64.lower(itemVersion),FfiConverterString.lower(opKind),FfiConverterOptionTypeRichItemInput.lower(item)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -20272,12 +20262,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_purge_trashed_item() != 9852) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_put_item() != 36711) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_dern_mobile_checksum_method_dernclient_put_renamed_rich_item() != 42451) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_dern_mobile_checksum_method_dernclient_put_rich_item() != 43734) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -20302,6 +20286,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_trashed_items() != 3226) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_update_rich_item() != 49903) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_upload_attachment() != 33174) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -20314,7 +20301,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_pending_writes() != 33152) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_queue_offline_write() != 41022) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_queue_offline_write() != 48209) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_resolve_outbox_conflict() != 20208) {

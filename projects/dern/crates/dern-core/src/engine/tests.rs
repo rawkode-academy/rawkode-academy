@@ -253,7 +253,7 @@ async fn writers_cannot_change_membership_and_readers_cannot_write() {
     ));
     assert!(matches!(
         carol
-            .stage_item(&team, login("x", "y").into(), None, true, true)
+            .stage_item(&team, login("x", "y").into(), None, true)
             .await,
         Err(Error::NotAuthorized(_))
     ));
@@ -1251,7 +1251,7 @@ async fn writers_cannot_freeze_items_plant_links_or_configs() {
     let mut link = ItemPlaintext::new("db", ItemType::internal(ItemType::LINK));
     link.fields = BTreeMap::from([
         ("vault".to_owned(), bobs.as_str().to_owned()),
-        ("item".to_owned(), "db".to_owned()),
+        ("itemId".to_owned(), "db".to_owned()),
     ]);
     forge_item(&bob, &view, &item::new_item_id(), 1, None, &link).await;
     assert!(matches!(
@@ -5379,17 +5379,22 @@ async fn offline_drafts_are_visible_reeditable_and_reconciled() {
     alice.open_vault(&v).await.unwrap();
     net.set_unreachable(true);
     let first = alice
-        .stage_item(&v, login("draft", "one").into(), None, true, true)
+        .stage_item(&v, login("draft", "one").into(), None, true)
         .await
         .unwrap();
     assert!(
         alice
-            .stage_item(&v, login("draft", "dup").into(), None, true, true)
+            .stage_item(&v, login("draft", "dup").into(), None, true)
             .await
             .is_err()
     );
     let edited = alice
-        .stage_item(&v, login("draft", "two").into(), None, false, true)
+        .stage_item(
+            &v,
+            login("draft", "two").into(),
+            Some((&first.item_id, 1)),
+            true,
+        )
         .await
         .unwrap();
     assert_eq!(first.id, edited.id);
@@ -5432,13 +5437,108 @@ async fn offline_drafts_are_visible_reeditable_and_reconciled() {
     );
 }
 
+/// A draft may rename its item, but takes no other item's name, and never
+/// replaces a version the user has not seen.
+#[tokio::test]
+async fn a_draft_replaces_only_the_version_it_was_made_from() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let v = personal("did:plc:alice");
+    let bank = alice.put_item(&v, login("bank", "one")).await.unwrap();
+    alice.put_item(&v, login("shop", "x")).await.unwrap();
+    alice.put_item(&v, login("bank", "two")).await.unwrap();
+    alice.open_vault(&v).await.unwrap();
+
+    let taken = alice
+        .stage_item(&v, login("bank", "new").into(), None, true)
+        .await;
+    assert!(matches!(taken, Err(Error::NameTaken(_))));
+    let taken = alice
+        .stage_item(
+            &v,
+            login("shop", "three").into(),
+            Some((&bank.item_id, 2)),
+            true,
+        )
+        .await;
+    assert!(matches!(taken, Err(Error::NameTaken(_))));
+    let stale = alice
+        .stage_item(
+            &v,
+            login("bank", "three").into(),
+            Some((&bank.item_id, 1)),
+            true,
+        )
+        .await;
+    assert!(matches!(stale, Err(Error::ItemChanged(_))));
+    assert_eq!(alice.pending_writes(None).await.unwrap().len(), 0);
+
+    let draft = alice
+        .stage_item(
+            &v,
+            login("savings", "three").into(),
+            Some((&bank.item_id, 2)),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(draft.item_id, bank.item_id);
+    assert_eq!(alice.flush_outbox(None).await.unwrap().synced.len(), 1);
+    let view = alice.open_vault(&v).await.unwrap();
+    assert!(view.item("bank").is_err());
+    assert_eq!(view.item("savings").unwrap().record.item_id, bank.item_id);
+}
+
+/// A shared item can be renamed in the vault it was moved to, and what was
+/// left in its place still opens it.
+#[tokio::test]
+async fn a_link_still_opens_a_shared_item_after_a_rename() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    introduce(&alice, &bob).await;
+    let v = personal("did:plc:alice");
+    alice.put_item(&v, login("bank", "one")).await.unwrap();
+    let share = alice
+        .share_item(&v, "bank", "did:plc:bob", Role::Reader, None)
+        .await
+        .unwrap();
+    let shared = alice
+        .open_vault(&share)
+        .await
+        .unwrap()
+        .item("bank")
+        .unwrap()
+        .clone();
+    alice
+        .update_rich_item(
+            &share,
+            &shared.record.item_id,
+            shared.record.version,
+            |_| Ok(login("joint account", "two").into()),
+        )
+        .await
+        .unwrap();
+
+    let opened = alice.get_item(&v, "bank").await.unwrap();
+    assert_eq!(opened.plaintext.name, "joint account");
+    assert_eq!(opened.plaintext.fields["password"], "two");
+    alice.put_item(&v, login("bank", "three")).await.unwrap();
+    let view = alice.open_vault(&share).await.unwrap();
+    assert_eq!(view.items().len(), 1);
+    assert_eq!(
+        view.item("joint account").unwrap().plaintext.fields["password"],
+        "three"
+    );
+}
+
 #[tokio::test]
 async fn offline_new_item_does_not_replace_concurrent_same_name() {
     let net = MemoryNetwork::new();
     let (alice, bob, team) = team_with_bob(&net).await;
     alice.open_vault(&team).await.unwrap();
     alice
-        .stage_item(&team, login("same", "alice").into(), None, true, true)
+        .stage_item(&team, login("same", "alice").into(), None, true)
         .await
         .unwrap();
     bob.put_item(&team, login("same", "bob")).await.unwrap();
@@ -6048,7 +6148,7 @@ async fn rotation_keeps_a_writers_content_from_counting_as_the_owners() {
     let mut link = ItemPlaintext::new("db", ItemType::internal(ItemType::LINK));
     link.fields = BTreeMap::from([
         ("vault".to_owned(), other.as_str().to_owned()),
-        ("item".to_owned(), "db".to_owned()),
+        ("itemId".to_owned(), "db".to_owned()),
     ]);
     forge_item(&bob, &view, &item::new_item_id(), 1, None, &link).await;
     let prod = BTreeMap::from([("DATABASE_URL".to_owned(), "postgres://prod".to_owned())]);

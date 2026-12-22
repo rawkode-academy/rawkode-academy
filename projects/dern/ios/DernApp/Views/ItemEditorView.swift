@@ -470,6 +470,6 @@ struct ItemEditorView: View {
                 return CustomSectionEntry(title: title, fields: cf)
             }
         )
-        return await model.saveRichItem(vault: vault, originalName: existing?.name, input: input)
+        return await model.saveRichItem(vault: vault, edited: existing, input: input)
     }
 }

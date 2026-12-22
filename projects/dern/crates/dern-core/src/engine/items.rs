@@ -717,11 +717,14 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         }
         let view = self.open_for_write(vault).await?;
         if let Some(link) = view.items().get(input.name.as_str())
-            && let Some((target, name)) = trusted_link(&view, link)?
+            && let Some((target, id)) = trusted_link(&view, link)?
         {
+            let view = self.open_for_write(&target).await?;
             let mut input = input;
-            input.name = name;
-            return self.put_item_direct(&target, input, true).await;
+            input
+                .name
+                .clone_from(&linked_item(&view, &id)?.plaintext.name);
+            return self.put_item_in(&view, input.into(), true).await;
         }
         self.put_item_in(&view, input.into(), true).await
     }
@@ -835,18 +838,12 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         }
         let mut view = self.open_for_write(vault).await?;
         if let Some(link) = view.items().get(input.name.as_str())
-            && let Some((target, name)) = trusted_link(&view, link)?
+            && let Some((target, id)) = trusted_link(&view, link)?
         {
-            if name.starts_with('.') {
-                return Err(Error::Protocol("reserved link target".into()));
-            }
-            input.name = name;
             view = self.open_for_write(&target).await?;
-            if find_active_or_archived_by_name(&view, &input.name)
-                .is_some_and(|i| i.plaintext.kind.as_str() == ItemType::LINK)
-            {
-                return Err(Error::Protocol("links do not chain".into()));
-            }
+            input
+                .name
+                .clone_from(&linked_item(&view, &id)?.plaintext.name);
         }
         if preserve_files
             && let Some(existing) = find_active_or_archived_by_name(&view, &input.name)
@@ -856,25 +853,6 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 .clone_from(&existing.plaintext.attachments);
         }
         self.put_item_in(&view, input, false).await
-    }
-
-    /// Writes an item into a link's target vault, never following further
-    /// links.
-    async fn put_item_direct(
-        &self,
-        vault: &VaultRef,
-        input: ItemInput,
-        preserve_meta: bool,
-    ) -> Result<ItemRecord> {
-        let view = self.open_for_write(vault).await?;
-        if view
-            .items()
-            .get(input.name.as_str())
-            .is_some_and(|i| i.plaintext.kind.as_str() == ItemType::LINK)
-        {
-            return Err(Error::Protocol("links do not chain".into()));
-        }
-        self.put_item_in(&view, input.into(), preserve_meta).await
     }
 
     /// Writes only into the named vault. Imports must never follow shared links.
@@ -1176,19 +1154,16 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     pub async fn get_item(&self, vault: &VaultRef, name: &str) -> Result<ResolvedItem> {
         let view = self.open_vault(vault).await?;
         let item = view.item(name)?;
-        if let Some((target, target_item)) = trusted_link(&view, item)? {
+        if let Some((target, id)) = trusted_link(&view, item)? {
             let view = self.open_vault(&target).await?;
-            let item = view.item(&target_item)?;
-            if item.plaintext.kind.as_str() == ItemType::LINK {
-                return Err(Error::Protocol("links do not chain".into()));
-            }
-            return self.resolve(&view, &target_item, item);
+            let item = linked_active_item(&view, &id)?;
+            return self.resolve(&view, &item.plaintext.name, item);
         }
         self.resolve(&view, name, item)
     }
 
-    /// Where the link `name_or_id` in `vault` points, active or archived:
-    /// `None` if that item is not a link. Fails for a link that may not be
+    /// The vault and item id the link `name_or_id` in `vault` points to, active
+    /// or archived: `None` if that item is not a link. Fails for a link that may not be
     /// followed, one not written by an owner of `vault` into a vault that
     /// owner is the authority of.
     pub async fn trusted_link_target(
@@ -1205,13 +1180,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     pub async fn read_item(&self, vault: &VaultRef, name: &str) -> Result<ResolvedItem> {
         let view = self.read_vault(vault).await?;
         let item = view.item(name)?;
-        if let Some((target, target_item)) = trusted_link(&view, item)? {
+        if let Some((target, id)) = trusted_link(&view, item)? {
             let view = self.read_vault(&target).await?;
-            let item = view.item(&target_item)?;
-            if item.plaintext.kind.as_str() == ItemType::LINK {
-                return Err(Error::Protocol("links do not chain".into()));
-            }
-            return self.resolve(&view, &target_item, item);
+            let item = linked_active_item(&view, &id)?;
+            return self.resolve(&view, &item.plaintext.name, item);
         }
         self.resolve(&view, name, item)
     }
@@ -1220,13 +1192,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     pub async fn local_item(&self, vault: &VaultRef, name: &str) -> Result<ResolvedItem> {
         let view = self.local_items(vault).await?;
         let item = view.item(name)?;
-        if let Some((target, target_item)) = trusted_link(&view, item)? {
+        if let Some((target, id)) = trusted_link(&view, item)? {
             let view = self.local_items(&target).await?;
-            let item = view.item(&target_item)?;
-            if item.plaintext.kind.as_str() == ItemType::LINK {
-                return Err(Error::Protocol("links do not chain".into()));
-            }
-            return self.resolve(&view, &target_item, item);
+            let item = linked_active_item(&view, &id)?;
+            return self.resolve(&view, &item.plaintext.name, item);
         }
         self.resolve(&view, name, item)
     }
@@ -1378,9 +1347,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     pub async fn item_history(&self, vault: &VaultRef, name_or_id: &str) -> Result<Vec<ViewItem>> {
         let view = self.open_vault(vault).await?;
         let cur = find_any_item(&view, name_or_id)?;
-        if let Some((target, target_name)) = trusted_link(&view, cur)? {
+        if let Some((target, id)) = trusted_link(&view, cur)? {
             let target_view = self.open_vault(&target).await?;
-            let target_cur = find_any_item(&target_view, &target_name)?;
+            let target_cur = linked_item(&target_view, &id)?;
             return Ok(target_view
                 .item_versions(&target_cur.record.item_id)
                 .to_vec());
@@ -1398,9 +1367,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     ) -> Result<ItemRecord> {
         let view = self.open_for_write(vault).await?;
         let cur = find_any_item(&view, name_or_id)?;
-        if let Some((target, target_name)) = trusted_link(&view, cur)? {
+        if let Some((target, id)) = trusted_link(&view, cur)? {
             let target_view = self.open_for_write(&target).await?;
-            let target_cur = find_any_item(&target_view, &target_name)?;
+            let target_cur = linked_item(&target_view, &id)?;
             return self
                 .restore_version_in(&target_view, &target_cur.record.item_id, version)
                 .await;
@@ -1553,9 +1522,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         item::validate_attachment_meta(filename, mime_type)?;
         let view = self.open_for_write(vault).await?;
         let cur = find_user_item(&view, item_name_or_id)?;
-        if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
+        if let Some((target_vault, id)) = trusted_link(&view, cur)? {
             let target_view = self.open_for_write(&target_vault).await?;
-            let target_cur = find_user_item(&target_view, &target_name)?;
+            let target_cur = linked_item(&target_view, &id)?;
             return self
                 .upload_attachment_in(&target_view, target_cur, filename, mime_type, data)
                 .await;
@@ -1689,9 +1658,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     ) -> Result<(AttachmentRef, Zeroizing<Vec<u8>>)> {
         let view = self.open_vault(vault).await?;
         let cur = find_any_item(&view, item_name_or_id)?;
-        if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
+        if let Some((target_vault, id)) = trusted_link(&view, cur)? {
             let target_view = self.open_vault(&target_vault).await?;
-            let target_cur = find_any_item(&target_view, &target_name)?;
+            let target_cur = linked_item(&target_view, &id)?;
             return self
                 .download_attachment_in(&target_view, target_cur, blob_id)
                 .await;
@@ -1830,9 +1799,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     ) -> Result<ItemRecord> {
         let view = self.open_for_write(vault).await?;
         let cur = find_user_item(&view, item_name_or_id)?;
-        if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
+        if let Some((target_vault, id)) = trusted_link(&view, cur)? {
             let target_view = self.open_for_write(&target_vault).await?;
-            let target_cur = find_user_item(&target_view, &target_name)?;
+            let target_cur = linked_item(&target_view, &id)?;
             return self
                 .delete_attachment_in(&target_view, target_cur, blob_id)
                 .await;
@@ -1860,14 +1829,20 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     // ─── Offline Outbox, Search Index & Compaction ──────────────────────────
 
-    /// Stage a validated editor or autofill save in the encrypted outbox.
-    /// The caller serializes replacement of a draft with publication.
+    /// Queues an item in the encrypted outbox without waiting for the network.
+    ///
+    /// `edited` is the id of the item the edit replaces and the version it
+    /// was made from; a newer one is not overwritten but refused with
+    /// [`Error::ItemChanged`]. Without it the write creates an item. A name
+    /// another item has is refused with [`Error::NameTaken`]. An edit of an
+    /// item whose last edit is still queued replaces that one, unless
+    /// `replace_pending` is `false`: the caller must not replace a draft that
+    /// is being published.
     pub async fn stage_item(
         &self,
         vault: &VaultRef,
         mut input: RichItemInput,
-        expected_id: Option<&str>,
-        create_only: bool,
+        edited: Option<(&str, u64)>,
         replace_pending: bool,
     ) -> Result<PendingWrite> {
         if input.name.trim().is_empty() || input.name.starts_with('.') || input.kind.is_internal() {
@@ -1884,37 +1859,35 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 "vault requires rotation before saving".into(),
             ));
         }
-        let existing = find_active_or_archived_by_name(&view, &input.name);
-        let pending = self
-            .pending_writes(Some(vault))
-            .await?
-            .into_iter()
-            .find(|w| {
-                matches!(&w.op,OfflineWriteOp::Upsert(pt) if pt.name == input.name)
-                    || existing.is_some_and(|e| e.record.item_id == w.item_id)
+        let writes = self.pending_writes(Some(vault)).await?;
+        let is_edited = |id: &str| edited.is_some_and(|(edited, _)| edited == id);
+        let taken = find_active_or_archived_by_name(&view, &input.name)
+            .is_some_and(|i| !is_edited(&i.record.item_id))
+            || writes.iter().any(|w| {
+                !is_edited(&w.item_id)
+                    && matches!(&w.op, OfflineWriteOp::Upsert(pt) if pt.name == input.name)
             });
-        if let Some(id) = expected_id
-            && existing
-                .map(|e| e.record.item_id.as_str())
-                .or_else(|| pending.as_ref().map(|w| w.item_id.as_str()))
-                != Some(id)
-        {
-            return Err(Error::Protocol("item changed since selection".into()));
+        if taken {
+            return Err(Error::NameTaken(input.name));
         }
-        if create_only && (existing.is_some() || pending.is_some()) {
+        let existing = edited
+            .and_then(|(id, _)| view.latest.get(id))
+            .filter(|i| !i.plaintext.deleted && !i.plaintext.is_trashed());
+        let pending = writes.into_iter().find(|w| is_edited(&w.item_id));
+        if existing.is_some_and(|i| i.plaintext.kind.is_internal()) {
             return Err(Error::Protocol(
-                "Choose a different name for the new login.".into(),
+                "edit shared links in their source vault".into(),
             ));
         }
+        if let Some((_, version)) = edited
+            && shown_version(existing, pending.as_ref())? != Some(version)
+        {
+            return Err(Error::ItemChanged(input.name));
+        }
         if let Some(cur) = existing {
-            if cur.plaintext.kind.is_internal() {
-                return Err(Error::Protocol(
-                    "edit shared links in their source vault".into(),
-                ));
-            }
             input.attachments.clone_from(&cur.plaintext.attachments);
         }
-        let (item_id, pt) = self.prepare_item(&view, input, false, None)?;
+        let pt = self.prepare_version(&view, existing, input, false, None)?;
         let write = if let Some(mut w) = pending {
             if !replace_pending
                 || w.conflict.is_some()
@@ -1931,7 +1904,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             PendingWrite {
                 id: format!("w-{}", item::new_item_id()),
                 vault: vault.clone(),
-                item_id,
+                item_id: existing.map_or_else(item::new_item_id, |e| e.record.item_id.clone()),
                 base_version: existing.map(|e| e.record.version),
                 base_digest: existing.map(|e| e.record.digest()),
                 created_at: self.clock.now(),
@@ -2572,22 +2545,23 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             self.put_config(&share, cfg.module, None).await?;
         }
         let plaintext = item.plaintext.clone();
-        self.put_rich_item(
-            &share,
-            RichItemInput {
-                name: plaintext.name.clone(),
-                kind: plaintext.kind.clone(),
-                fields: plaintext.fields.clone(),
-                notes: plaintext.notes.clone(),
-                tags: plaintext.tags.clone(),
-                favorite: plaintext.favorite,
-                archived: plaintext.archived,
-                urls: plaintext.urls.clone(),
-                sections: plaintext.sections.clone(),
-                attachments: Vec::new(),
-            },
-        )
-        .await?;
+        let shared = self
+            .put_rich_item(
+                &share,
+                RichItemInput {
+                    name: plaintext.name.clone(),
+                    kind: plaintext.kind.clone(),
+                    fields: plaintext.fields.clone(),
+                    notes: plaintext.notes.clone(),
+                    tags: plaintext.tags.clone(),
+                    favorite: plaintext.favorite,
+                    archived: plaintext.archived,
+                    urls: plaintext.urls.clone(),
+                    sections: plaintext.sections.clone(),
+                    attachments: Vec::new(),
+                },
+            )
+            .await?;
         for (meta, bytes) in downloaded_attachments {
             self.upload_attachment(
                 &share,
@@ -2603,7 +2577,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let mut link = ItemPlaintext::new(name, ItemType::internal(ItemType::LINK));
         link.fields = BTreeMap::from([
             ("vault".to_owned(), share.as_str().to_owned()),
-            ("item".to_owned(), name.to_owned()),
+            ("itemId".to_owned(), shared.item_id),
         ]);
         link.created_at = if plaintext.created_at == 0 {
             now
@@ -2617,13 +2591,31 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     }
 }
 
-/// If `item` is a link to a shared item, its vault and item name.
+/// The version [`Engine::local_items`] shows of an item: the one its queued
+/// edit will get, or else the vault's own. `None` for an item that is gone.
+fn shown_version(
+    existing: Option<&ViewItem>,
+    pending: Option<&PendingWrite>,
+) -> Result<Option<u64>> {
+    let drafted = pending.filter(|w| {
+        w.conflict.is_none()
+            && matches!(w.op, OfflineWriteOp::Upsert(_))
+            && w.base_digest == existing.map(|e| e.record.digest())
+    });
+    match drafted {
+        Some(w) => next_version(w.base_version.unwrap_or(0)).map(Some),
+        None => Ok(existing.map(|e| e.record.version)),
+    }
+}
+
+/// If `item` is a link to a shared item, its vault and item id. The id stays
+/// the same when either item is renamed.
 fn link_target(item: &ItemPlaintext) -> Option<(VaultRef, String)> {
     if item.kind.as_str() != ItemType::LINK {
         return None;
     }
     let vault = VaultRef::parse(item.fields.get("vault")?).ok()?;
-    Some((vault, item.fields.get("item")?.clone()))
+    Some((vault, item.fields.get("itemId")?.clone()))
 }
 
 /// A link's target, if `item` is a link that may be followed: written by an
@@ -2634,9 +2626,9 @@ pub(super) fn trusted_link(
     view: &VaultView,
     item: &ViewItem,
 ) -> Result<Option<(VaultRef, String)>> {
-    let Some((target, name)) = link_target(&item.plaintext) else {
+    let Some((target, id)) = link_target(&item.plaintext) else {
         if item.plaintext.kind.as_str() == ItemType::LINK {
-            return Err(Error::malformed("link", "missing vault or item"));
+            return Err(Error::malformed("link", "missing vault or item id"));
         }
         return Ok(None);
     };
@@ -2647,7 +2639,28 @@ pub(super) fn trusted_link(
             item.plaintext.name
         )));
     }
-    Ok(Some((target, name)))
+    Ok(Some((target, id)))
+}
+
+/// The item `id` that a trusted link points to in its target vault `view`.
+pub(super) fn linked_item<'a>(view: &'a VaultView, id: &str) -> Result<&'a ViewItem> {
+    let item = view.item_by_id(id)?;
+    if item.plaintext.deleted {
+        return Err(Error::NotFound(format!("item id {id}")));
+    }
+    if item.plaintext.kind.is_internal() {
+        return Err(Error::Protocol("links do not chain".into()));
+    }
+    Ok(item)
+}
+
+/// [`linked_item`], leaving out one that is archived or in the trash.
+pub(super) fn linked_active_item<'a>(view: &'a VaultView, id: &str) -> Result<&'a ViewItem> {
+    let item = linked_item(view, id)?;
+    if item.plaintext.archived || item.plaintext.is_trashed() {
+        return Err(Error::NotFound(format!("item {}", item.plaintext.name)));
+    }
+    Ok(item)
 }
 
 /// The version after `v`, refusing to grow past [`view::MAX_VERSION`].

@@ -10,6 +10,7 @@ import academy.rawkode.dern.core.ItemTypeInfo
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.EditedItem
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -64,7 +65,7 @@ class FakeItemEditorSource(
     var item: ItemDetail? = loginDetail(),
 ) : ItemEditorSource {
     val calls = mutableListOf<String>()
-    val saves = mutableListOf<Triple<String, String?, RichItemInput>>()
+    val saves = mutableListOf<Triple<String, EditedItem?, RichItemInput>>()
     var saveFailure: DernFailure? = null
     var saveGate: CompletableDeferred<Unit>? = null
 
@@ -83,11 +84,11 @@ class FakeItemEditorSource(
         return keys.filterTo(LinkedHashSet()) { kind == "#Env" || it !in PublicKeys }
     }
 
-    override suspend fun save(vault: String, itemId: String?, input: RichItemInput) {
+    override suspend fun save(vault: String, edited: EditedItem?, input: RichItemInput) {
         calls += "save"
         saveGate?.await()
         saveFailure?.let { throw it }
-        saves += Triple(vault, itemId, input)
+        saves += Triple(vault, edited, input)
     }
 }
 
