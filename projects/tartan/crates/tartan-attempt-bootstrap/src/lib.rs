@@ -789,6 +789,35 @@ struct CheckoutResult {
     base_sha_resolved: bool,
 }
 
+/// How long to wait before each further try of a fetch. The forge can answer slowly or not at
+/// all for a minute or two, and a build that waited in the queue should not be lost to that.
+const FETCH_RETRY_WAITS: [Duration; 3] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+
+/// Runs `fetch` until it succeeds or [`FETCH_RETRY_WAITS`] is used up, then answers why the last
+/// try failed. Only a forge over HTTPS is tried again: a local one is a test's.
+fn with_retries(
+    clone_url: &str,
+    mut fetch: impl FnMut() -> Result<std::result::Result<(), String>>,
+) -> Result<std::result::Result<(), String>> {
+    let mut waits = FETCH_RETRY_WAITS
+        .iter()
+        .filter(|_| clone_url.starts_with("https://"));
+    loop {
+        let Err(stderr) = fetch()? else {
+            return Ok(Ok(()));
+        };
+        let Some(wait) = waits.next() else {
+            return Ok(Err(stderr));
+        };
+        tracing::warn!(wait_secs = wait.as_secs(), %stderr, "git fetch failed; trying again");
+        std::thread::sleep(*wait);
+    }
+}
+
 fn pristine_git_checkout(
     git_bin: &Path,
     work_dir: &Path,
@@ -824,58 +853,43 @@ fn pristine_git_checkout(
         fetch_prefix.push("protocol.file.allow=never");
     }
 
-    // Fetch exact head_sha without adding a remote or persisting credentials.
-    let mut shallow_args = fetch_prefix.clone();
-    shallow_args.extend([
-        "fetch",
-        "--no-tags",
-        "--depth",
-        "1",
-        "--",
-        &spec.clone_url,
-        &spec.head_sha,
-    ]);
-    let shallow_head = run_git_status(
-        git_bin,
-        work_dir,
-        &git_env,
-        &shallow_args,
-        timeout,
-        child_drop_target,
-    )?;
-    if !shallow_head.success {
-        // Fallback when server does not advertise shallow direct-SHA want: fetch full SHA or ref.
-        let mut full_args = fetch_prefix.clone();
-        full_args.extend(["fetch", "--no-tags", "--", &spec.clone_url, &spec.head_sha]);
-        let full_head = run_git_status(
+    // Fetch exact head_sha without adding a remote or persisting credentials: shallow, else its
+    // full history when the server does not advertise a shallow direct-SHA want, else the ref.
+    let fetch = |options: &[&str], what: &str| {
+        let mut args = fetch_prefix.clone();
+        args.extend(["fetch", "--no-tags"]);
+        args.extend(options);
+        args.extend(["--", &spec.clone_url, what]);
+        run_git_status(
             git_bin,
             work_dir,
             &git_env,
-            &full_args,
+            &args,
             timeout,
             child_drop_target,
-        )?;
-        if !full_head.success {
-            let mut ref_args = fetch_prefix.clone();
-            ref_args.extend(["fetch", "--no-tags", "--", &spec.clone_url, &spec.ref_name]);
-            let ref_fetch = run_git_status(
-                git_bin,
-                work_dir,
-                &git_env,
-                &ref_args,
-                timeout,
-                child_drop_target,
-            )?;
-            if !ref_fetch.success {
-                bail!(
-                    "failed to fetch head_sha {} from {}: {}",
-                    spec.head_sha,
-                    spec.clone_url,
-                    ref_fetch.stderr.trim()
-                );
+        )
+    };
+    let shallow: &[&str] = &["--depth", "1"];
+    with_retries(&spec.clone_url, || {
+        for (options, what) in [(shallow, spec.head_sha.as_str()), (&[], &spec.head_sha)] {
+            if fetch(options, what)?.success {
+                return Ok(Ok(()));
             }
         }
-    }
+        let by_ref = fetch(&[], &spec.ref_name)?;
+        Ok(if by_ref.success {
+            Ok(())
+        } else {
+            Err(by_ref.stderr.trim().to_owned())
+        })
+    })?
+    .map_err(|stderr| {
+        anyhow::anyhow!(
+            "failed to fetch head_sha {} from {}: {stderr}",
+            spec.head_sha,
+            spec.clone_url,
+        )
+    })?;
 
     // Verify exact head_sha object exists and check it out detached.
     let head_commit_ref = format!("{}^{{commit}}", spec.head_sha);
@@ -920,49 +934,8 @@ fn pristine_git_checkout(
     let mut base_sha_resolved = false;
     if let Some(base_sha) = &spec.base_sha {
         let base_commit_ref = format!("{base_sha}^{{commit}}");
-        let already_present = run_git_status(
-            git_bin,
-            work_dir,
-            &git_env,
-            &["cat-file", "-e", &base_commit_ref],
-            timeout,
-            child_drop_target,
-        )?
-        .success;
-        if already_present {
-            base_sha_resolved = true;
-        } else {
-            let mut fetch_args = fetch_prefix.clone();
-            fetch_args.extend(["fetch", "--no-tags"]);
-            if spec.base_mode == BaseCompareMode::Revision {
-                fetch_args.push("--depth");
-                fetch_args.push("1");
-            }
-            fetch_args.push("--");
-            fetch_args.push(&spec.clone_url);
-            fetch_args.push(base_sha);
-
-            let fetched = run_git_status(
-                git_bin,
-                work_dir,
-                &git_env,
-                &fetch_args,
-                timeout,
-                child_drop_target,
-            )?;
-            if !fetched.success && spec.base_mode == BaseCompareMode::Revision {
-                let mut full_base_args = fetch_prefix;
-                full_base_args.extend(["fetch", "--no-tags", "--", &spec.clone_url, base_sha]);
-                let _ = run_git_status(
-                    git_bin,
-                    work_dir,
-                    &git_env,
-                    &full_base_args,
-                    timeout,
-                    child_drop_target,
-                )?;
-            }
-            base_sha_resolved = run_git_status(
+        let present = || -> Result<bool> {
+            Ok(run_git_status(
                 git_bin,
                 work_dir,
                 &git_env,
@@ -970,8 +943,22 @@ fn pristine_git_checkout(
                 timeout,
                 child_drop_target,
             )?
-            .success;
-        }
+            .success)
+        };
+        base_sha_resolved = present()?
+            || with_retries(&spec.clone_url, || {
+                let shallow_enough = spec.base_mode == BaseCompareMode::Revision;
+                let mut fetched = fetch(if shallow_enough { shallow } else { &[] }, base_sha)?;
+                if !fetched.success && shallow_enough {
+                    fetched = fetch(&[], base_sha)?;
+                }
+                Ok(if present()? {
+                    Ok(())
+                } else {
+                    Err(fetched.stderr.trim().to_owned())
+                })
+            })?
+            .is_ok();
     }
 
     Ok(CheckoutResult {
