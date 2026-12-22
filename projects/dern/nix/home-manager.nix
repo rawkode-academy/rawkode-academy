@@ -115,6 +115,18 @@ let
     DERN_NMH_ALLOWED_ORIGINS = lib.concatStringsSep "," nativeMessagingHost.allowedOrigins;
   };
 
+  # The agent copies secrets for the browser extension, with these tools. They
+  # go after the user's own PATH, which a systemd unit cannot extend itself.
+  agentLauncher = pkgs.writeShellScript "dern-agent" ''
+    export PATH="''${PATH:+$PATH:}${
+      lib.makeBinPath [
+        pkgs.wl-clipboard
+        pkgs.xclip
+      ]
+    }"
+    exec ${lib.getExe cfg.package} "$@"
+  '';
+
   sshSocket = "${dernHome}/ssh-agent.sock";
 
   agentArgs = [
@@ -302,7 +314,7 @@ in
           Documentation = [ "https://github.com/rawkode-academy/rawkode-academy/tree/main/projects/dern" ];
         };
         Service = {
-          ExecStart = lib.escapeShellArgs ([ (lib.getExe cfg.package) ] ++ agentArgs);
+          ExecStart = lib.escapeShellArgs ([ "${agentLauncher}" ] ++ agentArgs);
           Environment = lib.mapAttrsToList (name: value: "${name}=${value}") agentEnvironment;
           Restart = "on-failure";
         };

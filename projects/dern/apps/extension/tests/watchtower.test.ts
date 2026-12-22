@@ -431,7 +431,9 @@ describe("Watchtower Non-Secret Risk Banner, Background RPCs & Upgraded Popup", 
 
     // Copy & Fill in Page
     (doc.getElementById("gen-copy-btn") as HTMLButtonElement).click();
-    expect(copiedTexts).toEqual([token]);
+    expect(sentRequests).toContainEqual({ kind: "bg.copySecret", text: token });
+    // The browser's clipboard would keep the secret for good.
+    expect(copiedTexts).toEqual([]);
 
     (doc.getElementById("gen-fill-btn") as HTMLButtonElement).click();
     await new Promise((r) => setTimeout(r, 15));

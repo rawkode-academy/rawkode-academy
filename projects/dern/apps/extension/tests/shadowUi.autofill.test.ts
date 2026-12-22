@@ -86,8 +86,8 @@ describe("Closed Shadow DOM Isolation & User-Gesture Autofill", () => {
       getPendingSave: vi.fn().mockResolvedValue(null),
       commitPendingSave: vi.fn().mockResolvedValue(undefined),
       dismissPendingSave: vi.fn().mockResolvedValue(undefined),
-      copyToClipboard: async (txt) => {
-        copied.push(txt);
+      copyTotpForFill: async (_vault, itemId) => {
+        copied.push(itemId);
       }
     };
 
@@ -127,7 +127,7 @@ describe("Closed Shadow DOM Isolation & User-Gesture Autofill", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(userEl.value).toBe("alice");
     expect(pwEl.value).toBe("super-secret-password");
-    expect(copied).toEqual(["492817"]);
+    expect(copied).toEqual([loginItem.itemId]);
   });
 
   it("skips hidden TOTP/password fields during fill even after dropdown opens", async () => {
@@ -155,6 +155,7 @@ describe("Closed Shadow DOM Isolation & User-Gesture Autofill", () => {
       getFrameMatches: vi.fn(),
       getItemForFill: vi.fn(),
       getTotpForFill: vi.fn().mockResolvedValue({ code: "123456", period: 30, remaining: 18 }),
+      copyTotpForFill: vi.fn(),
       requestCardOrIdentityFill: vi.fn(),
       getPrefs: vi.fn().mockResolvedValue({ autoCopyTotp: false, showInlineIcons: true }),
       stageCredentialSave: vi.fn(),
@@ -267,6 +268,7 @@ describe("Closed Shadow DOM Isolation & User-Gesture Autofill", () => {
       getFrameMatches: vi.fn(),
       getItemForFill,
       getTotpForFill: vi.fn(),
+      copyTotpForFill: vi.fn(),
       requestCardOrIdentityFill,
       getPrefs: vi.fn().mockResolvedValue({ autoCopyTotp: true, showInlineIcons: true }),
       stageCredentialSave: vi.fn(),
@@ -375,6 +377,7 @@ describe("Closed Shadow DOM Isolation & User-Gesture Autofill", () => {
       }),
       getItemForFill: vi.fn(),
       getTotpForFill: vi.fn(),
+      copyTotpForFill: vi.fn(),
       requestCardOrIdentityFill: vi.fn(),
       getPrefs: vi.fn().mockResolvedValue({ autoCopyTotp: true, showInlineIcons: true }),
       stageCredentialSave: vi.fn().mockImplementation(async (pageUrl, username, password) => {
@@ -526,6 +529,7 @@ describe("Closed Shadow DOM Isolation & User-Gesture Autofill", () => {
       getFrameMatches: vi.fn(),
       getItemForFill: vi.fn().mockResolvedValue(cardItem),
       getTotpForFill: vi.fn(),
+      copyTotpForFill: vi.fn(),
       requestCardOrIdentityFill: vi.fn().mockResolvedValue({ token: "t-reclassify" }),
       getPrefs: vi.fn().mockResolvedValue({ autoCopyTotp: true, showInlineIcons: true }),
       stageCredentialSave: vi.fn(),
@@ -582,6 +586,7 @@ describe("Closed Shadow DOM Isolation & User-Gesture Autofill", () => {
       getFrameMatches,
       getItemForFill: vi.fn(),
       getTotpForFill: vi.fn(),
+      copyTotpForFill: vi.fn(),
       requestCardOrIdentityFill: vi.fn(),
       getPrefs: vi.fn().mockResolvedValue({ autoCopyTotp: true, showInlineIcons: true }),
       stageCredentialSave,

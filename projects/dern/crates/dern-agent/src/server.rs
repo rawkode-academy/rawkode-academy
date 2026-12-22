@@ -812,20 +812,10 @@ where
     async fn get_item(&self, vault: &str, name_or_id: &str) -> Result<ItemDetail> {
         let engine = self.engine()?;
         let vref = self.resolve_vault_ref(vault).await?;
-        let view = engine.read_vault(&vref).await?;
-        let target_name = if let Some(by_id) = view.latest.get(name_or_id) {
-            by_id.plaintext.name.clone()
-        } else {
-            name_or_id.to_owned()
-        };
-        let resolved = engine.read_item(&vref, &target_name).await?;
-        let resolved_view = engine.read_vault(&resolved.vault).await?;
-        let item_id = resolved_view
-            .item(&resolved.plaintext.name)
-            .map_or_else(|_| name_or_id.to_owned(), |i| i.record.item_id.clone());
+        let resolved = engine.read_item(&vref, name_or_id).await?;
         Ok(ItemDetail {
             vault: resolved.vault.as_str().to_owned(),
-            item_id,
+            item_id: resolved.item_id,
             name: resolved.plaintext.name.clone(),
             kind: resolved.plaintext.kind.as_str().to_owned(),
             version: resolved.version,
@@ -2347,6 +2337,17 @@ impl ServerConnHandles {
                 let totp = rt.backend.get_totp(&vault, &name_or_id).await?;
                 AgentServer::touch_activity_state(&mut guard, self.clock.as_ref());
                 Ok(AgentResponse::Totp(totp))
+            }
+            AgentRequest::CopySecret { text } => {
+                let text = Zeroizing::new(text);
+                // Copied under the state lock, so a lock that follows wipes it.
+                let mut guard = self.state.lock().await;
+                if guard.unlocked.is_none() {
+                    return Err(AgentError::Locked);
+                }
+                self.clipboard.copy_secret(text.as_bytes(), None)?;
+                AgentServer::touch_activity_state(&mut guard, self.clock.as_ref());
+                Ok(AgentResponse::Ok)
             }
             AgentRequest::EnvForVault { vault } => {
                 let mut guard = self.state.lock().await;

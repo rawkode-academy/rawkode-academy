@@ -5,9 +5,13 @@
 //! scheduled auto-clear or lock-triggered wipes avoid overwriting unrelated
 //! data the user copied afterwards.
 
-use std::io::Write as _;
+#[cfg(all(unix, not(target_os = "macos")))]
+use std::ffi::OsString;
+use std::io::{Read as _, Write as _};
+#[cfg(all(unix, not(target_os = "macos")))]
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dern_core::encoding::sha256;
 use dern_core::env_policy::is_dern_var;
@@ -42,20 +46,36 @@ pub trait ClipboardBackend: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClipboardBackend;
 
+/// How long a clipboard tool may take before Dern gives up on it.
+const CLIP_CMD_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Runs a clipboard tool. Its output is captured only for a read: on Linux
+/// `wl-copy` and `xclip` leave a process behind that serves the clip and
+/// keeps the output streams it was given, so waiting for those to close would
+/// wait until something else is copied, and the timed wipe would never start.
 fn run_clip_cmd(
     program: &str,
     args: &[&str],
     stdin_data: Option<&[u8]>,
+    capture: bool,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let mut cmd = std::process::Command::new(program);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(display) = wayland_display() {
+        cmd.env("WAYLAND_DISPLAY", display);
+    }
     cmd.args(args)
         .stdin(if stdin_data.is_some() {
             std::process::Stdio::piped()
         } else {
             std::process::Stdio::null()
         })
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stdout(if capture {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stderr(std::process::Stdio::null());
     for (k, _) in std::env::vars_os() {
         if is_dern_var(&k.to_string_lossy()) {
             cmd.env_remove(&k);
@@ -71,17 +91,90 @@ fn run_clip_cmd(
             AgentError::Clipboard(format!("writing clipboard stdin to {program}: {e}"))
         })?;
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| AgentError::Clipboard(format!("waiting for {program}: {e}")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    // Read on a thread, so a clip larger than the pipe cannot block the tool.
+    let reader = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut out = Zeroizing::new(Vec::new());
+            stdout.read_to_end(&mut out).map(|_| out)
+        })
+    });
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < CLIP_CMD_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AgentError::Clipboard(format!("{program} did not finish")));
+            }
+            Err(e) => {
+                return Err(AgentError::Clipboard(format!("waiting for {program}: {e}")));
+            }
+        }
+    };
+    if !status.success() {
         return Err(AgentError::Clipboard(format!(
-            "{program} exited with {}: {stderr}",
-            out.status.code().unwrap_or(-1)
+            "{program} exited with {}",
+            status.code().unwrap_or(-1)
         )));
     }
-    Ok(Zeroizing::new(out.stdout))
+    match reader {
+        Some(reader) => reader
+            .join()
+            .map_err(|_| AgentError::Clipboard(format!("reading from {program} failed")))?
+            .map_err(|e| AgentError::Clipboard(format!("reading from {program}: {e}"))),
+        None => Ok(Zeroizing::new(Vec::new())),
+    }
+}
+
+/// The Wayland display to copy to: `WAYLAND_DISPLAY`, or else the first
+/// `wayland-N` socket in `XDG_RUNTIME_DIR`. An agent that systemd starts at
+/// login runs before the desktop session has set the variable.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn wayland_display() -> Option<OsString> {
+    if let Some(display) = std::env::var_os("WAYLAND_DISPLAY").filter(|v| !v.is_empty()) {
+        return Some(display);
+    }
+    wayland_socket_in(Path::new(&std::env::var_os("XDG_RUNTIME_DIR")?))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn wayland_socket_in(runtime_dir: &Path) -> Option<OsString> {
+    use std::os::unix::fs::FileTypeExt as _;
+    std::fs::read_dir(runtime_dir)
+        .ok()?
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_socket()))
+        .map(|entry| entry.file_name())
+        .filter(|name| {
+            name.to_string_lossy()
+                .strip_prefix("wayland-")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .min()
+}
+
+/// Copies `data` with `wl-copy`. A concealed copy carries the hint that keeps
+/// it out of clipboard histories such as Klipper's; a `wl-copy` older than 2.3
+/// does not know the option, and then copies without it.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn wl_copy(data: &[u8], concealed: bool) -> Result<()> {
+    let plain = ["--type", "text/plain"];
+    if concealed
+        && run_clip_cmd(
+            "wl-copy",
+            &["--sensitive", plain[0], plain[1]],
+            Some(data),
+            false,
+        )
+        .is_ok()
+    {
+        return Ok(());
+    }
+    run_clip_cmd("wl-copy", &plain, Some(data), false).map(drop)
 }
 
 impl ClipboardBackend for SystemClipboardBackend {
@@ -100,29 +193,41 @@ pb.setDataForType($.NSData.data, $('org.nspasteboard.ConcealedType'));
 pb.setDataForType($.NSData.data, $('org.nspasteboard.TransientType'));
 pb.setDataForType($.NSData.data, $('org.nspasteboard.AutoGeneratedType'));
 "#;
-                if run_clip_cmd("osascript", &["-l", "JavaScript", "-e", jxa], Some(data)).is_ok() {
+                if run_clip_cmd(
+                    "osascript",
+                    &["-l", "JavaScript", "-e", jxa],
+                    Some(data),
+                    false,
+                )
+                .is_ok()
+                {
                     return Ok(());
                 }
             }
-            run_clip_cmd("pbcopy", &[], Some(data))?;
+            run_clip_cmd("pbcopy", &[], Some(data), false)?;
             return Ok(());
         }
 
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            let _ = concealed;
-            if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-                && run_clip_cmd("wl-copy", &[], Some(data)).is_ok()
+            let wayland = wayland_display().is_some();
+            if wayland && wl_copy(data, concealed).is_ok() {
+                return Ok(());
+            }
+            if run_clip_cmd(
+                "xclip",
+                &["-selection", "clipboard", "-in"],
+                Some(data),
+                false,
+            )
+            .is_ok()
             {
                 return Ok(());
             }
-            if run_clip_cmd("xclip", &["-selection", "clipboard", "-in"], Some(data)).is_ok() {
+            if run_clip_cmd("xsel", &["--clipboard", "--input"], Some(data), false).is_ok() {
                 return Ok(());
             }
-            if run_clip_cmd("xsel", &["--clipboard", "--input"], Some(data)).is_ok() {
-                return Ok(());
-            }
-            if run_clip_cmd("wl-copy", &[], Some(data)).is_ok() {
+            if !wayland && wl_copy(data, concealed).is_ok() {
                 return Ok(());
             }
             Err(AgentError::Clipboard(
@@ -138,12 +243,13 @@ pb.setDataForType($.NSData.data, $('org.nspasteboard.AutoGeneratedType'));
                 "powershell.exe",
                 &["-NoProfile", "-NonInteractive", "-Command", script],
                 Some(data),
+                false,
             )
             .is_ok()
             {
                 return Ok(());
             }
-            run_clip_cmd("clip", &[], Some(data))?;
+            run_clip_cmd("clip", &[], Some(data), false)?;
             Ok(())
         }
     }
@@ -151,24 +257,31 @@ pb.setDataForType($.NSData.data, $('org.nspasteboard.AutoGeneratedType'));
     fn clear(&self) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
-            run_clip_cmd("pbcopy", &[], Some(b""))?;
+            run_clip_cmd("pbcopy", &[], Some(b""), false)?;
             return Ok(());
         }
 
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-                && run_clip_cmd("wl-copy", &["--clear"], None).is_ok()
+            if wayland_display().is_some()
+                && run_clip_cmd("wl-copy", &["--clear"], None, false).is_ok()
             {
                 return Ok(());
             }
-            if run_clip_cmd("xclip", &["-selection", "clipboard", "-in"], Some(b"")).is_ok() {
+            if run_clip_cmd(
+                "xclip",
+                &["-selection", "clipboard", "-in"],
+                Some(b""),
+                false,
+            )
+            .is_ok()
+            {
                 return Ok(());
             }
-            if run_clip_cmd("xsel", &["--clipboard", "--clear"], None).is_ok() {
+            if run_clip_cmd("xsel", &["--clipboard", "--clear"], None, false).is_ok() {
                 return Ok(());
             }
-            if run_clip_cmd("wl-copy", &["--clear"], None).is_ok() {
+            if run_clip_cmd("wl-copy", &["--clear"], None, false).is_ok() {
                 return Ok(());
             }
             Err(AgentError::Clipboard(
@@ -187,12 +300,13 @@ pb.setDataForType($.NSData.data, $('org.nspasteboard.AutoGeneratedType'));
                     "Set-Clipboard -Value $null",
                 ],
                 None,
+                false,
             )
             .is_ok()
             {
                 return Ok(());
             }
-            run_clip_cmd("clip", &[], Some(b""))?;
+            run_clip_cmd("clip", &[], Some(b""), false)?;
             Ok(())
         }
     }
@@ -200,20 +314,21 @@ pb.setDataForType($.NSData.data, $('org.nspasteboard.AutoGeneratedType'));
     fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>> {
         #[cfg(target_os = "macos")]
         {
-            return Ok(run_clip_cmd("pbpaste", &[], None).ok());
+            return Ok(run_clip_cmd("pbpaste", &[], None, true).ok());
         }
 
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-                && let Ok(out) = run_clip_cmd("wl-paste", &["--no-newline"], None)
+            if wayland_display().is_some()
+                && let Ok(out) = run_clip_cmd("wl-paste", &["--no-newline"], None, true)
             {
                 return Ok(Some(out));
             }
-            if let Ok(out) = run_clip_cmd("xclip", &["-selection", "clipboard", "-out"], None) {
+            if let Ok(out) = run_clip_cmd("xclip", &["-selection", "clipboard", "-out"], None, true)
+            {
                 return Ok(Some(out));
             }
-            if let Ok(out) = run_clip_cmd("xsel", &["--clipboard", "--output"], None) {
+            if let Ok(out) = run_clip_cmd("xsel", &["--clipboard", "--output"], None, true) {
                 return Ok(Some(out));
             }
             Ok(None)
@@ -230,6 +345,7 @@ pb.setDataForType($.NSData.data, $('org.nspasteboard.AutoGeneratedType'));
                     "[Console]::Out.Write((Get-Clipboard -Raw))",
                 ],
                 None,
+                true,
             )
             .ok())
         }
@@ -443,4 +559,47 @@ fn clear_if_matching(
         return Ok(());
     }
     backend.clear()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// `wl-copy` and `xclip` leave a process behind that serves the clip and
+    /// holds the output streams it was started with.
+    #[test]
+    fn a_copy_does_not_wait_for_the_process_that_serves_the_clip() {
+        let started = Instant::now();
+        run_clip_cmd(
+            "sh",
+            &["-c", "cat >/dev/null; sleep 20 & exit 0"],
+            Some(b"secret"),
+            false,
+        )
+        .unwrap();
+        assert!(started.elapsed() < CLIP_CMD_TIMEOUT);
+    }
+
+    #[test]
+    fn a_read_returns_a_clip_larger_than_a_pipe() {
+        let out = run_clip_cmd("sh", &["-c", "head -c 300000 /dev/zero"], None, true).unwrap();
+        assert_eq!(out.len(), 300_000);
+    }
+
+    #[test]
+    fn a_tool_that_hangs_or_fails_is_an_error() {
+        assert!(run_clip_cmd("sh", &["-c", "exec sleep 20"], None, false).is_err());
+        assert!(run_clip_cmd("sh", &["-c", "exit 1"], None, false).is_err());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_wayland_socket_is_found_without_the_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(wayland_socket_in(dir.path()), None);
+        std::fs::write(dir.path().join("wayland-1.lock"), b"").unwrap();
+        std::fs::write(dir.path().join("wayland-0"), b"not a socket").unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("wayland-1")).unwrap();
+        assert_eq!(wayland_socket_in(dir.path()), Some("wayland-1".into()));
+    }
 }

@@ -278,6 +278,21 @@ impl AgentClient {
         }
     }
 
+    /// Copies a secret to the clipboard through the agent, which marks it
+    /// concealed and wipes it after a short time and on every lock.
+    pub async fn copy_secret(&mut self, text: impl Into<String>) -> Result<()> {
+        match self
+            .request(AgentRequest::CopySecret { text: text.into() })
+            .await?
+        {
+            AgentResponse::Ok => Ok(()),
+            AgentResponse::Error { code, message } => Err(AgentError::from_wire(code, message)),
+            other => Err(AgentError::Protocol(format!(
+                "unexpected response to CopySecret: {other:?}"
+            ))),
+        }
+    }
+
     /// Generates a live RFC 6238 TOTP code for an item.
     pub async fn get_totp(
         &mut self,

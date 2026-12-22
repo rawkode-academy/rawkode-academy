@@ -767,6 +767,10 @@ async fn ipc_passkeys_attached_to_login() {
 async fn ipc_ssh_missing_key_and_manual_lock_wipe_memory() {
     let srv = spawn_test_server().await;
     let mut client = AgentClient::connect(&srv.sock_path).await.unwrap();
+    assert!(matches!(
+        client.copy_secret("while locked").await,
+        Err(AgentError::Locked)
+    ));
     client
         .unlock_passphrase("correct-horse-battery", None, None)
         .await
@@ -783,10 +787,11 @@ async fn ipc_ssh_missing_key_and_manual_lock_wipe_memory() {
         Err(AgentError::NotFound(_))
     ));
 
-    srv.server
-        .clipboard()
-        .copy_secret(b"clip-secret", Some(Duration::from_secs(60)))
-        .unwrap();
+    client.copy_secret("clip-secret").await.unwrap();
+    assert_eq!(
+        srv.clip_backend.writes(),
+        vec![(b"clip-secret".to_vec(), true)]
+    );
     client.lock().await.unwrap();
     assert!(srv.zeroized_flag.load(Ordering::SeqCst));
     assert_eq!(srv.clip_backend.current(), None);

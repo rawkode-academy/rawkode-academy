@@ -49,6 +49,9 @@ function start(): void {
       sendBg<{ token: string }>({ kind: "bg.requestCardOrIdentityFill", pageUrl, vault, itemId, fields }),
     getTotpForFill: (vault, itemId, pageUrl) =>
       sendBg<TotpResult>({ kind: "bg.getTotpForFill", vault, itemId, pageUrl }),
+    copyTotpForFill: async (vault, itemId, pageUrl) => {
+      await sendBg({ kind: "bg.copyTotpForFill", vault, itemId, pageUrl });
+    },
     getPrefs: () => sendBg({ kind: "bg.getPrefs" }),
     stageCredentialSave: async (pageUrl, username, password, usernameFromUser) => {
       await sendBg({ kind: "bg.stageCredentialSave", pageUrl, username, password, usernameFromUser });

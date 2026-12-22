@@ -67,6 +67,9 @@ function searchResult(item: ItemDetail): ItemSearchResult {
   } as ItemSearchResult;
 }
 
+/** Every request the router sent to the agent in the current test. */
+const agentCalls: AgentRequest[] = [];
+
 function createRouter(
   now: () => number = () => 1_000,
   frameSender?: (tabId: number, frameId: number, message: unknown) => Promise<unknown>,
@@ -105,6 +108,10 @@ function createRouter(
     confirmPairingOnWire: async () => true,
     onStateChange: () => () => undefined,
     call: async (req: AgentRequest): Promise<AgentResponse> => {
+      agentCalls.push(req);
+      if (req.op === "getTotp") {
+        return { status: "totp", code: "492817", period: 30, remaining: 20 } as AgentResponse;
+      }
       if (req.op === "searchItems") {
         return { status: "searchResults", items: items.map(searchResult) } as AgentResponse;
       }
@@ -172,6 +179,31 @@ describe("Background fill releases", () => {
       )
     );
     expect(totpMismatched).toBe(totpUnknown);
+  });
+
+  it("copies secrets through the agent, and only for the popup or a matching page", async () => {
+    const router = createRouter();
+    agentCalls.length = 0;
+    const popup = { isExtensionPage: true, senderUrl: "chrome-extension://dern/popup.html" };
+    await router.handleMessage({ kind: "bg.copySecret", text: "s3cret" }, popup);
+    expect(agentCalls).toContainEqual({ op: "copySecret", text: "s3cret" });
+
+    agentCalls.length = 0;
+    await errorMessageOf(router.handleMessage({ kind: "bg.copySecret", text: "planted" }, evilFrame));
+    await errorMessageOf(
+      router.handleMessage(
+        { kind: "bg.copyTotpForFill", vault: "v1", itemId: "bank-login", pageUrl: "https://evil.example/page" },
+        evilFrame
+      )
+    );
+    expect(agentCalls.filter((call) => call.op === "copySecret")).toEqual([]);
+
+    const bankFrame = { isExtensionPage: false, senderUrl: "https://bank.example/login", tabId: 7, frameId: 0 };
+    await router.handleMessage(
+      { kind: "bg.copyTotpForFill", vault: "v1", itemId: "bank-login", pageUrl: "https://bank.example/login" },
+      bankFrame
+    );
+    expect(agentCalls).toContainEqual({ op: "copySecret", text: "492817" });
   });
 
   it("releases a card or identity only after the user approves it in the confirmation page", async () => {
