@@ -1,4 +1,5 @@
-//! Moving a branch for an extension: the request, what came of it, and who carries it out.
+//! Moving a branch or creating a tag for an extension: the request, what came of it, and who
+//! carries it out.
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -43,7 +44,99 @@ pub struct BranchUpdate {
     pub at_ms: i64,
 }
 
-/// What came of a [`BranchUpdate`].
+/// A tag an extension asked for, kept like a [`BranchUpdate`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagCreation {
+    /// The extension's name for it.
+    pub job: String,
+    /// The full ref of the tag.
+    pub name: String,
+    /// The commit it names.
+    pub commit: String,
+    /// The message of an annotated tag; without one the tag is a plain ref.
+    pub message: Option<String>,
+    /// The account the push is recorded for.
+    pub principal: String,
+    /// When it was asked for, and the tag's date.
+    pub at_ms: i64,
+}
+
+/// What an extension asked the forge to do with the repository's refs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RefRequest {
+    /// Move a branch.
+    Update(BranchUpdate),
+    /// Create a tag.
+    Tag(TagCreation),
+}
+
+impl RefRequest {
+    /// The extension's name for it.
+    pub fn job(&self) -> &str {
+        match self {
+            Self::Update(update) => &update.job,
+            Self::Tag(tag) => &tag.job,
+        }
+    }
+
+    /// The full ref it is about.
+    pub fn ref_name(&self) -> &str {
+        match self {
+            Self::Update(update) => &update.target,
+            Self::Tag(tag) => &tag.name,
+        }
+    }
+
+    /// The account the push is recorded for.
+    pub fn principal(&self) -> &str {
+        match self {
+            Self::Update(update) => &update.principal,
+            Self::Tag(tag) => &tag.principal,
+        }
+    }
+
+    /// The type of the event that tells the extension what came of it.
+    pub(crate) fn event_kind(&self) -> &'static str {
+        match self {
+            Self::Update(_) => "git.updated",
+            Self::Tag(_) => "git.tagged",
+        }
+    }
+
+    /// That event's data.
+    pub(crate) fn event_data(&self, outcome: &BranchOutcome) -> Value {
+        let mut data = match self {
+            Self::Update(update) => json!({
+                "job": update.job,
+                "target": update.target,
+                "source": update.source,
+            }),
+            Self::Tag(tag) => json!({"job": tag.job, "name": tag.name, "commit": tag.commit}),
+        };
+        match outcome {
+            BranchOutcome::Landed {
+                from,
+                to,
+                source_deleted,
+            } => {
+                data["ok"] = json!(true);
+                data["from"] = json!(from);
+                data["to"] = json!(to);
+                data["sourceDeleted"] = json!(source_deleted);
+            }
+            BranchOutcome::Tagged => data["ok"] = json!(true),
+            BranchOutcome::Refused { code, message } => {
+                data["ok"] = json!(false);
+                data["code"] = json!(code);
+                data["message"] = json!(message);
+            }
+        }
+        data
+    }
+}
+
+/// What came of a [`RefRequest`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchOutcome {
@@ -56,6 +149,8 @@ pub enum BranchOutcome {
         /// Whether the source branch was deleted.
         source_deleted: bool,
     },
+    /// The tag exists at its commit, made by this run or by one before it.
+    Tagged,
     /// Nothing moved.
     Refused {
         /// Why.
@@ -65,7 +160,7 @@ pub enum BranchOutcome {
     },
 }
 
-/// Why a [`BranchUpdate`] did not land.
+/// Why a [`RefRequest`] was not carried out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefusalCode {
@@ -81,47 +176,26 @@ pub enum RefusalCode {
     MergeCommits,
     /// The target already has every change.
     Empty,
+    /// The tag already names something else.
+    TagExists,
+    /// The repository does not have the commit to tag.
+    CommitMissing,
     /// The Git host refused the push.
     Refused,
     /// The forge could not carry it out.
     Failed,
 }
 
-impl BranchOutcome {
-    /// The `git.updated` event's data.
-    pub(crate) fn event_data(&self, update: &BranchUpdate) -> Value {
-        let mut data = json!({
-            "job": update.job,
-            "target": update.target,
-            "source": update.source,
-        });
-        match self {
-            Self::Landed {
-                from,
-                to,
-                source_deleted,
-            } => {
-                data["ok"] = json!(true);
-                data["from"] = json!(from);
-                data["to"] = json!(to);
-                data["sourceDeleted"] = json!(source_deleted);
-            }
-            Self::Refused { code, message } => {
-                data["ok"] = json!(false);
-                data["code"] = json!(code);
-                data["message"] = json!(message);
-            }
-        }
-        data
-    }
-}
-
-/// Carries out branch updates on the Git host.
+/// Moves branches and creates tags on the Git host.
 #[async_trait]
 pub trait BranchUpdater: Send + Sync {
     /// Runs `update` in the Git host location `owner/name`. Running it again after it landed
     /// answers [`BranchOutcome::Landed`]. An error means that it may work later.
     async fn run(&self, owner: &str, name: &str, update: &BranchUpdate) -> Result<BranchOutcome>;
+
+    /// Creates `tag` in the Git host location `owner/name`. Running it again after it was
+    /// created answers [`BranchOutcome::Tagged`]. An error means that it may work later.
+    async fn tag(&self, owner: &str, name: &str, tag: &TagCreation) -> Result<BranchOutcome>;
 }
 
 /// Refuses every update, for processes without a Git host to push to.
@@ -132,6 +206,10 @@ pub struct NoBranchUpdates;
 impl BranchUpdater for NoBranchUpdates {
     async fn run(&self, _: &str, _: &str, _: &BranchUpdate) -> Result<BranchOutcome> {
         bail!("this forge does not move branches")
+    }
+
+    async fn tag(&self, _: &str, _: &str, _: &TagCreation) -> Result<BranchOutcome> {
+        bail!("this forge does not create tags")
     }
 }
 
@@ -158,7 +236,7 @@ mod tests {
             message: "main moved".into(),
         };
         assert_eq!(
-            refused.event_data(&update),
+            RefRequest::Update(update.clone()).event_data(&refused),
             json!({
                 "job": "1", "target": "refs/heads/main", "source": "refs/heads/topic",
                 "ok": false, "code": "target_moved", "message": "main moved",
@@ -169,6 +247,35 @@ mod tests {
             to: "c".into(),
             source_deleted: true,
         };
-        assert_eq!(landed.event_data(&update)["sourceDeleted"], true);
+        assert_eq!(
+            RefRequest::Update(update).event_data(&landed)["sourceDeleted"],
+            true
+        );
+    }
+
+    #[test]
+    fn stored_requests_are_told_apart() {
+        let tag = RefRequest::Tag(TagCreation {
+            job: "1".into(),
+            name: "refs/tags/v1".into(),
+            commit: "a".repeat(40),
+            message: None,
+            principal: "acct_1".into(),
+            at_ms: 0,
+        });
+        let stored = serde_json::to_string(&tag).expect("JSON");
+        let read: RefRequest = serde_json::from_str(&stored).expect("read back");
+        assert_eq!(read, tag);
+        assert_eq!(tag.event_kind(), "git.tagged");
+        assert_eq!(
+            tag.event_data(&BranchOutcome::Tagged),
+            json!({"job": "1", "name": "refs/tags/v1", "commit": "a".repeat(40), "ok": true})
+        );
+        // As updates were stored before there were tags.
+        let update = r#"{"job":"2","target":"refs/heads/main","expected_target":"a",
+            "source":"refs/heads/topic","expected_source":"b","strategy":"rebase",
+            "message":null,"delete_source":false,"principal":"acct_1","at_ms":0}"#;
+        let read: RefRequest = serde_json::from_str(update).expect("an update");
+        assert!(matches!(read, RefRequest::Update(_)));
     }
 }

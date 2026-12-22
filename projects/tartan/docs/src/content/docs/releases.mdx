@@ -1,0 +1,74 @@
+---
+title: Releases
+description: Release a repository or one of its projects, with notes written from the commits and a Git tag.
+sidebar:
+  order: 9.45
+---
+
+Releases (`releases.tartan.rawkode.academy`) gives a repository, and each [project](/projects/) in it, its own list of releases. A release is a version, its notes and a Git tag. It adds a **Releases** tab, a page for each release and a card with the latest one on the overview. The forge creates the tags; everything else is this extension.
+
+## Install it
+
+Add it to the repository's `tartan.cue`. The operator must publish the module and list it in the forge's `modules`.
+
+```cue
+package tartan
+
+extensions: "releases.tartan.rawkode.academy": {
+	version: "0.1.0"
+	settings: {}
+}
+```
+
+For one project, put the same lines in the `tartan.cue` of the project's own directory. For every project, put them under `projects` in the root one. Each installation has its own versions and only knows its own tags.
+
+| Setting | Default | Does |
+| --- | --- | --- |
+| `tag` | `v{version}` on a repository, `{project}/v{version}` on a project | names the Git tag of a version |
+| `branch` | `main` | the branch releases are made from |
+
+Tags that match `tag` when you install it become releases too. Their notes start empty; **Write notes from commits** fills them.
+
+## Make one
+
+1. In **Releases**, select **New release**. The version is filled in for you if you leave it empty.
+2. Read the draft's notes and change what you like. If the branch has moved on, the page offers to move the draft to its tip.
+3. Select **Publish**.
+
+Publishing asks the forge for an annotated tag whose message is the notes. It takes a moment, and the page updates when it finishes. If the tag exists already or something refuses it, the release stays a draft and the page says why.
+
+You can also push the tag yourself. A tag such as `v1.2.0` publishes that version's draft, or a new release if there is none. Deleting the tag turns the release back into a draft.
+
+## Versions and notes
+
+Versions follow [Semantic Versioning](https://semver.org). A version such as `1.2.0-rc.1` is a pre-release and never becomes the latest.
+
+Notes and the next version come from the commits since the previous release. On a project only commits that touch its directory count. Commits written as [Conventional Commits](https://www.conventionalcommits.org) are grouped:
+
+| Commit | In the notes | Next version from `1.2.3` |
+| --- | --- | --- |
+| `feat!: …` or a `BREAKING CHANGE:` line | Breaking changes | `2.0.0` |
+| `feat: …` | Features | `1.3.0` |
+| `fix: …`, `perf: …` | Fixes, Performance | `1.2.4` |
+| `chore: …`, `docs: …`, `test: …` and the like | left out | `1.2.4` |
+| anything else | Other changes | `1.2.4` |
+
+Before `1.0.0`, a breaking change raises the minor version. The first release is `0.1.0` unless you name another.
+
+## Files
+
+A release can list files, each with a name, an `https://` address and optionally a `sha256:` digest. The files stay where they are, such as in an [image registry](/images/) or a bucket. Tartan does not store them.
+
+## Withdraw one
+
+If nobody should use a release, select **Withdraw** and say why. Its page then opens with a warning, and the one before it becomes the latest. The tag stays, because people may depend on it. **Restore** undoes this.
+
+Anyone who can read the repository can read its releases, drafts included. Everything else needs the `write` right.
+
+## From an agent or a pipeline
+
+The extension's tools are `list`, `get`, `latest`, `unreleased`, `draft`, `edit`, `write_notes`, `update`, `publish`, `discard`, `withdraw`, `restore`, `attach` and `detach`. `publish` answers before the tag exists: call `get` until the state is `published`, or `draft` with a `problem`. Pass `expected_commit`, the commit you reviewed, so that a draft that has moved is not published.
+
+## Events
+
+Other extensions can subscribe to `x.releases.tartan.rawkode.academy.release.published` and `.release.updated`. Each carries the whole release, the `action` that changed it and who did it.

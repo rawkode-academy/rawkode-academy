@@ -148,6 +148,9 @@ interface host {
   log: func(level: level, msg: string);
   // Installation config (settings form).
   config: func() -> json;
+  // Where this is installed, also in events and timers, which have no slot-context:
+  // {repositoryPath, project: {name, root} | null}, as in `slot-context.extra`.
+  installation: func() -> json;
   now-ms: func() -> u64;
   random: func(len: u32) -> list<u8>;
   ulid: func() -> string;
@@ -175,8 +178,10 @@ interface calls {
 }
 
 // Git in the installation's repository. `permissions.git` in the manifest names what it may do:
-// `read` for `resolve` and `is-ancestor`, `update` for `update`. Only a repository's own installation gets
-// `update`; a project's does not, because a branch belongs to the whole repository.
+// `read` for `resolve`, `is-ancestor` and `commits`, `update` for `update`, `tag` for
+// `create-tag`. Only a repository's own installation gets `update`; a project's does not,
+// because a branch belongs to the whole repository. A project may create tags: a new one
+// changes nothing that others rely on.
 interface git {
   use types.{error};
 
@@ -215,6 +220,50 @@ interface git {
   // `source_moved`, `conflict`, `not_fast_forward`, `merge_commits`, `empty`, `refused` or
   // `failed`.
   update: func(request: update-request) -> result<_, error>;
+
+  // `job` is as in `update-request`. `name` is the full ref (`refs/tags/v1.0.0`) and `commit`
+  // the commit it names. With a `message` the tag is annotated.
+  record tag-request {
+    job: string,
+    name: string,
+    commit: string,
+    message: option<string>,
+  }
+
+  // Creates a tag, buffered and run like `update` and with the same rights. A tag that exists
+  // is never moved. The host then sends this installation `git.tagged`, at least once per job:
+  // {job, name, commit, ok: true} or {job, name, commit, ok: false, code, message}, where
+  // `code` is `tag_exists`, `commit_missing`, `refused` or `failed`.
+  create-tag: func(request: tag-request) -> result<_, error>;
+
+  record commit {
+    id: string,
+    // Jujutsu's change id, when the commit records one.
+    change-id: option<string>,
+    author: string,
+    // When it was committed.
+    time-ms: u64,
+    message: string,
+  }
+
+  // What `commits` lists: those that `until` has and `since` (everything, for none) lacks. With
+  // a `path`, only commits that changed something under that directory or file. `limit` is at
+  // most 500.
+  record commit-query {
+    since: option<string>,
+    until: string,
+    path: option<string>,
+    limit: u32,
+  }
+
+  record commit-list {
+    commits: list<commit>,
+    // There are more, or the host stopped looking.
+    truncated: bool,
+  }
+
+  // Newest first. `since` and `until` are full commit ids.
+  commits: func(query: commit-query) -> result<commit-list, error>;
 }
 
 world extension {

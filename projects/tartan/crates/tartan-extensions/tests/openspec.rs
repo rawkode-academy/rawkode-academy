@@ -42,6 +42,7 @@ async fn openspec_tab_renders_the_repository_layout() -> Result<()> {
     let env = || CallEnvironment {
         sql: Arc::new(NoStorage),
         config: "{}".into(),
+        installation: "{}".to_owned(),
         limits: CallLimits::default(),
         label: package.manifest.id.clone(),
         caller: None,

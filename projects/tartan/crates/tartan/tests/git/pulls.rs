@@ -19,27 +19,31 @@ extensions: "pulls.tartan.rawkode.academy": {
 }
 "#;
 
-struct World<'a> {
-    http: &'a Client,
-    base: &'a str,
-    work: &'a Path,
-    url: String,
-    auth: String,
+/// A repository in the test's forge, its work tree and one extension on it.
+#[derive(Clone)]
+pub(super) struct World<'a> {
+    pub extension: &'static str,
+    pub repo: &'static str,
+    pub http: &'a Client,
+    pub base: &'a str,
+    pub work: &'a Path,
+    pub url: String,
+    pub auth: String,
 }
 
 impl World<'_> {
-    async fn git(&self, args: &[&str]) -> String {
+    pub async fn git(&self, args: &[&str]) -> String {
         run(self.work, "git", args).await
     }
 
-    async fn commit(&self, file: &str, text: &str, message: &str) -> String {
+    pub async fn commit(&self, file: &str, text: &str, message: &str) -> String {
         std::fs::write(self.work.join(file), text).expect("write");
         self.git(&["add", "."]).await;
         self.git(&["commit", "--quiet", "-m", message]).await;
         self.git(&["rev-parse", "HEAD"]).await
     }
 
-    async fn push(&self, refspec: &str) {
+    pub async fn push(&self, refspec: &str) {
         self.git(&["-c", &self.auth, "push", "--quiet", &self.url, refspec])
             .await;
     }
@@ -53,18 +57,18 @@ impl World<'_> {
         listed.split('\t').next().unwrap_or_default().to_owned()
     }
 
-    async fn tool(&self, name: &str, body: Value) -> Value {
-        let path = format!("{REPO}/extensions/{ID}/tools/{name}");
+    pub async fn tool(&self, name: &str, body: Value) -> Value {
+        let path = format!("{}/extensions/{}/tools/{name}", self.repo, self.extension);
         api(self.http, self.base, &path, body).await
     }
 
     /// Waits until the pushed configuration has installed the extension.
-    async fn installed(&self) {
+    pub async fn installed(&self) {
         let start = Instant::now();
         loop {
             let listed = self
                 .http
-                .get(format!("{}{}/extensions", self.base, REPO))
+                .get(format!("{}{}/extensions", self.base, self.repo))
                 .bearer_auth(token())
                 .send()
                 .await
@@ -72,7 +76,7 @@ impl World<'_> {
                 .text()
                 .await
                 .expect("body");
-            if listed.contains(ID) {
+            if listed.contains(self.extension) {
                 return;
             }
             assert!(start.elapsed() < DEADLINE, "never installed: {listed}");
@@ -80,12 +84,12 @@ impl World<'_> {
         }
     }
 
-    async fn refused(&self, name: &str, body: Value, signed_in: bool) -> u16 {
+    pub async fn refused(&self, name: &str, body: Value, signed_in: bool) -> u16 {
         let mut request = self
             .http
             .post(format!(
-                "{}{}/extensions/{ID}/tools/{name}",
-                self.base, REPO
+                "{}{}/extensions/{}/tools/{name}",
+                self.base, self.repo, self.extension
             ))
             .json(&body);
         if signed_in {
@@ -134,6 +138,8 @@ pub(super) async fn pulls(
     )
     .await;
     let world = World {
+        extension: ID,
+        repo: REPO,
         http,
         base,
         work: &work,

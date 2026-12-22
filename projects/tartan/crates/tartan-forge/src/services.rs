@@ -106,6 +106,14 @@ pub trait GitObjectReader: Send + Sync {
         head: &str,
     ) -> Result<bool>;
 
+    /// The commits of `range` in `owner/name`, newest first.
+    async fn commits(
+        &self,
+        owner: &str,
+        name: &str,
+        range: &crate::CommitRange,
+    ) -> Result<crate::CommitPage>;
+
     /// Paths changed since the first parent.
     async fn changed_paths(&self, owner: &str, name: &str, commit: &str) -> Result<Vec<String>>;
 }
@@ -223,6 +231,17 @@ pub trait GitHost: Send + Sync {
         ancestor: &str,
         head: &str,
     ) -> Result<bool>;
+
+    /// The commits of `range` in `owner/name`, newest first. A host without objects refuses.
+    async fn commits(
+        &self,
+        owner: &str,
+        name: &str,
+        range: &crate::CommitRange,
+    ) -> Result<crate::CommitPage> {
+        let _ = (owner, name, range);
+        anyhow::bail!("this Git host does not list commits")
+    }
 
     /// A read of the Git host's browsing API for `owner/name`: `rest` is the path after the
     /// repository's API base (such as `tree/<sha>/src`), `query` its query string, and
@@ -406,6 +425,15 @@ impl<T: GitHost + ?Sized> GitHost for Arc<T> {
         (**self).is_ancestor(owner, name, ancestor, head).await
     }
 
+    async fn commits(
+        &self,
+        owner: &str,
+        name: &str,
+        range: &crate::CommitRange,
+    ) -> Result<crate::CommitPage> {
+        (**self).commits(owner, name, range).await
+    }
+
     async fn browse(
         &self,
         owner: &str,
@@ -555,6 +583,15 @@ impl<T: GitHost + ?Sized> GitObjectReader for T {
         head: &str,
     ) -> Result<bool> {
         GitHost::is_ancestor(self, owner, name, ancestor, head).await
+    }
+
+    async fn commits(
+        &self,
+        owner: &str,
+        name: &str,
+        range: &crate::CommitRange,
+    ) -> Result<crate::CommitPage> {
+        GitHost::commits(self, owner, name, range).await
     }
 
     async fn changed_paths(&self, owner: &str, name: &str, commit: &str) -> Result<Vec<String>> {

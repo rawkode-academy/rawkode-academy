@@ -86,8 +86,14 @@ pub trait GitAccess: Send + Sync {
     /// Whether `ancestor` is `commit` or in its history.
     async fn is_ancestor(&self, ancestor: &str, commit: &str) -> Result<bool>;
 
+    /// The commits `query.until` has and `query.since` lacks, newest first.
+    async fn commits(&self, query: &crate::GitCommitQuery) -> Result<crate::GitCommitList>;
+
     /// Why this call may not move a branch, or `None` when it may.
     fn update_refusal(&self) -> Option<String>;
+
+    /// Why this call may not create a tag, or `None` when it may.
+    fn tag_refusal(&self) -> Option<String>;
 }
 
 /// The prefix of every table the host keeps in an installation's database.

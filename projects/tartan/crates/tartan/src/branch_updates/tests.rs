@@ -104,7 +104,7 @@ fn path(path: &Path) -> String {
 fn code(outcome: &BranchOutcome) -> Option<RefusalCode> {
     match outcome {
         BranchOutcome::Refused { code, .. } => Some(*code),
-        BranchOutcome::Landed { .. } => None,
+        BranchOutcome::Landed { .. } | BranchOutcome::Tagged => None,
     }
 }
 
@@ -249,4 +249,62 @@ fn a_replayed_commit_keeps_its_change_id_and_loses_its_signature() {
     let conflict =
         b"tree 1\njj:trees 1 2 3\nauthor A <a@x> 1 +0000\ncommitter C <c@x> 2 +0100\n\nx";
     assert_eq!(replayed(conflict, "t", "p", 0).expect("a commit"), None);
+}
+
+#[tokio::test]
+async fn a_tag_is_created_once_and_never_moved() {
+    let host = Host::new();
+    host.git(
+        &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        "host.git",
+    );
+    let copy = Copy {
+        dir: host.dir.path().join("copy.git"),
+        url: path(&host.dir.path().join("host.git")),
+        headers: Vec::new(),
+    };
+    let mut tag = TagCreation {
+        job: "1".into(),
+        name: "refs/tags/web/v1.0.0".into(),
+        commit: host.tip("main"),
+        message: Some("web 1.0.0".into()),
+        principal: "acct_1".into(),
+        at_ms: 1_800_000_000_500,
+    };
+    let created = copy.tag(&tag).await.expect("runs");
+    assert_eq!(created, BranchOutcome::Tagged);
+    let shown = host.git(
+        &[
+            "for-each-ref",
+            "--format=%(objecttype)|%(*objectname)|%(taggername)|%(taggeremail)|%(contents:subject)",
+            "refs/tags",
+        ],
+        "host.git",
+    );
+    assert_eq!(
+        shown,
+        format!(
+            "tag|{}|Tartan|<acct_1@tartan.invalid>|web 1.0.0",
+            tag.commit
+        )
+    );
+    // The answer was lost, and the update runs again.
+    assert_eq!(copy.tag(&tag).await.expect("runs"), BranchOutcome::Tagged);
+
+    tag.commit = host.tip("topic");
+    let moved = copy.tag(&tag).await.expect("runs");
+    assert_eq!(code(&moved), Some(RefusalCode::TagExists));
+
+    tag.name = "refs/tags/plain".into();
+    tag.message = None;
+    assert_eq!(copy.tag(&tag).await.expect("runs"), BranchOutcome::Tagged);
+    assert_eq!(
+        host.git(&["rev-parse", "refs/tags/plain"], "host.git"),
+        tag.commit
+    );
+
+    tag.name = "refs/tags/gone".into();
+    tag.commit = "d".repeat(40);
+    let missing = copy.tag(&tag).await.expect("runs");
+    assert_eq!(code(&missing), Some(RefusalCode::CommitMissing));
 }

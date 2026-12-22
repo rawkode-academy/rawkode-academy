@@ -27,7 +27,10 @@ mod package;
 mod runtime;
 mod sql;
 
-pub use crate::bindings::git::{Strategy as GitStrategy, UpdateRequest as GitUpdate};
+pub use crate::bindings::git::{
+    Commit as GitCommit, CommitList as GitCommitList, CommitQuery as GitCommitQuery,
+    Strategy as GitStrategy, TagRequest as GitTag, UpdateRequest as GitUpdate,
+};
 pub use crate::bindings::types::{
     Actor, ActorKind, EntityRef, Error as ExtensionError, Event, GateDecision, InstallMode,
     SlotContext, Verdict,

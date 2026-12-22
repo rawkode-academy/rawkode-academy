@@ -117,6 +117,7 @@ fn env(sql: &Arc<MemorySql>, limits: CallLimits) -> CallEnvironment {
     CallEnvironment {
         sql: sql.clone(),
         config: "{}".to_owned(),
+        installation: "{}".to_owned(),
         limits,
         label: "issues.tartan.rawkode.academy@test".to_owned(),
         caller: None,
