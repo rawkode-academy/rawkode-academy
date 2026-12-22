@@ -88,7 +88,7 @@ extensions: "adr.tartan.rawkode.academy": {
 let build = extensions."cuenv-build.tartan.rawkode.academy"
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.5.1"
+	version: "0.5.2"
 	settings: {}
 }
 
@@ -98,3 +98,10 @@ projects: extensions: "cuenv-build.tartan.rawkode.academy": build
 // (shown under Mirrors on the repository's overview). Not forced: while pull requests still
 // merge on GitHub, a branch GitHub has moved past is reported as diverged, never overwritten.
 mirrors: github: url: "git@github.com:rawkode-academy/rawkode-academy.git"
+
+// Releases of the repository as a whole: a version, its notes and its Git tag (`v1.2.0`). A
+// project that releases on its own installs it in its own tartan.cue.
+extensions: "releases.tartan.rawkode.academy": {
+	version: "0.1.0"
+	settings: {}
+}
