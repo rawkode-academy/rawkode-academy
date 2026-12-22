@@ -8,6 +8,7 @@ import academy.rawkode.dern.core.ItemTypeInfo
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.feature.vaults.FieldGeneration
 import academy.rawkode.dern.feature.vaults.FieldGenerator
 import academy.rawkode.dern.feature.vaults.ItemEditorDependencies
@@ -68,7 +69,7 @@ class ItemEditorRouteTest {
         override suspend fun secretKeys(vault: String, kind: String, keys: Collection<String>) =
             keys.filterTo(LinkedHashSet()) { it != "username" }
 
-        override suspend fun save(vault: String, itemId: String?, input: RichItemInput) {
+        override suspend fun save(vault: String, edited: EditedItem?, input: RichItemInput) {
             saves += input
         }
     }
