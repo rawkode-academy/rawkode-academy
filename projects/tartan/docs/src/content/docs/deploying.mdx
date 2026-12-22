@@ -171,7 +171,7 @@ At startup the forge copies each listed module from its source into its registry
 - A version the registry holds is never replaced. If its source now serves other contents, the forge keeps its copy and logs the mismatch.
 - A source that cannot be reached is logged; the forge starts with the modules it holds and tries again at the next start.
 
-A module whose files include `tartan.json` is an extension. Its package becomes installable once it passes the checks in [Extensions](/extensions/#packages), and the forge's log records `package.published`. A module that fails them stays in the registry for `cue`, but its package is not available, and the log says why. No blob larger than 64 MiB is copied, and no module holding more than 64 MiB of files is registered.
+A module whose files include `tartan.json` is an extension. Its package becomes installable once it passes the checks in [Extensions](/extensions/#packages), and the forge's log records `package.published`. A module that fails them stays in the registry for `cue`, but its package is not available, and the log says why. While the actor engine does not answer, the forge keeps trying to register the packages, and repositories apply no configuration until it has. No blob larger than 64 MiB is copied, and no module holding more than 64 MiB of files is registered.
 
 Repositories apply configurations pushed while the sync runs once it has finished, so a module the deployment has just started to list is in the registry before any configuration needs it.
 

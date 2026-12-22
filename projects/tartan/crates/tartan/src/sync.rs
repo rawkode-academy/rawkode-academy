@@ -348,22 +348,23 @@ async fn register(
         )));
     }
     // At startup the sync runs while the actors are still coming up, so a forge actor that is
-    // not ready yet is waited for rather than leaving the package unavailable until the next
-    // start.
+    // not ready yet is waited for, however long that takes: repositories apply no
+    // configuration until the sync has finished, and a package left out would make every
+    // configuration that names it refused until the next start.
     let mut delay = REGISTER_FIRST_DELAY;
     loop {
         match register_package(targets.client, targets.extensions, &package).await {
             Ok(info) => return Ok(Some(format!("{}@{}", info.id, info.version))),
             Err(RegisterError::Conflict(reason)) => return Err(Registration::Mismatched(reason)),
-            Err(RegisterError::Unavailable(error)) if delay <= REGISTER_LAST_DELAY => {
-                tracing::info!(module = %module, error = format!("{error:#}"), "registering again shortly");
+            Err(RegisterError::Unavailable(error)) => {
+                tracing::warn!(module = %module, error = format!("{error:#}"), "registering again shortly");
                 tokio::select! {
                     () = cancel.cancelled() => {
                         return Err(Registration::Refused("module sync cancelled".to_owned()));
                     }
                     () = tokio::time::sleep(delay) => {}
                 }
-                delay *= 2;
+                delay = (delay * 2).min(REGISTER_LAST_DELAY);
             }
             Err(error) => return Err(Registration::Refused(error.to_string())),
         }
@@ -371,9 +372,9 @@ async fn register(
 }
 
 /// The wait before registering a package again after the forge was unavailable; it doubles up
-/// to [`REGISTER_LAST_DELAY`], about two minutes in all.
+/// to [`REGISTER_LAST_DELAY`].
 const REGISTER_FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
-const REGISTER_LAST_DELAY: std::time::Duration = std::time::Duration::from_secs(64);
+const REGISTER_LAST_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The files of a module's zip, by path.
 async fn module_files(
