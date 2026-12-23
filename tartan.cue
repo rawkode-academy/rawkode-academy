@@ -103,11 +103,28 @@ extensions: "adr.tartan.rawkode.academy": {
 let build = extensions."cuenv-build.tartan.rawkode.academy"
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.6.0"
+	version: "0.6.1"
 	settings: {}
 }
 
 projects: extensions: "cuenv-build.tartan.rawkode.academy": build
+
+// A pipeline that names one of these environments starts only from its branches, one run at a time,
+// and reaches its hosts besides those every run may. Infisical gives each environment's secrets to
+// the runs in it: see infrastructure/bootstrap.
+extensions: "environments.tartan.rawkode.academy": {
+	version: "0.1.0"
+	settings: environments: {
+		production: hosts: ["api.cloudflare.com"]
+		infrastructure: hosts: _infrastructureHosts
+		"infrastructure-plan": {
+			branches: ["*"]
+			hosts: _infrastructureHosts
+		}
+	}
+}
+
+_infrastructureHosts: ["api.cloudflare.com", "registry.terraform.io", "releases.hashicorp.com"]
 
 // Main, and the tags on it, are copied to GitHub after every push. A rebased main is copied too,
 // unless somebody else changed it on GitHub. The deploy key is in the repository's Settings.
