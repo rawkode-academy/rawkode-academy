@@ -422,11 +422,15 @@ private fun SpecFields(state: ItemEditorUiState, actions: ItemEditorActions) {
     val tertiary = fields.filter { it.tier == FieldTier.TERTIARY }
     primary.forEach { field -> key(field.key) { EditorFieldRow(field, state, actions) } }
     if (secondary.isNotEmpty()) {
-        TextButton(onClick = actions::toggleSecondary) { Text("${ItemEditorTexts.MORE_FIELDS} (${secondary.size})") }
+        TextButton(onClick = actions::toggleSecondary, contentPadding = PaddingValues(horizontal = 4.dp)) {
+            Text("${ItemEditorTexts.MORE_FIELDS} (${secondary.size})")
+        }
         if (state.secondaryExpanded) secondary.forEach { field -> key(field.key) { EditorFieldRow(field, state, actions) } }
     }
     if (tertiary.isNotEmpty() && (state.secondaryExpanded || secondary.isEmpty())) {
-        TextButton(onClick = actions::toggleTertiary) { Text("${ItemEditorTexts.LESS_COMMON_FIELDS} (${tertiary.size})") }
+        TextButton(onClick = actions::toggleTertiary, contentPadding = PaddingValues(horizontal = 4.dp)) {
+            Text("${ItemEditorTexts.LESS_COMMON_FIELDS} (${tertiary.size})")
+        }
         if (state.tertiaryExpanded) tertiary.forEach { field -> key(field.key) { EditorFieldRow(field, state, actions) } }
     }
 }

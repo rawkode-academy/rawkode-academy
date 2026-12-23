@@ -315,9 +315,11 @@ private fun Favourites(
         // Five fill the width; more of them scroll, with the next one showing.
         val shown = if (favourites.size > STRIP_TILES) STRIP_TILES + 0.4f else STRIP_TILES.toFloat()
         val width = maxOf((maxWidth - 24.dp) / shown, 66.dp).coerceAtMost(104.dp)
+        // Each tile is centred over its name: the first one starts where the rows' tiles do.
+        val start = (16.dp - (width - LocalDernMetrics.current.stripTile) / 2).coerceAtLeast(0.dp)
         LazyRow(
             modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 10.dp),
+            contentPadding = PaddingValues(start = start, end = 12.dp, top = 4.dp, bottom = 10.dp),
         ) {
             items(favourites, key = { "${it.vault}\u0000${it.itemId}" }) { item ->
                 Column(
