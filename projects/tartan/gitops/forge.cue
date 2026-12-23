@@ -133,6 +133,8 @@ ci: {
 			"static.crates.io:443",
 			"static.rust-lang.org:443",
 			"registry.npmjs.org:443",
+			// Jobs read their secrets there, signed in with the identity the forge gives them.
+			"app.infisical.com:443",
 			"github.com:443",
 			"codeload.github.com:443",
 			"objects.githubusercontent.com:443",
