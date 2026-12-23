@@ -7,7 +7,7 @@ sidebar:
 
 A forge holds one tree. Its top level holds groups and repositories, a group holds groups and repositories, and a repository holds nothing. A node's path is its ancestors' slugs and its own, joined by `/`: `acme/platform/api` is the repository `api` in the group `platform` in the top-level group `acme`, and `notes` is a repository at the top level.
 
-A slug is 1 to 64 lowercase letters, digits and `-`, and does not start or end with `-`. Slugs are unique among one parent's children, groups and repositories together. The tree has no depth limit, and a path is at most 1024 bytes. Nodes are never renamed or moved, so a path keeps naming the same node until it is deleted ([Deleting](#deleting)).
+A slug is 1 to 64 lowercase letters, digits and `-`, and does not start or end with `-`. Slugs are unique among one parent's children, groups and repositories together. The tree has no depth limit, and a path is at most 1024 bytes. A forge owner can [rename and move](#renaming-and-moving) groups and repositories, so a path can change. A node's `id` never does.
 
 ## The tree API
 
@@ -19,6 +19,7 @@ A slug is 1 to 64 lowercase letters, digits and `-`, and does not start or end w
 | `POST /-/api/tree` | creates a top-level group or repository from `{"kind": "group" \| "repo", "slug": …}` |
 | `POST /-/api/tree/<group path>` | creates a group or repository in that group |
 | `DELETE /-/api/tree/<path>` | deletes the repository, or the empty group, there (204) |
+| `POST /-/api/moves/preview`, `POST /-/api/moves` | shows or starts a [rename or move](#renaming-and-moving) |
 
 ```sh
 curl -X POST -H "Authorization: Bearer $TOKEN" localhost:8080/-/api/tree \
@@ -50,9 +51,50 @@ A repository's resources follow its path after `/-/`, which no path contains bec
 
 A node and every listing of it carry its `image` when it has one; without it, the web shows its initial on a woven tile. Images are configuration, files committed in the repository and named in CUE, never set through the web or the API: a repository's is `image` in its applied [configuration](/configuration/#repository-image), and a cuenv project's (in `-/projects`) is `image` in the project's own `tartan.cue`. `image` is where to read the file: `/-/api/tree/<repo path>/-/code/blob/<commit>/<path>?raw`, served with its image type. Groups have no image.
 
+## Renaming and moving
+
+Forge owners rename and move a group or repository on its **Settings** tab, with **Rename** and **Move**. A repository can also move below its own old address: `academy` can become `academy/monorepo`, and `academy` is then a group. Groups that are missing on the way are created. The dialog first shows every address that would change, the groups it would create or delete and how many builds it would wait for.
+
+What moves keeps its id, and everything that belongs to it:
+
+- A repository keeps its Git history, issues, pull requests, builds, settings, access, mirrors and mirror keys. Everything in a group goes with the group.
+- Access tokens limited to a repository or group, [placements](/placement/) and notifications follow to the new address. An extension learns it with its next call or event.
+- Open issues count toward the new groups.
+
+The old address stops working at once, and it is free for something else. There are no redirects. Change it yourself in Git remotes, in links, in anything that pulls an [image](/images/), whose name starts with the repository's path, and in MCP connections that name the repository.
+
+A move runs in these steps:
+
+1. The new address is kept free, and new builds of the repositories that move wait. Builds that already run finish first. Until then the Settings tab shows how many there are, and **Cancel** calls the move off.
+2. The addresses change, within seconds. A move that is interrupted, by a restart for example, goes on by itself. If a step fails, the Settings tab shows why, and it is tried again every few seconds.
+3. The builds that waited start.
+
+One move runs at a time, and what is moving can't be deleted. These moves are refused, with nothing changed:
+
+| Refused | Status |
+| --- | --- |
+| something else has the new address | 409 |
+| another move is running | 409 |
+| the new address is below a repository, or below the group itself | 400 |
+| the new address, or one below it, is invalid or longer than 1024 bytes | 400 |
+
+A group that a repository leaves stays, also when it is then empty. There is one exception: `academy/monorepo` can move back to `academy` when the group holds nothing else, and that group is then deleted. To undo a move, move it back.
+
+Only a forge owner who is signed in to the web can rename and move. Access tokens, `tt` and MCP are refused, also an owner's.
+
+| Request | Answer |
+| --- | --- |
+| `POST /-/api/moves/preview` with `{"from", "to"}` | `{"changes": [{"kind", "from", "to"}, …], "creates", "removes", "builds"}` |
+| `POST /-/api/moves` with `{"from", "to"}` | starts it (202) and answers the move: `{"id", "node_id", "kind", "from", "to", "by", "state", "builds", "error", "requested_at", "finished_at"}` |
+| `GET /-/api/moves/<id>` | the move; its `state` is `starting`, `waiting`, `moving`, `cancelling`, `done` or `cancelled` |
+| `GET /-/api/moves/active` | `{"move"}`: the one that has not ended, or `null` |
+| `DELETE /-/api/moves/<id>` | calls it off while it waits for builds; 409 once addresses change |
+
+The forge keeps a record of every move, with both addresses and who asked for it. The node records `repo.moved` or `group.moved` ([Events](/events/)).
+
 ## Deleting
 
-`DELETE /-/api/tree/<path>`, `tt repo delete <path>` or the **Delete** button on a repository (and on an empty group) removes the node. It cannot be undone:
+`DELETE /-/api/tree/<path>`, `tt repo delete <path>` or **Delete** on the **Settings** tab of a repository (and of an empty group) removes the node. It cannot be undone:
 
 - A repository goes with its Git history (the Git host deletes its storage) and with every installation's data, such as its issues and boards. Its installations stop receiving events and their actors are destroyed, its open issues stop counting toward its groups, and its Git host location is forgotten, so a late ref event for it is ignored.
 - A group goes only when it is empty: one that still holds groups or repositories answers 409, so delete what it holds first. Once a deletion starts, the group accepts no new children.

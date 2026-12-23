@@ -1187,6 +1187,8 @@ struct ForgeOptions<'a> {
     host: Option<Arc<dyn GitHost>>,
     mcp_origin: Option<&'a str>,
     runner: Option<Arc<dyn RunnerBackend>>,
+    /// The repositories that may run CI, every one when empty.
+    allowed_repos: Vec<String>,
 }
 
 impl Forge {
@@ -1226,7 +1228,7 @@ impl Forge {
                 identity_limits,
                 host,
                 mcp_origin,
-                runner: None,
+                ..ForgeOptions::default()
             },
         )
         .await
@@ -1244,6 +1246,23 @@ impl Forge {
         .await
     }
 
+    /// Starts a forge that runs CI on `runner`, for the repositories with these ids only.
+    pub async fn start_with_runner_for(
+        name: &str,
+        runner: Arc<dyn RunnerBackend>,
+        allowed_repos: Vec<String>,
+    ) -> Self {
+        Self::start_as(
+            name,
+            ForgeOptions {
+                runner: Some(runner),
+                allowed_repos,
+                ..ForgeOptions::default()
+            },
+        )
+        .await
+    }
+
     async fn start_as(name: &str, options: ForgeOptions<'_>) -> Self {
         let ForgeOptions {
             readers,
@@ -1251,7 +1270,11 @@ impl Forge {
             host,
             mcp_origin,
             runner,
+            mut allowed_repos,
         } = options;
+        if allowed_repos.is_empty() {
+            allowed_repos.push("*".to_owned());
+        }
         // Warnings show with a failing test's output.
         let _ = tracing_subscriber::fmt()
             .with_env_filter("warn")
@@ -1293,7 +1316,7 @@ impl Forge {
             ci_config: runner.is_some().then(|| CiDeploymentConfig {
                 max_concurrent: 10,
                 default_deadline_secs: 300,
-                allowed_repos: vec!["acme/*".to_owned()],
+                allowed_repos,
                 runner_image: Some(format!("runner.test/ci@sha256:{}", "0".repeat(64))),
                 cuenv_pin: None,
                 backend: CiBackendConfig::Disabled,

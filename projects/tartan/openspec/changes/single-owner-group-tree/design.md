@@ -83,7 +83,7 @@ The sidebar (`tree-navigation`) lazily loads one group's children per expansion 
 - [Event sources and types change for subscribers] → breaking and documented in the upgrade notes; history is renamed in place so a subscriber's cursor continues.
 - [Participant spam] → per-DID rate limit, no property setting, no tokens; the owner can set `participants` back to `"owners"` at any time, and participation requires signing in with a verified DID.
 - [Deep trees cost one actor call per level on every path resolution] → resolution is cached per request; creation depth is not limited, so a pathological tree is slow rather than broken. Revisit with a path index in the root group if it matters.
-- [Path permanence] → no rename or move means a wrongly named group stays; moves are a separate change.
+- [Path permanence] → no rename or move means a wrongly named group stays; moves are a separate change (`rename-and-move`, which replaces this).
 
 ## Testing the migration
 

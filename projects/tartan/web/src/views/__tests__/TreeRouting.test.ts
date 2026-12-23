@@ -25,6 +25,7 @@ describe("routes", () => {
 		["/tools/-/changes", "changes", { repo: "tools" }],
 		["/acme/api/-/issues/7", "extension-alias", { org: ["acme"], repo: "api", alias: "issues", rest: ["7"] }],
 		["/acme/api/-/x/issues.tartan.rawkode.academy/new", "extension", { org: ["acme"], repo: "api" }],
+		["/acme/platform/-/settings", "repo-settings", { org: ["acme"], repo: "platform" }],
 		["/-/settings", "settings", {}],
 	])("%s is %s", (path, name, params) => {
 		const resolved = router.resolve(path);
@@ -123,7 +124,8 @@ describe("pages", () => {
 		expect(identity.get("h1").text()).toContain("web");
 		expect(identity.find("button").exists()).toBe(false);
 		expect(actions.text()).toContain("Clone");
-		expect(actions.get("[data-testid=delete-repo]").text()).toBe("Delete");
+		expect(actions.text()).not.toContain("Delete");
+		expect(tabs).toContain("/acme/platform/web/-/settings");
 		expect(calls.filter((call) => call === "GET /-/api/tree/acme/platform/web")).toHaveLength(1);
 	});
 

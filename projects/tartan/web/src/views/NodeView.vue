@@ -2,6 +2,7 @@
 /**
  * A node of the tree at its path (`/acme/platform` or `/acme/platform/api`): the tree API says
  * whether it is a group, shown with its children, or a repository, shown with its overview.
+ * With `settings` either shows its settings instead (`/acme/platform/-/settings`).
  */
 import { computed, defineAsyncComponent, watch } from "vue";
 import MissingNotice from "../components/ui/MissingNotice.vue";
@@ -21,7 +22,7 @@ const RepoLayout = defineAsyncComponent({
 	delay: 0,
 });
 
-const props = defineProps<{ path: string }>();
+const props = defineProps<{ path: string; settings?: boolean }>();
 
 const node = useResource((signal) => nodeRead.take(signal, props.path), [() => props.path, () => settings.sandbox]);
 /** The node, once the one loaded is the one asked for. */
@@ -43,7 +44,7 @@ const repoInfo = computed(() => current.value?.kind === "repo" ? repoFromNode(cu
 		:back-label="parent ? `Back to ${parent}` : 'All groups'"
 	/>
 	<ProblemAlert v-else-if="node.error.value" :error="node.error.value" @retry="node.reload()" />
-	<GroupView v-else-if="current?.kind === 'group'" :path="props.path" :node="current" @changed="node.reload()" />
-	<RepoLayout v-else-if="repoInfo" :org="place.org" :repo="place.repo" :resolved="repoInfo" overview />
+	<GroupView v-else-if="current?.kind === 'group'" :path="props.path" :node="current" :settings="props.settings" @changed="node.reload()" />
+	<RepoLayout v-else-if="repoInfo" :org="place.org" :repo="place.repo" :resolved="repoInfo" :overview="!props.settings" :settings="props.settings" />
 	<Skeleton v-else :rows="3" variant="page" />
 </template>

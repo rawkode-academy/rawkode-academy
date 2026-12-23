@@ -12,6 +12,6 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" localhost:8080/-/api/placements \
   -d '{"target": "group/big", "pool": "dedicated"}'
 ```
 
-`target` is `group/<path>` (the group and everything below it) or `repo/<path>` (one repository). The nearest placed ancestor wins: with `group/acme` on one pool and `group/acme/platform` on another, `acme/platform/api` is created in the second. Run gateway processes with `RIVET_POOL=dedicated` on the machines for that pool; they stay part of the same forge.
+`target` is `group/<path>` (the group and everything below it) or `repo/<path>` (one repository). The nearest placed ancestor wins: with `group/acme` on one pool and `group/acme/platform` on another, `acme/platform/api` is created in the second. Run gateway processes with `RIVET_POOL=dedicated` on the machines for that pool; they stay part of the same forge. A placement follows a group or repository that is [renamed or moved](/tree/#renaming-and-moving). Its actors stay in the pool they were created in.
 
 A placement applies when actors are created. Actors that already exist stay where they are.

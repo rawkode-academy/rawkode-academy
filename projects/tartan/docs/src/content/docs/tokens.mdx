@@ -32,7 +32,7 @@ You can hold at most 50 tokens that have not expired or been revoked.
 | `repos` | optional: repository paths and `<group>/*` prefixes |
 | `expires_in_days` | 1 to 365 |
 
-`repos` lists repository paths (`acme/platform/api`, or a top-level `notes`) and group prefixes (`acme/platform/*`, every repository at any depth below `acme/platform`). A token with `repos` works only on routes addressed to a listed repository, and for reads also on the groups above it. It is refused on every other route, including the top-level listing, creating groups and repositories, placements and the forge-wide event stream; `GET /-/api/me` and `GET /-/api/people` are the exceptions.
+`repos` lists repository paths (`acme/platform/api`, or a top-level `notes`) and group prefixes (`acme/platform/*`, every repository at any depth below `acme/platform`). A token with `repos` works only on routes addressed to a listed repository, and for reads also on the groups above it. It is refused on every other route, including the top-level listing, creating groups and repositories, placements and the forge-wide event stream; `GET /-/api/me` and `GET /-/api/people` are the exceptions. When a listed repository or group [gets another address](/tree/#renaming-and-moving), the token's list follows.
 
 The forge refuses an unknown scope, a malformed repository entry or an expiry outside 1 to 365 days with 400. In each repository a token can do at most what you can do there now, which for somebody who is not an owner is what the repository's [`access`](/access/) gives them. `admin` is only for owners.
 

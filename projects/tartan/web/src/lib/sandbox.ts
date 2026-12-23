@@ -18,12 +18,15 @@ import {
 	startRepository,
 } from "./sandbox/host.ts";
 import type { Notification } from "./notifications.ts";
+import { splitPath } from "./paths.ts";
 import type {
 	CommitSignature,
 	ConfigStatus,
 	Installation,
 	ProjectInfo,
 	Me,
+	MovePreview,
+	NodeMove,
 	PersonInfo,
 	PropertyDef,
 	PropertyValue,
@@ -331,9 +334,82 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 		return null;
 	};
 
+	/** The last move, which is done at once here. */
+	let lastMove: NodeMove | null = null;
+	/** Renames and moves, as the forge refuses and does them. */
+	const moves = (method: string, path: string, body: Input): Response => {
+		needs("admin");
+		if (method === "GET") {
+			if (path === "/-/api/moves/active") return json(200, { move: null });
+			if (lastMove && path === `/-/api/moves/${lastMove.id}`) return json(200, lastMove);
+			throw notFound("move");
+		}
+		const [from, to] = [String(body.from ?? ""), String(body.to ?? "")];
+		const parts = to.split("/").map(checkSlug);
+		const { org, repo: slug } = splitPath(from);
+		const top: SandboxGroup = { id: "root", groups: state.orgs, repos: state.repos };
+		const parent = org.split("/").filter(Boolean).reduce<SandboxGroup | undefined>((at, name) => at?.groups.get(name), top);
+		const group = parent?.groups.get(slug);
+		const repo = parent?.repos.get(slug);
+		if (!parent || (!group && !repo)) throw notFound(from);
+		if (from === to) throw new Refusal(400, `${from} is already there`);
+		if (group && to.startsWith(`${from}/`)) throw new Refusal(400, `${from} can't move into itself`);
+		const creates: string[] = [];
+		const into = (create: boolean): SandboxGroup | undefined => {
+			let at: SandboxGroup | undefined = top;
+			for (const [i, name] of parts.slice(0, -1).entries()) {
+				const here = parts.slice(0, i + 1).join("/");
+				if (at?.repos.has(name) && here !== from) throw new Refusal(409, `${here} is a repository`);
+				let next: SandboxGroup | undefined = at?.groups.get(name);
+				if (!next && create) {
+					next = { id: newId("grp"), groups: new Map(), repos: new Map() };
+					at!.groups.set(name, next);
+				} else if (!next) creates.push(here);
+				at = next;
+			}
+			return at;
+		};
+		const name = parts.at(-1)!;
+		const target = into(false);
+		if (target?.groups.has(name) || target?.repos.has(name)) throw new Refusal(409, `${to} already exists`);
+		if (path === "/-/api/moves/preview") {
+			const changes: MovePreview["changes"] = [{ kind: group ? "group" : "repo", from, to }];
+			const walk = (of: SandboxGroup, below: string) => {
+				for (const [name, sub] of of.groups) {
+					changes.push({ kind: "group", from: `${from}${below}/${name}`, to: `${to}${below}/${name}` });
+					walk(sub, `${below}/${name}`);
+				}
+				for (const name of of.repos.keys()) changes.push({ kind: "repo", from: `${from}${below}/${name}`, to: `${to}${below}/${name}` });
+			};
+			if (group) walk(group, "");
+			return json(200, { changes, creates, removes: [], builds: 0 } satisfies MovePreview);
+		}
+		parent.groups.delete(slug);
+		parent.repos.delete(slug);
+		const place = into(true)!;
+		if (group) place.groups.set(name, group);
+		if (repo) place.repos.set(name, { ...repo, slug: name });
+		const now = Date.now();
+		lastMove = {
+			id: newId("mov"),
+			node_id: group?.id ?? `${parent.id}/${slug}`,
+			kind: group ? "group" : "repo",
+			from,
+			to,
+			by: signedIn()?.account ?? "",
+			state: "done",
+			builds: 0,
+			error: null,
+			requested_at: now,
+			finished_at: now,
+		};
+		return json(202, lastMove);
+	};
+
 	const route = async (method: string, path: string, url: URL, body: Input): Promise<Response> => {
 		const answered = account(method, path, url, body);
 		if (answered) return answered;
+		if (path.startsWith("/-/api/moves")) return moves(method, path, body);
 		// The tree API: `/-/api/tree/<path>`, and a repository's resources after `/-/`, over the
 		// sandbox's tree of groups and repositories.
 		const raw = path.replace(/^\/-\/api\/?/, "").split("/").filter(Boolean);

@@ -5,7 +5,7 @@ sidebar:
   order: 4.2
 ---
 
-The forge is an OCI registry for its repositories. An image's name is a repository's path, optionally followed by sub-names: `forge.example.com/acme/api` and `forge.example.com/acme/api/worker` both belong to the repository `acme/api`. Anything that speaks the [OCI Distribution API](https://github.com/opencontainers/distribution-spec/blob/main/spec.md) works: `docker`, `podman`, `oras`, `crane`, `helm` and `flux`.
+The forge is an OCI registry for its repositories. An image's name is a repository's path, optionally followed by sub-names: `forge.example.com/acme/api` and `forge.example.com/acme/api/worker` both belong to the repository `acme/api`. When the repository is [renamed or moved](/tree/#renaming-and-moving), its images have the new name at once and the old one stops working. Anything that speaks the [OCI Distribution API](https://github.com/opencontainers/distribution-spec/blob/main/spec.md) works: `docker`, `podman`, `oras`, `crane`, `helm` and `flux`.
 
 ## Logging in
 

@@ -12,6 +12,8 @@ use rivetkit::{Handler, action};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::actors::group::NodeInfo;
+use crate::actors::group::moves::Relocate;
 use crate::actors::installations::{
     self, Applied, INSTALLATIONS_SCHEMA, InstallationInfo, InstallationQuery, ListInstallations,
     Packages, Plan,
@@ -332,6 +334,7 @@ crate::actors::action_set!(
         ChangeRevisions,
         ReconcileConfig,
         RefreshMain,
+        Relocate,
         DeleteRepo,
         Destroy,
     ]
@@ -458,7 +461,7 @@ impl Repo {
             )?
             .send(report)
             .await?;
-        rollup::mark_reported(ctx.sql(), version).await
+        rollup::mark_reported_to(ctx.sql(), version, ("node", &node.parent_id)).await
     }
 
     pub(crate) fn source(&self) -> String {
@@ -594,6 +597,73 @@ impl Handler<Adopt> for Repo {
             // A migrated repository is counted from its installations' own records.
             self.push_open_issues_later(&ctx);
             Ok(())
+        })
+        .await
+    }
+}
+
+impl Repo {
+    async fn relocate(self: &Arc<Self>, ctx: &Ctx<Self>, to: Relocate) -> Result<()> {
+        // A plan being written counts its revision from the one it read.
+        let _reconciling = self.reconciling.lock().await;
+        let (id, source) = (self.id.clone(), self.source());
+        let clone_url = services()?.clone_url(&to.path);
+        let known = crate::sql::run_tx(ctx.sql(), "relocate_repo", move |tx| async move {
+            let result = tx.execute("SELECT parent_id, path FROM node", None).await?;
+            let Some(row) = result.rows.first() else {
+                return Ok(false);
+            };
+            let (parent, from) = (text(row, 0)?, text(row, 1)?);
+            let path = to.path.to_string();
+            if parent == to.parent_id && from == path {
+                return Ok(true);
+            }
+            tx.execute(
+                "UPDATE node SET parent_id = ?, path = ?",
+                Some(vec![
+                    param_text(to.parent_id.as_str()),
+                    param_text(path.as_str()),
+                ]),
+            )
+            .await?;
+            if parent != to.parent_id {
+                rollup::report_again(&tx).await?;
+            }
+            // Every extension reads where it is installed again with its next call or event.
+            tx.execute(
+                "UPDATE installations
+                 SET revision = (SELECT MAX(revision) FROM installations) + 1",
+                None,
+            )
+            .await?;
+            if from != path {
+                let data = json!({
+                    "repo_id": id,
+                    "parent_id": to.parent_id,
+                    "from": from,
+                    "path": path,
+                    "clone_url": clone_url,
+                    "by": to.by,
+                });
+                append(&tx, &source, "repo.moved", data).await?;
+            }
+            Ok(true)
+        })
+        .await?;
+        if known {
+            self.outbox.flush_later(ctx, SubscriberSource::Forge);
+            self.push_open_issues_later(ctx);
+        }
+        Ok(())
+    }
+}
+
+impl Handler<Relocate> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Relocate) -> Result<Vec<NodeInfo>> {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", Relocate::NAME, async move {
+            self.relocate(&ctx, action).await?;
+            Ok(Vec::new())
         })
         .await
     }

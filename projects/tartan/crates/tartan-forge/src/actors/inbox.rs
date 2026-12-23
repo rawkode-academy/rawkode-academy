@@ -324,17 +324,21 @@ async fn file(
     if data.get("actor").and_then(Value::as_str) == Some(recipient) {
         return Ok(());
     }
-    let mut repo_path = None;
+    let (mut repo, mut repo_path) = (event.source.clone(), None);
     if event.source.starts_with("extension:") {
         if let Some(fields) = data.as_object_mut() {
             fields.remove("notify");
+        }
+        // Its address may be older than the repository's last move.
+        if let Some(id) = event.data["repo_id"].as_str() {
+            repo = format!("repo:{id}");
         }
         repo_path = event.data["path"].as_str().map(str::to_owned);
     }
     tx.execute(
         "INSERT OR IGNORE INTO notifications
          (recipient, source, seq, type, at_ms, data, reason, repo_path)
-         VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, (SELECT path FROM repos WHERE source = ?)))",
+         VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT path FROM repos WHERE source = ?), ?))",
         Some(vec![
             param_text(recipient),
             param_text(event.source.as_str()),
@@ -343,8 +347,8 @@ async fn file(
             param_integer(event.at_ms),
             param_text(data.to_string()),
             param_text(reason.as_str()),
+            param_text(repo),
             param_optional_text(repo_path),
-            param_text(event.source.as_str()),
         ]),
     )
     .await?;
@@ -362,6 +366,26 @@ async fn receive(tx: &SqliteTransaction, event: &Envelope) -> Result<()> {
                 Some(vec![
                     param_text(event.source.as_str()),
                     param_text(str_of("path")),
+                ]),
+            )
+            .await?;
+        }
+        "repo.moved" => {
+            tx.execute(
+                "INSERT INTO repos (source, path) VALUES (?, ?)
+                 ON CONFLICT (source) DO UPDATE SET path = excluded.path",
+                Some(vec![
+                    param_text(event.source.as_str()),
+                    param_text(str_of("path")),
+                ]),
+            )
+            .await?;
+            tx.execute(
+                "UPDATE notifications SET repo_path = ? WHERE repo_path = ? AND at_ms <= ?",
+                Some(vec![
+                    param_text(str_of("path")),
+                    param_text(str_of("from")),
+                    param_integer(event.at_ms),
                 ]),
             )
             .await?;

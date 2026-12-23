@@ -47,6 +47,35 @@ export type TreeNode =
 			children?: TreeChild[];
 	  };
 
+/** What a rename or move would change (`POST /-/api/moves/preview`). */
+export interface MovePreview {
+	/** The node first, then everything below it. */
+	changes: { kind: "group" | "repo"; from: string; to: string }[];
+	/** Groups it creates on the way. */
+	creates: string[];
+	/** Groups it deletes, because the node takes their address and they hold nothing else. */
+	removes: string[];
+	/** Running builds it would wait for. */
+	builds: number;
+}
+
+/** A group or repository on its way to another address (`GET /-/api/moves/<id>`). */
+export interface NodeMove {
+	id: string;
+	node_id: string;
+	kind: "group" | "repo";
+	from: string;
+	to: string;
+	by: string;
+	state: "starting" | "waiting" | "moving" | "cancelling" | "done" | "cancelled";
+	/** Running builds it waits for. */
+	builds: number;
+	/** Why the last attempt to go on failed; it is repeated. */
+	error: string | null;
+	requested_at: number;
+	finished_at: number | null;
+}
+
 /** A top-level group, as the views call it until they route by path. */
 export interface OrgSummary {
 	slug: string;

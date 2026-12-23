@@ -17,7 +17,7 @@ mod people;
 mod secrets;
 mod sessions;
 mod signatures;
-mod tokens;
+pub(crate) mod tokens;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -120,6 +120,9 @@ const SCHEMA: &str = "
         revoked_at INTEGER,
         revoked_by TEXT
     );
+    CREATE TABLE IF NOT EXISTS token_moves (
+        move_id TEXT PRIMARY KEY
+    );
     CREATE INDEX IF NOT EXISTS tokens_account ON tokens (account);
     CREATE INDEX IF NOT EXISTS tokens_expires ON tokens (expires_at);
     CREATE TABLE IF NOT EXISTS oauth_requests (
@@ -205,6 +208,7 @@ impl Actor for Identity {
         CreateToken,
         ListTokens,
         RevokeToken,
+        tokens::MoveTokens,
         AdminCreateToken,
         AdminListTokens,
         AdminRevokeToken,

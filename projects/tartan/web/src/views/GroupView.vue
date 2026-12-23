@@ -1,8 +1,13 @@
 <script setup lang="ts">
-/** A group: its subgroups and repositories, and, for owners, creating either. */
+/**
+ * A group: its subgroups and repositories, and, for owners, creating either. With `settings`,
+ * renaming, moving and deleting it instead.
+ */
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 import { css } from "styled-system/css";
+import { tabs as tabsRecipe } from "styled-system/recipes";
+import Alert from "../components/ds/Alert.vue";
 import Avatar from "../components/ds/Avatar.vue";
 import Badge from "../components/ds/Badge.vue";
 import Button from "../components/ds/Button.vue";
@@ -13,19 +18,18 @@ import Icon from "../components/ui/Icon.vue";
 import PageHeader from "../components/ui/PageHeader.vue";
 import { hasRight } from "../lib/account.ts";
 import { client } from "../lib/client.ts";
-import { nodeLocation } from "../lib/paths.ts";
+import { nodeLocation, repoParams, splitPath } from "../lib/paths.ts";
 import { treeNav } from "../lib/tree-nav.ts";
 import { notify } from "../lib/toast.ts";
 import type { TreeNode } from "../lib/types.ts";
 
-const DeleteNodeDialog = defineAsyncComponent(() => import("../components/DeleteNodeDialog.vue"));
-const props = defineProps<{ path: string; node: Extract<TreeNode, { kind: "group" }> }>();
+const NodeSettings = defineAsyncComponent(() => import("../components/settings/NodeSettings.vue"));
+const props = defineProps<{ path: string; node: Extract<TreeNode, { kind: "group" }>; settings?: boolean }>();
 const emit = defineEmits<{ changed: [] }>();
 const router = useRouter();
 
 const children = computed(() => props.node.children ?? []);
 const creating = ref<"group" | "repo" | null>(null);
-const deleting = ref(false);
 const toggle = (kind: "group" | "repo") => (creating.value = creating.value === kind ? null : kind);
 
 const create = async (slug: string) => {
@@ -59,6 +63,13 @@ const summary = computed(() =>
 	].filter(Boolean).join(", "),
 );
 
+/** The settings of this group; a group is addressed like a repository there. */
+const settingsLocation = computed(() => {
+	const { org, repo } = splitPath(props.path);
+	return { name: "repo-settings", params: repoParams(org, repo) };
+});
+
+const tabStyles = tabsRecipe();
 const styles = {
 	list: css({
 		bg: "bg.surface",
@@ -134,6 +145,7 @@ const styles = {
 		maxW: "22rem",
 	}),
 	chevron: css({ color: "fg.subtle", flexShrink: 0, display: { base: "none", md: "block" } }),
+	tabs: css({ mb: "6" }),
 	create: css({ mb: "6", maxW: "2xl" }),
 	eyebrow: css({ display: "flex", gap: "2", alignItems: "center", mb: "0.5", color: "fg.muted", fontSize: "sm" }),
 };
@@ -150,17 +162,29 @@ const styles = {
 				<Badge v-if="props.node.hosted_in" tone="neutral">pool {{ props.node.hosted_in }}</Badge>
 			</div>
 		</template>
-		<template v-if="hasRight('admin')" #actions>
+		<template v-if="hasRight('admin') && !props.settings" #actions>
 			<Button icon="org" :aria-expanded="creating === 'group'" @click="toggle('group')">New group</Button>
 			<Button icon="download" :to="{ name: 'import', query: { into: props.path } }">Import from GitHub</Button>
 			<Button variant="solid" icon="plus" :aria-expanded="creating === 'repo'" @click="toggle('repo')">New repository</Button>
-			<DeleteNodeDialog v-if="children.length === 0" v-model:open="deleting" :path="props.path" kind="group">
-				<template #trigger>
-					<Button variant="danger" icon="trash" data-testid="delete-group">Delete group</Button>
-				</template>
-			</DeleteNodeDialog>
 		</template>
 	</PageHeader>
+
+	<nav v-if="hasRight('admin')" :class="[tabStyles.list, styles.tabs]" aria-label="Group">
+		<RouterLink :to="nodeLocation(props.path)" :class="tabStyles.tab" :aria-current="props.settings ? undefined : 'page'">
+			<Icon name="org" :size="15" /> Overview
+		</RouterLink>
+		<RouterLink :to="settingsLocation" :class="tabStyles.tab" :aria-current="props.settings ? 'page' : undefined">
+			<Icon name="settings" :size="15" /> Settings
+		</RouterLink>
+	</nav>
+
+	<template v-if="props.settings">
+		<NodeSettings v-if="hasRight('admin')" :path="props.path" kind="group" :id="props.node.id" :empty="children.length === 0" />
+		<Alert v-else tone="info" title="Group settings are for owners only">
+			Renaming, moving and deleting a group is restricted to forge owners.
+		</Alert>
+	</template>
+	<template v-else>
 
 	<div v-if="creating && hasRight('admin')" :class="styles.create">
 		<CreateSlugForm
@@ -209,4 +233,5 @@ const styles = {
 			</li>
 		</ul>
 	</div>
+	</template>
 </template>

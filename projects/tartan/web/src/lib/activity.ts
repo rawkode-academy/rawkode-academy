@@ -138,6 +138,13 @@ export const describe = (event: ActivityEvent): ActivityLine => {
 				detail: problems.join("; ") || undefined,
 			};
 		}
+		case "repo.moved":
+			return {
+				icon: "repo",
+				tone: "neutral",
+				text: `moved this repository from ${str(d.from)} to ${str(d.path)}`,
+				actor: str(d.by) || undefined,
+			};
 		case "repo.ready":
 			return { icon: "repo", tone: "neutral", text: "Repository created" };
 		default: {

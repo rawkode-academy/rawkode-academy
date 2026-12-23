@@ -133,6 +133,7 @@ pub fn router(state: GatewayState) -> Router {
         .merge(crate::people_routes::routes())
         .merge(crate::notification_routes::routes())
         .merge(crate::tree_routes::routes())
+        .merge(crate::node_moves::routes())
         .merge(crate::ci_routes::global_routes())
         .merge(crate::import::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate))
@@ -276,6 +277,7 @@ pub(crate) async fn create_child(
         .send(CreateChild {
             kind,
             slug: slug.clone(),
+            for_move: None,
         })
         .await?;
     match reply {
@@ -286,6 +288,9 @@ pub(crate) async fn create_child(
         CreateChildReply::PathTooLong => Err(ApiError::BadRequest(
             "the path would be longer than 1024 bytes".to_owned(),
         )),
+        CreateChildReply::Reserved => Err(ApiError::Conflict(format!(
+            "something else is moving to {slug} here"
+        ))),
         CreateChildReply::Closed => {
             Err(ApiError::Conflict("the group is being deleted".to_owned()))
         }

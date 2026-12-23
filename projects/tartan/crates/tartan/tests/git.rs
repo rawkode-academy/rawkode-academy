@@ -366,7 +366,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         ci_config: Some(tartan_config::deployment::CiDeploymentConfig {
             max_concurrent: 2,
             default_deadline_secs: 300,
-            allowed_repos: vec!["acme/proposals".to_owned()],
+            allowed_repos: vec!["*".to_owned()],
             runner_image: Some("ghcr.io/acme/runner:latest".to_owned()),
             cuenv_pin: Some("v0.94.0".to_owned()),
             backend: tartan_config::deployment::CiBackendConfig::Disabled,

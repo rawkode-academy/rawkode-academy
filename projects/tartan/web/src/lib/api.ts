@@ -32,6 +32,8 @@ import type {
 	ImportPreview,
 	Installation,
 	IssueMove,
+	MovePreview,
+	NodeMove,
 	ProjectInfo,
 	AccessDifference,
 	ProjectImpact,
@@ -547,6 +549,17 @@ export const createClient = (options: ClientOptions) => {
 		 * empty group there (owners only). It cannot be undone.
 		 */
 		deleteNode: (path: string) => request<void>("DELETE", treePath(path), undefined, undefined, "admin"),
+		/** What renaming or moving the node at `from` to `to` would change, without doing it. */
+		previewMove: (from: string, to: string) =>
+			request<MovePreview>("POST", "/-/api/moves/preview", { from, to }, undefined, "admin"),
+		startMove: (from: string, to: string) => request<NodeMove>("POST", "/-/api/moves", { from, to }, undefined, "admin"),
+		getMove: (id: string, signal?: AbortSignal) =>
+			request<NodeMove>("GET", `/-/api/moves/${segment(id)}`, undefined, signal),
+		/** The move that has not ended, if there is one. */
+		activeMove: async (signal?: AbortSignal) =>
+			(await request<{ move: NodeMove | null }>("GET", "/-/api/moves/active", undefined, signal)).move,
+		/** Calls off a move that still waits for builds. */
+		cancelMove: (id: string) => request<NodeMove>("DELETE", `/-/api/moves/${segment(id)}`, undefined, undefined, "admin"),
 		/** Read the existing Tartan and GitHub main commits, without changing either. */
 		previewImport: (body: ImportRequest) => request<ImportPreview>("POST", "/-/api/imports/preview", body, undefined, "admin"),
 		startImport: (body: ImportRequest) => request<ImportJob>("POST", "/-/api/imports", body, undefined, "admin"),

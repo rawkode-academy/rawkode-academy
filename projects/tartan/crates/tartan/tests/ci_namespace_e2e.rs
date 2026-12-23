@@ -888,7 +888,7 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
     let ci_config = CiDeploymentConfig {
         max_concurrent: 2,
         default_deadline_secs: 900,
-        allowed_repos: vec!["rawkode/*".to_owned()],
+        allowed_repos: vec!["*".to_owned()],
         runner_image: Some(RUNNER_IMAGE.to_owned()),
         cuenv_pin: Some("0.91.0".to_owned()),
         backend: CiBackendConfig::Namespace(Box::new(NamespaceBackendConfig {

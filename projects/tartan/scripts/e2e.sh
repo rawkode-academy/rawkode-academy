@@ -181,6 +181,7 @@ cargo test -p tartan-extensions -- --include-ignored
 cargo test -p tartan --features dev-identity --test extensions -- --include-ignored
 cargo test -p tartan --features dev-identity --test subscriptions -- --include-ignored
 cargo test -p tartan --features dev-identity --test kanban -- --include-ignored
+cargo test -p tartan --features dev-identity --test moves_issues -- --include-ignored
 cargo test -p tartan --features dev-identity --test projects -- --include-ignored
 cargo test -p tartan --features dev-identity --test environments -- --include-ignored
 cargo test -p tartan --features dev-identity --test schedules -- --include-ignored

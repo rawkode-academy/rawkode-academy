@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** A repository: its header and tabs, and the identity and extensions its pages share. */
 import { compareProjects, projectOption } from "../lib/projects.ts";
-import { computed, nextTick, provide, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, provide, ref, watch } from "vue";
 import { RouterLink, RouterView, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { tabs as tabsRecipe } from "styled-system/recipes";
@@ -16,7 +16,6 @@ import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import CommandMenu from "../components/ext/CommandMenu.vue";
 import PageDialog from "../components/ext/PageDialog.vue";
-import DeleteNodeDialog from "../components/DeleteNodeDialog.vue";
 import { hasRight } from "../lib/account.ts";
 import RepoOverview from "./RepoOverview.vue";
 import { isNotFound } from "../lib/api.ts";
@@ -32,8 +31,9 @@ import { settings } from "../lib/settings.ts";
 import { treeNav } from "../lib/tree-nav.ts";
 import { ancestry, joinPath, nodeLocation, projectLocation, repoLocation, repoParams, scopeOf, unscope } from "../lib/paths.ts";
 
-/** `overview`: show the repository's overview (its path's own page) instead of a routed page. */
-const props = defineProps<{ org: string; repo: string; overview?: boolean; resolved?: RepoView }>();
+const RepoSettingsView = defineAsyncComponent(() => import("./RepoSettingsView.vue"));
+/** `overview` or `settings`: show that page of the repository instead of a routed one. */
+const props = defineProps<{ org: string; repo: string; overview?: boolean; settings?: boolean; resolved?: RepoView }>();
 const route = useRoute();
 const router = useRouter();
 
@@ -152,7 +152,6 @@ watch(
 const tabStyles = tabsRecipe();
 const cloneOpen = ref(false);
 const githubOpen = ref(false);
-const deleting = ref(false);
 /** Issues can be imported only into a repository that runs Issues. */
 const runsIssues = computed(() => {
 	const installed = project.value ? currentProject.value?.installations : extensions.data.value;
@@ -318,11 +317,6 @@ const styles = {
 						:to="{ name: 'import', query: { issues: joinPath(props.org, props.repo), project } }"
 						data-testid="import-issues"
 					>Import issues</Button>
-					<DeleteNodeDialog v-if="info.data.value && hasRight('admin')" v-model:open="deleting" :path="joinPath(props.org, props.repo)" kind="repo">
-						<template #trigger>
-							<Button size="sm" variant="danger" icon="trash" data-testid="delete-repo">Delete</Button>
-						</template>
-					</DeleteNodeDialog>
 				</div>
 			</div>
 			<div :class="styles.tabRow">
@@ -386,6 +380,7 @@ const styles = {
 				:refs="refs" :config="config" @refresh="refreshExtensions" />
 			<RepoOverview :config="config" :refs="refs" />
 		</template>
+		<RepoSettingsView v-else-if="props.settings" />
 		<RouterView v-else />
 		<PageDialog />
 	</template>

@@ -1258,7 +1258,7 @@ owners: [{OWNER:?}]
 ci: {{
 	max_concurrent: 4
 	default_deadline_secs: 600
-	allowed_repos: ["acme/app", "pilot/*"]
+	allowed_repos: ["01m9rnqh7xpjn7v7rm8d6a8tsp"]
 	runner_image: {digest_image:?}
 	cuenv_pin: "v0.27.1"
 	backend: namespace: {{
@@ -1281,9 +1281,20 @@ ci: {{
         let ci = loaded.ci.expect("ci");
         assert_eq!(ci.max_concurrent, 4);
         assert_eq!(ci.default_deadline_secs, 600);
-        assert!(ci.is_repo_allowed("repo_1", "acme/app"));
-        assert!(ci.is_repo_allowed("repo_2", "pilot/service"));
-        assert!(!ci.is_repo_allowed("repo_3", "other/service"));
+        assert!(ci.is_repo_allowed("01m9rnqh7xpjn7v7rm8d6a8tsp"));
+        assert!(!ci.is_repo_allowed("01m9rnqh7xpjn7v7rm8d6a8tsq"));
+        // An address stops being the repository's when it moves.
+        for address in ["acme", "acme/app", "acme/*"] {
+            write(
+                dir.path(),
+                "forge.cue",
+                &format!(
+                    "package forge\n\nowners: [{OWNER:?}]\nci: allowed_repos: [{address:?}]\n"
+                ),
+            );
+            let error = load(dir.path()).expect_err("an address").to_string();
+            assert!(error.contains("repository's id"), "{error}");
+        }
         assert_eq!(
             ci.backend,
             CiBackendConfig::Namespace(Box::new(NamespaceBackendConfig {

@@ -120,6 +120,14 @@ describe("requests", () => {
 		["listRepos", (c: ReturnType<typeof createClient>) => c.listRepos("acme"), "GET", "/-/api/tree/acme"],
 		["createRepo", (c: ReturnType<typeof createClient>) => c.createRepo("acme", "api"), "POST", "/-/api/tree/acme"],
 		["getRepo", (c: ReturnType<typeof createClient>) => c.getRepo("acme", "api"), "GET", "/-/api/tree/acme/api"],
+		[
+			"previewMove",
+			(c: ReturnType<typeof createClient>) => c.previewMove("acme/api", "acme/web"),
+			"POST",
+			"/-/api/moves/preview",
+		],
+		["startMove", (c: ReturnType<typeof createClient>) => c.startMove("acme/api", "acme/web"), "POST", "/-/api/moves"],
+		["cancelMove", (c: ReturnType<typeof createClient>) => c.cancelMove("01m"), "DELETE", "/-/api/moves/01m"],
 		["deleteNode", (c: ReturnType<typeof createClient>) => c.deleteNode("acme/api"), "DELETE", "/-/api/tree/acme/api"],
 		[
 			"listExtensions",

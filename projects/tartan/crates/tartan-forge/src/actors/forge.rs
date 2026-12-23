@@ -1,6 +1,8 @@
 //! The forge actor: one per forge. It records the root group, and owns the placement directory
 //! and the subscriber registry. On start it migrates an org-based forge to the tree (design D5).
 
+pub(crate) mod moves;
+
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -23,6 +25,8 @@ use crate::{Envelope, EventPattern, NodePath, Slug, group_handle, subscriber_han
 #[derive(Debug)]
 pub struct Forge {
     outbox: Arc<Outbox>,
+    // One move at a time.
+    moving: tokio::sync::Mutex<()>,
 }
 
 /// The source name of the forge's events.
@@ -269,13 +273,19 @@ impl Actor for Forge {
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
+        apply_schema(ctx.sql(), moves::SCHEMA).await?;
         Ok(Self {
             outbox: Outbox::new(SOURCE.to_owned()),
+            moving: tokio::sync::Mutex::new(()),
         })
     }
 
     async fn on_start(self: Arc<Self>, ctx: Ctx<Self>) -> Result<()> {
         self.flush_later(&ctx).await;
+        // A move that was under way goes on.
+        if moves::active_move(&ctx).await?.is_some() {
+            self.carry_on_later(&ctx);
+        }
         Ok(())
     }
 }
@@ -293,6 +303,11 @@ crate::actors::action_set!(
         PublishPackage,
         PackageQuery,
         ListPackages,
+        moves::PreviewMove,
+        moves::StartMove,
+        moves::MoveQuery,
+        moves::CancelMove,
+        moves::ContinueMove,
         ReadEvents,
         Flush,
     ]

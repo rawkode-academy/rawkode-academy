@@ -81,6 +81,8 @@ An installation receives events from the moment it is installed. A pattern with 
 | `repo.created` | group | a repository is created in the group, with its `path`, `parent_id` and `clone_url` |
 | `group.deleted` | group | an empty child group is deleted, with its `group_id`, `path` and `parent_id` |
 | `repo.deleted` | group | a repository in the group is deleted with its Git history and installations, with its `repo_id`, `path` and `parent_id` |
+| `group.moved` | group | the group got another address, itself or with a group above it, with its `group_id`, `parent_id`, `from`, `path` and `by`, the account that asked for it (see [Renaming and moving](/tree/#renaming-and-moving)) |
+| `repo.moved` | repo | the repository got another address, with its `repo_id`, `parent_id`, `from`, `path`, `clone_url` and `by` |
 | `forge.migrated` | forge | an org-based forge finished migrating to groups |
 | `repo.ready` | repo | the repository exists on the Git host |
 | `push.accepted` | repo | walgit committed a push |

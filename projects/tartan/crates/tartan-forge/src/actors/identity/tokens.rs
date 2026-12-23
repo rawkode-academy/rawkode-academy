@@ -18,6 +18,8 @@ use super::accounts::{account_for_owner, credential_facts};
 use super::secrets::{random_secret, sha256};
 use super::sessions::live_session;
 use super::{DAY_MS, Identity, SOURCE, is_display_text};
+use crate::NodeKind;
+use crate::actors::forge::moves::Moved;
 use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::event_log::append;
 use crate::services::services;
@@ -137,6 +139,83 @@ fn validate(request: TokenRequest) -> Result<Validated, TokenRefusal> {
 fn valid_repo_entry(entry: &str) -> bool {
     let path = entry.strip_suffix("/*").unwrap_or(entry);
     path.parse::<crate::NodePath>().is_ok()
+}
+
+/// Has the tokens that are limited to a group or repository follow it to its new address, so they
+/// neither lose it nor reach what is created at the old one. Repeating it changes nothing.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MoveTokens {
+    /// The move.
+    pub move_id: String,
+    /// What moved, and where to.
+    pub moved: Moved,
+}
+
+impl Action for MoveTokens {
+    type Output = ();
+
+    const NAME: &'static str = "moveTokens";
+}
+
+/// A token's list after a move, or `None` when it names nothing that moved.
+fn moved_entries(entries: &[String], moved: &Moved) -> Option<Vec<String>> {
+    let follow = |entry: &String| match entry.strip_suffix("/*") {
+        // Below a repository there is nothing to list.
+        Some(_) if moved.kind == NodeKind::Repo => None,
+        Some(group) => moved.follow(group).map(|group| format!("{group}/*")),
+        None => moved.follow(entry),
+    };
+    let mut changed = false;
+    let mut seen = BTreeSet::new();
+    let mut list = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let next = follow(entry);
+        changed |= next.is_some();
+        let next = next.unwrap_or_else(|| entry.clone());
+        if seen.insert(next.clone()) {
+            list.push(next);
+        }
+    }
+    changed.then_some(list)
+}
+
+impl Handler<MoveTokens> for Identity {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: MoveTokens) -> Result<()> {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", MoveTokens::NAME, async move {
+            crate::sql::run_tx(ctx.sql(), "move_tokens", move |tx| async move {
+                let first = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO token_moves (move_id) VALUES (?)",
+                        Some(vec![param_text(action.move_id)]),
+                    )
+                    .await?;
+                if first.changes == 0 {
+                    return Ok(());
+                }
+                let limited = tx
+                    .execute("SELECT id, repos FROM tokens WHERE repos IS NOT NULL", None)
+                    .await?;
+                for row in &limited.rows {
+                    let entries: Vec<String> = serde_json::from_str(&text(row, 1)?)?;
+                    let Some(entries) = moved_entries(&entries, &action.moved) else {
+                        continue;
+                    };
+                    tx.execute(
+                        "UPDATE tokens SET repos = ? WHERE id = ?",
+                        Some(vec![
+                            param_text(serde_json::to_string(&entries)?),
+                            param_text(text(row, 0)?),
+                        ]),
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
+            .await
+        })
+        .await
+    }
 }
 
 const TOKEN_COLUMNS: &str = "id, account, name, scopes, repos, created_at, expires_at, last_used_at, \
@@ -615,6 +694,29 @@ mod tests {
                 "{repos:?}"
             );
         }
+    }
+
+    #[test]
+    fn entries_follow_what_moved() {
+        let moved = |kind, from: &str, to: &str| super::Moved {
+            kind,
+            from: from.parse().expect("a path"),
+            to: to.parse().expect("a path"),
+        };
+        let list = |entries: &[&str]| entries.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>();
+        let nested = moved(NodeKind::Repo, "academy", "academy/monorepo");
+        let entries = list(&["academy", "academy/*", "academy-two"]);
+        assert_eq!(
+            super::moved_entries(&entries, &nested),
+            Some(list(&["academy/monorepo", "academy/*", "academy-two"]))
+        );
+        assert_eq!(super::moved_entries(&list(&["other"]), &nested), None);
+        let group = moved(NodeKind::Group, "acme/old", "acme/new");
+        let entries = list(&["acme/old/*", "acme/old/api", "acme/new/api", "acme/older"]);
+        assert_eq!(
+            super::moved_entries(&entries, &group),
+            Some(list(&["acme/new/*", "acme/new/api", "acme/older"]))
+        );
     }
 
     #[test]

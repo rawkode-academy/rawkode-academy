@@ -661,6 +661,8 @@ pub enum RouteClass {
     Permission(&'static str),
     /// Forge administration.
     Admin,
+    /// Forge administration that only a person who is signed in to the web may do.
+    AdminSession,
 }
 
 /// The class of `method` on `path` (relative to `/-/api`, as the router matched it), for routes
@@ -673,6 +675,8 @@ pub fn classify(method: &Method, path: &str) -> RouteClass {
             RouteClass::Sessions
         }
         "/tokens" | "/tokens/{id}" => RouteClass::Tokens,
+        // Addresses change for everybody, so an agent can't do it.
+        "/moves" | "/moves/preview" | "/moves/active" | "/moves/{id}" => RouteClass::AdminSession,
         "/people/{did}/signatures/{rkey}/refresh" => RouteClass::OwnDid,
         "/people" | "/people/resolve" => RouteClass::Read,
         // Only the caller's own notifications; marking them read changes nothing else.
@@ -937,9 +941,13 @@ pub async fn authenticate(
         RouteClass::Write => rights.write,
         RouteClass::Permission(permission) => principal.permissions.allow(permission),
         RouteClass::Admin => rights.admin,
+        RouteClass::AdminSession => rights.admin && principal.kind_name() == "browser",
     };
     if !allowed {
         let message = match class {
+            RouteClass::AdminSession if principal.kind_name() != "browser" => {
+                "only somebody signed in to the web may do this, not an access token or tt"
+            }
             RouteClass::Sessions | RouteClass::Tokens if principal.session_id().is_none() => {
                 "only a browser or CLI session may do this, not an access token"
             }
@@ -953,7 +961,9 @@ pub async fn authenticate(
             RouteClass::Write if rights.read => {
                 "read-only: changes need a permission that the repository's access gives"
             }
-            RouteClass::Admin if rights.read => "only forge owners can do this",
+            RouteClass::Admin | RouteClass::AdminSession if rights.read => {
+                "only forge owners can do this"
+            }
             _ => "this forge is private; ask an owner for access",
         };
         return forbidden(message);
@@ -1068,6 +1078,8 @@ mod tests {
             RouteClass::Sessions
         );
         assert_eq!(classify(&post, "/tokens"), RouteClass::Tokens);
+        assert_eq!(classify(&post, "/moves"), RouteClass::AdminSession);
+        assert_eq!(classify(&get, "/moves/{id}"), RouteClass::AdminSession);
         assert_eq!(classify(&post, "/notifications/read"), RouteClass::Read);
         assert_eq!(classify(&Method::PUT, "/ci/admissions"), RouteClass::Admin);
         assert_eq!(classify(&get, "/ci/admissions"), RouteClass::Admin);

@@ -5,6 +5,8 @@
 //! The registered actor name stays `org` (design D1): Rivet finds an actor by name and key, so
 //! a group migrated from an org keeps its repository list, event log and subscriber cursors.
 
+pub(crate) mod moves;
+
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -17,6 +19,9 @@ use crate::clients::TypedClientExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::actors::group::moves::{
+    AttachChild, DetachChild, ReleaseSlug, Relocate, ReopenGroup, ReserveSlug,
+};
 use crate::actors::repo::{Adopt as AdoptRepo, DeleteRepo, Init as InitRepo};
 use crate::actors::{Destroy, apply_schema, destroy_quietly, key_id, table_exists};
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, append, read};
@@ -74,14 +79,14 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Group => "group",
             Self::Repo => "repo",
         }
     }
 
-    fn parse(text: &str) -> Result<Self> {
+    pub(crate) fn parse(text: &str) -> Result<Self> {
         match text {
             "group" => Ok(Self::Group),
             "repo" => Ok(Self::Repo),
@@ -166,6 +171,9 @@ pub struct CreateChild {
     pub kind: NodeKind,
     /// The child's slug.
     pub slug: Slug,
+    /// The move that creates it, which may take the slug that was kept for it.
+    #[serde(default)]
+    pub for_move: Option<String>,
 }
 
 /// What a [`CreateChild`] came to.
@@ -180,6 +188,8 @@ pub enum CreateChildReply {
     PathTooLong,
     /// The group is being deleted; nothing was created.
     Closed,
+    /// The slug is kept for a node that is moving there; nothing was created.
+    Reserved,
 }
 
 impl Action for CreateChild {
@@ -249,9 +259,13 @@ impl Action for DeleteChild {
 }
 
 /// Closes a group for deletion if it has no children, after which it accepts none. Answers
-/// whether it is closed. Sent by its parent.
+/// whether it is closed and has none. Sent by its parent.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct CloseGroup {}
+pub struct CloseGroup {
+    /// A child that may still be there, because it is moving away and the group goes with that.
+    #[serde(default)]
+    pub leaving: Option<String>,
+}
 
 impl Action for CloseGroup {
     type Output = bool;
@@ -372,6 +386,12 @@ crate::actors::action_set!(
         DeleteChild,
         CloseGroup,
         ForgetLocation,
+        ReserveSlug,
+        ReleaseSlug,
+        ReopenGroup,
+        DetachChild,
+        AttachChild,
+        Relocate,
         Destroy,
     ]
 );
@@ -389,6 +409,7 @@ impl Actor for Group {
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
+        apply_schema(ctx.sql(), moves::SCHEMA).await?;
         apply_schema(ctx.sql(), ROLLUP_SCHEMA).await?;
         let id = key_id(ctx.key())?;
         let outbox = Outbox::new(group_source(&id));
@@ -437,7 +458,7 @@ impl Group {
         let Ok((parent, _)) = self.identity(ctx).await else {
             return Ok(());
         };
-        if let Some(parent) = parent {
+        if let Some(parent) = &parent {
             ctx.client()?
                 .get_typed::<Group>(
                     crate::actors::GROUP,
@@ -446,6 +467,7 @@ impl Group {
                 )?
                 .send(report)
                 .await?;
+            return rollup::mark_reported_to(ctx.sql(), version, ("grp", parent)).await;
         }
         rollup::mark_reported(ctx.sql(), version).await
     }
@@ -590,8 +612,36 @@ impl Group {
             }
         }
 
+        // The group may have moved meanwhile, after it told its children.
+        let (_, own) = self.identity(ctx).await?;
+        let slug = info
+            .slug()
+            .ok_or_else(|| anyhow::anyhow!("child path {} has no slug", info.path))?;
+        let mut event = info.clone();
+        event.path = own.child(slug)?;
+        if event.path != info.path {
+            event.clone_url = match info.kind {
+                NodeKind::Repo => Some(services()?.clone_url(&event.path)),
+                NodeKind::Group => None,
+            };
+            let relocate = Relocate {
+                parent_id: self.id.clone(),
+                path: event.path.clone(),
+                by: None,
+            };
+            match info.kind {
+                NodeKind::Group => {
+                    let child = group_handle(&client, &info.id, info.pool.clone())?;
+                    child.send(relocate).await?;
+                }
+                NodeKind::Repo => {
+                    let child = repo_handle(&client, &info.id, info.pool.clone())?;
+                    child.send(relocate).await?;
+                }
+            }
+        }
+
         let source = self.source();
-        let event = info.clone();
         crate::sql::run_tx(ctx.sql(), "finish_child", move |tx| async move {
             let slug = event
                 .slug()
@@ -734,17 +784,21 @@ impl Group {
                 NodeKind::Group => None,
             };
             // A concurrent create of the same slug keeps the first row, and a group closed for
-            // deletion takes none.
+            // deletion takes none. A slug kept for a move goes to that move alone.
             ctx.sql()
                 .execute(
                     "INSERT OR IGNORE INTO children (slug, kind, id, pool, git_location)
-                     SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM closed)",
+                     SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM closed)
+                       AND NOT EXISTS (
+                         SELECT 1 FROM reserved WHERE slug = ? AND move_id IS NOT ?)",
                     Some(vec![
                         param_text(action.slug.as_str()),
                         param_text(action.kind.as_str()),
                         param_text(id),
                         param_optional_text(pool),
                         param_optional_text(git_location),
+                        param_text(action.slug.as_str()),
+                        param_optional_text(action.for_move.clone()),
                     ]),
                 )
                 .await?;
@@ -752,6 +806,16 @@ impl Group {
         let Some(row) = self.child(&ctx, &own, &action.slug).await? else {
             if closed(&ctx).await? {
                 return Ok(CreateChildReply::Closed);
+            }
+            let kept = ctx
+                .sql()
+                .query(
+                    "SELECT 1 FROM reserved WHERE slug = ?",
+                    Some(vec![param_text(action.slug.as_str())]),
+                )
+                .await?;
+            if !kept.rows.is_empty() {
+                return Ok(CreateChildReply::Reserved);
             }
             bail!("{path} vanished while being created");
         };
@@ -1107,7 +1171,7 @@ impl Handler<DeleteChild> for Group {
                 match info.kind {
                     NodeKind::Group => {
                         let closed = crate::clients::existing_group_handle(&client, &info.id)?
-                            .send(CloseGroup {})
+                            .send(CloseGroup::default())
                             .await?;
                         if !closed {
                             return Ok(DeleteChildReply::NotEmpty);
@@ -1190,17 +1254,27 @@ impl Handler<DeleteChild> for Group {
 }
 
 impl Handler<CloseGroup> for Group {
-    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: CloseGroup) -> Result<bool> {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CloseGroup) -> Result<bool> {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, crate::actors::GROUP, CloseGroup::NAME, async move {
+            let leaving = param_optional_text(action.leaving);
             ctx.sql()
                 .execute(
                     "INSERT OR IGNORE INTO closed (id)
-                     SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM children)",
-                    None,
+                     SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM children WHERE id IS NOT ?)
+                       AND NOT EXISTS (SELECT 1 FROM reserved)",
+                    Some(vec![leaving.clone()]),
                 )
                 .await?;
-            closed(&ctx).await
+            // One closed for a move may still hold the child that is leaving.
+            let left = ctx
+                .sql()
+                .query(
+                    "SELECT 1 FROM children WHERE id IS NOT ?",
+                    Some(vec![leaving]),
+                )
+                .await?;
+            Ok(left.rows.is_empty() && closed(&ctx).await?)
         })
         .await
     }
@@ -1257,15 +1331,12 @@ impl Handler<ReportOpenIssues> for Group {
             crate::actors::GROUP,
             ReportOpenIssues::NAME,
             async move {
-                let changed = rollup::record(
-                    ctx.sql(),
-                    vec![ChildCount {
-                        child: action.child,
-                        count: action.count,
-                        version: action.version,
-                    }],
-                )
-                .await?;
+                let count = ChildCount {
+                    child: action.child,
+                    count: action.count,
+                    version: action.version,
+                };
+                let changed = moves::record_report(&ctx, count).await?;
                 if changed {
                     self.push_open_issues_later(&ctx);
                 }

@@ -106,7 +106,7 @@ package forge
 ci: {
 	max_concurrent:        2
 	default_deadline_secs: 900
-	allowed_repos: ["rawkode-academy/*"]
+	allowed_repos: ["01m9rnqh7xpjn7v7rm8d6a8tsp"]
 	runner_image: "ghcr.io/rawkode-academy/tartan-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	cuenv_pin:    "v0.27.1"
 	backend: namespace: {
@@ -130,7 +130,7 @@ ci: {
 | --- | --- |
 | `max_concurrent` | Forge-wide concurrency limit (`>= 1`, default `1`) |
 | `default_deadline_secs` | Default attempt deadline in seconds (`60..=3600`, default `900`) |
-| `allowed_repos` | Repositories enabled for CI (exact `repo_id`, exact path, `<group>/*`, or `*`) |
+| `allowed_repos` | Repositories enabled for CI: their ids, or `*` for all. A repository's **Settings** tab shows its id. Addresses are refused, because they can [change](/tree/#renaming-and-moving) |
 | `runner_image` | Container image with a tag (`:latest`) or a digest (`@sha256:<64 hex>`), required when `backend` is enabled |
 | `cuenv_pin` | Non-empty pinned `cuenv` version or digest, required when `backend` is enabled |
 | `backend` | `"disabled"` (default) or a `namespace` struct (`region_endpoint`, `iam_endpoint`, `tenant_id`, `egress_allowlist`, `auth`, `runner`) |

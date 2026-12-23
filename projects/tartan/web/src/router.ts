@@ -14,7 +14,7 @@ import { createRouter, createWebHistory, type Router, type RouteRecordRaw } from
 import { account, signedIn } from "./lib/account.ts";
 import { loadAccount } from "./lib/client.ts";
 import { cancelPageReads, preparePage } from "./lib/page-reads.ts";
-import { legacyHashPath, orgParam } from "./lib/paths.ts";
+import { joinPath, legacyHashPath, orgParam } from "./lib/paths.ts";
 import { returnToFor } from "./lib/signin.ts";
 
 const ExtensionPage = () => import("./views/ExtensionPage.vue");
@@ -51,6 +51,13 @@ export const routes: RouteRecordRaw[] = [
 		meta: { public: true },
 	},
 	{ path: "/-/cli-login", name: "cli-login", meta: { requiresAuth: true }, component: () => import("./views/CliLoginView.vue") },
+	// Settings of a group or a repository, which `NodeView` tells apart.
+	{
+		path: `/:org(${SLUG})*/:repo(${SLUG})/-/settings`,
+		name: "repo-settings",
+		component: () => import("./views/NodeView.vue"),
+		props: (route) => ({ path: joinPath(orgParam(route.params), String(route.params.repo)), settings: true }),
+	},
 	{
 		path: `/:org(${SLUG})*/:repo(${SLUG})/-`,
 		component: () => import("./views/RepoLayout.vue"),
@@ -80,7 +87,6 @@ export const routes: RouteRecordRaw[] = [
 					},
 				}),
 			},
-			{ path: "settings", name: "repo-settings", component: () => import("./views/RepoSettingsView.vue") },
 			{
 				path: "change/:sha([0-9a-f]{7,64})",
 				name: "change",

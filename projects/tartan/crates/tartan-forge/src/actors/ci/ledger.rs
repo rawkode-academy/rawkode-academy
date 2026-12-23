@@ -223,6 +223,9 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS ci_run_snapshots_backfilled (
         id INTEGER PRIMARY KEY CHECK (id = 1)
     );
+    CREATE TABLE IF NOT EXISTS ci_held (
+        id INTEGER PRIMARY KEY CHECK (id = 1)
+    );
     CREATE TABLE IF NOT EXISTS ci_untrusted_refs (
         ref_name TEXT PRIMARY KEY
     );
@@ -893,6 +896,20 @@ impl Action for WakeFromRepo {
     const NAME: &'static str = "wakeFromRepo";
 }
 
+/// Holds the builds of a repository that is about to get another address, or lets them go on.
+/// While they are held, queued ones wait and running ones finish. Answers how many still run.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HoldBuilds {
+    /// Whether to hold them; `None` only counts.
+    pub hold: Option<bool>,
+}
+
+impl Action for HoldBuilds {
+    type Output = u32;
+
+    const NAME: &'static str = "holdBuilds";
+}
+
 /// Runs one deterministic reconciliation pass:
 /// 1. Pull missed `ref.updated` events from `Repo` since `last_repo_event_seq`.
 /// 2. Recover `dispatching` attempts via `backend.find_by_attempt`.
@@ -970,6 +987,7 @@ type CiLedgerActions = (
     RecordRunnerEvents,
     WakeFromRepo,
     ReconcileCi,
+    HoldBuilds,
     ReadEvents,
     ReadRecentEvents,
     Flush,
@@ -1231,24 +1249,12 @@ impl CiLedger {
         Ok(())
     }
 
-    async fn is_repo_allowed(&self, ctx: &Ctx<Self>, is_manual: bool) -> Result<bool> {
+    fn is_repo_allowed(&self, is_manual: bool) -> Result<bool> {
         let svc = services()?;
         let Some(cfg) = svc.ci_config.as_ref() else {
             return Ok(is_manual || svc.ci_runner.name() != "disabled");
         };
-        if cfg.allowed_repos.is_empty() {
-            return Ok(false);
-        }
-        if cfg.is_repo_allowed(&self.repo_id, "") {
-            return Ok(true);
-        }
-        if let Ok(client) = ctx.client()
-            && let Ok(handle) = repo_handle(&client, &self.repo_id, self.pool(ctx))
-            && let Ok(status) = handle.send(RepoStatusQuery {}).await
-        {
-            return Ok(cfg.is_repo_allowed(&self.repo_id, &status.path.to_string()));
-        }
-        Ok(false)
+        Ok(cfg.is_repo_allowed(&self.repo_id))
     }
 
     async fn load_run_detail_tx(
@@ -2185,7 +2191,7 @@ impl CiLedger {
             return Ok((0, 0));
         };
         let repo = repo_handle(&client, &self.repo_id, self.pool(ctx))?;
-        let allowed = self.is_repo_allowed(ctx, false).await?;
+        let allowed = self.is_repo_allowed(false)?;
 
         let cursor_rows = ctx
             .sql()
@@ -2765,6 +2771,43 @@ impl CiLedger {
         Ok(completed)
     }
 
+    /// Whether the repository's builds wait until it has its new address.
+    async fn is_held(&self, ctx: &Ctx<Self>) -> Result<bool> {
+        let held = ctx.sql().query("SELECT 1 FROM ci_held", None).await?;
+        Ok(!held.rows.is_empty())
+    }
+
+    async fn hold_builds(&self, ctx: &Ctx<Self>, hold: Option<bool>) -> Result<u32> {
+        // Nothing starts between the hold and the count.
+        let _driving = self.driving.lock().await;
+        match hold {
+            Some(true) => {
+                ctx.sql()
+                    .execute("INSERT OR IGNORE INTO ci_held (id) VALUES (1)", None)
+                    .await?;
+            }
+            Some(false) => {
+                ctx.sql().execute("DELETE FROM ci_held", None).await?;
+                self.ensure_reconcile_at(ctx, now_ms()).await?;
+            }
+            None => {}
+        }
+        let running = ctx
+            .sql()
+            .query(
+                "SELECT COUNT(*) FROM ci_attempts
+                 WHERE state IN ('dispatching', 'running', 'cancelling')",
+                None,
+            )
+            .await?;
+        let running = running
+            .rows
+            .first()
+            .map(|row| integer(row, 0))
+            .transpose()?;
+        Ok(u32::try_from(running.unwrap_or(0))?)
+    }
+
     async fn dispatch_queued(&self, ctx: &Ctx<Self>) -> Result<Dispatched> {
         let backend = services()?.ci_runner.clone();
         let mut dispatched = Dispatched::default();
@@ -2776,7 +2819,7 @@ impl CiLedger {
         };
         let control = ci_control_handle(&client)?;
         let attempts = self.load_attempts_by_state(ctx, "queued").await?;
-        if attempts.is_empty() {
+        if attempts.is_empty() || self.is_held(ctx).await? {
             return Ok(dispatched);
         }
         let native = match self.native_pipelines(ctx, &client).await {
@@ -3975,7 +4018,7 @@ impl Handler<ManualDispatchCi> for CiLedger {
                 )));
             }
 
-            if !self.is_repo_allowed(&ctx, true).await? {
+            if !self.is_repo_allowed(true)? {
                 return Ok(DispatchCiReply::Forbidden(
                     "repository is not enabled in ci.allowed_repos".into(),
                 ));
@@ -4032,7 +4075,7 @@ impl Handler<StartCiRun> for CiLedger {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: StartCiRun) -> Result<StartCiReply> {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, "ci_ledger", StartCiRun::NAME, async move {
-            if !self.is_repo_allowed(&ctx, true).await? {
+            if !self.is_repo_allowed(true)? {
                 return Ok(StartCiReply::Refused(
                     "CI does not run for this repository".into(),
                 ));
@@ -4809,6 +4852,16 @@ impl Handler<WakeFromRepo> for CiLedger {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, "ci_ledger", WakeFromRepo::NAME, async move {
             self.run_reconcile(&ctx, true).await
+        })
+        .await
+    }
+}
+
+impl Handler<HoldBuilds> for CiLedger {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: HoldBuilds) -> Result<u32> {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_ledger", HoldBuilds::NAME, async move {
+            self.hold_builds(&ctx, action.hold).await
         })
         .await
     }

@@ -152,6 +152,24 @@ pub(crate) async fn record(db: &SqliteDb, rows: Vec<ChildCount>) -> Result<bool>
     .await
 }
 
+/// Forgets a child that moved to another parent. Unlike a deleted one it has no last version, so
+/// it counts again if it comes back. Returns whether the total changed.
+pub(crate) async fn remove_in(tx: &SqliteTransaction, child: &str) -> Result<bool> {
+    tx.execute(
+        "DELETE FROM _tartan_open_issues WHERE child = ?",
+        Some(vec![param_text(child)]),
+    )
+    .await?;
+    recompute(tx).await
+}
+
+/// Has the node report its total once more, for a parent that never heard it.
+pub(crate) async fn report_again(tx: &SqliteTransaction) -> Result<()> {
+    tx.execute("UPDATE _tartan_open_total SET reported = 0", None)
+        .await?;
+    Ok(())
+}
+
 async fn ensure_total(tx: &SqliteTransaction) -> Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO _tartan_open_total (id, count, version) VALUES (1, 0, 0)",
@@ -247,6 +265,25 @@ pub(crate) async fn mark_reported(db: &SqliteDb, version: u64) -> Result<()> {
     .await?;
     let _ = db.execute("DELETE FROM _tartan_rollup_retry", None).await;
     Ok(())
+}
+
+/// [`mark_reported`] for a node that `parent` heard from, unless the node has moved to another
+/// parent since. `table` is where the node keeps its `parent_id`.
+pub(crate) async fn mark_reported_to(
+    db: &SqliteDb,
+    version: u64,
+    (table, parent): (&'static str, &str),
+) -> Result<()> {
+    let still = db
+        .query(
+            format!("SELECT 1 FROM {table} WHERE parent_id = ?"),
+            Some(vec![param_text(parent)]),
+        )
+        .await?;
+    if still.rows.is_empty() {
+        return Ok(());
+    }
+    mark_reported(db, version).await
 }
 
 /// Schedules [`PushOpenIssues`] after a failed report using exponential backoff with jitter and a

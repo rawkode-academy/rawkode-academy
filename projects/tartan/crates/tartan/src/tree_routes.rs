@@ -1111,6 +1111,7 @@ async fn delete(state: &GatewayState, path: &NodePath) -> Result<Response, ApiEr
             "the top level cannot be deleted".to_owned(),
         ));
     };
+    crate::node_moves::check_not_moving(&state.client, path).await?;
     let (group_id, pool) = if parent_path.is_root() {
         (state.tree.root_id(&state.client).await?, None)
     } else {

@@ -94,20 +94,20 @@ impl Default for CiDeploymentConfig {
 }
 
 impl CiDeploymentConfig {
-    /// Whether `repo_id` or `repo_path` is admitted by `allowed_repos`.
-    pub fn is_repo_allowed(&self, repo_id: &str, repo_path: &str) -> bool {
-        self.allowed_repos.iter().any(|entry| {
-            if entry == "*" || entry == repo_id || entry == repo_path {
-                return true;
-            }
-            if let Some(prefix) = entry.strip_suffix("/*") {
-                return repo_path
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1);
-            }
-            false
-        })
+    /// Whether `allowed_repos` admits the repository `repo_id`.
+    pub fn is_repo_allowed(&self, repo_id: &str) -> bool {
+        self.allowed_repos
+            .iter()
+            .any(|entry| entry == "*" || entry == repo_id)
     }
+}
+
+/// Whether `text` has the form of a repository's id: a lowercase ULID.
+fn is_repo_id(text: &str) -> bool {
+    text.len() == 26
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b.is_ascii_lowercase() && !b"ilou".contains(&b)))
 }
 
 /// Which runner backend executes CI attempts.
@@ -250,6 +250,16 @@ pub(crate) fn parse_ci(value: Value) -> Result<CiDeploymentConfig, DeploymentErr
         None => Vec::new(),
         Some(value) => parse_string_list("ci.allowed_repos", value)?,
     };
+    if let Some(entry) = allowed_repos
+        .iter()
+        .find(|entry| *entry != "*" && !is_repo_id(entry))
+    {
+        return Err(DeploymentError::Invalid(format!(
+            "ci.allowed_repos {entry:?} is not a repository's id: an address changes when a \
+             repository is renamed or moved, its id never does. The repository's Settings page \
+             shows its id; \"*\" allows every repository"
+        )));
+    }
 
     let runner_image = match fields.remove("runner_image") {
         None => None,

@@ -41,6 +41,7 @@ mod mcp_oauth;
 mod mcp_server;
 pub mod measured_store;
 mod move_routes;
+mod node_moves;
 mod notification_routes;
 pub mod oidc;
 mod people_routes;

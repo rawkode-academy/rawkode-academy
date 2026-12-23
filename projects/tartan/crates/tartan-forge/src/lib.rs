@@ -56,6 +56,10 @@ pub use crate::actors::extension::{
     Act, Apply, Badges, CallReply, CallTool, Caller, CallerKind, Disable, Extension,
     InstallationSpec, Render, RunBranchUpdates, ViewContext, ViewEntity,
 };
+pub use crate::actors::forge::moves::{
+    AddressChange, CancelMove, MovePreview, MoveQuery, MoveRefusal, MoveState, NodeMove,
+    PreviewMove, StartMove,
+};
 pub use crate::actors::forge::{
     Forge, ListPackages, ListRecipients, ListSubscribers, Migrate, MigrationPending,
     MigrationReport, PackageInfo, PackageQuery, Placement, PublishPackage, Recipient,
