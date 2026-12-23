@@ -225,6 +225,32 @@ test("refuses every token but the right one", async () => {
 	expect(metrics).toHaveLength(0);
 });
 
+test("takes a cluster's token, signed with a key from the configuration", async () => {
+	const pair = await generateKeyPair("RS256");
+	const cluster: Issuer = {
+		issuer: "https://kubernetes.test:6443",
+		project: "tartan",
+		subjects: ["system:serviceaccount:tartan:tartan-collector"],
+		keys: { keys: [{ ...(await exportJWK(pair.publicKey)), kid: "c1", alg: "RS256", use: "sig" }] },
+	};
+	const { metrics, send } = setup({ OTLP_ISSUERS: [cluster] });
+	const sign = (sub: string) =>
+		new SignJWT({ "kubernetes.io": { namespace: "tartan" } })
+			.setProtectedHeader({ alg: "RS256", kid: "c1" })
+			.setIssuer(cluster.issuer)
+			.setSubject(sub)
+			.setAudience([audience])
+			.setIssuedAt()
+			.setExpirationTime("1h")
+			.sign(pair.privateKey);
+	const status = async (sub: string) =>
+		(await send("/v1/metrics", metricsBody(sum(1)), { token: await sign(sub) })).status;
+	expect(await status("system:serviceaccount:default:tartan-collector")).toBe(401);
+	expect(metrics).toHaveLength(0);
+	expect(await status("system:serviceaccount:tartan:tartan-collector")).toBe(200);
+	expect(metrics).toHaveLength(1);
+});
+
 test("answers like a collector", async () => {
 	const body = metricsBody(sum(1));
 	const { send, env } = setup();

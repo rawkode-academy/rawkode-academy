@@ -35,7 +35,7 @@ SELECT name, COUNT(*) AS requests,
        ROUND(approx_percentile_cont(duration_ms, 0.95), 1) AS p95_ms,
        ROUND(SUM(duration_ms) / 1000, 1) AS total_s
 FROM telemetry.spans
-WHERE project = 'tartan' AND kind = 'server' AND name LIKE '% /%'
+WHERE project = 'tartan' AND environment <> 'rehearsal' AND kind = 'server' AND name LIKE '% /%'
   AND started_at >= CURRENT_TIMESTAMP - INTERVAL '1' DAY
 GROUP BY name
 ORDER BY total_s DESC LIMIT 20;
@@ -45,7 +45,7 @@ ORDER BY total_s DESC LIMIT 20;
 SELECT json_get_str(attributes, 'user_agent.original') AS user_agent,
        COUNT(*) AS requests, ROUND(SUM(duration_ms) / 1000, 1) AS total_s
 FROM telemetry.spans
-WHERE project = 'tartan' AND kind = 'server' AND name LIKE 'GET %'
+WHERE project = 'tartan' AND environment <> 'rehearsal' AND kind = 'server' AND name LIKE 'GET %'
   AND started_at >= CURRENT_TIMESTAMP - INTERVAL '1' DAY
 GROUP BY 1
 ORDER BY requests DESC LIMIT 20;
@@ -56,7 +56,7 @@ SELECT json_get_str(attributes, 'operation') AS operation,
        SUM(count) AS times, ROUND(SUM(total), 2) AS total_s,
        ROUND(SUM(total) / SUM(count), 3) AS mean_s, ROUND(MAX(max), 3) AS slowest_s
 FROM telemetry.metrics
-WHERE project = 'tartan' AND metric = 'tartan.operation.step.duration'
+WHERE project = 'tartan' AND environment <> 'rehearsal' AND metric = 'tartan.operation.step.duration'
   AND json_get_str(attributes, 'operation') IN ('module.register', 'extension.publish')
   AND observed_at >= CURRENT_TIMESTAMP - INTERVAL '7' DAY
 GROUP BY 1, 2
@@ -70,7 +70,7 @@ SELECT json_get_str(attributes, 'actor') AS actor,
        ROUND(SUM(CASE WHEN metric = 'tartan.actor.rpc.duration' THEN total ELSE 0 END), 2) AS actor_s,
        ROUND(SUM(CASE WHEN metric = 'tartan.actor.call.duration' THEN total ELSE -total END), 2) AS engine_s
 FROM telemetry.metrics
-WHERE project = 'tartan'
+WHERE project = 'tartan' AND environment <> 'rehearsal'
   AND metric IN ('tartan.actor.call.duration', 'tartan.actor.rpc.duration')
   AND observed_at >= CURRENT_TIMESTAMP - INTERVAL '1' DAY
 GROUP BY 1, 2
