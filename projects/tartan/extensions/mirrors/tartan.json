@@ -3,7 +3,7 @@
 	"id": "mirrors.tartan.rawkode.academy",
 	"name": "Mirrors",
 	"description": "Copy a repository's branches and tags to other Git hosts after every push.",
-	"version": "0.1.0",
+	"version": "0.1.2",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
@@ -87,7 +87,7 @@
 		"tools": [
 			{
 				"name": "status",
-				"access": "read",
+				"access": "write",
 				"description": "Get each mirror's branches, push mode, deploy key and state (`pending`, `synced`, `diverged`, `blocked` or `failed`), when it was last pushed to and last in step (Unix ms), and the branches and tags it refused, with the reason and what the mirror printed. Needs write access.",
 				"input": {
 					"type": "object",

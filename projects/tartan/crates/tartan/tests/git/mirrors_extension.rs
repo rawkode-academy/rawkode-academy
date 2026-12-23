@@ -102,7 +102,7 @@ pub(super) async fn mirrors(
     modules.publish(&package, &package.manifest.raw, None).await;
     let report = sync(&modules).await;
     assert!(
-        report.registered.contains(&format!("{ID}@0.1.0")),
+        report.registered.contains(&format!("{ID}@0.1.2")),
         "{report:?}"
     );
 
@@ -140,7 +140,7 @@ pub(super) async fn mirrors(
             "branches": ["main", "feat*"]});
     }
     let config = format!(
-        "package tartan\n\nextensions: {ID:?}: {{\n\tversion: \"0.1.0\"\n\tsettings: mirrors: {remotes}\n}}\n"
+        "package tartan\n\nextensions: {ID:?}: {{\n\tversion: \"0.1.2\"\n\tsettings: mirrors: {remotes}\n}}\n"
     );
 
     let repo = &mirrored.repo;
@@ -162,6 +162,21 @@ async fn starts_with_a_key(mirrored: &Mirrored<'_>, first: &str) {
     let repo = &mirrored.repo;
     let anonymous = repo.refused("status", json!({}), false).await;
     assert!(matches!(anonymous, 401 | 403), "{anonymous}");
+    // MCP calls a tool that declares `read` with that right alone, which `status` refuses.
+    let tools: Value = repo
+        .http
+        .get(format!("{}{REPO}/tools", repo.base))
+        .bearer_auth(token())
+        .send()
+        .await
+        .expect("answers")
+        .json()
+        .await
+        .expect("tools");
+    let status = tools
+        .as_array()
+        .and_then(|tools| tools.iter().find(|tool| tool["name"] == "status"));
+    assert_eq!(status.expect("listed")["access"], "write", "{tools}");
     let mut keys = Vec::new();
     for mode in MODES {
         let mirror = mirrored
