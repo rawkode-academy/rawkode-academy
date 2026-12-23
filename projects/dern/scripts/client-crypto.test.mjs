@@ -80,6 +80,14 @@ const fakes = new Map([
     'apps/android/feature/vaults/src/test/kotlin/academy/rawkode/dern/feature/vaults/ItemDetailFakes.kt',
     'override suspend fun totpNow(secret: String): TotpCode {',
   ],
+  [
+    'apps/android/feature/vaults/src/test/kotlin/academy/rawkode/dern/feature/vaults/VaultsFakes.kt',
+    'override suspend fun totpCode(vault: String, itemId: String): String {',
+  ],
+  [
+    'apps/android/app/src/test/kotlin/academy/rawkode/dern/root/FeatureRoutesTest.kt',
+    'override suspend fun totpCode(vault: String, itemId: String): String = throw DernFailure.Failed("no")',
+  ],
 ])
 const isFake = (path, finding) => {
   const line = fakes.get(path.split(sep).join('/'))
