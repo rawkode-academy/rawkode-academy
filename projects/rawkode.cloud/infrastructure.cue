@@ -151,7 +151,7 @@ _scaleway: {
 	}
 }
 
-let _scw = infrastructure.environments.scaleway
+let _scw = infrastructure.environments.production
 
 infrastructure: {
 	// Operator-run only. No infrastructure workflows on push or pull request.
@@ -164,7 +164,7 @@ infrastructure: {
 	}
 }
 
-infrastructure: environments: scaleway: {
+infrastructure: environments: production: {
 	providers: {
 		cloudflare: cloudflare_provider.#Provider
 		netbird:    netbird_provider.#Provider

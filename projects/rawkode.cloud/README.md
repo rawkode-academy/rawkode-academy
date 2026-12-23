@@ -17,8 +17,8 @@ It has two nodes until a third server is available. **With two, losing either on
 Sign in to 1Password and connect NetBird. Add your computer to the NetBird group **Rawkode Cloud operators** in its dashboard.
 
 ```sh
-cuenv -e scaleway i plan
-cuenv -e scaleway i apply
+cuenv -e production i plan
+cuenv -e production i apply
 ```
 
 Two admin credentials are saved in Infisical under `/projects/rawkode-cloud`: `SCALEWAY_TALOSCONFIG_YAML` and `SCALEWAY_KUBECONFIG_YAML`. Use them for operations and emergencies only.
