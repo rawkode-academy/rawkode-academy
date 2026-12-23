@@ -9,7 +9,7 @@ A Talos Kubernetes cluster on Scaleway Elastic Metal, declared in [infrastructur
 | Websites, such as Tartan | Ports 80 and 443 of every node | Each website |
 | Private apps and databases | Warpgate in the cluster (not built yet) | Warpgate, using Academy |
 
-It has three nodes and keeps working when one stops. Talos uses the first disk of each server without RAID, and the second disk holds [local volumes](#storage).
+It has two nodes until a third server is available. **With two, losing either one stops the Kubernetes API.** Talos uses the first disk of each server without RAID, and the second disk holds [local volumes](#storage).
 
 [warpgate/](warpgate) still holds the files for the earlier Warpgate server. Nothing here deploys them.
 
