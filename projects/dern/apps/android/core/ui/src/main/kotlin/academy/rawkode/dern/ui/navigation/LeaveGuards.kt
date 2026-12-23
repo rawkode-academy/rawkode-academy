@@ -43,18 +43,19 @@ class LeaveGuards {
 val LocalLeaveGuards = staticCompositionLocalOf<LeaveGuards?> { null }
 
 /**
- * While [enabled], holds every navigation away from this screen and hands
+ * While [enabled] says so, holds every navigation away from this screen and hands
  * it to [onLeaveRequested], which asks the user and runs `leave` only if
- * they agree. The system back gesture needs the screen's own back handler
+ * they agree. [enabled] is asked when the user leaves, so what was typed
+ * just before counts too. The system back gesture needs the screen's own back handler
  * as well.
  */
 @Composable
-fun LeaveGuard(enabled: Boolean, onLeaveRequested: (leave: () -> Unit) -> Unit) {
+fun LeaveGuard(enabled: () -> Boolean, onLeaveRequested: (leave: () -> Unit) -> Unit) {
     val guards = LocalLeaveGuards.current ?: return
     val currentEnabled by rememberUpdatedState(enabled)
     val currentRequest by rememberUpdatedState(onLeaveRequested)
     DisposableEffect(guards) {
-        val guard = LeaveGuards.Guard({ currentEnabled }) { leave -> currentRequest(leave) }
+        val guard = LeaveGuards.Guard({ currentEnabled() }) { leave -> currentRequest(leave) }
         guards.add(guard)
         onDispose { guards.remove(guard) }
     }

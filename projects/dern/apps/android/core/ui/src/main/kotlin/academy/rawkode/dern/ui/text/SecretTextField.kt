@@ -1,11 +1,12 @@
 package academy.rawkode.dern.ui.text
 
 import academy.rawkode.dern.security.SecretInput
+import academy.rawkode.dern.ui.R
 import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.secure.LocalSessionActivity
 import academy.rawkode.dern.ui.secure.LocalWindowProtection
 import academy.rawkode.dern.ui.theme.DernRadius
-import android.graphics.Typeface
+import academy.rawkode.dern.ui.theme.LocalDernMetrics
 import android.os.Build
 import android.util.TypedValue
 import android.view.ViewGroup
@@ -38,6 +39,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.res.ResourcesCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 
@@ -78,6 +80,13 @@ class SecretFieldState(private val keepWhileHidden: Boolean = false) {
     var edited: Boolean by mutableStateOf(false)
         private set
 
+    /**
+     * True while the field holds what [replace] put there and the user has
+     * not changed it: what Dern said about that value still holds.
+     */
+    var isAsReplaced: Boolean by mutableStateOf(false)
+        private set
+
     /** True while the field is empty. */
     val isEmpty: Boolean
         get() = length == 0
@@ -107,6 +116,7 @@ class SecretFieldState(private val keepWhileHidden: Boolean = false) {
             }
             else -> characters.fill('\u0000')
         }
+        isAsReplaced = !isEmpty
     }
 
     /** Overwrites and empties the field, as after a submit, a failure or a lock. */
@@ -115,6 +125,7 @@ class SecretFieldState(private val keepWhileHidden: Boolean = false) {
         held?.fill('\u0000')
         held = null
         length = 0
+        isAsReplaced = false
     }
 
     internal fun attach(field: DernSecretEditText) {
@@ -123,7 +134,10 @@ class SecretFieldState(private val keepWhileHidden: Boolean = false) {
             length = it
             revision++
         }
-        field.onEdited = { edited = true }
+        field.onEdited = {
+            edited = true
+            isAsReplaced = false
+        }
         held?.let { characters ->
             field.replaceSecret(characters)
             characters.fill('\u0000')
@@ -163,7 +177,9 @@ fun rememberSecretFieldState(): SecretFieldState = remember { SecretFieldState()
  * field leaves the composition.
  *
  * A maskable field starts masked and offers Show/Hide; it masks again when
- * the app stops and after a lock.
+ * the app stops and after a lock. [actions] stand beside that button, and
+ * [below] inside the field, under the text. With [selectOnFocus] typing
+ * replaces what is there, for a value the user was offered, not one they typed.
  */
 @Composable
 fun SecretTextField(
@@ -174,6 +190,9 @@ fun SecretTextField(
     enabled: Boolean = true,
     isError: Boolean = false,
     supportingText: String? = null,
+    selectOnFocus: Boolean = false,
+    actions: (@Composable () -> Unit)? = null,
+    below: (@Composable () -> Unit)? = null,
 ) {
     // One View and one reveal per state: a field that moves to another
     // state (a list that changed) starts afresh, masked, attached to it.
@@ -192,8 +211,9 @@ fun SecretTextField(
             isError = isError,
             supportingText = supportingText,
             empty = !multiline && state.isEmpty,
+            below = below,
             trailing = if (multiline) {
-                null
+                actions
             } else {
                 {
                     IconButton(onClick = { revealed = !revealed }, enabled = enabled) {
@@ -202,6 +222,7 @@ fun SecretTextField(
                             contentDescription = if (revealed) HIDE_LABEL else SHOW_LABEL,
                         )
                     }
+                    if (actions != null) actions()
                 }
             },
         ) {
@@ -214,6 +235,7 @@ fun SecretTextField(
                     state.detach(it)
                     it.wipe()
                 },
+                update = { it.setSelectAllOnFocus(selectOnFocus) },
             )
         }
     }
@@ -257,7 +279,7 @@ internal fun SecretEditText(
         update = { field ->
             field.mode = mode
             // The input type for text the keyboard may not learn also sets a monospace face.
-            if (showHint) field.typeface = Typeface.DEFAULT
+            if (showHint) field.typeface = ResourcesCompat.getFont(field.context, R.font.hanken_grotesk_regular)
             field.sessionActivity = activity
             field.isEnabled = enabled
             field.hint = hint
@@ -281,6 +303,7 @@ internal fun SecretEditTextFrame(
     supportingText: String?,
     trailing: (@Composable () -> Unit)?,
     empty: Boolean = false,
+    below: (@Composable () -> Unit)? = null,
     field: @Composable () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -290,34 +313,40 @@ internal fun SecretEditTextFrame(
     // Like a Material text field, an empty one shows its label large and centred.
     val resting = empty && !focused
     Column(modifier) {
-        Row(
-            modifier = Modifier
-                .onFocusChanged { focused = it.hasFocus }
+        Column(
+            Modifier
                 .fillMaxWidth()
-                .heightIn(min = 56.dp)
-                .clip(RoundedCornerShape(DernRadius.Medium))
-                .background(colors.surfaceContainerHighest)
-                .padding(start = 16.dp, end = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .clip(RoundedCornerShape(DernRadius.Field))
+                .background(colors.surfaceContainerHighest),
         ) {
-            Column(Modifier.weight(1f).padding(vertical = 8.dp).onSizeChanged { innerHeight = it.height }) {
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (isError) colors.error else colors.onSurfaceVariant,
-                    modifier = Modifier.graphicsLayer {
-                        if (resting) {
-                            val scale = typography.bodyLarge.fontSize.value / typography.bodySmall.fontSize.value
-                            transformOrigin = TransformOrigin(0f, 0.5f)
-                            scaleX = scale
-                            scaleY = scale
-                            translationY = (innerHeight - size.height) / 2
-                        }
-                    },
-                )
-                field()
+            Row(
+                modifier = Modifier
+                    .onFocusChanged { focused = it.hasFocus }
+                    .fillMaxWidth()
+                    .heightIn(min = LocalDernMetrics.current.field)
+                    .padding(start = 16.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f).padding(vertical = 8.dp).onSizeChanged { innerHeight = it.height }) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isError) colors.error else colors.onSurfaceVariant,
+                        modifier = Modifier.graphicsLayer {
+                            if (resting) {
+                                val scale = typography.bodyLarge.fontSize.value / typography.bodySmall.fontSize.value
+                                transformOrigin = TransformOrigin(0f, 0.5f)
+                                scaleX = scale
+                                scaleY = scale
+                                translationY = (innerHeight - size.height) / 2
+                            }
+                        },
+                    )
+                    field()
+                }
+                trailing?.invoke()
             }
-            trailing?.invoke()
+            below?.invoke()
         }
         if (supportingText != null) {
             Text(

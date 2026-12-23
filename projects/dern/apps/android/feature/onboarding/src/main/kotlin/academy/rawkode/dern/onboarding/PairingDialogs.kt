@@ -3,6 +3,7 @@ package academy.rawkode.dern.onboarding
 import academy.rawkode.dern.data.PendingApproval
 import academy.rawkode.dern.ui.qr.QrCode
 import academy.rawkode.dern.ui.text.SecretValueText
+import academy.rawkode.dern.ui.theme.mono
 import academy.rawkode.dern.ui.window.DernAlertDialog
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -18,7 +19,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 
@@ -96,8 +96,7 @@ fun PairingCodeDialog(approval: PendingApproval) {
                 Text(if (peer == null) CODE_EXPLANATION_TEXT else codeExplanationFor(peer))
                 Text(
                     text = prompt.code,
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.headlineMedium.mono(),
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth(),
                 )

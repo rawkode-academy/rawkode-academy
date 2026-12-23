@@ -6,7 +6,6 @@ import android.graphics.Typeface
 import android.os.Bundle
 import android.util.TypedValue
 import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.fragment.app.FragmentActivity
@@ -173,7 +172,7 @@ class ProcessTextActivity : FragmentActivity() {
             val modeBox = infoCard(this, colors)
             callerPackage?.takeIf { it.isNotBlank() }?.let { pkg ->
                 modeBox.addView(
-                    TextView(this).apply {
+                    sheetText(this).apply {
                         text = "App: $pkg"
                         setTextColor(colors.onSurfaceVariant)
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -182,7 +181,7 @@ class ProcessTextActivity : FragmentActivity() {
                 )
             }
             modeBox.addView(
-                TextView(this).apply {
+                sheetText(this).apply {
                     text = if (readOnly) {
                         "Selected text is read-only — picking a field copies it securely, and Dern clears it from the clipboard soon after."
                     } else {
@@ -311,7 +310,7 @@ class ProcessTextActivity : FragmentActivity() {
             callerPackage?.takeIf { it.isNotBlank() }?.let { pkg ->
                 val targetBox = infoCard(this, colors)
                 targetBox.addView(
-                    TextView(this).apply {
+                    sheetText(this).apply {
                         text = "App: $pkg"
                         setTextColor(colors.onSurfaceVariant)
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)

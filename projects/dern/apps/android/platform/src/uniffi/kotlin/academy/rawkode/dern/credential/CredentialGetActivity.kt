@@ -9,7 +9,6 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.TextView
 import androidx.annotation.RequiresApi
 import androidx.credentials.GetCredentialResponse
 import androidx.credentials.GetPasswordOption
@@ -40,6 +39,7 @@ import academy.rawkode.dern.autofill.messageOf
 import academy.rawkode.dern.autofill.outlinedButton
 import academy.rawkode.dern.autofill.primaryButton
 import academy.rawkode.dern.autofill.renderUnlockSheet
+import academy.rawkode.dern.autofill.sheetText
 import academy.rawkode.dern.autofill.subtitleText
 import academy.rawkode.dern.autofill.titleText
 import academy.rawkode.dern.client
@@ -475,7 +475,7 @@ class CredentialGetActivity : FragmentActivity() {
             container.addView(titleText(this, colors, "Fill unverified app login?", errorColor = true))
             val box = infoCard(this, colors, isError = true)
             box.addView(
-                TextView(this).apply {
+                sheetText(this).apply {
                     text = "\"$itemName\" is saved for the app name $packageName without the app's " +
                         "signing certificate, so Dern cannot tell this app from another one that uses the same name.\n\n" +
                         "Fill only if this is the app you saved the login for. Dern then pins the login to this app."

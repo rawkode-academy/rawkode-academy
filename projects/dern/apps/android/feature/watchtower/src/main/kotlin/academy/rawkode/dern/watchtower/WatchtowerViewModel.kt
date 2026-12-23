@@ -1,6 +1,5 @@
 package academy.rawkode.dern.watchtower
 
-import academy.rawkode.dern.core.WatchtowerFindingInfo
 import academy.rawkode.dern.core.WatchtowerReportInfo
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.LockController
@@ -19,9 +18,6 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-/** The severities the filter chips offer, most severe first, as Rust names them. */
-val WATCHTOWER_SEVERITIES: List<String> = listOf("critical", "high", "medium", "low")
-
 /**
  * What the Watchtower screen shows.
  *
@@ -31,7 +27,6 @@ val WATCHTOWER_SEVERITIES: List<String> = listOf("critical", "high", "medium", "
  * @property running an audit, a dismissal or a breach-check change is in flight.
  * @property report the last audit, or `null` before the first one.
  * @property showDismissed the dismissed findings are shown instead of the active ones.
- * @property severity the active findings are filtered to this severity; `null` shows all.
  * @property error the last failure's user-safe text.
  */
 data class WatchtowerUiState(
@@ -40,16 +35,12 @@ data class WatchtowerUiState(
     val running: Boolean = false,
     val report: WatchtowerReportInfo? = null,
     val showDismissed: Boolean = false,
-    val severity: String? = null,
     val error: String? = null,
 ) {
-    /** The findings the list shows: the dismissed ones, or the active ones of the chosen severity. */
-    val shownFindings: List<WatchtowerFindingInfo>
-        get() {
-            val report = report ?: return emptyList()
-            if (showDismissed) return report.dismissedFindings
-            return report.findings.filter { severity == null || it.severity == severity }
-        }
+    /** The findings the list shows, by remedy: the dismissed ones, or the active ones. */
+    val shownGroups: List<FindingGroup> by lazy {
+        groupFindings(if (showDismissed) report?.dismissedFindings.orEmpty() else report?.findings.orEmpty())
+    }
 }
 
 /** What the Watchtower screen asks for. */
@@ -65,9 +56,6 @@ sealed interface WatchtowerEvent {
 
     /** Show the dismissed findings, or the active ones. */
     data class ShowDismissed(val show: Boolean) : WatchtowerEvent
-
-    /** Filter the active findings to [severity]; `null` shows all. */
-    data class FilterSeverity(val severity: String?) : WatchtowerEvent
 
     /** Dismiss ([dismiss]) or restore a finding, then run the audit again. */
     data class Dismiss(val dismissalId: String, val dismiss: Boolean) : WatchtowerEvent
@@ -118,7 +106,6 @@ class WatchtowerViewModel(
             }
             is WatchtowerEvent.SetIncludeArchived -> mutableState.update { it.copy(includeArchived = event.include) }
             is WatchtowerEvent.ShowDismissed -> mutableState.update { it.copy(showDismissed = event.show) }
-            is WatchtowerEvent.FilterSeverity -> mutableState.update { it.copy(severity = event.severity) }
             is WatchtowerEvent.Dismiss -> perform {
                 audits.dismissWatchtowerAlert(event.dismissalId, event.dismiss)
                 audit()

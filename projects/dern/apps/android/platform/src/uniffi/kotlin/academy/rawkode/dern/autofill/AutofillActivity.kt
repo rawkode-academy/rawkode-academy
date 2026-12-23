@@ -15,7 +15,6 @@ import android.view.autofill.AutofillManager
 import android.view.inputmethod.InlineSuggestionsRequest
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
@@ -531,7 +530,7 @@ class AutofillActivity : FragmentActivity() {
             container.addView(titleText(this, colors, "Unencrypted HTTP page", errorColor = true))
             val box = infoCard(this, colors, isError = true)
             box.addView(
-                TextView(this).apply {
+                sheetText(this).apply {
                     text = "\"${target.name}\" is about to be filled into " +
                         "${targetDisplay.ifEmpty { "an unencrypted page" }}, " +
                         "which uses http:// instead of https://. Payment card numbers sent over HTTP are not encrypted."
@@ -633,7 +632,7 @@ class AutofillActivity : FragmentActivity() {
             container.addView(titleText(this, colors, "Fill these details?"))
             val box = infoCard(this, colors)
             box.addView(
-                TextView(this).apply {
+                sheetText(this).apply {
                     text = "${targetDisplay.ifEmpty { "This page" }} will receive from \"${fill.name}\": " +
                         received.joinToString(", ") + ".\n\n" +
                         "Pages can include fields you cannot see. Fill only if the page asks for all of these."
@@ -664,11 +663,17 @@ class AutofillActivity : FragmentActivity() {
     private fun addTargetBanner(container: LinearLayout) {
         val colors = scaffold.colors
         if (form.webDomain.isNullOrBlank() && form.packageName == null) return
+        val site = form.webDomain
+        if (form.trustedBrowser && form.webScheme == "https" && !site.isNullOrBlank()) {
+            // Nothing to be wary of: the site alone says where this goes.
+            container.addView(subtitleText(this, colors, site))
+            return
+        }
         val originBox = infoCard(this, colors)
         if (!form.webDomain.isNullOrBlank()) {
             val scheme = form.webScheme ?: "unknown"
             originBox.addView(
-                TextView(this).apply {
+                sheetText(this).apply {
                     text = "Website: $scheme://${form.webDomain}"
                     setTextColor(if (scheme == "http") colors.error else colors.onSurface)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -678,7 +683,7 @@ class AutofillActivity : FragmentActivity() {
         }
         form.packageName?.let { pkg ->
             originBox.addView(
-                TextView(this).apply {
+                sheetText(this).apply {
                     text = "App: $pkg" + if (form.trustedBrowser) " (verified browser)" else ""
                     setTextColor(colors.onSurfaceVariant)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -846,6 +851,8 @@ class AutofillActivity : FragmentActivity() {
         }
         var activeTab = defaultTab
         var query = ""
+        // With a login that fits, the others wait behind "Search Dern".
+        var searching = matches.isEmpty()
 
         scaffold.setError(null)
         scaffold.showContent { container ->
@@ -868,8 +875,12 @@ class AutofillActivity : FragmentActivity() {
                 setPadding(0, dp(this@AutofillActivity, 4), 0, 0)
             }
 
+            lateinit var searchInput: InputFieldHandle
+
             fun renderList() {
                 titleView.text = chooserTitle(activeTab)
+                val onlyMatches = activeTab == ChooserTab.LOGINS && !searching
+                searchInput.container.visibility = if (onlyMatches) View.GONE else View.VISIBLE
                 if (tabsCount > 1) {
                     tabsRow.removeAllViews()
                     if (form.hasLogin) {
@@ -907,9 +918,11 @@ class AutofillActivity : FragmentActivity() {
                 val q = query.trim().lowercase()
                 when (activeTab) {
                     ChooserTab.LOGINS -> {
-                        if (form.canCreateLogin) listContainer.addView(newLoginButton())
+                        if (form.canCreateLogin && !onlyMatches) listContainer.addView(newLoginButton())
                         val matchedSet = matches.map { it.vault + "\n" + it.name }.toSet()
-                        val shown = if (q.isEmpty()) {
+                        val shown = if (onlyMatches) {
+                            matches
+                        } else if (q.isEmpty()) {
                             matches + (all - matches.toSet())
                         } else {
                             all.filter { e ->
@@ -928,6 +941,7 @@ class AutofillActivity : FragmentActivity() {
                         } else {
                             shown.forEach { e ->
                                 val isMatch = (e.vault + "\n" + e.name) in matchedSet
+                                val isSuggested = onlyMatches && e === shown.first()
                                 val subtitle = buildList {
                                     e.username?.let { add(it) }
                                     add(e.vaultName)
@@ -939,8 +953,9 @@ class AutofillActivity : FragmentActivity() {
                                         colors = colors,
                                         title = e.name,
                                         subtitle = subtitle,
-                                        leading = itemAvatar(this, colors, e.name),
+                                        leading = itemAvatar(this, colors, e.name, onAccent = isSuggested),
                                         badgeText = if (!isMatch) "Mismatch" else null,
+                                        suggested = isSuggested,
                                     ) {
                                         if (isMatch) {
                                             openPicked(PickedTarget(e.vault, e.name, KIND_LOGIN))
@@ -952,6 +967,21 @@ class AutofillActivity : FragmentActivity() {
                                     },
                                 )
                             }
+                        }
+                        if (onlyMatches) {
+                            val search = outlinedButton(this, colors, "Search Dern", fullWidth = false) {
+                                searching = true
+                                renderList()
+                                searchInput.editText.requestFocus()
+                            }
+                            val create = if (form.canCreateLogin) {
+                                outlinedButton(this, colors, getString(R.string.autofill_generate), fullWidth = false) {
+                                    lifecycleScope.launch { showGenerateAndSave() }
+                                }
+                            } else {
+                                null
+                            }
+                            listContainer.addView(buttonRow(this, listOfNotNull(search, create)))
                         }
                     }
 
@@ -1024,11 +1054,11 @@ class AutofillActivity : FragmentActivity() {
                 }
             }
 
-            val searchInput = labeledInput(
+            searchInput = labeledInput(
                 context = this,
                 colors = colors,
                 label = "Search",
-                hint = "Search",
+                hint = "Search Dern",
                 onChanged = {
                     query = it
                     renderList()
@@ -1087,7 +1117,7 @@ class AutofillActivity : FragmentActivity() {
             )
             val box = infoCard(this, colors, isError = true)
             box.addView(
-                TextView(this).apply {
+                sheetText(this).apply {
                     text = if (unverifiedApp) {
                         "\"${entry.name}\" is saved for the app name ${form.packageName} without the app's " +
                             "signing certificate, so Dern cannot tell this app from another one that uses the same name.\n\n" +
@@ -1189,7 +1219,7 @@ class AutofillActivity : FragmentActivity() {
                 container.addView(subtitleText(this, colors, saveTarget.url))
             }
 
-            val warningBanner = TextView(this).apply {
+            val warningBanner = sheetText(this).apply {
                 setTextColor(colors.error)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setPadding(0, 0, 0, dp(this@AutofillActivity, 6))
@@ -1311,7 +1341,7 @@ class AutofillActivity : FragmentActivity() {
         tab == ChooserTab.CARDS -> "Choose a payment card"
         tab == ChooserTab.IDENTITIES -> "Choose an identity"
         form.isOtpOnly -> "Choose a one-time code"
-        else -> "Choose a login"
+        else -> "Sign in with Dern"
     }
 
     private fun afterUnlock(

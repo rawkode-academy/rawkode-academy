@@ -11,13 +11,21 @@ enum class GeneratorKind(val wireName: String, val label: String) {
     Passphrase("passphrase", "Passphrase"),
     Pin("pin", "PIN"),
     ApiToken("apiToken", "API token"),
-    SshEd25519("sshEd25519", "SSH Ed25519"),
-    SshMldsa44Ed25519("sshMldsa44Ed25519", "SSH ML-DSA-44 + Ed25519"),
+    SshEd25519("sshEd25519", "Ed25519"),
+    SshMldsa44Ed25519("sshMldsa44Ed25519", "ML-DSA-44 + Ed25519"),
     ;
 
     /** True for the SSH keypair kinds, whose output is a private key and a public key. */
     val isSshKey: Boolean
         get() = this == SshEd25519 || this == SshMldsa44Ed25519
+
+    /** What a value of this kind is called once it is copied. */
+    val valueLabel: String
+        get() = if (isSshKey) "Private key" else label
+
+    /** A login's password can be one of these. */
+    val isPassword: Boolean
+        get() = this == Password || this == Passphrase
 
     companion object {
         /** The kind stored as [wireName], or `null`. */

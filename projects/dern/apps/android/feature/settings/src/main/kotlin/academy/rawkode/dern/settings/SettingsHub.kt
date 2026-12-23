@@ -1,13 +1,15 @@
 package academy.rawkode.dern.settings
 
-import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.ui.components.DernGroup
 import academy.rawkode.dern.ui.components.DernRow
+import academy.rawkode.dern.ui.components.LocalShellCommands
 import academy.rawkode.dern.ui.components.RowChevron
 import academy.rawkode.dern.ui.components.RowIcon
+import academy.rawkode.dern.ui.components.ScreenBar
 import academy.rawkode.dern.ui.icons.DernIcons
+import academy.rawkode.dern.ui.icons.ItemIcon
 import academy.rawkode.dern.ui.navigation.DernRoute
-import academy.rawkode.dern.ui.theme.DernSpacing
+import academy.rawkode.dern.ui.theme.DernRadius
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -18,7 +20,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
@@ -34,6 +39,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -44,15 +50,18 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** A pane of the settings hub, and the route that shows it. */
-enum class SettingsPane(val route: DernRoute, val title: String, val subtitle: String) {
-    Appearance(DernRoute.Appearance, "Appearance", "Theme, colours and website icons"),
-    AccountSecurity(DernRoute.AccountSecurity, "Account & security", "Auto-lock, unlocking and autofill"),
-    Passkeys(DernRoute.Passkeys, "Passkeys", "The passkeys Dern signs you in with"),
-    ImportBackup(DernRoute.ImportBackup, "Import & backup", "Move items in, or save a copy"),
-    DevicesSync(DernRoute.DevicesSync, "Devices & sync", "Your devices, pending changes and members"),
-    RecoveryShares(DernRoute.RecoveryShares, "Recovery shares", "Split a secret between people you trust"),
+enum class SettingsPane(val route: DernRoute, val title: String) {
+    Account(DernRoute.Account, "Account"),
+    Locking(DernRoute.Locking, "Locking"),
+    Autofill(DernRoute.Autofill, "Autofill"),
+    Appearance(DernRoute.Appearance, "Appearance"),
+    DevicesSync(DernRoute.DevicesSync, "Devices and sync"),
+    Passkeys(DernRoute.Passkeys, "Passkeys"),
+    ImportBackup(DernRoute.ImportBackup, "Import and backup"),
+    RecoveryShares(DernRoute.RecoveryShares, "Recovery shares"),
     // Travel Mode is not built (D4).
     ;
 
@@ -63,44 +72,59 @@ enum class SettingsPane(val route: DernRoute, val title: String, val subtitle: S
 }
 
 /**
- * The hub's state: the subtitles and badges, and the pane shown beside the
- * list on wide screens. Nothing here is secret.
+ * The hub's state: the account, what is set in each pane, and the pane
+ * shown beside the list on wide screens. Nothing here is secret.
+ *
+ * @property values what a pane's row says is set, so it need not be opened to see.
  */
 data class SettingsHubUiState(
     val accountLabel: String? = null,
-    val passkeyCount: Int? = null,
-    val pendingSyncCount: Int? = null,
+    val values: Map<SettingsPane, String> = emptyMap(),
     val selected: SettingsPane = SettingsPane.Appearance,
 )
 
-/** Loads the hub's badges and remembers the pane picked on a wide screen. */
-class SettingsHubViewModel(
-    private val source: SettingsHubSource,
-    private val lock: LockController,
-) : ViewModel() {
+/** Loads what the hub's rows say and remembers the pane picked on a wide screen. */
+class SettingsHubViewModel(private val dependencies: SettingsDependencies) : ViewModel() {
+    private val lockEpoch = dependencies.lock.lockEpoch
+    private val openedEpoch = lockEpoch.value
     private val mutableState = MutableStateFlow(SettingsHubUiState())
 
     /** What the hub shows. */
     val state: StateFlow<SettingsHubUiState> = mutableState.asStateFlow()
 
     init {
-        val epoch = lock.lockEpoch.value
         viewModelScope.launch {
             // The session's store is cleared on a lock; this drops the
             // account label even before that.
-            lock.lockEpoch.collect { if (it != epoch) mutableState.value = SettingsHubUiState() }
+            lockEpoch.collect { if (it != openedEpoch) mutableState.value = SettingsHubUiState() }
         }
-        refresh()
+        viewModelScope.launch {
+            dependencies.appearance.appearance.collect { put(SettingsPane.Appearance, it.preset.label) }
+        }
     }
 
-    /** Reads the badges again. A badge Rust cannot give is left out. */
+    /** Reads what is set again. What cannot be read is left out. */
     fun refresh() {
         viewModelScope.launch {
-            val label = quietly { source.accountLabel() }
-            val passkeys = quietly { source.passkeyCount() }
-            val pending = quietly { source.pendingSyncCount() }
-            mutableState.update { it.copy(accountLabel = label, passkeyCount = passkeys, pendingSyncCount = pending) }
+            val label = quietly { dependencies.hub.accountLabel() }
+            if (lockEpoch.value == openedEpoch) mutableState.update { it.copy(accountLabel = label) }
         }
+        read(SettingsPane.Locking) { describeSeconds(dependencies.accountSecurity.idleTimeoutSeconds()) }
+        read(SettingsPane.Autofill) {
+            val status = withContext(dependencies.io) { dependencies.autofill.autofillStatus() }
+            if (status.enabled) "On" else "Off"
+        }
+        read(SettingsPane.Passkeys) { dependencies.hub.passkeyCount().takeIf { it > 0 }?.toString() }
+        read(SettingsPane.DevicesSync) { dependencies.hub.pendingSyncCount().takeIf { it > 0 }?.let { "$it waiting" } }
+    }
+
+    private fun read(pane: SettingsPane, value: suspend () -> String?) {
+        viewModelScope.launch { put(pane, quietly { value() }) }
+    }
+
+    private fun put(pane: SettingsPane, value: String?) {
+        if (lockEpoch.value != openedEpoch) return
+        mutableState.update { it.copy(values = if (value == null) it.values - pane else it.values + (pane to value)) }
     }
 
     /** Shows [pane] beside the list on a wide screen. */
@@ -119,10 +143,12 @@ class SettingsHubViewModel(
     companion object {
         /** Builds the hub's ViewModel over [dependencies]. */
         fun factory(dependencies: SettingsDependencies): ViewModelProvider.Factory = viewModelFactory {
-            initializer { SettingsHubViewModel(dependencies.hub, dependencies.lock) }
+            initializer { SettingsHubViewModel(dependencies) }
         }
     }
 }
+
+private const val SETTINGS_TITLE = "Settings"
 
 /** Test tags of the hub. */
 object SettingsHubTags {
@@ -146,6 +172,18 @@ fun SettingsHubScreen(
 ) {
     val viewModel: SettingsHubViewModel = viewModel(factory = SettingsHubViewModel.factory(dependencies))
     val state by viewModel.state.collectAsState()
+    LifecycleResumeEffect(viewModel) {
+        // Also after a pane that changed something.
+        viewModel.refresh()
+        onPauseOrDispose {}
+    }
+    LocalShellCommands.current?.let { shell ->
+        ScreenBar(SETTINGS_TITLE) {
+            IconButton(onClick = shell.lock) {
+                Icon(DernIcons.Lock, contentDescription = AccountSecurityLabels.LOCK_NOW)
+            }
+        }
+    }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         if (maxWidth >= SETTINGS_LIST_DETAIL_WIDTH) {
             Row(Modifier.fillMaxSize()) {
@@ -171,20 +209,22 @@ fun SettingsHubScreen(
     }
 }
 
-/** The hub's groups, in the order they are listed. */
+/** The hub's groups, in the order they are listed: how it opens, how it is used, what it holds. */
 private val HubGroups = listOf(
-    "App" to listOf(SettingsPane.Appearance),
-    "Security" to listOf(SettingsPane.AccountSecurity, SettingsPane.Passkeys, SettingsPane.RecoveryShares),
-    "Your data" to listOf(SettingsPane.DevicesSync, SettingsPane.ImportBackup),
+    listOf(SettingsPane.Locking, SettingsPane.Autofill),
+    listOf(SettingsPane.Appearance, SettingsPane.DevicesSync, SettingsPane.Passkeys),
+    listOf(SettingsPane.ImportBackup, SettingsPane.RecoveryShares),
 )
 
 private val SettingsPane.icon: ImageVector
     get() = when (this) {
+        SettingsPane.Account -> DernIcons.Person
+        SettingsPane.Locking -> DernIcons.Lock
+        SettingsPane.Autofill -> DernIcons.Edit
         SettingsPane.Appearance -> DernIcons.Palette
-        SettingsPane.AccountSecurity -> DernIcons.ManageAccounts
-        SettingsPane.Passkeys -> DernIcons.Fingerprint
-        SettingsPane.ImportBackup -> DernIcons.ImportExport
         SettingsPane.DevicesSync -> DernIcons.Devices
+        SettingsPane.Passkeys -> DernIcons.Key
+        SettingsPane.ImportBackup -> DernIcons.ImportExport
         SettingsPane.RecoveryShares -> DernIcons.Split
     }
 
@@ -199,39 +239,49 @@ private fun SettingsHubList(
         modifier = modifier
             .verticalScroll(rememberScrollState())
             .testTag(SettingsHubTags.LIST)
-            .padding(DernSpacing.Medium),
-        verticalArrangement = Arrangement.spacedBy(DernSpacing.Medium),
+            .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        for ((title, panes) in HubGroups) {
-            DernGroup(title = title) {
+        val account = state.accountLabel
+        DernRow(
+            title = account ?: SettingsPane.Account.title,
+            subtitle = if (account == null) null else SettingsPane.Account.title,
+            modifier = Modifier.semantics { selected = highlighted == SettingsPane.Account },
+            shape = RoundedCornerShape(DernRadius.Panel),
+            selected = highlighted == SettingsPane.Account,
+            onClick = { onPick(SettingsPane.Account) },
+            leading = { if (account == null) RowIcon(SettingsPane.Account.icon) else ItemIcon(account) },
+            trailing = { RowChevron() },
+        )
+        for (panes in HubGroups) {
+            DernGroup {
                 for (pane in panes) {
-                    val badge = when (pane) {
-                        SettingsPane.Passkeys -> state.passkeyCount?.takeIf { it > 0 }
-                        SettingsPane.DevicesSync -> state.pendingSyncCount?.takeIf { it > 0 }
-                        else -> null
-                    }
                     DernRow(
                         title = pane.title,
-                        subtitle = state.accountLabel.takeIf { pane == SettingsPane.AccountSecurity } ?: pane.subtitle,
                         modifier = Modifier.semantics { selected = pane == highlighted },
                         selected = pane == highlighted,
                         onClick = { onPick(pane) },
                         leading = { RowIcon(pane.icon) },
-                        trailing = {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (badge != null) {
-                                    Text(
-                                        badge.toString(),
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                RowChevron()
-                            }
-                        },
+                        trailing = { ValueAndChevron(state.values[pane]) },
                     )
                 }
             }
         }
+    }
+}
+
+/** What is set, and the arrow to change it. */
+@Composable
+private fun ValueAndChevron(value: String?) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (value != null) {
+            Text(
+                value,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+        }
+        RowChevron()
     }
 }

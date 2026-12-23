@@ -1,5 +1,6 @@
 package academy.rawkode.dern.feature.vaults
 
+import academy.rawkode.dern.ui.navigation.ItemShelf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -8,13 +9,12 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
-/** An item list: filters, Trash restore, and permanent deletion only after a confirmation. */
+/** What was put away: the archive, Trash restore, and permanent deletion only after a confirmation. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class VaultItemsViewModelTest {
     private val personal = vault("personal", items = 3u)
@@ -30,66 +30,41 @@ class VaultItemsViewModelTest {
     }
 
     private fun fakes() = FakeVaults(FakeVaultsSource(cached = listOf(personal, vault("shared", role = "reader")))).also {
-        it.source.items[personal.reference] = listOf(
-            itemSummary("Zulu"),
-            itemSummary("alpha", favorite = true),
-            itemSummary("Archived", archived = true),
+        it.source.archived[personal.reference] = listOf(
+            itemSummary("Zulu", archived = true),
+            itemSummary("alpha", archived = true),
         )
-        it.source.archived[personal.reference] = listOf(itemSummary("Archived", archived = true))
         it.source.trashed[personal.reference] = listOf(itemSummary("Gone", trashed = true))
     }
 
+    private fun FakeVaults.model(shelf: ItemShelf, vault: String? = personal.reference) =
+        VaultItemsViewModel(dependencies, vault, shelf).also { it.reload() }
+
     @Test
-    fun eachFilterListsItsItemsByName() {
-        val fakes = fakes()
-        val model = VaultItemsViewModel(fakes.dependencies, personal.reference)
-        model.reload()
+    fun eachShelfListsItsItemsByName() {
+        val archive = fakes().model(ItemShelf.Archived)
+        assertEquals("personal", archive.state.value.vaultName)
+        assertEquals(listOf("alpha", "Zulu"), archive.state.value.rows.map { it.name })
 
-        assertEquals("personal", model.state.value.title)
-        assertTrue(model.state.value.canAddItems)
-        assertEquals(listOf("alpha", "Zulu"), model.state.value.rows.map { it.name })
-
-        model.setFilter(ItemFilter.Favourites)
-        assertEquals(listOf("alpha"), model.state.value.rows.map { it.name })
-
-        model.setFilter(ItemFilter.Archived)
-        assertEquals(listOf("Archived"), model.state.value.rows.map { it.name })
-
-        model.setFilter(ItemFilter.Trash)
-        assertEquals(listOf("Gone"), model.state.value.rows.map { it.name })
-        assertTrue(model.state.value.rows.single().trashed)
+        val trash = fakes().model(ItemShelf.Trash)
+        assertEquals(listOf("Gone"), trash.state.value.rows.map { it.name })
+        assertTrue(trash.state.value.rows.single().trashed)
     }
 
     @Test
-    fun aReadOnlyVaultOffersNoNewItem() {
+    fun withoutAVaultAShelfSpansThemAll() {
         val fakes = fakes()
-        val model = VaultItemsViewModel(fakes.dependencies, vault("shared").reference)
-        model.reload()
+        val model = fakes.model(ItemShelf.Trash, vault = null)
 
-        assertFalse(model.state.value.canAddItems)
-    }
-
-    @Test
-    fun allItemsSpanEveryVault() {
-        val fakes = fakes()
-        fakes.source.index = listOf(searchItem("One", vault = personal.reference), searchItem("Two", trashed = true))
-        val model = VaultItemsViewModel(fakes.dependencies, null)
-        model.reload()
-
-        assertEquals(ALL_ITEMS_TITLE, model.state.value.title)
-        assertEquals(listOf("One"), model.state.value.rows.map { it.name })
-        assertEquals("personal", model.state.value.rows.single().vaultName)
-
-        model.setFilter(ItemFilter.Trash)
         assertEquals(listOf("Gone"), model.state.value.rows.map { it.name })
+        assertEquals("name of ${personal.reference}", model.state.value.rows.single().vaultName)
         assertEquals(1, fakes.source.count("allTrashedItems"))
     }
 
     @Test
     fun purgingNeedsAConfirmation() {
         val fakes = fakes()
-        val model = VaultItemsViewModel(fakes.dependencies, personal.reference)
-        model.setFilter(ItemFilter.Trash)
+        val model = fakes.model(ItemShelf.Trash)
         val row = model.state.value.rows.single()
 
         model.requestPurge(row)
@@ -113,8 +88,7 @@ class VaultItemsViewModelTest {
     @Test
     fun onlyTrashItemsCanBePurged() {
         val fakes = fakes()
-        val model = VaultItemsViewModel(fakes.dependencies, personal.reference)
-        model.reload()
+        val model = fakes.model(ItemShelf.Archived)
 
         model.requestPurge(model.state.value.rows.first())
         model.confirmPurge()
@@ -125,8 +99,7 @@ class VaultItemsViewModelTest {
     @Test
     fun restoringNeedsNoConfirmation() {
         val fakes = fakes()
-        val model = VaultItemsViewModel(fakes.dependencies, personal.reference)
-        model.setFilter(ItemFilter.Trash)
+        val model = fakes.model(ItemShelf.Trash)
 
         model.restore(model.state.value.rows.single())
 
@@ -137,8 +110,7 @@ class VaultItemsViewModelTest {
     @Test
     fun aLockDropsTheRowsAndLateAnswers() {
         val fakes = fakes()
-        val model = VaultItemsViewModel(fakes.dependencies, personal.reference)
-        model.reload()
+        val model = fakes.model(ItemShelf.Archived)
         assertEquals(2, model.state.value.rows.size)
 
         fakes.lock()
@@ -153,9 +125,9 @@ class VaultItemsViewModelTest {
         val fakes = fakes()
         val gate = CompletableDeferred<Unit>()
         val source = object : VaultsSource by fakes.source {
-            override suspend fun items(vault: String) = gate.await().let { fakes.source.items(vault) }
+            override suspend fun archivedItems(vault: String) = gate.await().let { fakes.source.archivedItems(vault) }
         }
-        val model = VaultItemsViewModel(VaultsDependencies(source, fakes.lockEpoch, fakes.picker, fakes.links), personal.reference)
+        val model = VaultItemsViewModel(fakes.dependencies(source), personal.reference, ItemShelf.Archived)
         model.reload()
 
         fakes.lock()

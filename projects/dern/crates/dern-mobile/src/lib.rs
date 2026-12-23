@@ -304,6 +304,10 @@ pub struct SearchItemSummary {
     pub has_totp: bool,
     /// Last modification timestamp in Unix seconds.
     pub updated_at: u64,
+    /// The name the item signs in with, when its type has one that is not
+    /// secret.
+    #[uniffi(default = None)]
+    pub username: Option<String>,
 }
 
 /// A vault this device can open.
@@ -351,6 +355,10 @@ pub struct ItemSummary {
     pub updated_at: u64,
     /// Soft-delete timestamp in Unix seconds if in Trash.
     pub deleted_at: Option<u64>,
+    /// The name the item signs in with, when its type has one that is not
+    /// secret.
+    #[uniffi(default = None)]
+    pub username: Option<String>,
 }
 
 /// One named field of an item.
@@ -1075,7 +1083,7 @@ impl DernClient {
     }
 
     /// Searches the encrypted local Turso item index across all synced vaults
-    /// by case-insensitive substring (`name`, `kind`, `tags`, `urls`).
+    /// by case-insensitive substring (`name`, `kind`, `username`, `tags`, `urls`).
     pub async fn search_items(&self, query: String) -> Result<Vec<SearchItemSummary>> {
         let engine = self.engine().await?;
         let hits = engine.local_search(&query).await?;
@@ -1092,6 +1100,7 @@ impl DernClient {
                 archived: m.archived,
                 trashed: m.trashed,
                 has_totp: m.has_totp,
+                username: m.username.clone(),
                 updated_at: m.updated_at,
             })
             .collect())
@@ -2375,6 +2384,7 @@ pub(crate) fn summary_of_view_item(i: &ViewItem) -> ItemSummary {
         trashed: pt.is_trashed(),
         has_totp: pt.has_totp(),
         has_passkey: pt.has_passkey(),
+        username: pt.username().map(ToOwned::to_owned),
         updated_at: pt.updated_at,
         deleted_at: pt.deleted_at,
     }
@@ -3230,6 +3240,7 @@ mod tests {
                 archived: false,
                 trashed: false,
                 has_totp: true,
+                username: Some("deploy-bot".into()),
                 updated_at: 100,
             };
             let archived_item = IndexedItemMeta {
@@ -3243,6 +3254,7 @@ mod tests {
                 archived: true,
                 trashed: false,
                 has_totp: false,
+                username: None,
                 updated_at: 90,
             };
             store
@@ -3274,6 +3286,15 @@ mod tests {
         assert_eq!(hits[0].name, "GitHub Deploy");
         assert!(hits[0].favorite);
         assert!(hits[0].has_totp);
+        assert_eq!(hits[0].username.as_deref(), Some("deploy-bot"));
+        assert_eq!(
+            client
+                .search_items("deploy-bot".into())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(client.search_items("infra".into()).await.unwrap().len(), 1);
 
         // Switching to missing DID fails without losing current active session.

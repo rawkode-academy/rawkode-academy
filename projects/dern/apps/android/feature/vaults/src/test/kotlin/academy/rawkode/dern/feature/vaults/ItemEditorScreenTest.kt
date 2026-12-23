@@ -92,6 +92,7 @@ class ItemEditorScreenTest {
         return viewModel
     }
 
+    /** The secret fields, from the top of the screen down. */
     private fun secretEditTexts(): List<DernSecretEditText> {
         val found = mutableListOf<DernSecretEditText>()
         fun walk(view: View) {
@@ -99,7 +100,7 @@ class ItemEditorScreenTest {
             if (view is ViewGroup) for (index in 0 until view.childCount) walk(view.getChildAt(index))
         }
         walk(compose.activity.window.decorView)
-        return found
+        return found.sortedBy { field -> IntArray(2).also(field::getLocationInWindow)[1] }
     }
 
     private fun assertNoLearningAndNoSuggestions(field: DernSecretEditText) {
@@ -132,7 +133,7 @@ class ItemEditorScreenTest {
         val hints = fields.map { it.hint.toString() }
         // password, totp and recoveryEmail (secret by Rust's rules), the two
         // custom values (concealed and totp) and the notes.
-        assertEquals(listOf("Password", "One-time password", "Recovery email", "Notes", "Value", "Value"), hints)
+        assertEquals(listOf("Password", "One-time password", "Recovery email", "Value", "Value", "Notes"), hints)
         fields.forEach(::assertNoLearningAndNoSuggestions)
         for (secret in listOf(PASSWORD, TOTP_SECRET, RECOVERY_CODE, NOTES)) {
             assertFalse("$secret never reaches the semantics tree", semanticsText().contains(secret))
@@ -145,7 +146,7 @@ class ItemEditorScreenTest {
         show(FakeItemEditor(source = FakeItemEditorSource(item = envDetail())))
 
         val fields = secretEditTexts()
-        assertEquals(listOf("Variable", "Secret value", "Notes", "Value", "Value"), fields.map { it.hint.toString() })
+        assertEquals(listOf("Variable", "Secret value", "Value", "Value", "Notes"), fields.map { it.hint.toString() })
         fields.forEach(::assertNoLearningAndNoSuggestions)
         assertFalse(semanticsText().contains(ENV_SECRET))
     }
@@ -170,10 +171,12 @@ class ItemEditorScreenTest {
     }
 
     @Test
-    fun cancellingWithoutChangesLeavesAtOnce() {
-        show()
+    fun leavingWithoutChangesAsksNothing() {
+        show(FakeItemEditor(source = FakeItemEditorSource(item = null)), itemId = null)
 
-        compose.onNodeWithText(ItemEditorTexts.CANCEL).performClick()
+        // The password made for a new login is nothing to lose.
+        compose.runOnUiThread { guards.leave { closes++ } }
+        compose.waitForIdle()
 
         assertEquals(1, closes)
         compose.onNodeWithText(ItemEditorTexts.DISCARD_TITLE).assertDoesNotExist()
@@ -184,7 +187,8 @@ class ItemEditorScreenTest {
         show()
         compose.onNodeWithText(ItemEditorTexts.NAME).performTextInput(" 2")
 
-        compose.onNodeWithText(ItemEditorTexts.CANCEL).performClick()
+        compose.runOnUiThread { guards.leave { closes++ } }
+        compose.waitForIdle()
         compose.onNodeWithText(ItemEditorTexts.DISCARD_TITLE).assertExists()
         assertEquals(0, closes)
         compose.onNodeWithText(ItemEditorTexts.KEEP_EDITING).performClick()
@@ -245,5 +249,58 @@ class ItemEditorScreenTest {
         compose.waitForIdle()
 
         assertEquals("Mail", fakes.source.saves.single().third.name)
+    }
+
+    @Test
+    fun aNewLoginStartsWithItsSiteAndAPasswordMadeForIt() {
+        val viewModel = show(FakeItemEditor(source = FakeItemEditorSource(item = null)), itemId = null)
+
+        compose.onNodeWithText("Website").performTextInput("juniper.example")
+        compose.waitForIdle()
+
+        assertEquals("Juniper", viewModel.state.value.name)
+        val password = secretEditTexts().single()
+        assertEquals(ItemEditorTexts.PASSWORD_MADE, password.hint.toString())
+        assertEquals(OFFERED_PASSWORD, password.text.toString())
+        assertFalse(semanticsText().contains(OFFERED_PASSWORD))
+        compose.onNodeWithText("Strong").assertExists()
+
+        compose.runOnUiThread { password.onCreateInputConnection(EditorInfo())!!.commitText("!", 1) }
+        compose.waitForIdle()
+        assertEquals("Password", password.hint.toString())
+        compose.onNodeWithText("Strong").assertDoesNotExist()
+    }
+
+    @Test
+    fun optionalPartsAreShownOnceTheyAreAdded() {
+        show(FakeItemEditor(source = FakeItemEditorSource(item = null)), itemId = null)
+        assertEquals(1, secretEditTexts().size)
+
+        for (part in listOf(ItemEditorTexts.ADD_TOTP, ItemEditorTexts.NOTES, ItemEditorTexts.ADD_FIELD)) {
+            compose.onNodeWithText(part).performScrollTo().performClick()
+            compose.waitForIdle()
+        }
+
+        assertEquals(
+            listOf(ItemEditorTexts.PASSWORD_MADE, "One-time password", "Value", "Notes"),
+            secretEditTexts().map { it.hint.toString() },
+        )
+        secretEditTexts().forEach(::assertNoLearningAndNoSuggestions)
+        compose.onNodeWithText(ItemEditorTexts.ADD_TOTP).assertDoesNotExist()
+    }
+
+    @Test
+    fun theVaultChipPutsANewItemInAnotherVault() {
+        val fakes = FakeItemEditor(source = FakeItemEditorSource(item = null))
+        show(fakes, itemId = null)
+        compose.onNodeWithText(ItemEditorTexts.NAME).performTextInput("Mail")
+
+        compose.onNodeWithText("personal").performClick()
+        compose.onNodeWithText("work").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText(ItemEditorTexts.SAVE).performClick()
+        compose.waitForIdle()
+
+        assertEquals(vault("work").reference, fakes.source.saves.single().first)
     }
 }

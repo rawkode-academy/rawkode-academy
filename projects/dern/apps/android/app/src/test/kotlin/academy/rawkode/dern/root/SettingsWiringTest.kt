@@ -104,9 +104,9 @@ class SettingsWiringTest {
         val first = root.session!!
         val probe = ProbeViewModel.of(first)
         compose.runOnUiThread { first.selectTab(DernRoute.Settings) }
-        compose.onNodeWithText(SettingsPane.AccountSecurity.title).performClick()
+        compose.onNodeWithText(SettingsPane.Account.title).performClick()
         compose.waitForIdle()
-        assertEquals(listOf(DernRoute.Settings, DernRoute.AccountSecurity), first.backStack.toList())
+        assertEquals(listOf(DernRoute.Settings, DernRoute.Account), first.backStack.toList())
 
         compose.onNodeWithText(AccountSecurityLabels.SWITCH).performScrollTo().performClick()
         compose.waitForIdle()
@@ -125,7 +125,7 @@ class SettingsWiringTest {
         compose.runOnUiThread {
             root.onSessionExpired()
             session.selectTab(DernRoute.Settings)
-            session.open(DernRoute.AccountSecurity)
+            session.open(DernRoute.Account)
         }
         compose.waitForIdle()
 
@@ -138,7 +138,7 @@ class SettingsWiringTest {
         assertEquals(1, source.reauthorizations)
         assertFalse(session.sessionExpired)
         assertSame(session, (root.state.value.root as Root.Unlocked).session)
-        assertEquals(listOf(DernRoute.Settings, DernRoute.AccountSecurity), session.backStack.toList())
+        assertEquals(listOf(DernRoute.Settings, DernRoute.Account), session.backStack.toList())
     }
 }
 

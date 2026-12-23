@@ -2,14 +2,12 @@ package academy.rawkode.dern.autofill
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.Typeface
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.TextView
 import androidx.activity.viewModels
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
@@ -194,12 +192,12 @@ class AutofillSaveActivity : FragmentActivity() {
             val overwriteCard = infoCard(this, colors).apply {
                 visibility = View.GONE
             }
-            val overwriteTitle = TextView(this).apply {
+            val overwriteTitle = sheetText(this).apply {
                 setTextColor(colors.onSurface)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setTypeface(typeface, Typeface.BOLD)
+                typeface = sheetTypeface(context, bold = true)
             }
-            val overwriteBody = TextView(this).apply {
+            val overwriteBody = sheetText(this).apply {
                 text = "Updating replaces its password while preserving TOTP, notes, and other fields."
                 setTextColor(colors.onSurfaceVariant)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)

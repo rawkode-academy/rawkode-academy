@@ -7,6 +7,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
@@ -90,6 +91,25 @@ class DernThemeTest {
     fun materialYouUsesTheDynamicSchemeOnAndroid12AndLater() {
         val palette = resolvePalette(context, DernAppearance(preset = ThemePresetId.MaterialYou), dark = false)
         assertNotEquals(DernThemePresets.byId(ThemePresetId.Dern).light.scheme, palette.scheme)
+    }
+
+    @Test
+    fun compactDrawsSmallerRowsAndText() {
+        val drawn = mutableMapOf<DernSize, Pair<DernMetrics, Float>>()
+        compose.setContent {
+            for (size in DernSize.entries) {
+                DernTheme(DernAppearance(size = size)) {
+                    drawn[size] = LocalDernMetrics.current to MaterialTheme.typography.bodyLarge.fontSize.value
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        val (standard, standardText) = drawn.getValue(DernSize.Default)
+        val (compact, compactText) = drawn.getValue(DernSize.Compact)
+        assertTrue(compact.tile < standard.tile && compact.rowPadding < standard.rowPadding)
+        assertTrue(compactText < standardText)
+        assertTrue("a row is still a full touch target", compact.row >= 48.dp)
     }
 
     @Test

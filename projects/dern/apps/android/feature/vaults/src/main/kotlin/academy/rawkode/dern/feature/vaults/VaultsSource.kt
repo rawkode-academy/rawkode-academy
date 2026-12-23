@@ -41,12 +41,9 @@ interface VaultsSource {
 
     /**
      * Every item of every vault, for the in-memory search: names, types,
-     * tags and URLs, never a field value.
+     * tags, URLs and user name, never a secret value.
      */
     suspend fun searchIndex(): List<SearchItemSummary>
-
-    /** A vault's live items. */
-    suspend fun items(vault: String): List<ItemSummary>
 
     /** A vault's archived items. */
     suspend fun archivedItems(vault: String): List<ItemSummary>
@@ -66,9 +63,11 @@ interface VaultsSource {
     /** Deletes an item in Trash for good. */
     suspend fun purgeTrashedItem(vault: String, itemId: String)
 
+    /** An item's current one-time code; the secret behind it stays in Rust. */
+    suspend fun totpCode(vault: String, itemId: String): String
+
     /** Writes waiting to be published, of every vault. */
     suspend fun pendingWrites(): List<PendingWriteSummary>
-
 
     /** Creates a vault; a personal vault can never be shared. */
     suspend fun createVault(name: String, personal: Boolean): VaultSummary
@@ -123,8 +122,6 @@ class RepositoryVaultsSource(
 
     override suspend fun searchIndex(): List<SearchItemSummary> = repository.searchItems("")
 
-    override suspend fun items(vault: String): List<ItemSummary> = repository.items(vault)
-
     override suspend fun archivedItems(vault: String): List<ItemSummary> = repository.archivedItems(vault)
 
     override suspend fun trashedItems(vault: String): List<ItemSummary> = repository.trashedItems(vault)
@@ -141,8 +138,9 @@ class RepositoryVaultsSource(
         repository.purgeTrashedItem(vault, itemId)
     }
 
-    override suspend fun pendingWrites(): List<PendingWriteSummary> = repository.pendingWrites(null)
+    override suspend fun totpCode(vault: String, itemId: String): String = repository.totpCode(vault, itemId).code
 
+    override suspend fun pendingWrites(): List<PendingWriteSummary> = repository.pendingWrites(null)
 
     override suspend fun createVault(name: String, personal: Boolean): VaultSummary =
         repository.createVault(name, personal)

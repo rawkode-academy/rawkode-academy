@@ -29,6 +29,19 @@ pub const PASSKEY_ITEM_TYPE: &str = "#Passkey";
 /// Default [`CustomSection::title`] used when attaching passkeys to a `#Login` item.
 pub const PASSKEY_SECTION_TITLE: &str = "Passkey";
 
+/// The field of each core type that names the account it signs in to. Lists
+/// and the search index show it in clear, so only a field that is never
+/// secret belongs here. A type that is not listed, such as `#Env` or one a
+/// vault defines, shows none: its `username` could be secret.
+pub const USERNAME_FIELDS: [(&str, &str); 6] = [
+    ("#Login", "username"),
+    ("#SsoLogin", "username"),
+    ("#Database", "user"),
+    ("#Passkey", "userName"),
+    ("#Server", "username"),
+    ("#WirelessRouter", "adminUsername"),
+];
+
 /// An item's type: the name of a CUE definition in the vault's config, such
 /// as `#Passport`, or one of Dern's reserved internal types.
 ///
@@ -494,6 +507,18 @@ impl ItemPlaintext {
         !self.deleted && self.deleted_at.is_none() && !self.archived
     }
 
+    /// The name the item signs in with, for lists: see [`USERNAME_FIELDS`].
+    #[must_use]
+    pub fn username(&self) -> Option<&str> {
+        let (_, key) = USERNAME_FIELDS
+            .iter()
+            .find(|(kind, _)| *kind == self.kind.as_str())?;
+        self.fields
+            .get(*key)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+    }
+
     /// Whether the item holds a non-empty TOTP secret in `fields` or custom sections.
     #[must_use]
     pub fn has_totp(&self) -> bool {
@@ -705,6 +730,24 @@ mod tests {
         let mut pt = ItemPlaintext::new("github", ItemType::parse("#Login").unwrap());
         pt.fields = BTreeMap::from([("password".into(), "hunter2".into())]);
         pt
+    }
+
+    #[test]
+    fn only_types_that_sign_in_show_a_username() {
+        let with = |kind: &str, key: &str, value: &str| {
+            let mut pt = ItemPlaintext::new("item", ItemType::parse(kind).unwrap());
+            pt.fields.insert(key.into(), value.into());
+            pt.username().map(ToOwned::to_owned)
+        };
+        assert_eq!(with("#Login", "username", " ana "), Some("ana".to_owned()));
+        assert_eq!(with("#Database", "user", "app"), Some("app".to_owned()));
+        assert_eq!(with("#Login", "username", "  "), None);
+        assert_eq!(with("#Login", "password", "hunter2"), None);
+        // Every value of an environment is secret, and nothing is known
+        // about a type a vault defines.
+        assert_eq!(with("#Env", "username", "hunter2"), None);
+        assert_eq!(with("#Custom", "username", "hunter2"), None);
+        assert_eq!(with("#CreditCard", "number", "4111"), None);
     }
 
     #[test]

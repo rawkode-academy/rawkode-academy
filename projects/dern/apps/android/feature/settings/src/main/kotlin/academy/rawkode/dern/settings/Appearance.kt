@@ -2,20 +2,26 @@ package academy.rawkode.dern.settings
 
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.LockController
-import academy.rawkode.dern.ui.components.ChoiceRow
+import academy.rawkode.dern.ui.components.DernChip
 import academy.rawkode.dern.ui.components.DernGroup
+import academy.rawkode.dern.ui.components.DernRow
 import academy.rawkode.dern.ui.components.SectionHeader
+import academy.rawkode.dern.ui.components.SegmentedChoice
 import academy.rawkode.dern.ui.components.SwitchRow
-import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.icons.ItemIcon
 import academy.rawkode.dern.ui.theme.DernAppearance
+import academy.rawkode.dern.ui.theme.DernRadius
+import academy.rawkode.dern.ui.theme.DernSize
 import academy.rawkode.dern.ui.theme.DernTheme
 import academy.rawkode.dern.ui.theme.DernThemeMode
 import academy.rawkode.dern.ui.theme.DernThemePresets
 import academy.rawkode.dern.ui.theme.ThemePresetId
 import academy.rawkode.dern.ui.window.LocalSnackbarHostState
 import android.os.Build
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,19 +29,17 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -45,6 +49,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -109,6 +116,9 @@ class AppearanceViewModel(
         save(current.copy(preset = preset, darkFlavorId = null))
     }
 
+    /** Picks how big rows and titles are drawn. */
+    fun setSize(size: DernSize) = save(mutableState.value.appearance.copy(size = size))
+
     /** Picks the dark flavour of the current preset. */
     fun setDarkFlavor(flavorId: String) = save(mutableState.value.appearance.copy(darkFlavorId = flavorId))
 
@@ -160,7 +170,7 @@ object AppearanceTags {
     const val PREVIEW = "appearance-preview"
 }
 
-/** Colour mode, theme presets and their dark flavours, a live preview, and the website icons opt-in. */
+/** A live preview, the size, the colours, the brightness, and the website icons opt-in. */
 @Composable
 fun AppearanceScreen(dependencies: SettingsDependencies) {
     val viewModel: AppearanceViewModel = viewModel(factory = AppearanceViewModel.factory(dependencies))
@@ -176,109 +186,179 @@ fun AppearanceScreen(dependencies: SettingsDependencies) {
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+            .padding(top = 6.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(22.dp),
     ) {
-        Section("Colour mode") {
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                DernThemeMode.entries.forEachIndexed { index, mode ->
-                    SegmentedButton(
-                        selected = appearance.mode == mode,
-                        onClick = { viewModel.setMode(mode) },
-                        shape = SegmentedButtonDefaults.itemShape(index, DernThemeMode.entries.size),
-                        label = { Text(mode.label) },
-                    )
-                }
-            }
+        LivePreview(appearance)
+
+        Block("Size", "Text also follows your phone’s font and display size.") {
+            SegmentedChoice(
+                options = DernSize.entries,
+                selected = appearance.size,
+                onSelect = viewModel::setSize,
+                label = { it.label },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
         }
 
-        Section("Theme") {
-            DernGroup {
+        Block("Colours", appearance.preset.explanation()) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp).selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 for (preset in ThemePresetId.entries) {
-                    val subtitle = if (preset == ThemePresetId.MaterialYou && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                        "Needs Android 12 or later: uses the Dern palette here"
-                    } else {
-                        preset.subtitle
-                    }
-                    ChoiceRow(
-                        title = preset.label,
-                        subtitle = subtitle,
+                    PresetSwatch(
+                        appearance = DernAppearance(
+                            mode = appearance.mode,
+                            preset = preset,
+                            darkFlavorId = appearance.darkFlavorId.takeIf { preset == appearance.preset },
+                        ),
                         selected = appearance.preset == preset,
                         onSelect = { viewModel.setPreset(preset) },
-                        trailing = { PresetSwatch(DernAppearance(mode = appearance.mode, preset = preset)) },
                     )
                 }
             }
-        }
-
-        val flavors = DernThemePresets.byId(appearance.preset).darkFlavors
-        if (appearance.preset != ThemePresetId.MaterialYou && flavors.size > 1) {
-            val current = DernThemePresets.byId(appearance.preset).darkFlavor(appearance.darkFlavorId)
-            Section("${appearance.preset.label} dark flavour") {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val flavors = DernThemePresets.byId(appearance.preset).darkFlavors
+            if (appearance.preset != ThemePresetId.MaterialYou && flavors.size > 1) {
+                val current = DernThemePresets.byId(appearance.preset).darkFlavor(appearance.darkFlavorId)
+                FlowRow(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     for (flavor in flavors) {
-                        FilterChip(
+                        DernChip(
+                            label = flavor.label,
                             selected = flavor.id == current.id,
                             onClick = { viewModel.setDarkFlavor(flavor.id) },
-                            label = { Text(flavor.label) },
                         )
                     }
                 }
             }
         }
 
-        Section("Icons") {
-            val enabled = state.websiteIcons
-            DernGroup {
-                SwitchRow(
-                    title = "Website icons",
-                    subtitle = WEBSITE_ICONS_DISCLOSURE,
-                    checked = enabled == true,
-                    enabled = enabled != null && !state.savingWebsiteIcons,
-                    onCheckedChange = viewModel::setWebsiteIcons,
-                    icon = DernIcons.Web,
-                    modifier = Modifier.testTag(AppearanceTags.WEBSITE_ICONS),
-                )
-            }
+        Block("Brightness") {
+            SegmentedChoice(
+                options = DernThemeMode.entries,
+                selected = appearance.mode,
+                onSelect = viewModel::setMode,
+                label = { it.label },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
         }
 
-        Section("Preview") {
-            LivePreview(appearance)
+        val icons = state.websiteIcons
+        DernGroup(Modifier.padding(horizontal = 12.dp), title = "Item icons") {
+            SwitchRow(
+                title = "Website icons",
+                subtitle = WEBSITE_ICONS_DISCLOSURE,
+                checked = icons == true,
+                enabled = icons != null && !state.savingWebsiteIcons,
+                onCheckedChange = viewModel::setWebsiteIcons,
+                modifier = Modifier.testTag(AppearanceTags.WEBSITE_ICONS),
+            )
         }
     }
 }
 
-/** The main colours of [appearance], in its own theme. */
+/** A titled part of the screen, with an optional [note] under it. */
 @Composable
-private fun PresetSwatch(appearance: DernAppearance) {
-    DernTheme(appearance) {
-        val scheme = MaterialTheme.colorScheme
-        Row(horizontalArrangement = Arrangement.spacedBy((-6).dp)) {
-            for (color in listOf(scheme.primary, scheme.secondaryContainer, scheme.tertiary)) {
-                Box(Modifier.size(20.dp).clip(CircleShape).background(color))
-            }
+private fun Block(title: String, note: String? = null, content: @Composable () -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionHeader(title, Modifier.padding(horizontal = 12.dp))
+        content()
+        if (note != null) {
+            Text(
+                note,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
         }
     }
 }
 
-/** A sample of the chosen theme, drawn in it whatever the app is drawn in. */
+private fun ThemePresetId.explanation(): String = when {
+    this != ThemePresetId.MaterialYou -> "$subtitle."
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.S -> "Material You needs Android 12 or later: Dern’s own colours are used here."
+    else -> "Material You takes its colours from your wallpaper."
+}
+
+/** A small screen drawn in [appearance], to pick its colours by. */
+@Composable
+private fun PresetSwatch(appearance: DernAppearance, selected: Boolean, onSelect: () -> Unit) {
+    val outline = if (selected) {
+        BorderStroke(3.dp, MaterialTheme.colorScheme.primary)
+    } else {
+        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    }
+    Column(
+        modifier = Modifier
+            .width(82.dp)
+            .clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 10.dp, bottomEnd = 10.dp))
+            .selectable(selected, role = Role.RadioButton, onClick = onSelect)
+            // Room for the label inside the rounded corners.
+            .padding(bottom = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        DernTheme(appearance) {
+            val scheme = MaterialTheme.colorScheme
+            Column(
+                modifier = Modifier
+                    .size(width = 78.dp, height = 92.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(scheme.surface)
+                    .border(outline, RoundedCornerShape(18.dp))
+                    .padding(9.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(Modifier.size(width = 42.dp, height = 8.dp).clip(CircleShape).background(scheme.onSurface))
+                Box(
+                    Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(9.dp))
+                        .background(scheme.surfaceContainerHigh),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Box(Modifier.weight(1f).height(16.dp).clip(CircleShape).background(scheme.primary))
+                    Box(Modifier.size(16.dp).clip(RoundedCornerShape(6.dp)).background(scheme.tertiaryContainer))
+                }
+            }
+        }
+        Text(
+            appearance.preset.label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+/** Two made-up items as the vault list shows them, drawn as chosen here. */
 @Composable
 private fun LivePreview(appearance: DernAppearance) {
     DernTheme(appearance) {
-        Card(Modifier.fillMaxWidth().testTag(AppearanceTags.PREVIEW)) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    ItemIcon("Example login")
-                    Column {
-                        Text("Example login", style = MaterialTheme.typography.titleMedium)
-                        Text("someone@example.com", style = MaterialTheme.typography.bodyMedium)
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Button(onClick = {}) { Text("Open") }
-                    AssistChip(onClick = {}, label = { Text("Strong") })
-                }
-            }
+        val shape = RoundedCornerShape(DernRadius.Panel)
+        Column(
+            Modifier
+                .padding(horizontal = 12.dp)
+                .fillMaxWidth()
+                .clip(shape)
+                .background(MaterialTheme.colorScheme.surface)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+                .padding(vertical = 6.dp)
+                .testTag(AppearanceTags.PREVIEW),
+        ) {
+            DernRow(
+                title = "Harbour Cloud",
+                subtitle = "sam@example.com",
+                plain = true,
+                leading = { ItemIcon("Harbour Cloud") },
+            )
+            DernRow(
+                title = "Everyday card",
+                subtitle = "Payment card",
+                plain = true,
+                leading = { ItemIcon("Everyday card", kind = "#CreditCard") },
+            )
         }
     }
 }
@@ -293,7 +373,7 @@ internal fun Section(title: String, content: @Composable () -> Unit) {
 
 private val DernThemeMode.label: String
     get() = when (this) {
-        DernThemeMode.System -> "System"
+        DernThemeMode.System -> "Follow phone"
         DernThemeMode.Light -> "Light"
         DernThemeMode.Dark -> "Dark"
     }

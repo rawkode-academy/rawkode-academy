@@ -21,14 +21,14 @@ sealed interface DernRoute {
     /** The settings hub. */
     data object Settings : DernRoute
 
-    /** The item list of [vault] (an `at:space/...` reference), or of every vault when `null`. */
-    data class VaultItems(val vault: String?) : DernRoute
+    /** The items put away in [vault] (an `at:space/...` reference), or in every vault when `null`. */
+    data class VaultItems(val vault: String?, val shelf: ItemShelf) : DernRoute
 
     /** One item's detail. */
     data class Item(val vault: String, val itemId: String) : DernRoute
 
-    /** The editor for a new item in [vault]. */
-    data class NewItem(val vault: String) : DernRoute
+    /** The editor for a new item in [vault], or in the first vault that takes one. */
+    data class NewItem(val vault: String?) : DernRoute
 
     /** The editor for an existing item. */
     data class EditItem(val vault: String, val itemId: String) : DernRoute
@@ -39,8 +39,14 @@ sealed interface DernRoute {
     /** Settings: colour mode, theme presets and website icons. */
     data object Appearance : DernRoute
 
-    /** Settings: the account, the keyring's protection, auto-lock and privacy, autofill. */
-    data object AccountSecurity : DernRoute
+    /** Settings: when Dern locks, how it unlocks, and what others may see of it. */
+    data object Locking : DernRoute
+
+    /** Settings: filling in other apps and in browsers. */
+    data object Autofill : DernRoute
+
+    /** Settings: the account, its trust anchor, and deleting its Dern data. */
+    data object Account : DernRoute
 
     /** Settings: the passkeys Dern holds. */
     data object Passkeys : DernRoute
@@ -62,6 +68,12 @@ sealed interface DernRoute {
 
     /** Recovery shares (Shamir M-of-N): split a secret, recover it. Opened from Settings. */
     data object RecoveryShares : DernRoute
+}
+
+/** Where items that the vault list leaves out are kept. */
+enum class ItemShelf(val label: String) {
+    Archived("Archived"),
+    Trash("Trash"),
 }
 
 /** The unlocked app's top-level destinations, in the order the navigation shows them. */

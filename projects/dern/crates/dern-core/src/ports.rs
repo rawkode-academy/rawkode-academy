@@ -423,6 +423,10 @@ pub struct IndexedItemMeta {
     /// Whether the item carries a TOTP seed or field.
     #[serde(default)]
     pub has_totp: bool,
+    /// The name the item signs in with, when its type has one that is not
+    /// secret: see [`crate::item::ItemPlaintext::username`].
+    #[serde(default)]
+    pub username: Option<String>,
     /// Last modification timestamp in Unix seconds.
     #[serde(default)]
     pub updated_at: u64,
@@ -445,6 +449,7 @@ impl Zeroize for IndexedItemMeta {
         self.archived.zeroize();
         self.trashed.zeroize();
         self.has_totp.zeroize();
+        self.username.zeroize();
         self.updated_at.zeroize();
     }
 }

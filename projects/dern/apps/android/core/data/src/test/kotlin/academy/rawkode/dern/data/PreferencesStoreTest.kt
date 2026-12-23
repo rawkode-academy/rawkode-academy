@@ -71,16 +71,17 @@ class PreferencesStoreTest {
     fun savesUseTheFlutterKeysAndNullRemoves() {
         val store = PreferencesStore.open(context)
 
-        store.saveAppearance(StoredAppearance("rosePine", "moon", "light"))
+        store.saveAppearance(StoredAppearance("rosePine", "moon", "light", "compact"))
         store.saveGeneratorPreferencesJson("{\"passwordLength\":20}")
         store.saveContactCardPreferencesJson("{}")
 
         assertEquals("rosePine", stored().getString("themePreset", null))
         assertEquals("moon", stored().getString("darkFlavor", null))
         assertEquals("light", stored().getString("themeMode", null))
+        assertEquals("compact", stored().getString("size", null))
         assertEquals("{\"passwordLength\":20}", stored().getString("generatorPrefsJson", null))
         assertEquals("{}", stored().getString("contactCardPrefsJson", null))
-        assertEquals(StoredAppearance("rosePine", "moon", "light"), store.appearance.value)
+        assertEquals(StoredAppearance("rosePine", "moon", "light", "compact"), store.appearance.value)
 
         store.saveAppearance(StoredAppearance(themePreset = "dern"))
         store.saveGeneratorPreferencesJson(" ")
@@ -88,6 +89,7 @@ class PreferencesStoreTest {
 
         assertFalse(stored().contains("darkFlavor"))
         assertFalse(stored().contains("themeMode"))
+        assertFalse(stored().contains("size"))
         assertFalse(stored().contains("generatorPrefsJson"))
         assertFalse(stored().contains("contactCardPrefsJson"))
         // A reopened store reads what was saved.

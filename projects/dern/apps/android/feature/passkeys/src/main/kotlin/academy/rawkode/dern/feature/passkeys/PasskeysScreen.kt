@@ -7,7 +7,6 @@ import academy.rawkode.dern.ui.components.CalloutTone
 import academy.rawkode.dern.ui.components.DernGroup
 import academy.rawkode.dern.ui.components.DernRow
 import academy.rawkode.dern.ui.components.EmptyState
-import academy.rawkode.dern.ui.components.GroupGap
 import academy.rawkode.dern.ui.components.RowIcon
 import academy.rawkode.dern.ui.components.groupShape
 import academy.rawkode.dern.ui.icons.DernIcons
@@ -100,7 +99,6 @@ private fun PasskeysContent(state: PasskeysUiState, actions: PasskeysViewModel, 
     LazyColumn(
         modifier = modifier.fillMaxSize().testTag(PasskeysTags.LIST),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(GroupGap),
     ) {
         item {
             Column(Modifier.padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {

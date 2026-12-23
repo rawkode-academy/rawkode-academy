@@ -1,6 +1,7 @@
 package academy.rawkode.dern.settings
 
 import academy.rawkode.dern.ui.navigation.DernRoute
+import academy.rawkode.dern.ui.theme.DernSize
 import academy.rawkode.dern.ui.theme.DernThemeMode
 import academy.rawkode.dern.ui.theme.DernThemePresets
 import academy.rawkode.dern.ui.theme.ThemePresetId
@@ -9,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.material3.Text
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -78,6 +80,23 @@ class AppearanceAndHubTest {
     }
 
     @Test
+    @Config(qualifiers = "w411dp-h891dp")
+    fun aSizeAndColoursAreChosenOnTheScreen() {
+        compose.setContent { AppearanceScreen(dependencies) }
+        compose.waitForIdle()
+
+        compose.onNodeWithText("Compact").performClick()
+        compose.onNodeWithText("Nord").performScrollTo().performClick()
+        compose.waitForIdle()
+
+        val stored = dependencies.appearance.appearance.value
+        assertEquals(DernSize.Compact, stored.size)
+        assertEquals(ThemePresetId.Nord, stored.preset)
+        compose.onNodeWithText("Compact").assertIsSelected()
+        compose.onNodeWithText("Nord").assertIsSelected()
+    }
+
+    @Test
     fun aLockForgetsTheIconsAnswer() {
         val viewModel = appearanceViewModel()
         assertEquals(false, viewModel.state.value.websiteIcons)
@@ -89,7 +108,7 @@ class AppearanceAndHubTest {
     }
 
     @Test
-    fun onAPhoneTheHubOpensEachPaneAsAScreenWithItsBadges() {
+    fun onAPhoneTheHubShowsWhatIsSetAndOpensEachPaneAsAScreen() {
         val opened = mutableListOf<DernRoute>()
         compose.setContent {
             SettingsHubScreen(dependencies, onOpen = { opened += it }, paneContent = { Text("pane $it") })
@@ -97,11 +116,13 @@ class AppearanceAndHubTest {
         compose.waitForIdle()
 
         compose.onNodeWithText("3").assertExists()
-        compose.onNodeWithText("2").assertExists()
+        compose.onNodeWithText("2 waiting").assertExists()
+        compose.onNodeWithText("5 minutes").assertExists()
+        compose.onNodeWithText("Off").assertExists()
         compose.onNodeWithTag(SettingsHubTags.DETAIL).assertDoesNotExist()
-        compose.onNodeWithText(SettingsPane.AccountSecurity.title).performClick()
+        compose.onNodeWithText(SettingsPane.Account.title).performClick()
 
-        assertEquals(listOf<DernRoute>(DernRoute.AccountSecurity), opened)
+        assertEquals(listOf<DernRoute>(DernRoute.Account), opened)
     }
 
     @Test

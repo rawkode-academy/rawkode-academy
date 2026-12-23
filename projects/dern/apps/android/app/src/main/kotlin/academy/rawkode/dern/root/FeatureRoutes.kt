@@ -6,14 +6,17 @@ import academy.rawkode.dern.feature.vaults.ItemDetailNavigator
 import academy.rawkode.dern.feature.vaults.ItemDetailRoute
 import academy.rawkode.dern.feature.vaults.ItemEditorNavigator
 import academy.rawkode.dern.feature.vaults.ItemEditorRoute
+import academy.rawkode.dern.feature.vaults.PasswordForLogin
 import academy.rawkode.dern.feature.vaults.VaultItemsRoute
 import academy.rawkode.dern.feature.vaults.VaultsHomeRoute
 import academy.rawkode.dern.feature.vaults.VaultsNavigator
 import academy.rawkode.dern.purge.PurgeRunner
 import academy.rawkode.dern.recovery.ShamirScreen
+import academy.rawkode.dern.security.SecretInput
 import academy.rawkode.dern.transfer.TransferRoute
 import academy.rawkode.dern.transfer.isTransferRoute
 import academy.rawkode.dern.ui.navigation.DernRoute
+import academy.rawkode.dern.ui.navigation.ItemShelf
 import academy.rawkode.dern.watchtower.WatchtowerRoute
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -50,7 +53,7 @@ internal fun FeatureRouteScreen(
     val navigator = remember(session) { SessionVaultsNavigator(session) }
     when {
         vaults != null && route == DernRoute.Vaults -> VaultsHomeRoute(vaults, navigator)
-        vaults != null && route is DernRoute.VaultItems -> VaultItemsRoute(route.vault, vaults, navigator)
+        vaults != null && route is DernRoute.VaultItems -> VaultItemsRoute(route.vault, route.shelf, vaults, navigator)
         itemDetail != null && route is DernRoute.Item -> ItemDetailRoute(
             vault = route.vault,
             itemId = route.itemId,
@@ -62,6 +65,7 @@ internal fun FeatureRouteScreen(
             itemId = null,
             dependencies = itemEditor,
             navigator = remember(session, route) { SessionItemEditorNavigator(session, route) },
+            takePassword = session::takePassword,
         )
         itemEditor != null && route is DernRoute.EditItem -> ItemEditorRoute(
             vault = route.vault,
@@ -74,7 +78,12 @@ internal fun FeatureRouteScreen(
             lock = dependencies.lockController,
             onOpenItem = { vault, item -> session.open(DernRoute.Item(vault, item)) },
         )
-        generator != null && route == DernRoute.Generator -> GeneratorRoute(generator)
+        generator != null && route == DernRoute.Generator -> GeneratorRoute(
+            dependencies = generator,
+            onUseInLogin = { made ->
+                session.openLoginWith(PasswordForLogin(SecretInput.adopt(made.value.toCharArray()), made.strength.level))
+            },
+        )
         route == DernRoute.Passkeys -> PasskeysRoute(dependencies.passkeys)
         transfer != null && route.isTransferRoute -> TransferRoute(route, transfer, session::open)
         devices != null && route == DernRoute.DevicesSync -> DevicesAndSyncScreen(devices)
@@ -88,7 +97,7 @@ internal fun FeatureRouteScreen(
 
 /** The vaults screens' navigation, as pushes on [session]'s back stack. */
 internal class SessionVaultsNavigator(private val session: SessionHolder) : VaultsNavigator {
-    override fun openItems(vault: String?) = session.open(DernRoute.VaultItems(vault))
+    override fun openShelf(vault: String?, shelf: ItemShelf) = session.open(DernRoute.VaultItems(vault, shelf))
 
     override fun openItem(vault: String, itemId: String) = session.open(DernRoute.Item(vault, itemId))
 
@@ -150,13 +159,15 @@ internal fun PlaceholderRouteScreen(route: DernRoute) {
         DernRoute.Watchtower -> RootPlaceholder("Watchtower", "Weak, reused and exposed passwords appear here.")
         DernRoute.Generator -> RootPlaceholder("Generator", "Generate passwords and passphrases here.")
         DernRoute.Settings -> RootPlaceholder("Settings", "Account, security and appearance settings appear here.")
-        is DernRoute.VaultItems -> RootPlaceholder("Items", "This vault's items appear here.")
+        is DernRoute.VaultItems -> RootPlaceholder(route.shelf.label, "Items you put away appear here.")
         is DernRoute.Item -> RootPlaceholder("Item", "The item's details appear here.")
         is DernRoute.NewItem -> RootPlaceholder("New item", "The item editor appears here.")
         is DernRoute.EditItem -> RootPlaceholder("Edit item", "The item editor appears here.")
         DernRoute.Import -> RootPlaceholder("Import", "Import from 1Password and other managers here.")
         DernRoute.Appearance -> RootPlaceholder("Appearance", "Colour mode and theme.")
-        DernRoute.AccountSecurity -> RootPlaceholder("Account & Security", "Lock timeout, autofill and account reset.")
+        DernRoute.Locking -> RootPlaceholder("Locking", "When Dern locks, and how it unlocks.")
+        DernRoute.Autofill -> RootPlaceholder("Autofill", "Filling in other apps and in browsers.")
+        DernRoute.Account -> RootPlaceholder("Account", "The account signed in, and deleting its data.")
         DernRoute.Passkeys -> RootPlaceholder("Passkeys", "Your passkeys appear here.")
         DernRoute.ImportBackup -> RootPlaceholder("Import & Backup", "Import from other password managers and back up.")
         DernRoute.Backup -> RootPlaceholder("Backup", "Save an encrypted backup to a file, and restore one.")

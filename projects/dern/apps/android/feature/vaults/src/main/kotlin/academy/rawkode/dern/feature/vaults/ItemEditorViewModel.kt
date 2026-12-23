@@ -45,12 +45,14 @@ interface ItemEditorActions {
 
     fun setName(name: String)
     fun selectKind(kind: String)
+    fun selectVault(reference: String)
     fun setFieldValue(key: String, value: String)
+    fun showField(key: String)
+    fun showNotes()
+    fun showTags()
     fun toggleSecondary()
     fun toggleTertiary()
     fun setTags(tags: String)
-    fun setFavorite(favorite: Boolean)
-    fun setArchived(archived: Boolean)
     fun addEnvVariable()
     fun setEnvKey(id: Long, key: String)
     fun removeEnvVariable(id: Long)
@@ -58,6 +60,7 @@ interface ItemEditorActions {
     fun closeAddUrl()
     fun addUrl(url: String, mode: String)
     fun removeUrl(index: Int)
+    fun addField()
     fun addSection()
     fun setSectionTitle(sectionId: Long, title: String)
     fun removeSection(sectionId: Long)
@@ -79,11 +82,13 @@ interface ItemEditorActions {
 
 /**
  * Creates or edits one item: the type's fields (picked from the vault's
- * CUE types for a new item), each secret one typed into a secret field
+ * CUE types for a new item), in the vault it goes to, each secret one typed into a secret field
  * whose keyboard neither suggests nor learns; "Generate" in Rust with the
  * item's first URL as its label; the one-step SSH keypair (Ed25519 or
  * ML-DSA-44 + Ed25519, WP-C7); `#Env` variables; URL bindings with their
- * match mode; custom sections; tags, notes, favourite and archive.
+ * match mode; custom sections; tags and notes. A new login starts with a
+ * password made for it and a name taken from its site. Favourite and
+ * archive are the item screen's, and a save keeps them.
  *
  * Secret values live only in [SecretFieldState]s owned here, never in
  * [state]. A save reads them once into the [RichItemInput] Rust takes and
@@ -93,20 +98,29 @@ interface ItemEditorActions {
  */
 class ItemEditorViewModel(
     private val dependencies: ItemEditorDependencies,
-    private val vault: String,
+    vault: String?,
     private val itemId: String?,
+    private var handed: PasswordForLogin? = null,
 ) : ViewModel(), ItemEditorActions {
     private val source = dependencies.source
     private val generator = dependencies.generator
     private val lockEpoch = dependencies.lockEpoch
     private val openedEpoch = lockEpoch.value
-    private val mutableState = MutableStateFlow(ItemEditorUiState(isNew = itemId == null))
+    private val mutableState = MutableStateFlow(ItemEditorUiState(isNew = itemId == null, vault = vault.orEmpty()))
     private val effects = Channel<ItemEditorEffect>(Channel.BUFFERED)
     private val secrets = mutableMapOf<SecretSlot, SecretFieldState>()
     private var nextId = 0L
     private var locked = false
     private var loaded = false
     private var edited: EditedItem? = null
+    private var favorite = false
+    private var archived = false
+
+    // The name taken from the site, until the user types one.
+    private var nameFromSite: String? = null
+
+    // The password is one Dern offered, not one the user asked for.
+    private var passwordOffered = false
 
     /** What the screen shows. Holds no secret value. */
     val state: StateFlow<ItemEditorUiState> = mutableState.asStateFlow()
@@ -127,7 +141,7 @@ class ItemEditorViewModel(
         viewModelScope.launch {
             val read = guarded(lockEpoch, ::fail) { read() } ?: return@launch
             if (locked) return@launch
-            if (read.isFailure) mutableState.update { it.copy(loading = false, unavailable = true) }
+            if (read.isFailure) mutableState.update { it.copy(loading = false, unavailable = true) } else offerPassword()
         }
     }
 
@@ -147,17 +161,51 @@ class ItemEditorViewModel(
         if (locked || !current.isNew || current.kind == kind || current.loading) return
         val type = current.types.firstOrNull { it.kind == kind } ?: return
         viewModelScope.launch {
-            val keys = type.fields.map { it.key }
-            val secretKeys = guarded(lockEpoch, ::fail) { source.secretKeys(vault, kind, keys) }
-                ?.getOrNull() ?: return@launch
-            if (locked) return@launch
+            val secretKeys = guarded(lockEpoch, ::fail) { secretKeysOf(current.vault, type) }?.getOrNull() ?: return@launch
+            if (locked || mutableState.value.saving || mutableState.value.vault != current.vault) return@launch
             applyKind(type, secretKeys)
+            offerPassword()
+        }
+    }
+
+    /**
+     * Puts a new item in the vault [reference] instead. That vault's own
+     * types and rules apply from then on; the item keeps its type when the
+     * vault has it.
+     */
+    override fun selectVault(reference: String) {
+        val current = mutableState.value
+        if (locked || !current.isNew || current.loading || current.saving || current.vault == reference) return
+        if (current.vaults.none { it.reference == reference }) return
+        viewModelScope.launch {
+            val (types, type, secretKeys) = guarded(lockEpoch, ::fail) {
+                val types = source.itemTypes(reference)
+                val type = types.firstOrNull { it.kind == mutableState.value.kind } ?: startingType(types)
+                Triple(types, type, secretKeysOf(reference, type))
+            }?.getOrNull() ?: return@launch
+            if (locked || mutableState.value.saving) return@launch
+            mutableState.update { it.copy(vault = reference, types = types) }
+            applyKind(type, secretKeys)
+            offerPassword()
         }
     }
 
     override fun setFieldValue(key: String, value: String) = change { state ->
-        state.copy(fields = state.fields.map { if (it.key == key && !it.secret) it.copy(value = value) else it })
+        val fields = state.fields.map { if (it.key == key && !it.secret) it.copy(value = value) else it }
+        val named = state.name.isNotEmpty() && state.name != nameFromSite
+        if (!state.isNew || named || key != state.website?.key) return@change state.copy(fields = fields)
+        nameFromSite = suggestedName(value)
+        state.copy(fields = fields, name = nameFromSite.orEmpty())
     }
+
+    /** Shows an optional field with the first ones. */
+    override fun showField(key: String) = mutableState.update { state ->
+        state.copy(fields = state.fields.map { if (it.key == key) it.copy(tier = FieldTier.PRIMARY) else it })
+    }
+
+    override fun showNotes() = mutableState.update { it.copy(notesShown = true) }
+
+    override fun showTags() = mutableState.update { it.copy(tagsShown = true) }
 
     override fun toggleSecondary() = mutableState.update {
         val expanded = !it.secondaryExpanded
@@ -169,10 +217,6 @@ class ItemEditorViewModel(
     // ── Organise ────────────────────────────────────────────────────────
 
     override fun setTags(tags: String) = change { it.copy(tags = tags) }
-
-    override fun setFavorite(favorite: Boolean) = change { it.copy(favorite = favorite) }
-
-    override fun setArchived(archived: Boolean) = change { it.copy(archived = archived) }
 
     // ── #Env variables ──────────────────────────────────────────────────
 
@@ -197,7 +241,7 @@ class ItemEditorViewModel(
 
     /** Binds [url] (a web address or an `androidapp://` URI) with the match [mode] autofill uses. */
     override fun addUrl(url: String, mode: String) {
-        val trimmed = url.trim()
+        val trimmed = webAddress(url)
         if (trimmed.isEmpty() || mode !in URL_MATCH_MODES) return
         change { it.copy(addingUrl = false, urls = it.urls + UrlBindingEntry(trimmed, mode, null)) }
     }
@@ -207,6 +251,12 @@ class ItemEditorViewModel(
     }
 
     // ── Custom sections ─────────────────────────────────────────────────
+
+    /** Adds a field of the user's own: to the last section, or to a first one. */
+    override fun addField() {
+        val section = mutableState.value.sections.lastOrNull { !isInternalSection(it.title) }
+        if (section == null) addSection() else addSectionField(section.id)
+    }
 
     override fun addSection() = change { state ->
         state.copy(sections = state.sections + EditorSection(newId(), "Custom", listOf(EditorSectionField(newId(), "", "text"))))
@@ -285,7 +335,7 @@ class ItemEditorViewModel(
         mutableState.update { it.copy(saving = true) }
         viewModelScope.launch {
             val name = current.name.trim()
-            val saved = guarded(lockEpoch, ::fail) { source.save(vault, edited, input(current)) }
+            val saved = guarded(lockEpoch, ::fail) { source.save(current.vault, edited, input(current)) }
             if (locked) return@launch
             if (saved?.isSuccess != true) {
                 mutableState.update { it.copy(saving = false) }
@@ -309,7 +359,18 @@ class ItemEditorViewModel(
 
     // ── Internals ───────────────────────────────────────────────────────
 
+    private suspend fun secretKeysOf(vault: String, type: ItemTypeInfo): Set<String> =
+        source.secretKeys(vault, type.kind, type.fields.map { it.key })
+
+    /** The type a new item starts as in a vault that defines [types]. */
+    private fun startingType(types: List<ItemTypeInfo>): ItemTypeInfo =
+        types.firstOrNull { it.kind == DEFAULT_KIND } ?: types.firstOrNull()
+            ?: throw DernFailure.Failed("This vault defines no item types.")
+
     private suspend fun read() {
+        val vaults = if (itemId == null) source.writableVaults() else emptyList()
+        val vault = mutableState.value.vault.ifEmpty { vaults.firstOrNull()?.reference }
+            ?: throw DernFailure.Failed("Create a vault first: there is none to save to.")
         val types = try {
             source.itemTypes(vault)
         } catch (e: DernFailure) {
@@ -319,8 +380,7 @@ class ItemEditorViewModel(
         }
         val item = itemId?.let { source.item(vault, it) }
         edited = item?.edited()
-        val kind = item?.kind ?: (types.firstOrNull { it.kind == DEFAULT_KIND } ?: types.firstOrNull())?.kind
-            ?: throw DernFailure.Failed("This vault defines no item types.")
+        val kind = item?.kind ?: startingType(types).kind
         val type = types.firstOrNull { it.kind == kind }
         val stored = item?.fields.orEmpty().filterNot { it.derived }
         val secretKeys = source.secretKeys(vault, kind, (type?.fields.orEmpty().map { it.key } + stored.map { it.key }).distinct())
@@ -331,7 +391,7 @@ class ItemEditorViewModel(
         val fields = if (open) {
             emptyList()
         } else {
-            editorFields(kind, type, stored.map { it.key }, secretKeys) { !values[it].isNullOrEmpty() }
+            editorFields(kind, type, stored.map { it.key }, secretKeys, isNew = item == null) { !values[it].isNullOrEmpty() }
                 .map { field -> if (field.secret) field else field.copy(value = values[field.key].orEmpty()) }
         }
         fields.filter { it.secret }.forEach { field -> values[field.key]?.let { secret(SecretSlot.Field(field.key)).replace(it) } }
@@ -353,9 +413,13 @@ class ItemEditorViewModel(
             )
         }
         item?.notes?.let { secret(SecretSlot.Notes).replace(it) }
+        favorite = item?.favorite ?: false
+        archived = item?.archived ?: false
         mutableState.value = ItemEditorUiState(
             isNew = itemId == null,
             loading = false,
+            vaults = vaults,
+            vault = vault,
             types = types,
             kind = kind,
             open = open,
@@ -363,8 +427,8 @@ class ItemEditorViewModel(
             fields = fields,
             envVariables = envVariables,
             tags = item?.tags.orEmpty().joinToString(", "),
-            favorite = item?.favorite ?: false,
-            archived = item?.archived ?: false,
+            notesShown = !item?.notes.isNullOrEmpty(),
+            tagsShown = !item?.tags.isNullOrEmpty(),
             urls = item?.urls.orEmpty(),
             sections = sections,
             sshAlgorithm = ssh.algorithm,
@@ -376,11 +440,14 @@ class ItemEditorViewModel(
     private fun applyKind(type: ItemTypeInfo, secretKeys: Set<String>) {
         val current = mutableState.value
         val previous = current.fields.associateBy { it.key }
+        val password = secrets[SecretSlot.Field(PASSWORD_FIELD)]
+        if (passwordOffered && type.kind != current.kind && password?.isAsReplaced == true) password.clear()
         val fields = if (type.open) {
             emptyList()
         } else {
-            editorFields(type.kind, type, emptyList(), secretKeys) { false }.map { field ->
+            editorFields(type.kind, type, emptyList(), secretKeys, isNew = true) { false }.map { field ->
                 val before = previous[field.key] ?: return@map field
+                val holdsValue = before.value.isNotEmpty() || secrets[SecretSlot.Field(field.key)]?.isEmpty == false
                 when {
                     field.secret && !before.secret -> {
                         if (before.value.isNotEmpty()) secret(SecretSlot.Field(field.key)).replace(before.value)
@@ -389,7 +456,7 @@ class ItemEditorViewModel(
                     !field.secret && before.secret -> field.copy(value = readString(SecretSlot.Field(field.key)))
                     field.secret -> field
                     else -> field.copy(value = before.value)
-                }
+                }.let { kept -> if (holdsValue) kept.copy(tier = FieldTier.PRIMARY) else kept }
             }
         }
         val keptSecrets = fields.filter { it.secret }.mapTo(HashSet()) { SecretSlot.Field(it.key) }
@@ -411,7 +478,7 @@ class ItemEditorViewModel(
                 secondaryExpanded = false,
                 tertiaryExpanded = false,
                 sshFingerprint = null,
-                changed = true,
+                generated = it.generated.takeIf { _ -> type.kind == current.kind },
             )
         }
     }
@@ -419,6 +486,33 @@ class ItemEditorViewModel(
     private fun generationOf(target: GeneratorTarget): FieldGeneration? = when (target) {
         is GeneratorTarget.Field -> mutableState.value.fields.firstOrNull { it.key == target.key }?.generation
         is GeneratorTarget.EnvValue -> FieldGeneration.PasswordOrPassphrase
+    }
+
+    /**
+     * Fills a new login's empty password with one made for it. The user has
+     * not asked for it: it is no change to lose, and stays out of the
+     * generator history. Without one the field is simply empty.
+     */
+    private suspend fun offerPassword() {
+        val target = GeneratorTarget.Field(PASSWORD_FIELD)
+        val slot = SecretSlot.Field(PASSWORD_FIELD)
+        fun wanted(): Boolean = !locked && mutableState.value.let { it.isNew && it.kind == DEFAULT_KIND && !it.saving } &&
+            generationOf(target) != null && secret(slot).isEmpty
+        if (!wanted()) return
+        handed?.let { chosen ->
+            // The user chose this one: losing it is a change to ask about.
+            handed = null
+            chosen.value.use { secret(slot).replace(String(it)) }
+            mutableState.update { it.copy(changed = true, generated = GeneratedValue(target, chosen.strength)) }
+            return
+        }
+        val made = guarded(lockEpoch, {}) {
+            generator.generate(FieldGeneration.PasswordOrPassphrase, domain = null, record = false)
+        }?.getOrNull() ?: return
+        if (!wanted()) return
+        secret(slot).replace(made.value)
+        passwordOffered = true
+        mutableState.update { it.copy(generated = GeneratedValue(target, made.strength.level)) }
     }
 
     private fun generateInto(target: GeneratorTarget, generation: FieldGeneration) {
@@ -431,7 +525,11 @@ class ItemEditorViewModel(
                     if (generation == FieldGeneration.SshKeypair) {
                         generator.generateSshKey(current.sshAlgorithm, current.sshComment.trim())
                     } else {
-                        generator.generate(generation, current.urls.firstOrNull()?.url)
+                        generator.generate(
+                            generation,
+                            domain = current.website?.value?.let(::webAddress)?.ifEmpty { null } ?: current.urls.firstOrNull()?.url,
+                            record = true,
+                        )
                     }
                 }?.getOrNull() ?: return@launch
                 if (locked) return@launch
@@ -440,11 +538,16 @@ class ItemEditorViewModel(
                     is GeneratorTarget.EnvValue -> SecretSlot.EnvValue(target.id)
                 }
                 secret(slot).replace(generated.value)
+                if (slot == SecretSlot.Field(PASSWORD_FIELD)) passwordOffered = false
                 val keypair = generation == FieldGeneration.SshKeypair && current.isSshKey &&
                     target == GeneratorTarget.Field(PRIVATE_KEY_FIELD)
                 if (keypair) fillPublicKey(generated.publicValue.orEmpty())
                 mutableState.update {
-                    it.copy(changed = true, sshFingerprint = if (keypair) generated.fingerprint else it.sshFingerprint)
+                    it.copy(
+                        changed = true,
+                        sshFingerprint = if (keypair) generated.fingerprint else it.sshFingerprint,
+                        generated = if (keypair) null else GeneratedValue(target, generated.strength.level),
+                    )
                 }
             } finally {
                 if (!locked) mutableState.update { it.copy(generating = false) }
@@ -491,7 +594,11 @@ class ItemEditorViewModel(
             }
         } else {
             current.fields.filter { it.key in allowed }.mapNotNull { field ->
-                val value = if (field.secret) readString(SecretSlot.Field(field.key)) else field.value
+                val value = when {
+                    field.secret -> readString(SecretSlot.Field(field.key))
+                    field.key == current.website?.key -> webAddress(field.value)
+                    else -> field.value
+                }
                 if (value.isEmpty()) null else ItemField(field.key, value, false)
             }
         }
@@ -512,8 +619,8 @@ class ItemEditorViewModel(
             fields = fields,
             notes = readString(SecretSlot.Notes).trim().ifEmpty { null },
             tags = parseTags(current.tags),
-            favorite = current.favorite,
-            archived = current.archived,
+            favorite = favorite,
+            archived = archived,
             urls = current.urls,
             sections = sections,
         )
@@ -547,6 +654,7 @@ class ItemEditorViewModel(
 
     private fun drop() {
         locked = true
+        handed?.value?.wipe()
         wipeSecrets()
         mutableState.value = ItemEditorUiState(isNew = itemId == null, loading = false, unavailable = true)
     }
@@ -556,7 +664,12 @@ class ItemEditorViewModel(
         fun savedNotice(name: String) = "Saved “$name” on this device. Sync pending."
 
         /** Builds the editor's ViewModel for a new item in [vault] ([itemId] `null`) or for one item. */
-        fun factory(dependencies: ItemEditorDependencies, vault: String, itemId: String?): ViewModelProvider.Factory =
-            viewModelFactory { initializer { ItemEditorViewModel(dependencies, vault, itemId) } }
+        fun factory(
+            dependencies: ItemEditorDependencies,
+            vault: String?,
+            itemId: String?,
+            takePassword: () -> PasswordForLogin?,
+        ): ViewModelProvider.Factory =
+            viewModelFactory { initializer { ItemEditorViewModel(dependencies, vault, itemId, takePassword()) } }
     }
 }

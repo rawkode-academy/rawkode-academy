@@ -1,7 +1,6 @@
 package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.ui.components.DernRow
-import academy.rawkode.dern.ui.components.GroupGap
 import academy.rawkode.dern.ui.components.GroupPanel
 import academy.rawkode.dern.ui.components.SectionHeader
 import academy.rawkode.dern.ui.components.groupShape
@@ -72,6 +71,11 @@ object ItemSheetTexts {
         else -> "${row.oldValue.orEmpty()} → ${row.newValue.orEmpty()}"
     }
 
+    /** The day of [seconds] (Unix time), in the device's zone. */
+    fun day(seconds: Long): String = DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG)
+        .withZone(ZoneId.systemDefault())
+        .format(Instant.ofEpochSecond(seconds))
+
     /** When [seconds] (Unix time) was, in the device's zone. */
     fun date(seconds: Long): String = if (seconds <= 0L) {
         "Unknown date"
@@ -99,7 +103,6 @@ internal fun ItemHistorySheet(history: HistoryState, actions: ItemDetailActions)
             }
             LazyColumn(
                 contentPadding = PaddingValues(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(GroupGap),
             ) {
                 itemsIndexed(history.versions, key = { _, it -> it.version.toString() }) { index, version ->
                     VersionRow(

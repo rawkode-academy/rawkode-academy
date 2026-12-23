@@ -31,7 +31,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Shadows.shadowOf
 
 /**
- * The Account & Security screen as the user drives it: the autofill card
+ * The account and security screens as the user drives it: the autofill card
  * reads the system again on every resume, an account switch goes to the
  * shell, the screenshot opt-in asks first and ends with the lock, and a
  * protection change sends the current proof and the new protection.
@@ -52,11 +52,12 @@ class AccountSecurityScreenTest {
             .grantPermissions(Manifest.permission.HIDE_OVERLAY_WINDOWS)
     }
 
-    private fun show() {
+    private fun show(page: AccountSecurityPage) {
         compose.setContent {
             DernTheme {
                 AccountSecurityScreen(
                     dependencies = dependencies,
+                    page = page,
                     onSwitchAccount = { switched += it },
                     onSignInAgain = { signInAgain++ },
                     onOpenPurge = { purges++ },
@@ -89,7 +90,7 @@ class AccountSecurityScreenTest {
 
     @Test
     fun theAutofillStatusIsReadAgainOnResume() {
-        show()
+        show(AccountSecurityPage.Autofill)
         compose.onNodeWithTag(AccountSecurityLabels.AUTOFILL_STATUS_TAG).performScrollTo()
             .assertTextEquals(AccountSecurityLabels.AUTOFILL_NOT_ENABLED)
 
@@ -112,7 +113,7 @@ class AccountSecurityScreenTest {
                 academy.rawkode.dern.autofill.ChromeThirdPartyMode.DISABLED,
             ),
         )
-        show()
+        show(AccountSecurityPage.Autofill)
 
         compose.onNodeWithText(AccountSecurityLabels.enableIn("Chrome Beta")).performScrollTo().performClick()
 
@@ -121,7 +122,7 @@ class AccountSecurityScreenTest {
 
     @Test
     fun switchingAccountGoesToTheShell() {
-        show()
+        show(AccountSecurityPage.Account)
 
         compose.onNodeWithText(AccountSecurityLabels.SWITCH).performScrollTo().performClick()
 
@@ -130,7 +131,7 @@ class AccountSecurityScreenTest {
 
     @Test
     fun signInAgainAndTheDangerZoneGoToTheShell() {
-        show()
+        show(AccountSecurityPage.Account)
 
         compose.onNodeWithText(AccountSecurityLabels.SIGN_IN_AGAIN).performScrollTo().performClick()
         compose.onNodeWithText(AccountSecurityLabels.DELETE_ALL).performScrollTo().performClick()
@@ -141,7 +142,7 @@ class AccountSecurityScreenTest {
 
     @Test
     fun screenshotsAreAllowedOnlyAfterTheConfirmationAndUntilTheLock() {
-        show()
+        show(AccountSecurityPage.Locking)
         val toggle = compose.onNodeWithTag(AccountSecurityLabels.SCREENSHOTS_TAG).performScrollTo()
 
         toggle.performClick()
@@ -160,7 +161,7 @@ class AccountSecurityScreenTest {
 
     @Test
     fun keepingUnlockedInBackgroundIsOffAndTurnsOnOnlyAfterTheProof() {
-        show()
+        show(AccountSecurityPage.Locking)
         val toggle = compose.onNodeWithTag(AccountSecurityLabels.KEEP_UNLOCKED_TAG).performScrollTo()
         toggle.assertIsOff()
         compose.onNodeWithText(AccountSecurityLabels.KEEP_UNLOCKED_OFF).assertExists()
@@ -180,7 +181,7 @@ class AccountSecurityScreenTest {
 
     @Test
     fun aPassphraseChangeSendsTheCurrentProofAndTheNewPassphrase() {
-        show()
+        show(AccountSecurityPage.Locking)
         compose.onNodeWithText(AccountSecurityLabels.CHANGE_PROTECTION).performScrollTo().performClick()
         compose.waitForIdle()
 
@@ -197,7 +198,7 @@ class AccountSecurityScreenTest {
 
     @Test
     fun twoDifferentPassphrasesChangeNothing() {
-        show()
+        show(AccountSecurityPage.Locking)
         compose.onNodeWithText(AccountSecurityLabels.CHANGE_PROTECTION).performScrollTo().performClick()
         compose.waitForIdle()
 
@@ -215,7 +216,7 @@ class AccountSecurityScreenTest {
     @Test
     fun aDeviceKeyKeyringIsProvenByThePromptNotAField() {
         dependencies.accountSecurity.method = ReauthenticationMethod.DeviceKey
-        show()
+        show(AccountSecurityPage.Locking)
         compose.onNodeWithText(AccountSecurityLabels.CHANGE_PROTECTION).performScrollTo().performClick()
         compose.waitForIdle()
 

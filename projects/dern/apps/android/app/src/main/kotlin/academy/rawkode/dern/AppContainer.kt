@@ -26,6 +26,7 @@ import academy.rawkode.dern.adapters.SystemContactPicker
 import academy.rawkode.dern.adapters.SystemDeviceName
 import academy.rawkode.dern.adapters.ThrottledSessionActivity
 import academy.rawkode.dern.adapters.toDernAppearance
+import academy.rawkode.dern.core.TotpCode
 import academy.rawkode.dern.data.AutofillSettingsIntents
 import academy.rawkode.dern.data.ClientHandle
 import academy.rawkode.dern.data.ContactPicker
@@ -33,6 +34,7 @@ import academy.rawkode.dern.data.DernRepository
 import academy.rawkode.dern.data.DeviceKeyVault
 import academy.rawkode.dern.data.DeviceName
 import academy.rawkode.dern.data.DocumentIo
+import academy.rawkode.dern.data.ItemReference
 import academy.rawkode.dern.data.KeyringProtection
 import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.PendingApprovals
@@ -183,6 +185,9 @@ class AppContainer internal constructor(
     override val sensitiveClipboard: SensitiveClipboard =
         RustSensitiveClipboard(repository, lockController) { SystemClock.elapsedRealtime() }
 
+    /** The code offered after a login's password was copied; its TOTP secret stays in Rust. */
+    override val totpCode: suspend (ItemReference) -> TotpCode = { item -> repository.totpCode(item.vault, item.itemId) }
+
     /** Recovery shares: the split, the combine and the QR codes, all in Rust. */
     override val recoveryShares: RecoveryShares = RepositoryRecoveryShares(repository)
 
@@ -244,6 +249,7 @@ class AppContainer internal constructor(
         lockEpoch = lockController.lockEpoch,
         contactPicker = contactPicker,
         contactCardLinks = PreferencesContactCardLinkStore(preferences),
+        clipboard = sensitiveClipboard,
         websiteIcon = { vault, item -> websiteIcons.icon(vault, item) },
     )
 

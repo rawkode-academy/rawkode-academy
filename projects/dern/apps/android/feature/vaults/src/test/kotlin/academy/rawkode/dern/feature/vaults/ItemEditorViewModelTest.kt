@@ -2,12 +2,15 @@ package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.core.CustomFieldEntry
 import academy.rawkode.dern.core.CustomSectionEntry
+import academy.rawkode.dern.core.FieldSpec
 import academy.rawkode.dern.core.FieldTier
 import academy.rawkode.dern.core.ItemField
+import academy.rawkode.dern.core.ItemTypeInfo
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.core.UrlBindingEntry
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.edited
+import academy.rawkode.dern.security.SecretInput
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -72,6 +75,7 @@ class ItemEditorViewModelTest {
         // The type calls it public, Rust's rule does not: it is typed as a secret.
         assertTrue(model.field("recoveryEmail").secret)
         assertEquals(FieldTier.SECONDARY, model.field("totp").tier)
+        assertEquals("the site comes first", "url", state.website?.key)
         assertFalse("nothing changed yet", model.hasUnsavedChanges)
         assertFalse(state.canSave)
     }
@@ -98,14 +102,13 @@ class ItemEditorViewModelTest {
 
     @Test
     fun aSaveQueuesTheWholeItemOnceAndWipesEverySecret() {
-        val fakes = FakeItemEditor()
+        val fakes = FakeItemEditor(source = FakeItemEditorSource(item = loginDetail(favorite = true)))
         val model = editor(fakes)
         val effects = model.effects()
         val password = model.secret(SecretSlot.Field("password"))
 
         model.setName("Forge (work)")
         model.setTags("work, git")
-        model.setFavorite(true)
         model.addUrl("androidapp://example.forge", "exact")
         assertTrue(model.hasUnsavedChanges)
         model.save()
@@ -113,7 +116,7 @@ class ItemEditorViewModelTest {
         val (vault, edited, input) = fakes.source.saves.single()
         assertEquals(VAULT, vault)
         // Rust refuses the save if the item is no longer at this version.
-        assertEquals(loginDetail().edited(), edited)
+        assertEquals(loginDetail(favorite = true).edited(), edited)
         assertEquals("Forge (work)", input.name)
         assertEquals("#Login", input.kind)
         assertEquals(
@@ -127,7 +130,7 @@ class ItemEditorViewModelTest {
         )
         assertEquals(NOTES, input.notes)
         assertEquals(listOf("work", "git"), input.tags)
-        assertTrue(input.favorite)
+        assertTrue("a favourite stays one", input.favorite)
         assertEquals(
             listOf(
                 UrlBindingEntry("https://forge.example", "domain", null),
@@ -396,5 +399,111 @@ class ItemEditorViewModelTest {
 
         assertTrue(model.state.value.unavailable)
         assertFalse(model.state.value.canSave)
+    }
+
+    @Test
+    fun aNewLoginIsOfferedAPasswordThatIsNoChangeAndNotInTheHistory() {
+        val fakes = FakeItemEditor()
+        val model = editor(fakes, itemId = null)
+
+        assertEquals(OFFERED_PASSWORD, model.secretText(SecretSlot.Field("password")))
+        assertEquals(GeneratedValue(GeneratorTarget.Field("password"), "strong"), model.state.value.generated)
+        assertEquals(listOf<FieldGeneration>(FieldGeneration.PasswordOrPassphrase), fakes.generator.offers)
+        assertTrue("nothing recorded", fakes.generator.generations.isEmpty())
+        assertFalse(model.hasUnsavedChanges)
+    }
+
+    @Test
+    fun anExistingLoginIsNeverOfferedAPassword() {
+        val fakes = FakeItemEditor(source = FakeItemEditorSource(item = loginDetail(fields = emptyList())))
+        val model = editor(fakes)
+
+        assertTrue(model.secret(SecretSlot.Field("password")).isEmpty)
+        assertTrue(fakes.generator.offers.isEmpty())
+    }
+
+    @Test
+    fun anOfferedPasswordDoesNotFollowTheItemToAnotherType() {
+        val database = ItemTypeInfo(
+            kind = "#Database",
+            description = "A database",
+            fields = listOf(FieldSpec("password", true, true, false, null, FieldTier.PRIMARY)),
+            open = false,
+        )
+        val model = editor(FakeItemEditor(source = FakeItemEditorSource(types = EDITOR_TYPES + database)), itemId = null)
+
+        model.selectKind("#Database")
+        assertTrue("a password nobody asked for", model.secret(SecretSlot.Field("password")).isEmpty)
+        assertNull(model.state.value.generated)
+
+        model.selectKind("#Login")
+        assertEquals(OFFERED_PASSWORD, model.secretText(SecretSlot.Field("password")))
+    }
+
+    @Test
+    fun theSiteNamesTheLoginUntilTheUserDoesAndIsSavedWithItsScheme() {
+        val fakes = FakeItemEditor()
+        val model = editor(fakes, itemId = null)
+
+        model.setFieldValue("url", "www.juniper.example")
+        assertEquals("Juniper", model.state.value.name)
+        model.setName("Garden")
+        model.setFieldValue("url", "larch.example/login")
+        assertEquals("Garden", model.state.value.name)
+        model.save()
+
+        val fields = fakes.source.saves.single().third.fields
+        assertTrue(ItemField("url", "https://larch.example/login", false) in fields)
+    }
+
+    @Test
+    fun aNameIsSuggestedOnlyFromASite() {
+        assertEquals("Example", suggestedName("https://accounts.example.com/login"))
+        assertEquals("Example", suggestedName("example.co.uk"))
+        assertEquals("192.168.0.1", suggestedName("http://192.168.0.1:8080"))
+        assertNull(suggestedName("exam"))
+        assertNull(suggestedName("example."))
+        assertNull(suggestedName("androidapp://com.example"))
+        assertEquals("androidapp://com.example", webAddress(" androidapp://com.example "))
+        assertEquals("not a site.", webAddress("not a site."))
+    }
+
+    @Test
+    fun movingANewItemToAnotherVaultTakesThatVaultsTypesAndKeepsWhatWasTyped() {
+        val fakes = FakeItemEditor()
+        val work = vault("work").reference
+        fakes.source.typesOf[work] = EDITOR_TYPES.filter { it.kind == "#Login" }
+        val model = editor(fakes, itemId = null)
+        model.setName("Mail")
+        model.setFieldValue("username", "bob")
+
+        model.selectVault("at:space/did:plc:other/academy.rawkode.dern.vault/unknown")
+        assertEquals("only a vault it can write to", VAULT, model.state.value.vault)
+        model.selectVault(work)
+        model.save()
+
+        assertEquals(listOf("#Login"), model.state.value.types.map { it.kind })
+        val (vault, _, input) = fakes.source.saves.single()
+        assertEquals(work, vault)
+        assertEquals("Mail", input.name)
+        assertEquals(
+            listOf(ItemField("username", "bob", false), ItemField("password", OFFERED_PASSWORD, false)),
+            input.fields,
+        )
+    }
+
+    @Test
+    fun aPasswordFromTheGeneratorStartsTheLoginInTheFirstVault() {
+        val fakes = FakeItemEditor()
+        val handed = PasswordForLogin(SecretInput.adopt("from-the-generator".toCharArray()), "good")
+        val model = ItemEditorViewModel(fakes.dependencies, vault = null, itemId = null, handed)
+        model.load()
+
+        assertEquals(vault("personal").reference, model.state.value.vault)
+        assertEquals("from-the-generator", model.secretText(SecretSlot.Field("password")))
+        assertEquals("good", model.state.value.generated?.strength)
+        assertTrue(handed.value.isWiped)
+        assertTrue("the user chose it, so leaving asks", model.hasUnsavedChanges)
+        assertTrue(fakes.generator.offers.isEmpty())
     }
 }

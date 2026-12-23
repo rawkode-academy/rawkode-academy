@@ -3,6 +3,9 @@ package academy.rawkode.dern.ui.text
 import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.secure.LocalSessionActivity
 import academy.rawkode.dern.ui.theme.DernRadius
+import academy.rawkode.dern.ui.theme.LocalDernMetrics
+import android.view.View
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -43,6 +46,7 @@ fun DernTextField(
     supportingText: String? = null,
     imeAction: ImeAction = ImeAction.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default,
+    trailing: (@Composable () -> Unit)? = null,
 ) {
     val activity = LocalSessionActivity.current
     TextField(
@@ -52,8 +56,9 @@ fun DernTextField(
             onValueChange(it)
         },
         label = { Text(label) },
-        modifier = modifier,
-        shape = RoundedCornerShape(DernRadius.Medium),
+        trailingIcon = trailing,
+        modifier = modifier.heightIn(min = LocalDernMetrics.current.field),
+        shape = RoundedCornerShape(DernRadius.Field),
         colors = dernTextFieldColors(),
         enabled = enabled,
         singleLine = singleLine,
@@ -99,8 +104,8 @@ fun TechnicalTextField(
             onValueChange(it)
         },
         label = { Text(label) },
-        modifier = modifier,
-        shape = RoundedCornerShape(DernRadius.Medium),
+        modifier = modifier.heightIn(min = LocalDernMetrics.current.field),
+        shape = RoundedCornerShape(DernRadius.Field),
         colors = dernTextFieldColors(),
         enabled = enabled,
         singleLine = true,
@@ -171,8 +176,8 @@ private fun NoLearningTextField(
 }
 
 /**
- * The search field above a list: a pill with a magnifying glass and, once
- * something is typed, a clear button. What is searched for can be as telling
+ * The search field of a list: a pill with a button that closes it and, once
+ * something is typed, one that clears it. It takes the focus when it opens. What is searched for can be as telling
  * as the item found, so the text goes through a [DernSecretEditText] and the
  * keyboard never learns it.
  */
@@ -180,23 +185,29 @@ private fun NoLearningTextField(
 fun DernSearchField(
     value: String,
     onValueChange: (String) -> Unit,
+    onClose: () -> Unit,
     label: String,
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(modifier = modifier, shape = CircleShape, color = colors.surfaceContainerHigh) {
         Row(
-            modifier = Modifier.heightIn(min = 52.dp).padding(start = 16.dp, end = 4.dp),
+            modifier = Modifier.heightIn(min = 52.dp).padding(horizontal = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(DernIcons.Search, contentDescription = null, tint = colors.onSurfaceVariant)
+            IconButton(onClick = onClose) {
+                Icon(DernIcons.Back, contentDescription = CLOSE_SEARCH_LABEL, tint = colors.onSurfaceVariant)
+            }
             SecretEditText(
                 mode = SecretFieldMode.Technical,
                 hint = label,
                 enabled = true,
                 showHint = true,
-                modifier = Modifier.weight(1f).padding(start = 12.dp),
-                onCreated = { field -> field.replaceText(value) },
+                modifier = Modifier.weight(1f).padding(start = 4.dp),
+                onCreated = { field ->
+                    field.replaceText(value)
+                    field.focusWithKeyboard()
+                },
                 onReleased = { field ->
                     field.onTechnicalTextChanged = null
                     field.wipe()
@@ -214,6 +225,16 @@ fun DernSearchField(
         }
     }
 }
+
+/** Takes the focus and opens the keyboard once the field is on screen. */
+private fun View.focusWithKeyboard() = post {
+    if (requestFocus()) {
+        context.getSystemService(InputMethodManager::class.java)?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+    }
+}
+
+/** The content description of the button that closes a [DernSearchField]. */
+const val CLOSE_SEARCH_LABEL = "Close search"
 
 /** The content description of a [DernSearchField]'s clear button. */
 const val CLEAR_SEARCH_LABEL = "Clear search"

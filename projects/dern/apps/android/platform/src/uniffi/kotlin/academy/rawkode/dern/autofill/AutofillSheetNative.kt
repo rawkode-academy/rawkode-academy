@@ -7,7 +7,6 @@ import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.TextView
 import academy.rawkode.dern.AndroidKeystoreWrapper
 import academy.rawkode.dern.DernApplication
 import academy.rawkode.dern.core.AccountInfo
@@ -65,7 +64,7 @@ internal fun buildVaultPickerView(
         setPadding(0, dp(context, 4), 0, dp(context, 4))
     }
     row.addView(
-        TextView(context).apply {
+        sheetText(context).apply {
             text = "Vault"
             setTextColor(colors.onSurface)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
