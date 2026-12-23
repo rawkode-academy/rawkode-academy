@@ -144,7 +144,14 @@ if [[ "$installed" == no ]]; then
   scripts/scaleway-install.sh "$server_id" --erase "$name"
   for ((i = 0; i < 270; i++)); do
     answers "$public" 50000 && break
-    ((i % 12)) || echo "$(date +%H:%M) waiting for Talos on ${public}:50000"
+    if ((i % 12 == 0)); then
+      echo "$(date +%H:%M) waiting for Talos on ${public}:50000"
+      # Only this field shows a failed install. The first pass may still see the previous one's.
+      if ((i > 0)); then
+        install="$(api GET "/baremetal/v1/zones/${ZONE}/servers/${server_id}" 2>/dev/null | jq -r '.install.status // empty' || true)"
+        [[ "$install" != error ]] || stop "Scaleway's installer failed, so Talos was not written. Run this again."
+      fi
+    fi
     sleep 10
   done
   answers "$public" 50000 || stop "Talos did not answer in 45 minutes. If the server runs Ubuntu, run this again."
