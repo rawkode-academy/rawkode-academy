@@ -223,6 +223,13 @@ mod tests {
     }
 
     #[test]
+    fn a_username_shown_in_lists_is_never_a_secret_field() {
+        for (kind, key) in dern_core::item::USERNAME_FIELDS {
+            assert!(!is_secret_field(kind, key, PLAIN), "{kind}.{key}");
+        }
+    }
+
+    #[test]
     fn unknown_keys_default_to_secret() {
         for (kind, key) in [
             ("#Login", "answer"),

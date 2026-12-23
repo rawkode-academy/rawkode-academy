@@ -2191,6 +2191,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     && !i.plaintext.deleted
                     && (m.name.to_lowercase().contains(&needle)
                         || m.kind.as_str().to_lowercase().contains(&needle)
+                        || m.username
+                            .as_deref()
+                            .is_some_and(|u| u.to_lowercase().contains(&needle))
                         || m.tags
                             .iter()
                             .chain(&m.urls)
@@ -3008,6 +3011,7 @@ pub(super) fn indexed_meta_for(
         archived: pt.archived,
         trashed: pt.is_trashed(),
         has_totp: pt.has_totp(),
+        username: pt.username().map(ToOwned::to_owned),
         updated_at: pt.updated_at.max(rec.created_at.unwrap_or(0)),
     }
 }

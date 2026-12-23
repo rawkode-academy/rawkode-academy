@@ -983,6 +983,7 @@ struct CachedIndexEntry {
     kind_search: String,
     tags_search: Vec<String>,
     urls_search: Vec<String>,
+    username_search: String,
 }
 
 impl CachedIndexEntry {
@@ -992,6 +993,11 @@ impl CachedIndexEntry {
         let kind_search = meta.kind.as_str().to_ascii_lowercase();
         let tags_search = meta.tags.iter().map(|t| t.to_ascii_lowercase()).collect();
         let urls_search = meta.urls.iter().map(|u| u.to_ascii_lowercase()).collect();
+        let username_search = meta
+            .username
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         Self {
             meta,
             name_sort,
@@ -999,6 +1005,7 @@ impl CachedIndexEntry {
             kind_search,
             tags_search,
             urls_search,
+            username_search,
         }
     }
 }
@@ -1009,6 +1016,7 @@ impl Zeroize for CachedIndexEntry {
         self.name_sort.zeroize();
         self.name_search.zeroize();
         self.kind_search.zeroize();
+        self.username_search.zeroize();
         for t in &mut self.tags_search {
             t.zeroize();
         }
@@ -2321,6 +2329,7 @@ impl TursoTrustStore {
                     && (needle.is_empty()
                         || entry.name_search.contains(&needle)
                         || entry.kind_search.contains(&needle)
+                        || entry.username_search.contains(&needle)
                         || entry.tags_search.iter().any(|t| t.contains(&needle))
                         || entry.urls_search.iter().any(|u| u.contains(&needle)))
             })
@@ -4462,6 +4471,7 @@ mod tests {
             archived: matches!(flags.state, IndexState::Archived),
             trashed: matches!(flags.state, IndexState::Trashed),
             has_totp: flags.has_totp,
+            username: Some(format!("user-{i:04}@example.internal")),
             updated_at: 1_700_000_000 + u64::try_from(i).unwrap(),
         }
     }
