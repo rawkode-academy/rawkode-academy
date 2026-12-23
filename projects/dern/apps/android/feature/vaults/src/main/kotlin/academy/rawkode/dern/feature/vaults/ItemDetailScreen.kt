@@ -10,36 +10,51 @@ import academy.rawkode.dern.ui.components.CalloutTone
 import academy.rawkode.dern.ui.components.DernGroup
 import academy.rawkode.dern.ui.components.DernRow
 import academy.rawkode.dern.ui.components.EmptyState
-import academy.rawkode.dern.ui.components.GroupPanel
+import academy.rawkode.dern.ui.components.GroupDivider
 import academy.rawkode.dern.ui.components.LabelledValue
+import academy.rawkode.dern.ui.components.RowChevron
 import academy.rawkode.dern.ui.components.RowIcon
 import academy.rawkode.dern.ui.components.ScreenBar
 import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.icons.ItemIcon
 import academy.rawkode.dern.ui.icons.itemKindLabel
+import academy.rawkode.dern.ui.text.COPY_LABEL
 import academy.rawkode.dern.ui.text.CopyButton
+import academy.rawkode.dern.ui.text.MaskedText
+import academy.rawkode.dern.ui.text.RevealButton
+import academy.rawkode.dern.ui.text.SecretReveal
 import academy.rawkode.dern.ui.text.SecretValueText
+import academy.rawkode.dern.ui.text.rememberSecretReveal
+import academy.rawkode.dern.ui.theme.DernRadius
+import academy.rawkode.dern.ui.theme.LocalDernMetrics
 import academy.rawkode.dern.ui.theme.mono
 import academy.rawkode.dern.ui.window.ConfirmDialog
 import academy.rawkode.dern.ui.window.DernDropdownMenu
 import academy.rawkode.dern.ui.window.LocalSnackbarHostState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -48,19 +63,25 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -82,8 +103,9 @@ object ItemDetailTexts {
     const val REMOVE_FAVOURITE = "Remove from favourites"
     const val ROTATION_WARNING =
         "Someone who could read this item lost access. Change these secrets where they are used."
-    const val MORE_FIELDS = "Show more fields"
-    const val FEWER_FIELDS = "Show fewer fields"
+    const val MORE_FIELDS = "More"
+    const val COPY_ADDRESS = "Copy address"
+    const val NO_BROWSER = "No app here opens this address."
     const val URLS = "Websites and apps"
     const val NOTES = "Notes"
     const val CONTACT_CARD = "Contact card"
@@ -112,6 +134,13 @@ object ItemDetailTexts {
     const val NEW_SSH_KEY_SAVED = "New key saved. Add its public key to your servers."
     const val UNUSABLE_SSH_KEY_TAG = "item-detail-unusable-ssh-key"
     const val DETAIL_TAG = "item-detail"
+
+    /** The button that opens [site]. */
+    fun open(site: String) = "Open $site"
+
+    /** The row that leads to the version history. */
+    fun changed(seconds: Long) =
+        if (seconds <= 0L) HISTORY else "Changed ${ItemSheetTexts.day(seconds)}"
 
     /** The Trash confirmation's text for [name]. */
     fun trashMessage(name: String) = "“$name” moves to Trash. You can restore it from there."
@@ -229,23 +258,27 @@ fun ItemDetailScreen(
         }
         Column(
             modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                .padding(start = 16.dp, end = 16.dp, bottom = 32.dp),
+                .padding(start = 12.dp, end = 12.dp, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             ItemHeading(item, websiteIcon)
             if (item.needsRotation) Callout(ItemDetailTexts.ROTATION_WARNING, tone = CalloutTone.Danger)
             if (item.unusableSshKey) UnusableSshKeyWarning(state.busy, actions)
-            ItemFields(item, state, actions)
-            if (item.urls.isNotEmpty()) UrlList(item.urls, actions)
+            val face = CardFields.of(item)
+            if (face != null) CardFace(item, face, actions)
+            ItemFields(item, face, state, actions)
             item.sections.filterNot { isInternalSection(it.title) }
                 .forEach { section -> SectionView(item, section, state, actions) }
-            item.notes?.let { notes ->
-                DernGroup(title = ItemDetailTexts.NOTES) {
-                    ValuePanel { SecretValueText(value = notes, revealKey = item.itemId to "notes") }
-                }
-            }
             if (item.attachments.isNotEmpty()) Attachments(item.attachments, state.busy, actions)
             if (item.isIdentity) ContactCardActions(item, state.busy, actions)
+            DernRow(
+                title = ItemDetailTexts.changed(item.updatedAt),
+                shape = MaterialTheme.shapes.large,
+                plain = true,
+                onClick = actions::openHistory,
+                leading = { RowIcon(DernIcons.History) },
+                trailing = { RowChevron() },
+            )
         }
     }
     item ?: return
@@ -298,27 +331,30 @@ private fun ItemHeading(
     websiteIcon: WebsiteIconLoader?,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         ItemIcon(
             title = item.name,
             kind = item.kind,
-            size = 64.dp,
+            size = LocalDernMetrics.current.largeTile,
             iconKey = item.vault to item.itemId,
             loadIcon = websiteIcon?.let { load -> { load(item.vault, item.itemId) } },
         )
         Column(Modifier.weight(1f)) {
             Text(
                 item.name,
-                style = MaterialTheme.typography.headlineSmall,
+                style = MaterialTheme.typography.headlineSmall.copy(fontSize = LocalDernMetrics.current.itemTitle),
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.semantics { heading() },
             )
             Text(
-                listOfNotNull(itemKindLabel(item.kind), "Archived".takeIf { item.archived }).joinToString(" · "),
+                listOfNotNull(
+                    item.vaultName?.let { "${itemKindLabel(item.kind)} in $it" } ?: itemKindLabel(item.kind),
+                    "Archived".takeIf { item.archived },
+                ).joinToString(" · "),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -414,35 +450,150 @@ private fun UnusableSshKeyWarning(busy: Boolean, actions: ItemDetailActions) {
 }
 
 /**
- * The item's own fields. The ones people rarely need stay behind "Show more
- * fields": every less common one, and the secondary ones that are secret. A
- * secondary field in clear, such as the city of an address, just shows.
+ * The item's own fields: the ones it is opened for, its websites, then
+ * [ItemDetailTexts.MORE_FIELDS] with the less common ones and the notes. A
+ * secondary field in clear, such as the city of an address, is not worth
+ * looking for further down.
  */
 @Composable
-private fun ItemFields(item: ItemDetailView, state: ItemDetailUiState, actions: ItemDetailActions) {
-    var expanded by remember(item.itemId) { mutableStateOf(false) }
+private fun ItemFields(
+    item: ItemDetailView,
+    face: CardFields?,
+    state: ItemDetailUiState,
+    actions: ItemDetailActions,
+) {
     // The websites below say it too, with how they match.
     val bound = item.urls.mapTo(HashSet()) { it.url }
-    val fields = item.fields.filter { it.value.isNotEmpty() && (it.secret || it.value !in bound) }
+    val fields = item.fields.filter {
+        it.value.isNotEmpty() && (it.secret || it.value !in bound) && face?.holds(it) != true
+    }
     val (extra, shown) = fields.partition {
         it.tier == FieldTier.TERTIARY || it.tier == FieldTier.SECONDARY && it.secret
     }
-    if (fields.isEmpty()) return
-    DernGroup {
-        shown.forEach { FieldView(item, it, state, actions) }
-        if (expanded) extra.forEach { FieldView(item, it, state, actions) }
-        if (extra.isNotEmpty()) {
-            DernRow(
-                title = if (expanded) ItemDetailTexts.FEWER_FIELDS else ItemDetailTexts.MORE_FIELDS,
-                onClick = { expanded = !expanded },
-                trailing = {
-                    Icon(
-                        if (expanded) DernIcons.ExpandLess else DernIcons.ExpandMore,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                },
-            )
+    if (shown.isNotEmpty()) {
+        DernGroup { Divided(shown) { FieldView(item, it, state, actions) } }
+    }
+    Websites(item.urls, actions)
+    val notes = item.notes
+    if (extra.isEmpty() && notes == null) return
+    DernGroup(title = ItemDetailTexts.MORE_FIELDS) {
+        Divided(extra) { FieldView(item, it, state, actions) }
+        if (notes != null) {
+            if (extra.isNotEmpty()) GroupDivider()
+            ValuePanel {
+                SecretValueText(value = notes, revealKey = item.itemId to "notes", label = ItemDetailTexts.NOTES)
+            }
+        }
+    }
+}
+
+/** [each] of [fields], with a line between two of them. */
+@Composable
+private fun <T> Divided(fields: List<T>, each: @Composable (T) -> Unit) {
+    fields.forEachIndexed { index, field ->
+        if (index > 0) GroupDivider()
+        each(field)
+    }
+}
+
+/** What a payment card has printed on it. */
+private class CardFields(val number: DetailField, val expiry: DetailField?, val cvc: DetailField?) {
+    fun holds(field: DetailField) = field === number || field === expiry || field === cvc
+
+    companion object {
+        /** The card in [item], or `null` when it is not one. */
+        fun of(item: ItemDetailView): CardFields? {
+            if (item.kind != CARD_KIND) return null
+            fun field(key: String) = item.fields.firstOrNull { it.key == key && it.value.isNotEmpty() }
+            return CardFields(field("number") ?: return null, field("expiry"), field("cvc"))
+        }
+    }
+}
+
+private const val CARD_KIND = "#CreditCard"
+
+private const val CARD_DOTS = "••••"
+
+/** A number shorter than this would give away too much with its last four digits. */
+private const val SHORTEST_CARD_NUMBER = 12
+
+/**
+ * The end of a card [number], as a receipt prints it: enough to tell two
+ * cards apart, and not enough to pay with. `null` for anything that is not
+ * a whole card number.
+ */
+internal fun cardEnding(number: String): String? =
+    number.filter { it.isDigit() }.takeIf { it.length >= SHORTEST_CARD_NUMBER }?.takeLast(CARD_DOTS.length)
+
+/** A payment card as it looks, with what a shop asks for one tap away under it. */
+@Composable
+private fun CardFace(item: ItemDetailView, card: CardFields, actions: ItemDetailActions) {
+    val scheme = MaterialTheme.colorScheme
+    val reveal = rememberSecretReveal(item.itemId to card.number.key)
+    val ending = cardEnding(card.number.value)
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(
+            modifier = Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(DernRadius.ExtraLarge))
+                .background(scheme.primaryContainer)
+                .padding(start = 20.dp, end = 8.dp, top = 8.dp, bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(28.dp),
+        ) {
+            CompositionLocalProvider(LocalContentColor provides scheme.onPrimaryContainer) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(DernIcons.CreditCard, contentDescription = null)
+                    Spacer(Modifier.weight(1f))
+                    RevealButton(reveal, tint = scheme.onPrimaryContainer)
+                }
+                MaskedText(
+                    value = card.number.value.filter { it.isDigit() }.chunked(CARD_DOTS.length).joinToString(" ")
+                        .ifEmpty { card.number.value },
+                    reveal = reveal,
+                    style = MaterialTheme.typography.titleLarge,
+                    mask = "$CARD_DOTS $CARD_DOTS $CARD_DOTS ${ending ?: CARD_DOTS}",
+                )
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            CardPart("Number", card.number, reveal, ending ?: CARD_DOTS, actions, shown = ending)
+            card.expiry?.let { CardPart("Expiry", it, reveal, CARD_DOTS, actions) }
+            card.cvc?.let { CardPart("CVC", it, reveal, "•••", actions) }
+        }
+    }
+}
+
+/** One part of a card: tapping it copies it. [shown] stands in for a value that is too long here. */
+@Composable
+private fun RowScope.CardPart(
+    label: String,
+    field: DetailField,
+    reveal: SecretReveal,
+    mask: String,
+    actions: ItemDetailActions,
+    shown: String? = null,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val style = MaterialTheme.typography.titleMedium
+    Row(
+        modifier = Modifier
+            .weight(1f)
+            .heightIn(min = 64.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(scheme.secondaryContainer)
+            .clickable(role = Role.Button, onClickLabel = COPY_LABEL) { actions.copyField(field) }
+            .padding(start = 14.dp, end = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CompositionLocalProvider(LocalContentColor provides scheme.onSecondaryContainer) {
+            Column(Modifier.weight(1f)) {
+                Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                if (field.secret && shown == null) {
+                    MaskedText(field.value, reveal, style, mask = mask, maxLines = 1)
+                } else {
+                    Text(shown ?: field.value, style = style, maxLines = 1)
+                }
+            }
+            Icon(DernIcons.Copy, contentDescription = null, modifier = Modifier.size(18.dp))
         }
     }
 }
@@ -450,7 +601,11 @@ private fun ItemFields(item: ItemDetailView, state: ItemDetailUiState, actions: 
 /** The block one value sits in. */
 @Composable
 private fun ValuePanel(value: @Composable () -> Unit) {
-    GroupPanel(contentPadding = PaddingValues(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)) { value() }
+    Box(
+        modifier = Modifier.fillMaxWidth().heightIn(min = LocalDernMetrics.current.field)
+            .padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) { value() }
 }
 
 @Composable
@@ -467,7 +622,7 @@ private fun FieldView(item: ItemDetailView, field: DetailField, state: ItemDetai
                 label = label,
             )
             else -> LabelledValue(label, buttons = { CopyButton(onCopy = { actions.copyField(field) }) }) {
-                Text(field.value, style = MaterialTheme.typography.bodyLarge)
+                Text(field.value, style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium))
             }
         }
     }
@@ -518,10 +673,30 @@ private fun TimeLeft(code: TotpDisplay) {
 
 private const val TOTP_ENDING_SECONDS = 5
 
+/** The first website as a button that opens it; the others, and any that match in an unusual way, as a list. */
 @Composable
-private fun UrlList(urls: List<UrlBindingEntry>, actions: ItemDetailActions) {
+private fun Websites(urls: List<UrlBindingEntry>, actions: ItemDetailActions) {
+    val site = urls.firstOrNull { siteName(listOf(it.url)) != null }
+    if (site != null) {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            val open = rememberOpenAddress()
+            FilledTonalButton(onClick = { open(site.url) }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                Icon(DernIcons.OpenInNew, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    ItemDetailTexts.open(siteName(listOf(site.url)).orEmpty()),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            CopyButton(onCopy = { actions.copyUrl(site) }, label = ItemDetailTexts.COPY_ADDRESS)
+        }
+    }
+    val plain = site != null && site.label.isNullOrBlank() && matchModeNote(site.mode) == null
+    val listed = if (plain) urls - site else urls
+    if (listed.isEmpty()) return
     DernGroup(title = ItemDetailTexts.URLS) {
-        urls.forEach { url ->
+        listed.forEach { url ->
             val app = url.url.startsWith(ANDROID_APP_SCHEME)
             DernRow(
                 title = url.label?.takeIf { it.isNotBlank() } ?: url.url.shownAddress(),
@@ -529,15 +704,24 @@ private fun UrlList(urls: List<UrlBindingEntry>, actions: ItemDetailActions) {
                     url.url.shownAddress().takeIf { !url.label.isNullOrBlank() },
                     matchModeNote(url.mode),
                 ).joinToString(" · ").ifEmpty { null },
-                leading = {
-                    Icon(
-                        if (app) DernIcons.PhoneLock else DernIcons.Web,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                },
-                action = { CopyButton(onCopy = { actions.copyUrl(url) }) },
+                leading = { RowIcon(if (app) DernIcons.PhoneLock else DernIcons.Web) },
+                action = { CopyButton(onCopy = { actions.copyUrl(url) }, label = ItemDetailTexts.COPY_ADDRESS) },
             )
+        }
+    }
+}
+
+/** Opens a web address in the browser. Only ever called with one [siteName] accepts: `http` or `https`. */
+@Composable
+private fun rememberOpenAddress(): (String) -> Unit {
+    val browser = LocalUriHandler.current
+    val snackbars = LocalSnackbarHostState.current
+    val scope = rememberCoroutineScope()
+    return { url ->
+        try {
+            browser.openUri(url)
+        } catch (_: IllegalArgumentException) {
+            if (snackbars != null) scope.launch { snackbars.showSnackbar(ItemDetailTexts.NO_BROWSER) }
         }
     }
 }
@@ -550,7 +734,7 @@ private fun String.shownAddress(): String = removePrefix("https://").removePrefi
 @Composable
 private fun SectionView(item: ItemDetailView, section: DetailSection, state: ItemDetailUiState, actions: ItemDetailActions) {
     DernGroup(title = section.title) {
-        section.fields.forEach { field ->
+        Divided(section.fields) { field ->
             ValuePanel {
                 val totp = field.totpKey
                 when {
@@ -566,7 +750,7 @@ private fun SectionView(item: ItemDetailView, section: DetailSection, state: Ite
                         field.label,
                         buttons = { CopyButton(onCopy = { actions.copySectionField(field) }) },
                     ) {
-                        Text(field.value, style = MaterialTheme.typography.bodyLarge)
+                        Text(field.value, style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium))
                     }
                 }
             }

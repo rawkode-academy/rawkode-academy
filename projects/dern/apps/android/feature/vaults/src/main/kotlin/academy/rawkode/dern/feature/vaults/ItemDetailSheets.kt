@@ -71,6 +71,11 @@ object ItemSheetTexts {
         else -> "${row.oldValue.orEmpty()} → ${row.newValue.orEmpty()}"
     }
 
+    /** The day of [seconds] (Unix time), in the device's zone. */
+    fun day(seconds: Long): String = DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG)
+        .withZone(ZoneId.systemDefault())
+        .format(Instant.ofEpochSecond(seconds))
+
     /** When [seconds] (Unix time) was, in the device's zone. */
     fun date(seconds: Long): String = if (seconds <= 0L) {
         "Unknown date"

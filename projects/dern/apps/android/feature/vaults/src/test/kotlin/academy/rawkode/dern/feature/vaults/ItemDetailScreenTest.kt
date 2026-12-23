@@ -2,6 +2,7 @@ package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.core.CustomFieldEntry
 import academy.rawkode.dern.core.CustomSectionEntry
+import academy.rawkode.dern.core.ItemField
 import academy.rawkode.dern.core.SecretCopyKind
 import academy.rawkode.dern.ui.secure.LocalSessionActivity
 import academy.rawkode.dern.ui.secure.LocalWindowProtection
@@ -129,9 +130,9 @@ class ItemDetailScreenTest {
         compose.onNodeWithText("alice").assertExists()
         assertNoSecretIsShown()
         assertNothingIsSelectable()
-        // password, recovery code and notes are masked, with password semantics.
-        compose.onAllNodesWithText(SECRET_MASK).assertCountEquals(3)
-        compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password)).assertCountEquals(3)
+        // password, recovery email, notes and recovery code are masked, with password semantics.
+        compose.onAllNodesWithText(SECRET_MASK).assertCountEquals(4)
+        compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password)).assertCountEquals(4)
         // The TOTP secret is never shown: its live code is.
         compose.onAllNodesWithText("123 456").assertCountEquals(2)
 
@@ -174,7 +175,7 @@ class ItemDetailScreenTest {
         compose.onAllNodesWithContentDescription(COPY_LABEL).onFirst().performScrollTo().performClick()
         compose.onAllNodesWithContentDescription(COPY_LABEL)[1].performScrollTo().performClick()
         compose.onAllNodesWithContentDescription(ItemDetailTexts.COPY_CODE).onFirst().performScrollTo().performClick()
-        compose.onAllNodesWithContentDescription(COPY_LABEL)[2].performScrollTo().performClick()
+        compose.onNodeWithContentDescription(ItemDetailTexts.COPY_ADDRESS).performScrollTo().performClick()
         compose.onAllNodesWithContentDescription(COPY_LABEL)[3].performScrollTo().performClick()
         compose.waitForIdle()
 
@@ -222,13 +223,42 @@ class ItemDetailScreenTest {
     }
 
     @Test
-    fun secondaryFieldsAreCollapsedUntilAsked() {
-        compose.onAllNodesWithText("Recovery email").assertCountEquals(0)
+    fun secondaryFieldsAndNotesComeUnderMore() {
+        fun top(text: String) = compose.onNodeWithText(text).fetchSemanticsNode().positionInRoot.y
 
-        compose.onNodeWithText(ItemDetailTexts.MORE_FIELDS).performScrollTo().performClick()
+        assertTrue(top("Password") < top(ItemDetailTexts.MORE_FIELDS))
+        assertTrue(top(ItemDetailTexts.MORE_FIELDS) < top("Recovery email"))
+        assertTrue(top("Recovery email") < top(ItemDetailTexts.NOTES))
+    }
+
+    @Test
+    fun aCardShowsOnlyTheEndOfItsNumberUntilRevealed() {
+        fakes.source.detail = loginDetail(
+            kind = "#CreditCard",
+            fields = listOf(
+                ItemField("number", CARD_NUMBER, false),
+                ItemField("cvc", "737", false),
+                ItemField("holder", "Alice Example", false),
+            ),
+        )
+        viewModel.reload()
         compose.waitForIdle()
 
-        compose.onNodeWithText("Recovery email").assertExists()
+        compose.onNodeWithText("•••• •••• •••• 1111").assertExists()
+        compose.onAllNodesWithText(CARD_NUMBER).assertCountEquals(0)
+        compose.onAllNodesWithText("737").assertCountEquals(0)
+
+        compose.onNodeWithText("CVC").performScrollTo().performClick()
+        assertEquals(listOf("field:cvc"), fakes.clipboard.copies)
+
+        compose.onAllNodesWithContentDescription("Reveal").onFirst().performScrollTo().performClick()
+        compose.onNodeWithText(CARD_NUMBER).assertExists()
+        compose.onNodeWithText("737").assertExists()
+
+        lockEpoch.longValue += 1
+        compose.waitForIdle()
+        compose.onAllNodesWithText(CARD_NUMBER).assertCountEquals(0)
+        assertNothingIsSelectable()
     }
 
     @Test

@@ -7,7 +7,9 @@ import academy.rawkode.dern.core.SecretCopyKind
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.core.SshKeyCheck
 import academy.rawkode.dern.data.BoundedBytes
+import academy.rawkode.dern.data.CopiedClip
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.ItemReference
 import academy.rawkode.dern.security.SecretInput
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -87,6 +89,28 @@ class ItemDetailViewModelTest {
 
         assertEquals(FieldTier.PRIMARY, model.field("password").tier)
         assertEquals(FieldTier.SECONDARY, model.field("recoveryEmail").tier)
+    }
+
+    @Test
+    fun theCountdownSaysWhatWasCopiedAndWhichCodeComesNext() {
+        val fakes = FakeItemDetail()
+        val model = model(fakes)
+        fakes.clipboard.expiry.value = 30_000L
+
+        model.copyField(model.field("password"))
+        model.copySectionField(model.state.value.item!!.sections.single().fields.first())
+
+        assertEquals(
+            listOf(CopiedClip("Password", ItemReference(VAULT, "forge")), CopiedClip("Recovery code")),
+            fakes.clipboard.described,
+        )
+    }
+
+    @Test
+    fun onlyAWholeCardNumberShowsItsEnd() {
+        assertEquals("1111", cardEnding(CARD_NUMBER))
+        assertNull(cardEnding("411111"))
+        assertNull(cardEnding(""))
     }
 
     @Test
