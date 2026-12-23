@@ -15,16 +15,16 @@ import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.assertTextEquals
-import androidx.compose.ui.test.assertCountEquals
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
@@ -141,13 +141,13 @@ class LockScreenTest {
         assertEquals(InputType.TYPE_TEXT_VARIATION_PASSWORD, info.inputType and InputType.TYPE_MASK_VARIATION)
 
         // Shown: still no learning.
-        compose.onNodeWithText("Show").performClick()
+        compose.onNodeWithContentDescription("Show").performClick()
         compose.waitForIdle()
         assertEquals(SecretFieldMode.Revealed, field.mode)
         info = editorInfo(field)
         assertNoLearningOrSuggestions(info)
         assertEquals(InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, info.inputType and InputType.TYPE_MASK_VARIATION)
-        compose.onNodeWithText("Hide").performClick()
+        compose.onNodeWithContentDescription("Hide").performClick()
         compose.waitForIdle()
         assertNoLearningOrSuggestions(editorInfo(field))
 

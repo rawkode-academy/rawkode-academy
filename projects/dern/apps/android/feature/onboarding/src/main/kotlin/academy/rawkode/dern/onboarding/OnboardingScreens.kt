@@ -1,11 +1,21 @@
 package academy.rawkode.dern.onboarding
 
 import academy.rawkode.dern.data.ProtectionChoice
+import academy.rawkode.dern.ui.components.Callout
+import academy.rawkode.dern.ui.components.CalloutTone
+import academy.rawkode.dern.ui.components.ChoiceRow
+import academy.rawkode.dern.ui.components.DernGroup
+import academy.rawkode.dern.ui.components.DernRow
+import academy.rawkode.dern.ui.components.RowChevron
+import academy.rawkode.dern.ui.components.RowIcon
+import academy.rawkode.dern.ui.components.SwitchRow
+import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.text.SecretFieldState
 import academy.rawkode.dern.ui.text.SecretTextField
 import academy.rawkode.dern.ui.text.TechnicalTextField
 import academy.rawkode.dern.ui.text.rememberSecretFieldState
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,19 +28,15 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -40,7 +46,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -125,35 +130,54 @@ internal fun WelcomeScreen(
     purgeAvailable: Boolean,
 ) {
     OnboardingPage(modifier = Modifier.testTag(OnboardingTags.WELCOME)) {
-        Text(
-            text = "Dern",
-            style = MaterialTheme.typography.headlineMedium,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Text(
-            text = WELCOME_TAGLINE_TEXT,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth(),
-        )
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(top = 48.dp, bottom = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(80.dp)
+                    .background(MaterialTheme.colorScheme.primaryContainer, MaterialTheme.shapes.extraLarge),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    DernIcons.Shield,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(40.dp),
+                )
+            }
+            Text(text = "Dern", style = MaterialTheme.typography.headlineLarge)
+            Text(
+                text = WELCOME_TAGLINE_TEXT,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+        }
         Button(
             onClick = { onEvent(OnboardingEvent.OpenCreateAccount) },
             enabled = !state.busy,
             modifier = Modifier.fillMaxWidth(),
         ) { Text(CREATE_ACCOUNT_TEXT) }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(
+        DernGroup(title = "Already use Dern?") {
+            DernRow(
+                title = PAIR_DEVICE_TEXT,
+                subtitle = "Approve this phone from a device you already use",
+                enabled = !state.busy,
                 onClick = { onEvent(OnboardingEvent.OpenPair) },
+                leading = { RowIcon(DernIcons.Devices) },
+                trailing = { RowChevron() },
+            )
+            DernRow(
+                title = RECOVER_TEXT,
+                subtitle = "Get back in with a recovery passkey",
                 enabled = !state.busy,
-                modifier = Modifier.weight(1f),
-            ) { Text(PAIR_DEVICE_TEXT) }
-            OutlinedButton(
                 onClick = { onEvent(OnboardingEvent.OpenRecover) },
-                enabled = !state.busy,
-                modifier = Modifier.weight(1f),
-            ) { Text(RECOVER_TEXT) }
+                leading = { RowIcon(DernIcons.Key) },
+                trailing = { RowChevron() },
+            )
         }
         if (purgeAvailable) {
             TextButton(
@@ -183,7 +207,9 @@ internal fun SetUpScreen(
     val confirmation = rememberSecretFieldState()
     OnboardingPage(modifier = Modifier.testTag(OnboardingTags.SET_UP)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { onEvent(OnboardingEvent.Back) }) { Text(BACK_TEXT) }
+            IconButton(onClick = { onEvent(OnboardingEvent.Back) }) {
+                Icon(DernIcons.Back, contentDescription = BACK_TEXT)
+            }
         }
         Text(titleOf(form.route), style = MaterialTheme.typography.headlineSmall)
         Text(
@@ -220,13 +246,15 @@ internal fun SetUpScreen(
             )
         }
         if (form.route == OnboardingRoute.CreateAccount) {
-            SwitchRow(
-                title = BACKUP_PASSKEY_TITLE,
-                subtitle = BACKUP_PASSKEY_SUBTITLE,
-                checked = form.backupPasskey,
-                enabled = !state.busy,
-                onCheckedChange = { onEvent(OnboardingEvent.BackupPasskeyChanged(it)) },
-            )
+            DernGroup {
+                SwitchRow(
+                    title = BACKUP_PASSKEY_TITLE,
+                    subtitle = BACKUP_PASSKEY_SUBTITLE,
+                    checked = form.backupPasskey,
+                    enabled = !state.busy,
+                    onCheckedChange = { onEvent(OnboardingEvent.BackupPasskeyChanged(it)) },
+                )
+            }
         }
         ProtectionSection(form, state, onEvent, passphrase, confirmation)
         Messages(state, onEvent)
@@ -267,19 +295,18 @@ private fun ProtectionSection(
     passphrase: SecretFieldState,
     confirmation: SecretFieldState,
 ) {
-    Text(PROTECTION_TITLE, style = MaterialTheme.typography.titleMedium)
-    Column(Modifier.selectableGroup()) {
+    DernGroup(Modifier.selectableGroup(), title = PROTECTION_TITLE) {
         // The default comes first: the screen lock when the phone has one.
         if (state.deviceKeyAvailable) {
-            ProtectionOption(
-                label = DEVICE_KEY_OPTION_TEXT,
+            ChoiceRow(
+                title = DEVICE_KEY_OPTION_TEXT,
                 selected = form.protection == KeyringProtection.DeviceKey,
                 enabled = !state.busy,
                 onSelect = { onEvent(OnboardingEvent.ProtectionChanged(KeyringProtection.DeviceKey)) },
             )
         }
-        ProtectionOption(
-            label = PASSPHRASE_OPTION_TEXT,
+        ChoiceRow(
+            title = PASSPHRASE_OPTION_TEXT,
             selected = form.protection == KeyringProtection.Passphrase,
             enabled = !state.busy,
             onSelect = { onEvent(OnboardingEvent.ProtectionChanged(KeyringProtection.Passphrase)) },
@@ -287,13 +314,15 @@ private fun ProtectionSection(
     }
     when (form.protection) {
         KeyringProtection.DeviceKey -> if (state.strongBiometricAvailable) {
-            SwitchRow(
-                title = BIOMETRIC_ONLY_TITLE,
-                subtitle = BIOMETRIC_ONLY_SUBTITLE,
-                checked = form.biometricOnly,
-                enabled = !state.busy,
-                onCheckedChange = { onEvent(OnboardingEvent.BiometricOnlyChanged(it)) },
-            )
+            DernGroup {
+                SwitchRow(
+                    title = BIOMETRIC_ONLY_TITLE,
+                    subtitle = BIOMETRIC_ONLY_SUBTITLE,
+                    checked = form.biometricOnly,
+                    enabled = !state.busy,
+                    onCheckedChange = { onEvent(OnboardingEvent.BiometricOnlyChanged(it)) },
+                )
+            }
         }
         KeyringProtection.Passphrase -> {
             SecretTextField(
@@ -319,69 +348,18 @@ private fun ProtectionSection(
     }
 }
 
-@Composable
-private fun ProtectionOption(label: String, selected: Boolean, enabled: Boolean, onSelect: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onSelect)
-            .padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        RadioButton(selected = selected, onClick = null, enabled = enabled)
-        Text(label, modifier = Modifier.padding(start = 12.dp))
-    }
-}
-
-@Composable
-private fun SwitchRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    enabled: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
-    }
-}
-
 /** The error or notice of the last action, until the user dismisses it or acts again. */
 @Composable
 private fun Messages(state: OnboardingUiState, onEvent: (OnboardingEvent) -> Unit) {
     val error = state.error
     val notice = state.notice
     val text = error ?: notice ?: return
-    Card(
-        colors = if (error != null) {
-            CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.errorContainer,
-                contentColor = MaterialTheme.colorScheme.onErrorContainer,
-            )
-        } else {
-            CardDefaults.cardColors()
-        },
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag(OnboardingTags.ERROR),
+    Callout(
+        text,
+        modifier = Modifier.fillMaxWidth().testTag(OnboardingTags.ERROR),
+        tone = if (error != null) CalloutTone.Danger else CalloutTone.Neutral,
     ) {
-        Row(Modifier.padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(text, modifier = Modifier.weight(1f).padding(vertical = 12.dp))
-            TextButton(onClick = { onEvent(OnboardingEvent.DismissMessage) }) { Text(DISMISS_TEXT) }
-        }
+        TextButton(onClick = { onEvent(OnboardingEvent.DismissMessage) }) { Text(DISMISS_TEXT) }
     }
 }
 

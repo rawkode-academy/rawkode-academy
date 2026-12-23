@@ -9,6 +9,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import java.util.Locale
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -18,7 +19,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 /** Which items a list shows. */
 enum class ItemFilter(val label: String) {
@@ -33,6 +33,7 @@ enum class ItemFilter(val label: String) {
  * field value.
  *
  * @property vaultName the vault's name, shown when the list spans vaults.
+ * @property site the host of its first web address, when it has one.
  * @property deletedAt when the item went to Trash, in Unix seconds.
  */
 data class ItemRow(
@@ -45,6 +46,7 @@ data class ItemRow(
     val trashed: Boolean,
     val needsRotation: Boolean,
     val deletedAt: Long?,
+    val site: String? = null,
 )
 
 /**
@@ -190,7 +192,10 @@ class VaultItemsViewModel(
                 ItemFilter.Favourites -> source.items(vault).filter { it.favorite && !it.archived && !it.trashed }
                 ItemFilter.Archived -> source.archivedItems(vault)
                 ItemFilter.Trash -> source.trashedItems(vault)
-            }.map { it.row(vault, vaultName = null) }
+            }.let { items ->
+                val sites = sites(vault, filter)
+                items.map { it.row(vault, vaultName = null).copy(site = sites[it.itemId]) }
+            }
         } else {
             when (filter) {
                 ItemFilter.Active -> source.searchIndex().filter { !it.archived && !it.trashed }.map { it.row(names) }
@@ -207,6 +212,21 @@ class VaultItemsViewModel(
             canAddItems = summary != null && summary.role != "reader",
             rows = rows.sortedBy { it.name.lowercase(Locale.ROOT) },
         )
+    }
+
+    /** The site of each of [vault]'s items. The index leaves out Trash, whose rows show none. */
+    private suspend fun sites(vault: String, filter: ItemFilter): Map<String, String> {
+        if (filter == ItemFilter.Trash) return emptyMap()
+        return try {
+            source.searchIndex().filter { it.vault == vault }
+                .mapNotNull { item -> siteName(item.urls)?.let { item.itemId to it } }
+                .toMap()
+        } catch (e: DernFailure.Locked) {
+            throw e
+        } catch (_: DernFailure) {
+            // The site only helps to tell rows apart: the list is complete without it.
+            emptyMap()
+        }
     }
 
     private fun fail(failure: DernFailure) {
@@ -251,4 +271,5 @@ private fun SearchItemSummary.row(names: Map<String, String>) = ItemRow(
     trashed = trashed,
     needsRotation = false,
     deletedAt = null,
+    site = siteName(urls),
 )

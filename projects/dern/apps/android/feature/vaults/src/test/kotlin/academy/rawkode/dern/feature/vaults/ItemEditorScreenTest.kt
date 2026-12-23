@@ -132,7 +132,7 @@ class ItemEditorScreenTest {
         val hints = fields.map { it.hint.toString() }
         // password, totp and recoveryEmail (secret by Rust's rules), the two
         // custom values (concealed and totp) and the notes.
-        assertEquals(listOf("Password", "Totp", "Recovery email", "Notes", "Value", "Value"), hints)
+        assertEquals(listOf("Password", "One-time password", "Recovery email", "Notes", "Value", "Value"), hints)
         fields.forEach(::assertNoLearningAndNoSuggestions)
         for (secret in listOf(PASSWORD, TOTP_SECRET, RECOVERY_CODE, NOTES)) {
             assertFalse("$secret never reaches the semantics tree", semanticsText().contains(secret))
@@ -225,7 +225,7 @@ class ItemEditorScreenTest {
         val viewModel = show()
         compose.onNodeWithText(ItemEditorTexts.ADD_URL).performScrollTo().performClick()
         compose.onNodeWithText(ItemEditorTexts.URL_FIELD).performTextInput("androidapp://com.example")
-        compose.onNodeWithText("exact").performClick()
+        compose.onNodeWithText("Exact address").performClick()
         compose.onNodeWithText(ItemEditorTexts.ADD).performClick()
         compose.waitForIdle()
 

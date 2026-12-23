@@ -6,8 +6,16 @@ import academy.rawkode.dern.core.PendingWriteSummary
 import academy.rawkode.dern.data.SensitiveClipboard
 import academy.rawkode.dern.data.SponsorSessions
 import academy.rawkode.dern.security.SecretInput
+import academy.rawkode.dern.ui.components.Callout
+import academy.rawkode.dern.ui.components.DernGroup
+import academy.rawkode.dern.ui.components.DernRow
+import academy.rawkode.dern.ui.components.RowChevron
+import academy.rawkode.dern.ui.components.RowIcon
+import academy.rawkode.dern.ui.components.SectionHeader
+import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.qr.QrCode
 import academy.rawkode.dern.ui.reauthentication.ReauthenticationDialog
+import academy.rawkode.dern.ui.text.CopyButton
 import academy.rawkode.dern.ui.text.SecretValueText
 import academy.rawkode.dern.ui.text.TechnicalTextField
 import academy.rawkode.dern.ui.window.ConfirmDialog
@@ -16,6 +24,9 @@ import academy.rawkode.dern.ui.window.DernDropdownMenu
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,9 +34,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -35,7 +43,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -50,7 +57,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -162,13 +168,14 @@ private fun DevicesViewModel.actions() = DevicesActions(
 fun DevicesContent(state: DevicesUiState, actions: DevicesActions, modifier: Modifier = Modifier) {
     LazyColumn(
         modifier = modifier.fillMaxSize().testTag(DevicesTags.SCREEN),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         if (state.busy) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
         state.message?.let { message -> item { MessageCard(message, actions.dismissMessage) } }
-        item { RecoverySection(state, actions) }
-        item { DevicesSection(state, actions) }
         state.sponsor?.let { sponsor -> item { SponsorPanel(sponsor, state.busy, actions) } }
+        item { DevicesSection(state, actions) }
+        item { RecoverySection(state, actions) }
         item { OutboxSection(state, actions) }
         item { MembersSection(state, actions) }
     }
@@ -186,24 +193,35 @@ fun DevicesContent(state: DevicesUiState, actions: DevicesActions, modifier: Mod
     state.confirmation?.let { ConfirmationDialog(it, state, actions) }
 }
 
+/** A titled group of rows, with [footer] for the buttons and words that are not rows. */
 @Composable
-private fun Section(title: String, trailing: @Composable () -> Unit = {}, content: @Composable () -> Unit) {
-    Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-            trailing()
-        }
-        content()
+private fun Section(
+    title: String,
+    action: (@Composable () -> Unit)? = null,
+    footer: (@Composable ColumnScope.() -> Unit)? = null,
+    rows: @Composable () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionHeader(title, action = action)
+        DernGroup { rows() }
+        footer?.invoke(this)
     }
 }
 
 @Composable
+private fun Explanation(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(horizontal = 4.dp),
+    )
+}
+
+@Composable
 private fun MessageCard(message: String, onDismiss: () -> Unit) {
-    Card(Modifier.padding(horizontal = 16.dp).fillMaxWidth().testTag(DevicesTags.MESSAGE)) {
-        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(message, modifier = Modifier.weight(1f))
-            TextButton(onClick = onDismiss) { Text("OK") }
-        }
+    Callout(message, Modifier.testTag(DevicesTags.MESSAGE)) {
+        TextButton(onClick = onDismiss) { Text("OK") }
     }
 }
 
@@ -211,30 +229,41 @@ private fun MessageCard(message: String, onDismiss: () -> Unit) {
 
 @Composable
 private fun RecoverySection(state: DevicesUiState, actions: DevicesActions) {
-    Section("Recovery passkeys") {
-        Text("Account fingerprint", style = MaterialTheme.typography.labelMedium)
+    val recovery = state.recovery
+    Section(
+        title = "Recovery",
+        footer = {
+            if (recovery != null) {
+                Explanation("Any one passkey can recover the account. Test a passkey to identify it in this list.")
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(
+                        onClick = actions.requestAddRecoveryPasskey,
+                        enabled = !state.busy && recovery.handles.size < MAXIMUM_RECOVERY_PASSKEYS,
+                    ) { Text("Add passkey") }
+                    OutlinedButton(onClick = actions.testRecoveryPasskey, enabled = !state.busy) { Text("Test passkey") }
+                    TextButton(onClick = actions.loadRecovery, enabled = !state.busy) { Text("Reload") }
+                }
+            }
+        },
+    ) {
         val anchor = state.trustAnchor
-        if (anchor == null) {
-            Text("Not confirmed yet.", style = MaterialTheme.typography.bodySmall)
-        } else {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(anchor, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1f))
-                TextButton(onClick = actions.copyTrustAnchor) { Text("Copy") }
-            }
-        }
-        val recovery = state.recovery
+        DernRow(
+            title = "Account fingerprint",
+            subtitle = anchor ?: "Not confirmed yet.",
+            subtitleMaxLines = 3,
+            leading = { RowIcon(DernIcons.Fingerprint) },
+            action = if (anchor != null) ({ CopyButton(actions.copyTrustAnchor) }) else null,
+        )
         if (recovery == null) {
-            OutlinedButton(onClick = actions.loadRecovery, enabled = !state.busy) { Text("Manage recovery passkeys") }
+            DernRow(
+                title = "Manage recovery passkeys",
+                subtitle = "They open your account when every device is gone",
+                enabled = !state.busy,
+                onClick = actions.loadRecovery,
+                leading = { RowIcon(DernIcons.Key) },
+                trailing = { RowChevron() },
+            )
         } else {
-            Text("Any one passkey can recover the account. Test a passkey to identify it in this list.")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalButton(
-                    onClick = actions.requestAddRecoveryPasskey,
-                    enabled = !state.busy && recovery.handles.size < MAXIMUM_RECOVERY_PASSKEYS,
-                ) { Text("Add passkey") }
-                OutlinedButton(onClick = actions.testRecoveryPasskey, enabled = !state.busy) { Text("Test passkey") }
-                TextButton(onClick = actions.loadRecovery, enabled = !state.busy) { Text("Reload") }
-            }
             for (handle in recovery.handles) {
                 RecoveryPasskeyRow(
                     handle = handle,
@@ -245,10 +274,13 @@ private fun RecoverySection(state: DevicesUiState, actions: DevicesActions) {
                 )
             }
         }
-        OutlinedButton(
-            onClick = actions.requestReplaceAllRecoveryPasskeys,
+        DernRow(
+            title = "Replace all recovery credentials",
+            subtitle = "If a passkey may be in someone else's hands",
             enabled = !state.busy && state.sponsor == null,
-        ) { Text("Replace all recovery credentials") }
+            onClick = actions.requestReplaceAllRecoveryPasskeys,
+            leading = { RowIcon(DernIcons.Refresh) },
+        )
     }
 }
 
@@ -264,17 +296,14 @@ private fun RecoveryPasskeyRow(
     actions: DevicesActions,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
-    ListItem(
-        headlineContent = { Text("Passkey ${shortHandle(handle)}") },
-        supportingContent = if (tested) {
-            { Text("Verified just now") }
-        } else {
-            null
-        },
-        trailingContent = {
+    DernRow(
+        title = "Passkey ${shortHandle(handle)}",
+        subtitle = if (tested) "Verified just now" else null,
+        leading = { RowIcon(DernIcons.Key) },
+        action = {
             Box {
                 IconButton(onClick = { menuOpen = true }, enabled = enabled) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = "Manage passkey ${shortHandle(handle)}")
+                    Icon(DernIcons.MoreVert, contentDescription = "Manage passkey ${shortHandle(handle)}")
                 }
                 DernDropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                     DropdownMenuItem(
@@ -303,38 +332,43 @@ private fun RecoveryPasskeyRow(
 @Composable
 private fun DevicesSection(state: DevicesUiState, actions: DevicesActions) {
     Section(
-        title = "Enrolled devices (${state.devices.size})",
-        trailing = {
+        title = "Your devices (${state.devices.size})",
+        footer = {
             FilledTonalButton(
                 onClick = actions.openAddDevice,
                 enabled = !state.busy && state.sponsor == null,
                 modifier = Modifier.testTag(DevicesTags.ADD_DEVICE),
-            ) { Text("Add device") }
+            ) {
+                Icon(DernIcons.Add, contentDescription = null, modifier = Modifier.padding(end = 8.dp).size(18.dp))
+                Text("Add device")
+            }
         },
     ) {
-        if (state.devices.isEmpty()) {
-            Text("No device certificates found.", style = MaterialTheme.typography.bodyMedium)
-        }
+        if (state.devices.isEmpty()) DernRow(title = "No device certificates found.")
         for (device in state.devices) DeviceRow(device, state.busy, actions)
     }
 }
 
 @Composable
 private fun DeviceRow(device: DeviceSummary, busy: Boolean, actions: DevicesActions) {
-    ListItem(
-        headlineContent = {
-            Text(
-                device.name,
-                textDecoration = if (device.revoked) TextDecoration.LineThrough else null,
-            )
-        },
-        supportingContent = {
-            Text("${device.kind} · ${device.issuerName?.let { "Vouched for by $it" } ?: "Root-certified"}")
-        },
-        trailingContent = {
+    DernRow(
+        title = device.name,
+        subtitle = listOfNotNull(
+            "This device".takeIf { device.thisDevice },
+            // A full device is the usual kind, and says nothing.
+            device.kind.replaceFirstChar { it.uppercase() }.takeIf { device.kind != FULL_DEVICE },
+            device.issuerName?.let { "Added by $it" } ?: "Your first device",
+        ).joinToString(" · "),
+        leading = { RowIcon(if (device.thisDevice) DernIcons.PhoneLock else DernIcons.Devices) },
+        action = {
             when {
-                device.revoked -> Text("Revoked", color = MaterialTheme.colorScheme.error)
-                device.thisDevice -> Text("This device", color = MaterialTheme.colorScheme.primary)
+                device.revoked -> Text(
+                    "Revoked",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(end = 12.dp),
+                )
+                device.thisDevice -> Unit
                 else -> TextButton(onClick = { actions.requestRevokeDevice(device) }, enabled = !busy) {
                     Text("Revoke", color = MaterialTheme.colorScheme.error)
                 }
@@ -342,6 +376,8 @@ private fun DeviceRow(device: DeviceSummary, busy: Boolean, actions: DevicesActi
         },
     )
 }
+
+private const val FULL_DEVICE = "full"
 
 // ── Adding a device ─────────────────────────────────────────────────────────
 
@@ -399,7 +435,7 @@ private fun AddDeviceDialog(actions: DevicesActions) {
 @Composable
 private fun SponsorPanel(sponsor: SponsorUi, busy: Boolean, actions: DevicesActions) {
     Card(
-        modifier = Modifier.padding(horizontal = 16.dp).fillMaxWidth().testTag(DevicesTags.SPONSOR_PANEL),
+        modifier = Modifier.fillMaxWidth().testTag(DevicesTags.SPONSOR_PANEL),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -468,39 +504,39 @@ private fun SponsorPanel(sponsor: SponsorUi, busy: Boolean, actions: DevicesActi
 @Composable
 private fun OutboxSection(state: DevicesUiState, actions: DevicesActions) {
     Section(
-        title = "Offline outbox (${state.pendingWrites.size}) and conflicts (${state.conflicts.size})",
-        trailing = { FilledTonalButton(onClick = actions.flushOutbox, enabled = !state.busy) { Text("Sync now") } },
+        title = "Sync",
+        action = { TextButton(onClick = actions.flushOutbox, enabled = !state.busy) { Text("Sync now") } },
     ) {
         if (state.pendingWrites.isEmpty() && state.conflicts.isEmpty()) {
-            Text("All vault edits are synchronised.", style = MaterialTheme.typography.bodyMedium)
+            DernRow(title = "All vault edits are synchronised.", leading = { RowIcon(DernIcons.Check) })
         }
         for (write in state.pendingWrites) {
-            ListItem(
-                headlineContent = { Text("${write.opKind.uppercase()} · ${write.itemName}") },
-                supportingContent = {
-                    Text(
-                        write.conflict?.let { "${write.vaultName} · Conflict · $it" }
-                            ?: "${write.vaultName} · Saved locally",
-                    )
-                },
-                trailingContent = {
+            DernRow(
+                title = write.itemName,
+                subtitle = listOf(
+                    writeLabel(write.opKind),
+                    write.vaultName,
+                    write.conflict?.let { "Conflict: $it" } ?: "Waiting to sync",
+                ).joinToString(" · "),
+                leading = { RowIcon(if (write.conflict != null) DernIcons.Error else DernIcons.Upload) },
+                action = {
                     IconButton(onClick = { actions.requestDiscardPendingWrite(write) }, enabled = !state.busy) {
-                        Icon(Icons.Filled.Delete, contentDescription = "Discard the changes to ${write.itemName}")
+                        Icon(DernIcons.Delete, contentDescription = "Discard the changes to ${write.itemName}")
                     }
                 },
             )
         }
         for (conflict in state.conflicts) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(Modifier.padding(12.dp)) {
-                    Text("Conflicting edits: ${conflict.itemName}", fontWeight = FontWeight.SemiBold)
+            DernRow(
+                title = "Conflicting edits: ${conflict.itemName}",
+                subtitle = "Choose the version to keep",
+                leading = { RowIcon(DernIcons.Split) },
+                below = {
                     for (branch in conflict.branches) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 "Version ${branch.version} by ${branch.authorDevice}${if (branch.isWinner) " (current)" else ""}",
+                                style = MaterialTheme.typography.bodyMedium,
                                 modifier = Modifier.weight(1f),
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
@@ -511,10 +547,18 @@ private fun OutboxSection(state: DevicesUiState, actions: DevicesActions) {
                             ) { Text("Keep this") }
                         }
                     }
-                }
-            }
+                },
+            )
         }
     }
+}
+
+/** What a waiting write does, in words. Rust calls an edit a save or an upsert. */
+private fun writeLabel(opKind: String): String = when (opKind) {
+    "save", "upsert" -> "Edited"
+    "trash" -> "Moved to Trash"
+    "delete" -> "Deleted"
+    else -> opKind.replaceFirstChar { it.uppercase() }
 }
 
 // ── Members ─────────────────────────────────────────────────────────────────
@@ -522,27 +566,32 @@ private fun OutboxSection(state: DevicesUiState, actions: DevicesActions) {
 @Composable
 private fun MembersSection(state: DevicesUiState, actions: DevicesActions) {
     val vault = state.selectedVault ?: return
-    Section(title = "Members") {
-        VaultPicker(state, actions)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = actions.requestSweepVault, enabled = !state.busy) { Text("Remove expired") }
-            OutlinedButton(onClick = actions.requestRotateVaultKey, enabled = !state.busy) { Text("Rotate key") }
+    Section(
+        title = "Members",
+        action = { VaultPicker(state, actions) },
+        footer = {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = actions.requestSweepVault, enabled = !state.busy) { Text("Remove expired") }
+                OutlinedButton(onClick = actions.requestRotateVaultKey, enabled = !state.busy) { Text("Rotate key") }
+            }
+        },
+    ) {
+        if (state.members.isEmpty()) {
+            DernRow(title = "Only you in ${vault.name}.", leading = { RowIcon(DernIcons.Person) })
         }
-        if (state.members.isEmpty()) Text("Only you in ${vault.name}.", style = MaterialTheme.typography.bodyMedium)
         for (member in state.members) {
-            ListItem(
-                headlineContent = { Text(member.did, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                supportingContent = {
-                    Text(
-                        member.role +
-                            (if (member.confirmed) " · confirmed" else " · unconfirmed") +
-                            (if (member.expired) " · expired" else ""),
-                    )
-                },
-                trailingContent = {
-                    if (member.me) {
-                        Text("You", color = MaterialTheme.colorScheme.primary)
-                    } else {
+            DernRow(
+                title = if (member.me) "You" else member.did,
+                subtitle = listOfNotNull(
+                    member.role.replaceFirstChar { it.uppercase() },
+                    if (member.confirmed) "confirmed" else "unconfirmed",
+                    "expired".takeIf { member.expired },
+                ).joinToString(" · "),
+                leading = { RowIcon(DernIcons.Person) },
+                action = if (member.me) {
+                    null
+                } else {
+                    {
                         TextButton(onClick = { actions.requestRemoveMember(member) }, enabled = !state.busy) {
                             Text("Remove", color = MaterialTheme.colorScheme.error)
                         }
@@ -557,8 +606,9 @@ private fun MembersSection(state: DevicesUiState, actions: DevicesActions) {
 private fun VaultPicker(state: DevicesUiState, actions: DevicesActions) {
     var open by remember { mutableStateOf(false) }
     Box {
-        OutlinedButton(onClick = { open = true }, enabled = !state.busy) {
-            Text("Vault: ${state.selectedVault?.name.orEmpty()}")
+        TextButton(onClick = { open = true }, enabled = !state.busy) {
+            Text(state.selectedVault?.name.orEmpty())
+            Icon(DernIcons.ExpandMore, contentDescription = "Choose a vault")
         }
         DernDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             for (vault in state.vaults) {

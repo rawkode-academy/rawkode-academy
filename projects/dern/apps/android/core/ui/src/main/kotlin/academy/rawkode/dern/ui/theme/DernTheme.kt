@@ -29,7 +29,7 @@ fun DernTheme(
     val context = LocalContext.current
     val palette = remember(appearance, dark, context) { resolvePalette(context, appearance, dark) }
     CompositionLocalProvider(LocalDernSemanticColors provides palette.semantic) {
-        MaterialTheme(colorScheme = palette.scheme, content = content)
+        MaterialTheme(colorScheme = palette.scheme, typography = DernTypography, content = content)
     }
 }
 

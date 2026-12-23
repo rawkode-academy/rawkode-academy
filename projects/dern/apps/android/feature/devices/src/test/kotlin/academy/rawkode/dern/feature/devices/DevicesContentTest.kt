@@ -19,6 +19,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -87,7 +88,7 @@ class DevicesContentTest {
         scrollTo(DevicesTags.SPONSOR_PANEL)
         compose.onNodeWithTag(DevicesTags.PAIRING_QR).assertExistsWithDescription(PAIRING_QR_DESCRIPTION)
         compose.onAllNodesWithText(ticket, substring = true).assertCountEquals(0)
-        compose.onNodeWithText("Copy").performClick()
+        compose.onNodeWithContentDescription("Copy").performClick()
         assertEquals(listOf("copyTicket"), calls)
     }
 
@@ -97,7 +98,7 @@ class DevicesContentTest {
         scrollTo(DevicesTags.SPONSOR_PANEL)
         compose.onAllNodesWithText(PAIRING_QR_DESCRIPTION).assertCountEquals(0)
         compose.onNodeWithText("Use the ticket below on the new device.").assertExists()
-        compose.onNodeWithText("Copy").performClick()
+        compose.onNodeWithContentDescription("Copy").performClick()
         assertEquals(listOf("copyTicket"), calls)
     }
 

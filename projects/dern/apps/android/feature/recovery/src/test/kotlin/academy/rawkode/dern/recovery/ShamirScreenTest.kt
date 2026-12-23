@@ -27,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -175,6 +176,11 @@ class ShamirScreenTest {
         compose.waitForIdle()
     }
 
+    private fun clickIcon(description: String) {
+        compose.onNodeWithContentDescription(description).performScrollTo().performClick()
+        compose.waitForIdle()
+    }
+
     private fun recover() {
         typeInto(fields().second, shares.take(2).joinToString("\n"))
         click(RECOVER_LABEL)
@@ -209,21 +215,21 @@ class ShamirScreenTest {
         compose.onAllNodesWithText(secret).assertCountEquals(0)
         compose.onNodeWithText("Recovered from 2 shares, all checked (the split needs 2)").assertExists()
 
-        click("Copy")
+        clickIcon("Copy")
         assertEquals(listOf(SecretCopyKind.SHAMIR_SHARE to secret), clipboard.secretCopies)
         assertTrue(clipboard.publicCopies.isEmpty())
         compose.onAllNodesWithText(secret).assertCountEquals(0)
 
-        click("Reveal")
+        clickIcon("Reveal")
         compose.onNodeWithText(secret).assertExists()
-        click("Hide")
+        clickIcon("Hide")
         compose.onAllNodesWithText(secret).assertCountEquals(0)
     }
 
     @Test
     fun aLockMasksTheRevealedSecretAgain() {
         recover()
-        click("Reveal")
+        clickIcon("Reveal")
         compose.onNodeWithText(secret).assertExists()
 
         protection = protection.copy(lockEpoch = protection.lockEpoch + 1)
@@ -244,7 +250,7 @@ class ShamirScreenTest {
         for (share in shares) compose.onAllNodesWithText(share).assertCountEquals(0)
         compose.onAllNodesWithText(SECRET_MASK).assertCountEquals(3)
 
-        compose.onAllNodesWithText("Copy")[1].performScrollTo().performClick()
+        compose.onAllNodesWithContentDescription("Copy")[1].performScrollTo().performClick()
         compose.waitForIdle()
         assertEquals(listOf(SecretCopyKind.SHAMIR_SHARE to shares[1]), clipboard.secretCopies)
 

@@ -5,6 +5,7 @@ import academy.rawkode.dern.ui.secure.LocalSessionActivity
 import academy.rawkode.dern.ui.secure.LocalWindowProtection
 import academy.rawkode.dern.ui.secure.SessionActivity
 import academy.rawkode.dern.ui.secure.WindowProtection
+import academy.rawkode.dern.ui.text.COPY_LABEL
 import academy.rawkode.dern.ui.text.DernSecretEditText
 import academy.rawkode.dern.ui.text.SECRET_MASK
 import academy.rawkode.dern.ui.theme.DernTheme
@@ -24,6 +25,7 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -115,7 +117,7 @@ class ItemDetailScreenTest {
 
     /** The Reveal button of the first masked value: the password's. */
     private fun revealPassword() {
-        compose.onAllNodesWithText("Reveal").onFirst().performScrollTo().performClick()
+        compose.onAllNodesWithContentDescription("Reveal").onFirst().performScrollTo().performClick()
         compose.waitForIdle()
         compose.onNodeWithText(PASSWORD).assertExists()
     }
@@ -167,11 +169,11 @@ class ItemDetailScreenTest {
 
     @Test
     fun copiesAreSensitiveForSecretsAndTotpAndPublicForUrls() {
-        compose.onAllNodesWithText(ItemDetailTexts.COPY).onFirst().performScrollTo().performClick()
-        compose.onAllNodesWithText(ItemDetailTexts.COPY)[1].performScrollTo().performClick()
-        compose.onAllNodesWithText(ItemDetailTexts.COPY_CODE).onFirst().performScrollTo().performClick()
-        compose.onAllNodesWithText(ItemDetailTexts.COPY)[2].performScrollTo().performClick()
-        compose.onAllNodesWithText(ItemDetailTexts.COPY)[3].performScrollTo().performClick()
+        compose.onAllNodesWithContentDescription(COPY_LABEL).onFirst().performScrollTo().performClick()
+        compose.onAllNodesWithContentDescription(COPY_LABEL)[1].performScrollTo().performClick()
+        compose.onAllNodesWithContentDescription(ItemDetailTexts.COPY_CODE).onFirst().performScrollTo().performClick()
+        compose.onAllNodesWithContentDescription(COPY_LABEL)[2].performScrollTo().performClick()
+        compose.onAllNodesWithContentDescription(COPY_LABEL)[3].performScrollTo().performClick()
         compose.waitForIdle()
 
         assertEquals(
@@ -219,17 +221,17 @@ class ItemDetailScreenTest {
 
     @Test
     fun secondaryFieldsAreCollapsedUntilAsked() {
-        compose.onAllNodesWithText("recoveryEmail").assertCountEquals(0)
+        compose.onAllNodesWithText("Recovery email").assertCountEquals(0)
 
         compose.onNodeWithText(ItemDetailTexts.MORE_FIELDS).performScrollTo().performClick()
         compose.waitForIdle()
 
-        compose.onNodeWithText("recoveryEmail").assertExists()
+        compose.onNodeWithText("Recovery email").assertExists()
     }
 
     @Test
     fun anAttachmentIsSavedOnlyAfterTheUserConfirmsTheUnencryptedCopy() {
-        compose.onNodeWithText(ItemDetailTexts.SAVE_TO_FILE).performScrollTo().performClick()
+        compose.onNodeWithContentDescription(ItemDetailTexts.SAVE_TO_FILE).performScrollTo().performClick()
         compose.waitForIdle()
 
         compose.onNodeWithText(ItemDetailTexts.DOWNLOAD_TITLE).assertExists()
@@ -254,7 +256,7 @@ class ItemDetailScreenTest {
             .performClick()
         compose.waitForIdle()
 
-        compose.onNodeWithText("password: $CONCEALED_CHANGE").assertExists()
+        compose.onNodeWithText("Password: $CONCEALED_CHANGE").assertExists()
         compose.onAllNodes(hasText(PASSWORD, substring = true)).assertCountEquals(0)
         assertNothingIsSelectable()
     }

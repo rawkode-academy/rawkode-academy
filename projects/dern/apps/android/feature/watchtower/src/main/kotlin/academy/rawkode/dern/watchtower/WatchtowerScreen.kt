@@ -5,32 +5,50 @@ import academy.rawkode.dern.core.WatchtowerReportInfo
 import academy.rawkode.dern.core.WatchtowerSummaryInfo
 import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.WatchtowerAudits
+import academy.rawkode.dern.ui.components.Callout
+import academy.rawkode.dern.ui.components.CalloutTone
+import academy.rawkode.dern.ui.components.DernGroup
+import academy.rawkode.dern.ui.components.DernRow
+import academy.rawkode.dern.ui.components.EmptyState
+import academy.rawkode.dern.ui.components.GroupGap
+import academy.rawkode.dern.ui.components.RowIcon
+import academy.rawkode.dern.ui.components.SwitchRow
+import academy.rawkode.dern.ui.components.groupShape
+import academy.rawkode.dern.ui.icons.DernIcons
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Switch
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -89,111 +107,134 @@ fun WatchtowerScreen(
     onOpenItem: (vault: String, item: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val report = state.report
+    val findings = state.shownFindings
     LazyColumn(
         modifier = modifier.fillMaxSize().testTag(WatchtowerTags.SCREEN),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(GroupGap),
     ) {
-        item { if (state.running) LinearProgressIndicator(Modifier.fillMaxWidth()) }
         item {
-            SwitchRow(
-                title = BREACH_CHECK_TITLE,
-                subtitle = BREACH_CHECK_DISCLOSURE,
-                checked = state.breachCheckEnabled == true,
-                enabled = state.breachCheckEnabled != null && !state.running,
-                tag = WatchtowerTags.BREACH_CHECK,
-                onChange = { onEvent(WatchtowerEvent.SetBreachCheck(it)) },
-            )
+            Box(Modifier.fillMaxWidth().height(4.dp)) {
+                if (state.running) LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
         }
-        item {
-            SwitchRow(
-                title = INCLUDE_ARCHIVED_TITLE,
-                subtitle = null,
-                checked = state.includeArchived,
-                enabled = !state.running,
-                tag = WatchtowerTags.INCLUDE_ARCHIVED,
-                onChange = { onEvent(WatchtowerEvent.SetIncludeArchived(it)) },
-            )
-        }
-        item {
-            Button(
-                onClick = { onEvent(WatchtowerEvent.Run) },
-                enabled = !state.running,
-                modifier = Modifier.padding(horizontal = 16.dp).testTag(WatchtowerTags.RUN),
-            ) {
-                Text(if (state.report == null) "Run audit" else "Run audit again")
+        if (report == null) {
+            item {
+                EmptyState(
+                    icon = DernIcons.Shield,
+                    title = if (state.running) "Checking your items…" else "Check your items",
+                    text = "Finds weak, reused and old passwords, sites without two-factor and documents about to expire.",
+                ) { RunButton(state, onEvent) }
+            }
+        } else {
+            item {
+                Summary(report, breachCheckEnabled = state.breachCheckEnabled == true) { RunButton(state, onEvent) }
             }
         }
         state.error?.let { error ->
-            item {
-                Text(
-                    text = error,
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(horizontal = 16.dp),
+            item { Callout(error, Modifier.padding(top = 8.dp), tone = CalloutTone.Danger) }
+        }
+        if (report != null) {
+            item { FindingFilters(state, report, onEvent) }
+            if (findings.isEmpty()) {
+                item {
+                    EmptyState(
+                        icon = DernIcons.Check,
+                        title = if (state.showDismissed) {
+                            "No dismissed findings."
+                        } else {
+                            "No findings. Everything audited looks healthy."
+                        },
+                    )
+                }
+            }
+            itemsIndexed(findings, key = { _, it -> it.dismissalId }) { index, finding ->
+                FindingRow(
+                    finding = finding,
+                    shape = groupShape(index, findings.size),
+                    dismissed = state.showDismissed,
+                    enabled = !state.running,
+                    onOpenItem = onOpenItem,
+                    onToggleDismiss = {
+                        onEvent(WatchtowerEvent.Dismiss(finding.dismissalId, dismiss = !state.showDismissed))
+                    },
                 )
             }
         }
-        val report = state.report ?: return@LazyColumn
-        item { Summary(report, breachCheckEnabled = state.breachCheckEnabled == true) }
-        item { FindingFilters(state, report, onEvent) }
-        val findings = state.shownFindings
-        if (findings.isEmpty()) {
-            item {
-                Text(
-                    text = if (state.showDismissed) "No dismissed findings." else "No findings. Everything audited looks healthy.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(16.dp),
+        item {
+            DernGroup(Modifier.padding(top = 16.dp), title = "What to check") {
+                SwitchRow(
+                    title = INCLUDE_ARCHIVED_TITLE,
+                    checked = state.includeArchived,
+                    onCheckedChange = { onEvent(WatchtowerEvent.SetIncludeArchived(it)) },
+                    modifier = Modifier.testTag(WatchtowerTags.INCLUDE_ARCHIVED),
+                    enabled = !state.running,
+                    icon = DernIcons.Archive,
+                )
+                SwitchRow(
+                    title = BREACH_CHECK_TITLE,
+                    checked = state.breachCheckEnabled == true,
+                    onCheckedChange = { onEvent(WatchtowerEvent.SetBreachCheck(it)) },
+                    modifier = Modifier.testTag(WatchtowerTags.BREACH_CHECK),
+                    subtitle = BREACH_CHECK_DISCLOSURE,
+                    enabled = state.breachCheckEnabled != null && !state.running,
+                    icon = DernIcons.Web,
                 )
             }
-        }
-        items(findings, key = { it.dismissalId }) { finding ->
-            FindingCard(
-                finding = finding,
-                dismissed = state.showDismissed,
-                enabled = !state.running,
-                onOpenItem = onOpenItem,
-                onToggleDismiss = { onEvent(WatchtowerEvent.Dismiss(finding.dismissalId, dismiss = !state.showDismissed)) },
-            )
         }
     }
 }
 
 @Composable
-private fun SwitchRow(
-    title: String,
-    subtitle: String?,
-    checked: Boolean,
-    enabled: Boolean,
-    tag: String,
-    onChange: (Boolean) -> Unit,
-) {
-    ListItem(
-        headlineContent = { Text(title) },
-        supportingContent = subtitle?.let { { Text(it) } },
-        trailingContent = { Switch(checked = checked, onCheckedChange = null, enabled = enabled) },
-        modifier = Modifier
-            .testTag(tag)
-            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange),
-    )
+private fun RunButton(state: WatchtowerUiState, onEvent: (WatchtowerEvent) -> Unit) {
+    Button(
+        onClick = { onEvent(WatchtowerEvent.Run) },
+        enabled = !state.running,
+        modifier = Modifier.testTag(WatchtowerTags.RUN),
+    ) {
+        Text(if (state.report == null) "Run audit" else "Run audit again")
+    }
 }
 
 @Composable
-private fun Summary(report: WatchtowerReportInfo, breachCheckEnabled: Boolean) {
+private fun Summary(report: WatchtowerReportInfo, breachCheckEnabled: Boolean, action: @Composable () -> Unit) {
     val summary = report.summary
-    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                text = "Score ${summary.overallScore} / 100",
-                style = MaterialTheme.typography.headlineSmall,
-                modifier = Modifier.testTag(WatchtowerTags.SCORE),
-            )
-            Text(
-                text = "${summary.totalItemsAudited} items and ${summary.totalPasswordsAudited} passwords audited",
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                summaryCounts(summary, breachCheckEnabled).forEach { (count, label) ->
-                    Text("$count $label", style = MaterialTheme.typography.labelLarge)
+    Surface(
+        shape = MaterialTheme.shapes.extraLarge,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ScoreRing(summary.overallScore.toInt())
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(scoreHeading(summary.overallScore.toInt()), style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        text = "${summary.totalItemsAudited} items and ${summary.totalPasswordsAudited} passwords audited",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            val counts = summaryCounts(summary, breachCheckEnabled)
+            if (counts.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    counts.forEach { (count, label) ->
+                        Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
+                            Text(
+                                "$count $label",
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
                 }
             }
             if (breachCheckEnabled && summary.hibpUnavailable) {
@@ -202,8 +243,41 @@ private fun Summary(report: WatchtowerReportInfo, breachCheckEnabled: Boolean) {
             report.warnings.forEach { warning ->
                 Text(warning, style = MaterialTheme.typography.bodySmall)
             }
+            action()
         }
     }
+}
+
+@Composable
+private fun ScoreRing(score: Int) {
+    val description = "Score $score / 100"
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier.testTag(WatchtowerTags.SCORE).clearAndSetSemantics { contentDescription = description },
+    ) {
+        CircularProgressIndicator(
+            progress = { score / 100f },
+            color = when {
+                score >= GOOD_SCORE -> MaterialTheme.colorScheme.primary
+                score >= FAIR_SCORE -> MaterialTheme.colorScheme.tertiary
+                else -> MaterialTheme.colorScheme.error
+            },
+            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+            strokeWidth = 8.dp,
+            gapSize = 0.dp,
+            modifier = Modifier.size(88.dp),
+        )
+        Text(score.toString(), style = MaterialTheme.typography.headlineMedium)
+    }
+}
+
+private const val GOOD_SCORE = 80
+private const val FAIR_SCORE = 50
+
+private fun scoreHeading(score: Int): String = when {
+    score >= GOOD_SCORE -> "In good shape"
+    score >= FAIR_SCORE -> "Could be better"
+    else -> "Needs attention"
 }
 
 /** The summary's non-zero counts, with their labels. Breaches only count when the check ran. */
@@ -225,7 +299,7 @@ internal fun summaryCounts(summary: WatchtowerSummaryInfo, breachCheckEnabled: B
 
 @Composable
 private fun FindingFilters(state: WatchtowerUiState, report: WatchtowerReportInfo, onEvent: (WatchtowerEvent) -> Unit) {
-    Column(Modifier.padding(horizontal = 16.dp)) {
+    Column(Modifier.padding(top = 16.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
                 selected = !state.showDismissed,
@@ -238,8 +312,11 @@ private fun FindingFilters(state: WatchtowerUiState, report: WatchtowerReportInf
                 label = { Text("Dismissed (${report.dismissedFindings.size})") },
             )
         }
-        if (!state.showDismissed) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (!state.showDismissed && report.findings.isNotEmpty()) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 FilterChip(
                     selected = state.severity == null,
                     onClick = { onEvent(WatchtowerEvent.FilterSeverity(null)) },
@@ -258,41 +335,57 @@ private fun FindingFilters(state: WatchtowerUiState, report: WatchtowerReportInf
 }
 
 @Composable
-private fun FindingCard(
+private fun FindingRow(
     finding: WatchtowerFindingInfo,
+    shape: Shape,
     dismissed: Boolean,
     enabled: Boolean,
     onOpenItem: (vault: String, item: String) -> Unit,
     onToggleDismiss: () -> Unit,
 ) {
-    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp).testTag(WatchtowerTags.finding(finding.dismissalId))) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(
-                text = finding.severity.uppercase(),
-                style = MaterialTheme.typography.labelMedium,
-                color = severityColor(finding.severity),
+    val color = severityColor(finding.severity)
+    DernRow(
+        title = finding.title,
+        subtitle = (listOf(finding.severity.replaceFirstChar { it.uppercase() }) + listOfNotNull(finding.itemName, finding.vaultName))
+            .joinToString(" · "),
+        shape = shape,
+        titleMaxLines = 3,
+        modifier = Modifier.testTag(WatchtowerTags.finding(finding.dismissalId)),
+        leading = {
+            RowIcon(
+                when (finding.severity) {
+                    "critical", "high" -> DernIcons.Error
+                    "medium" -> DernIcons.Warning
+                    else -> DernIcons.Info
+                },
+                container = color.copy(alpha = 0.16f),
+                content = color,
             )
-            Text(finding.title, style = MaterialTheme.typography.titleMedium)
-            listOfNotNull(finding.itemName, finding.vaultName).takeIf { it.isNotEmpty() }?.let {
-                Text(it.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
-            }
-            Text(finding.detail, style = MaterialTheme.typography.bodyMedium)
-            Text(finding.recommendation, style = MaterialTheme.typography.bodySmall)
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val vault = finding.vault
-                val item = finding.itemId
-                if (vault != null && item != null) {
-                    OutlinedButton(onClick = { onOpenItem(vault, item) }) { Text("Open item") }
+        },
+        below = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(finding.detail, style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    finding.recommendation,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val vault = finding.vault
+                    val item = finding.itemId
+                    if (vault != null && item != null) {
+                        FilledTonalButton(onClick = { onOpenItem(vault, item) }) { Text("Open item") }
+                    }
+                    TextButton(onClick = onToggleDismiss, enabled = enabled) {
+                        Text(if (dismissed) "Restore" else "Dismiss")
+                    }
                 }
-                TextButton(onClick = onToggleDismiss, enabled = enabled) {
-                    Text(if (dismissed) "Restore" else "Dismiss")
-                }
             }
-        }
-    }
+        },
+    )
 }
 
 @Composable

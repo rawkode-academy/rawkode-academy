@@ -3,27 +3,29 @@ package academy.rawkode.dern.settings
 import academy.rawkode.dern.autofill.ChromeThirdPartyMode
 import academy.rawkode.dern.data.ReauthenticationMethod
 import academy.rawkode.dern.data.ReauthenticationScope
+import academy.rawkode.dern.ui.components.Callout
+import academy.rawkode.dern.ui.components.DernGroup
+import academy.rawkode.dern.ui.components.DernRow
+import academy.rawkode.dern.ui.components.GroupPanel
+import academy.rawkode.dern.ui.components.RowIcon
+import academy.rawkode.dern.ui.components.SwitchRow
+import academy.rawkode.dern.ui.icons.DernIcons
+import academy.rawkode.dern.ui.icons.ItemIcon
 import academy.rawkode.dern.ui.reauthentication.ReauthenticationDialog
+import academy.rawkode.dern.ui.text.CopyButton
 import academy.rawkode.dern.ui.window.ConfirmDialog
 import academy.rawkode.dern.ui.window.LocalSnackbarHostState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.ListItem
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -31,9 +33,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -53,7 +56,7 @@ object AccountSecurityLabels {
     const val CLEAR_CLIPBOARD = "Clear now"
     const val COPY_TRUST_ANCHOR = "Copy trust anchor"
     const val COPY_DID = "Copy DID"
-    const val DELETE_ALL = "Delete all Dern data from PDS"
+    const val DELETE_ALL = "Delete all Dern data"
     const val SWITCH = "Switch"
     const val SET_AUTOFILL = "Set as Android autofill provider"
     const val PROVIDER_SETTINGS = "Passwords and passkeys settings"
@@ -80,7 +83,8 @@ object AccountSecurityLabels {
     fun enableIn(displayName: String) = "Enable in $displayName"
 
     /** The idle timeout chip for [seconds]. */
-    fun idleTimeout(seconds: ULong) = describeSeconds(seconds)
+    fun idleTimeout(seconds: ULong) =
+        if (seconds % 60uL == 0uL) "${seconds / 60uL} min" else describeSeconds(seconds)
 }
 
 /**
@@ -119,13 +123,13 @@ fun AccountSecurityScreen(
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(24.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         AccountSection(state, viewModel, onSwitchAccount, onSignInAgain)
         AutoLockSection(state, viewModel)
+        AutofillPasskeysCard(state.autofill, viewModel)
         TrustAnchorSection(state, viewModel)
         DangerZone(onOpenPurge)
-        AutofillPasskeysCard(state.autofill, viewModel)
     }
 
     Dialogs(state, viewModel)
@@ -138,38 +142,53 @@ private fun AccountSection(
     onSwitchAccount: (String) -> Unit,
     onSignInAgain: () -> Unit,
 ) {
-    Section("Active identity") {
-        val account = state.account
-        val active = state.profiles.firstOrNull { it.active }
-        ListItem(headlineContent = { Text("Handle") }, supportingContent = { Text(active?.handle ?: "—") })
-        ListItem(
-            headlineContent = { Text("DID") },
-            supportingContent = { Text(account?.did ?: "—") },
-            trailingContent = {
-                TextButton(enabled = account != null, onClick = viewModel::copyDid) { Text(AccountSecurityLabels.COPY_DID) }
+    val account = state.account
+    val active = state.profiles.firstOrNull { it.active }
+    DernGroup(title = "Account") {
+        DernRow(
+            title = active?.handle ?: account?.did ?: "—",
+            subtitle = account?.did?.takeIf { active?.handle != null },
+            subtitleMaxLines = 1,
+            leading = { RowIcon(DernIcons.Person) },
+            action = {
+                CopyButton(viewModel::copyDid, enabled = account != null, label = AccountSecurityLabels.COPY_DID)
             },
         )
-        ListItem(
-            headlineContent = { Text("This device") },
-            supportingContent = { Text(account?.let { "${it.deviceName} (${it.deviceId})" } ?: "—") },
+        DernRow(
+            title = account?.deviceName ?: "—",
+            subtitle = "This device",
+            leading = { RowIcon(DernIcons.PhoneLock) },
         )
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onSignInAgain) { Text(AccountSecurityLabels.SIGN_IN_AGAIN) }
-            OutlinedButton(
-                enabled = state.reauthenticationMethod != null,
-                onClick = viewModel::onChangeProtection,
-            ) { Text(AccountSecurityLabels.CHANGE_PROTECTION) }
-        }
+        DernRow(
+            title = AccountSecurityLabels.SIGN_IN_AGAIN,
+            subtitle = "If syncing stopped working",
+            onClick = onSignInAgain,
+            leading = { RowIcon(DernIcons.Login) },
+        )
+        DernRow(
+            title = AccountSecurityLabels.CHANGE_PROTECTION,
+            subtitle = "Passphrase or this device's screen lock",
+            enabled = state.reauthenticationMethod != null,
+            onClick = viewModel::onChangeProtection,
+            leading = { RowIcon(DernIcons.Fingerprint) },
+        )
     }
     if (state.profiles.size > 1) {
-        Section("Accounts on this device") {
+        DernGroup(title = "Accounts on this device") {
             for (profile in state.profiles) {
-                ListItem(
-                    headlineContent = { Text(profile.label) },
-                    supportingContent = { Text(profile.handle ?: profile.did) },
-                    trailingContent = {
+                DernRow(
+                    title = profile.label,
+                    subtitle = profile.handle ?: profile.did,
+                    subtitleMaxLines = 1,
+                    leading = { ItemIcon(profile.label) },
+                    action = {
                         if (profile.active) {
-                            Text("Active", color = MaterialTheme.colorScheme.primary)
+                            Text(
+                                "Active",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 12.dp),
+                            )
                         } else {
                             TextButton(onClick = { onSwitchAccount(profile.did) }) { Text(AccountSecurityLabels.SWITCH) }
                         }
@@ -182,161 +201,194 @@ private fun AccountSection(
 
 @Composable
 private fun AutoLockSection(state: AccountSecurityUiState, viewModel: AccountSecurityViewModel) {
-    Section("Auto-lock and privacy") {
-        ListItem(
-            modifier = Modifier
-                .testTag(AccountSecurityLabels.SCREENSHOTS_TAG)
-                .toggleable(
-                    value = state.screenshotsAllowed,
-                    role = Role.Switch,
-                    onValueChange = viewModel::onScreenshotsToggled,
-                ),
-            headlineContent = { Text(AccountSecurityLabels.SCREENSHOTS) },
-            supportingContent = { Text(AccountSecurityLabels.SCREENSHOTS_SUBTITLE) },
-            trailingContent = { Switch(checked = state.screenshotsAllowed, onCheckedChange = null) },
-        )
-        Text("Lock after inactivity", style = MaterialTheme.typography.bodyLarge)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (seconds in AccountSecurityViewModel.IDLE_TIMEOUT_CHOICES) {
-                FilterChip(
-                    enabled = state.idleTimeoutSeconds != null && !state.busy,
-                    selected = state.idleTimeoutSeconds == seconds,
-                    onClick = { viewModel.onIdleTimeoutPicked(seconds) },
-                    label = { Text(AccountSecurityLabels.idleTimeout(seconds)) },
-                )
+    val grace = state.backgroundGraceSeconds
+    val keeping = grace != null && grace > 0uL
+    DernGroup(title = "Locking") {
+        GroupPanel {
+            Text("Lock after inactivity", style = MaterialTheme.typography.bodyLarge)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (seconds in AccountSecurityViewModel.IDLE_TIMEOUT_CHOICES) {
+                    FilterChip(
+                        enabled = state.idleTimeoutSeconds != null && !state.busy,
+                        selected = state.idleTimeoutSeconds == seconds,
+                        onClick = { viewModel.onIdleTimeoutPicked(seconds) },
+                        label = { Text(AccountSecurityLabels.idleTimeout(seconds)) },
+                    )
+                }
             }
+            Text(
+                if (keeping) {
+                    "Dern also locks when the screen turns off."
+                } else {
+                    "Dern also locks when the screen turns off and when you leave the app."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
-        val grace = state.backgroundGraceSeconds
-        val keeping = grace != null && grace > 0uL
-        ListItem(
-            modifier = Modifier
-                .testTag(AccountSecurityLabels.KEEP_UNLOCKED_TAG)
-                .toggleable(
-                    value = keeping,
-                    enabled = grace != null && !state.busy,
-                    role = Role.Switch,
-                    onValueChange = viewModel::onKeepUnlockedInBackgroundToggled,
-                ),
-            headlineContent = { Text(AccountSecurityLabels.KEEP_UNLOCKED) },
-            supportingContent = {
-                Text(if (grace != null && grace > 0uL) AccountSecurityLabels.keepUnlockedOn(grace) else AccountSecurityLabels.KEEP_UNLOCKED_OFF)
-            },
-            trailingContent = { Switch(checked = keeping, enabled = grace != null && !state.busy, onCheckedChange = null) },
-        )
-        Text(
-            if (keeping) {
-                "Dern also locks when the screen turns off."
+        SwitchRow(
+            title = AccountSecurityLabels.KEEP_UNLOCKED,
+            subtitle = if (grace != null && grace > 0uL) {
+                AccountSecurityLabels.keepUnlockedOn(grace)
             } else {
-                "Dern also locks when the screen turns off and when you leave the app."
+                AccountSecurityLabels.KEEP_UNLOCKED_OFF
             },
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            checked = keeping,
+            enabled = grace != null && !state.busy,
+            onCheckedChange = viewModel::onKeepUnlockedInBackgroundToggled,
+            modifier = Modifier.testTag(AccountSecurityLabels.KEEP_UNLOCKED_TAG),
+            icon = DernIcons.Schedule,
         )
-        ListItem(
-            headlineContent = { Text("Sensitive clipboard expiry") },
-            supportingContent = {
-                val expiry = state.clipboardExpirySeconds
-                Text(if (expiry == null) "Clears automatically" else "Clears automatically after ${describeSeconds(expiry)}")
+        DernRow(
+            title = AccountSecurityLabels.LOCK_NOW,
+            onClick = viewModel::lockNow,
+            leading = { RowIcon(DernIcons.Lock) },
+        )
+    }
+    DernGroup(title = "Privacy") {
+        SwitchRow(
+            title = AccountSecurityLabels.SCREENSHOTS,
+            subtitle = AccountSecurityLabels.SCREENSHOTS_SUBTITLE,
+            checked = state.screenshotsAllowed,
+            onCheckedChange = viewModel::onScreenshotsToggled,
+            modifier = Modifier.testTag(AccountSecurityLabels.SCREENSHOTS_TAG),
+            icon = DernIcons.Visibility,
+        )
+        val expiry = state.clipboardExpirySeconds
+        DernRow(
+            title = "Copied secrets",
+            subtitle = if (expiry == null) {
+                "Cleared automatically"
+            } else {
+                "Cleared automatically after ${describeSeconds(expiry)}"
             },
-            trailingContent = {
+            leading = { RowIcon(DernIcons.Copy) },
+            action = {
                 TextButton(onClick = viewModel::clearClipboard) { Text(AccountSecurityLabels.CLEAR_CLIPBOARD) }
             },
         )
-        FilledTonalButton(onClick = viewModel::lockNow) { Text(AccountSecurityLabels.LOCK_NOW) }
     }
 }
 
 @Composable
 private fun TrustAnchorSection(state: AccountSecurityUiState, viewModel: AccountSecurityViewModel) {
-    Section("Root trust anchor") {
-        Text(
-            "Compare this fingerprint with your other devices. It is not a secret.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+    DernGroup(title = "Trust anchor") {
+        DernRow(
+            title = "Fingerprint",
+            subtitle = "Compare it with your other devices. It is not a secret.",
+            leading = { RowIcon(DernIcons.License) },
+            action = {
+                CopyButton(
+                    viewModel::copyTrustAnchor,
+                    enabled = state.trustAnchor != null,
+                    label = AccountSecurityLabels.COPY_TRUST_ANCHOR,
+                )
+            },
+            below = {
+                Text(
+                    state.trustAnchor ?: "—",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            },
         )
-        Text(state.trustAnchor ?: "—", style = MaterialTheme.typography.bodyMedium)
-        OutlinedButton(enabled = state.trustAnchor != null, onClick = viewModel::copyTrustAnchor) {
-            Text(AccountSecurityLabels.COPY_TRUST_ANCHOR)
-        }
     }
 }
 
 @Composable
 private fun DangerZone(onOpenPurge: () -> Unit) {
-    Section("Danger zone") {
-        Text(
-            "Deletes this account's Dern records from its PDS. This cannot be undone.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Button(
+    DernGroup(title = "Danger zone") {
+        DernRow(
+            title = AccountSecurityLabels.DELETE_ALL,
+            subtitle = "Removes this account's Dern records from its server. This cannot be undone.",
+            subtitleMaxLines = 3,
+            destructive = true,
             onClick = onOpenPurge,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = MaterialTheme.colorScheme.error,
-                contentColor = MaterialTheme.colorScheme.onError,
-            ),
-        ) { Text(AccountSecurityLabels.DELETE_ALL) }
+            leading = {
+                RowIcon(
+                    DernIcons.Delete,
+                    container = MaterialTheme.colorScheme.errorContainer,
+                    content = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            },
+        )
     }
 }
 
 @Composable
 private fun AutofillPasskeysCard(card: AutofillCardState?, viewModel: AccountSecurityViewModel) {
-    Card(
-        modifier = Modifier.fillMaxWidth().testTag(AccountSecurityLabels.AUTOFILL_CARD_TAG),
-        colors = CardDefaults.cardColors(),
-    ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("System autofill and passkeys", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "Autofill logins, payment cards, identities and, on Android 14 and later, passkeys across apps and browsers.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            val status = card?.status
-            val statusText = when {
-                status == null -> "Checking…"
-                !status.supported -> AccountSecurityLabels.AUTOFILL_UNSUPPORTED
-                status.enabled -> AccountSecurityLabels.AUTOFILL_ENABLED
-                else -> AccountSecurityLabels.AUTOFILL_NOT_ENABLED
-            }
-            Text(
-                statusText,
-                modifier = Modifier.testTag(AccountSecurityLabels.AUTOFILL_STATUS_TAG),
-                style = MaterialTheme.typography.labelLarge,
-                color = if (status?.enabled == true) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-            )
-            val needingSetup = card?.chromeChannels.orEmpty().filter { it.mode != ChromeThirdPartyMode.ENABLED }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(enabled = status?.supported == true, onClick = viewModel::setAsAutofillService) {
-                    Text(AccountSecurityLabels.SET_AUTOFILL)
+    val status = card?.status
+    val statusText = when {
+        status == null -> "Checking…"
+        !status.supported -> AccountSecurityLabels.AUTOFILL_UNSUPPORTED
+        status.enabled -> AccountSecurityLabels.AUTOFILL_ENABLED
+        else -> AccountSecurityLabels.AUTOFILL_NOT_ENABLED
+    }
+    val channels = card?.chromeChannels.orEmpty()
+    val needingSetup = channels.filter { it.mode != ChromeThirdPartyMode.ENABLED }
+    DernGroup(title = "Autofill", modifier = Modifier.testTag(AccountSecurityLabels.AUTOFILL_CARD_TAG)) {
+        GroupPanel {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                RowIcon(DernIcons.Password)
+                Column(Modifier.weight(1f)) {
+                    Text("Fill in other apps", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        "Logins, cards, identities and passkeys, in apps and browsers.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-                for (channel in needingSetup) {
-                    OutlinedButton(onClick = { viewModel.openChromeAutofillSettings(channel.packageName) }) {
-                        Text(AccountSecurityLabels.enableIn(channel.displayName))
-                    }
-                }
-                OutlinedButton(onClick = viewModel::openCredentialProviderSettings) {
-                    Text(AccountSecurityLabels.PROVIDER_SETTINGS)
-                }
+                Text(
+                    statusText,
+                    modifier = Modifier.testTag(AccountSecurityLabels.AUTOFILL_STATUS_TAG),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (status?.enabled == true) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
             }
-            val channels = card?.chromeChannels.orEmpty()
-            val chromeText = when {
-                channels.isNotEmpty() && needingSetup.isEmpty() -> "Chrome third-party autofill is enabled."
-                needingSetup.any { it.mode == ChromeThirdPartyMode.DISABLED } ->
-                    "Chrome is still using its built-in autofill. Turn on \"Autofill using another service\" so Dern appears for websites."
-                needingSetup.isNotEmpty() ->
-                    "In Chrome, turn on Settings → Autofill services → Autofill using another service so websites reach Dern."
-                else ->
-                    "Using Chrome? Turn on Chrome → Settings → Autofill services → Autofill using another service so passkeys reach Dern."
-            }
-            Text(chromeText, style = MaterialTheme.typography.bodySmall)
-            Text(
-                "Not seeing suggestions in Gboard? Check Gboard → Text correction → Show suggestion strip.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+        }
+        DernRow(
+            title = AccountSecurityLabels.SET_AUTOFILL,
+            enabled = status?.supported == true,
+            onClick = viewModel::setAsAutofillService,
+            leading = { RowIcon(DernIcons.Edit) },
+            trailing = { OpensElsewhere() },
+        )
+        for (channel in needingSetup) {
+            DernRow(
+                title = AccountSecurityLabels.enableIn(channel.displayName),
+                onClick = { viewModel.openChromeAutofillSettings(channel.packageName) },
+                leading = { RowIcon(DernIcons.Web) },
+                trailing = { OpensElsewhere() },
             )
         }
+        DernRow(
+            title = AccountSecurityLabels.PROVIDER_SETTINGS,
+            onClick = viewModel::openCredentialProviderSettings,
+            leading = { RowIcon(DernIcons.Fingerprint) },
+            trailing = { OpensElsewhere() },
+        )
     }
+    val chromeText = when {
+        channels.isNotEmpty() && needingSetup.isEmpty() -> "Chrome third-party autofill is enabled."
+        needingSetup.any { it.mode == ChromeThirdPartyMode.DISABLED } ->
+            "Chrome is still using its built-in autofill. Turn on \"Autofill using another service\" so Dern appears for websites."
+        needingSetup.isNotEmpty() ->
+            "In Chrome, turn on Settings → Autofill services → Autofill using another service so websites reach Dern."
+        else ->
+            "Using Chrome? Turn on Chrome → Settings → Autofill services → Autofill using another service so passkeys reach Dern."
+    }
+    Callout("$chromeText\n\nNot seeing suggestions in Gboard? Check Gboard → Text correction → Show suggestion strip.")
+}
+
+/** The icon of a row that opens a page of Android's or another app's settings. */
+@Composable
+private fun OpensElsewhere() {
+    Icon(DernIcons.OpenInNew, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable

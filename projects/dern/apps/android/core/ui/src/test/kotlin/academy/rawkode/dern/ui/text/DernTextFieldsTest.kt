@@ -18,9 +18,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
-import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
@@ -104,7 +105,7 @@ class DernTextFieldsTest {
         setContent { SecretTextField(state = state, label = "Passphrase") }
         val field = secretEditTexts().single()
 
-        compose.onNodeWithText("Show").performClick()
+        compose.onNodeWithContentDescription("Show").performClick()
         compose.waitForIdle()
         assertEquals(SecretFieldMode.Revealed, field.mode)
         val info = EditorInfo().also { field.onCreateInputConnection(it) }
@@ -120,7 +121,7 @@ class DernTextFieldsTest {
         val state = SecretFieldState()
         setContent { SecretTextField(state = state, label = "Passphrase") }
         val field = secretEditTexts().single()
-        compose.onNodeWithText("Show").performClick()
+        compose.onNodeWithContentDescription("Show").performClick()
         compose.waitForIdle()
         assertEquals(SecretFieldMode.Revealed, field.mode)
 
@@ -206,7 +207,7 @@ class DernTextFieldsTest {
         setContent { SecretTextField(state = state, label = "Notes", multiline = true) }
 
         assertEquals(SecretFieldMode.Multiline, secretEditTexts().single().mode)
-        compose.onNodeWithText("Show").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Show").assertDoesNotExist()
     }
 
     @Test
@@ -261,7 +262,7 @@ class DernTextFieldsTest {
         compose.onNodeWithText("s3cret-value").assertDoesNotExist()
         compose.onNodeWithText(SECRET_MASK).assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
 
-        compose.onNodeWithText("Reveal").performClick()
+        compose.onNodeWithContentDescription("Reveal").performClick()
         compose.onNodeWithText("s3cret-value")
             .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Password))
         // Never selectable: no node offers the system copy action.
@@ -273,7 +274,7 @@ class DernTextFieldsTest {
         var key by mutableStateOf("item-1/password")
         setContent { SecretValueText(value = "s3cret-value", revealKey = key) }
         fun reveal() {
-            compose.onNodeWithText("Reveal").performClick()
+            compose.onNodeWithContentDescription("Reveal").performClick()
             compose.onNodeWithText("s3cret-value").assertExists()
         }
 
@@ -296,7 +297,7 @@ class DernTextFieldsTest {
         var copies = 0
         setContent { SecretValueText(value = "s3cret-value", revealKey = 1, onCopy = { copies++ }) }
 
-        compose.onNodeWithText("Copy").performClick()
+        compose.onNodeWithContentDescription("Copy").performClick()
 
         assertEquals(1, copies)
     }

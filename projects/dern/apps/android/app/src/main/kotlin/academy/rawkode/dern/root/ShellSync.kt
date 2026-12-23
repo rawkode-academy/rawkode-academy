@@ -3,10 +3,9 @@ package academy.rawkode.dern.root
 import academy.rawkode.dern.core.OutboxFlushSummary
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.DernRepository
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
+import academy.rawkode.dern.ui.icons.DernIcons
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -18,7 +17,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.layout.padding
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -185,11 +183,11 @@ class ShellSyncViewModel(private val source: ShellSyncSource) : ViewModel() {
 }
 
 /**
- * The app bar's "Sync N", shown while writes wait in the outbox, and
- * Refresh. Both are disabled while one runs.
+ * The app bar's "Sync N", shown while writes wait in the outbox, and, with
+ * [refresh], Refresh. Both are disabled while one runs.
  */
 @Composable
-internal fun ShellSyncActions(viewModel: ShellSyncViewModel) {
+internal fun ShellSyncActions(viewModel: ShellSyncViewModel, refresh: Boolean) {
     val state by viewModel.state.collectAsState()
     if (state.pendingWrites > 0) {
         val description = ShellSyncTexts.syncDescription(state.pendingWrites)
@@ -198,12 +196,13 @@ internal fun ShellSyncActions(viewModel: ShellSyncViewModel) {
             enabled = !state.busy,
             modifier = Modifier.semantics { contentDescription = description },
         ) {
-            BadgedBox(badge = { Badge { Text(state.pendingWrites.toString()) } }) {
-                Text(ShellSyncTexts.syncLabel(state.pendingWrites), modifier = Modifier.padding(end = 8.dp))
-            }
+            Icon(DernIcons.Sync, contentDescription = null, modifier = Modifier.padding(end = 6.dp).size(18.dp))
+            Text(ShellSyncTexts.syncLabel(state.pendingWrites))
         }
     }
-    IconButton(onClick = viewModel::refresh, enabled = !state.busy) {
-        Icon(Icons.Filled.Refresh, contentDescription = ShellSyncTexts.REFRESH)
+    if (refresh) {
+        IconButton(onClick = viewModel::refresh, enabled = !state.busy) {
+            Icon(DernIcons.Refresh, contentDescription = ShellSyncTexts.REFRESH)
+        }
     }
 }

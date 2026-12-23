@@ -20,6 +20,10 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.StandardCharsets
+import java.util.Locale
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -31,10 +35,6 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.nio.ByteBuffer
-import java.nio.CharBuffer
-import java.nio.charset.StandardCharsets
-import java.util.Locale
 
 /**
  * A stored field of the item.
@@ -260,7 +260,7 @@ class ItemDetailViewModel(
     // ── Copies ────────────────────────────────────────────────────────────
 
     /** Copies a stored field: Rust reads it and decides whether it is a secret. */
-    override fun copyField(field: DetailField) = copy("Copied ${field.key}") {
+    override fun copyField(field: DetailField) = copy("Copied ${fieldLabelInSentence(field.key)}") {
         dependencies.clipboard.copyField(vault, itemId, field.key)
     }
 
@@ -689,15 +689,18 @@ private fun ItemDetail.view(
         tags = tags,
         notes = notes?.takeIf { it.isNotEmpty() },
         urls = urls,
-        fields = fields.map { field ->
-            DetailField(
-                key = field.key,
-                value = field.value,
-                secret = field.key in secretKeys,
-                tier = tiers[field.key] ?: FieldTier.PRIMARY,
-                totp = field.key.equals(TOTP_FIELD, ignoreCase = true),
-            )
-        },
+        fields = orderedFields(
+            fields.map { field ->
+                DetailField(
+                    key = field.key,
+                    value = field.value,
+                    secret = field.key in secretKeys,
+                    tier = tiers[field.key] ?: FieldTier.PRIMARY,
+                    totp = field.key.equals(TOTP_FIELD, ignoreCase = true),
+                )
+            },
+            declared = tiers.keys.toList(),
+        ),
         sections = sections.mapIndexed { sectionIndex, section ->
             DetailSection(
                 title = section.title,

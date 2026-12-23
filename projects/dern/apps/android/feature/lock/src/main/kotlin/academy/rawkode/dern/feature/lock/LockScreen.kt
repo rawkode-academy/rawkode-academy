@@ -1,6 +1,7 @@
 package academy.rawkode.dern.feature.lock
 
 import academy.rawkode.dern.core.UnlockMethod
+import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.text.SecretFieldState
 import academy.rawkode.dern.ui.text.SecretTextField
 import academy.rawkode.dern.ui.text.rememberSecretFieldState
@@ -17,10 +18,7 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -131,7 +129,14 @@ fun LockContent(
                         onClick = { onEvent(LockEvent.UnlockWithDeviceKey) },
                         enabled = !state.unlocking,
                         modifier = Modifier.fillMaxWidth().testTag(LockTags.DEVICE_KEY),
-                    ) { Text(DEVICE_KEY_TEXT) }
+                    ) {
+                        Icon(
+                            DernIcons.Fingerprint,
+                            contentDescription = null,
+                            modifier = Modifier.padding(end = 8.dp).size(20.dp),
+                        )
+                        Text(DEVICE_KEY_TEXT)
+                    }
                     UnlockMethod.PASSPHRASE -> {
                         SecretTextField(
                             state = passphrase,
@@ -172,15 +177,15 @@ fun LockContent(
 private fun LockBadge() {
     Box(
         modifier = Modifier
-            .size(56.dp)
-            .background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
+            .size(80.dp)
+            .background(MaterialTheme.colorScheme.primaryContainer, MaterialTheme.shapes.extraLarge),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
-            imageVector = Icons.Filled.Lock,
+            imageVector = DernIcons.Lock,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.onPrimaryContainer,
-            modifier = Modifier.size(28.dp),
+            modifier = Modifier.size(36.dp),
         )
     }
 }

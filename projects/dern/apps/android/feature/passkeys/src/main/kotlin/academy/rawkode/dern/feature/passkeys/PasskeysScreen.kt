@@ -2,6 +2,16 @@ package academy.rawkode.dern.feature.passkeys
 
 import academy.rawkode.dern.core.PasskeySummary
 import academy.rawkode.dern.security.SecretInput
+import academy.rawkode.dern.ui.components.Callout
+import academy.rawkode.dern.ui.components.CalloutTone
+import academy.rawkode.dern.ui.components.DernGroup
+import academy.rawkode.dern.ui.components.DernRow
+import academy.rawkode.dern.ui.components.EmptyState
+import academy.rawkode.dern.ui.components.GroupGap
+import academy.rawkode.dern.ui.components.RowIcon
+import academy.rawkode.dern.ui.components.groupShape
+import academy.rawkode.dern.ui.icons.DernIcons
+import academy.rawkode.dern.ui.icons.ItemIcon
 import academy.rawkode.dern.ui.reauthentication.ReauthenticationDialog
 import academy.rawkode.dern.ui.reauthentication.RiskAcknowledgementDialog
 import academy.rawkode.dern.ui.text.SecretTextField
@@ -14,24 +24,21 @@ import academy.rawkode.dern.ui.window.LocalSnackbarHostState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -45,6 +52,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -89,50 +97,68 @@ private fun PasskeysContent(state: PasskeysUiState, actions: PasskeysViewModel, 
             actions.messageShown()
         }
     }
-    Column(modifier.fillMaxSize()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("Passkeys", style = MaterialTheme.typography.headlineSmall)
-            Text(
-                "Passkeys Dern stores for sites and apps. An export is a FIDO CXF file you save; " +
-                    "it is never shown on screen or copied.",
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    LazyColumn(
+        modifier = modifier.fillMaxSize().testTag(PasskeysTags.LIST),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(GroupGap),
+    ) {
+        item {
+            Column(Modifier.padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Button(
                     onClick = actions::startCreate,
                     enabled = !state.busy && state.vaults.isNotEmpty(),
                     modifier = Modifier.testTag(PasskeysTags.CREATE),
-                ) { Text("Create passkey") }
-                OutlinedButton(
-                    onClick = actions::startImport,
-                    enabled = !state.busy && state.vaults.isNotEmpty(),
-                    modifier = Modifier.testTag(PasskeysTags.IMPORT),
-                ) { Text("Import CXF") }
-                OutlinedButton(
-                    onClick = actions::startExport,
-                    enabled = !state.busy && state.passkeys.isNotEmpty(),
-                    modifier = Modifier.testTag(PasskeysTags.EXPORT),
-                ) { Text("Export CXF") }
-            }
-            if (message != null && snackbars == null) {
-                Text(message, modifier = Modifier.testTag(PasskeysTags.MESSAGE))
-            }
-            state.loadError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        }
-        HorizontalDivider()
-        when {
-            state.loading && state.passkeys.isEmpty() -> Box(Modifier.fillMaxSize(), Alignment.Center) {
-                CircularProgressIndicator()
-            }
-            state.passkeys.isEmpty() -> Text(
-                "No passkeys yet. Sites you sign up to with Dern, created or imported passkeys appear here.",
-                modifier = Modifier.padding(16.dp),
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            else -> LazyColumn(Modifier.fillMaxSize().testTag(PasskeysTags.LIST)) {
-                items(state.passkeys, key = { it.vault + "/" + it.itemId + "/" + it.credentialIdB64 }) { passkey ->
-                    PasskeyRow(passkey, enabled = !state.busy, onDelete = { actions.startDelete(passkey) })
+                ) {
+                    Icon(DernIcons.Add, contentDescription = null, modifier = Modifier.padding(end = 8.dp).size(18.dp))
+                    Text("Create passkey")
                 }
+                if (message != null && snackbars == null) {
+                    Text(message, modifier = Modifier.testTag(PasskeysTags.MESSAGE))
+                }
+                state.loadError?.let { Callout(it, tone = CalloutTone.Danger) }
+            }
+        }
+        when {
+            state.loading && state.passkeys.isEmpty() -> item {
+                Box(Modifier.fillMaxWidth().padding(32.dp), Alignment.Center) { CircularProgressIndicator() }
+            }
+            state.passkeys.isEmpty() -> item {
+                EmptyState(
+                    icon = DernIcons.Fingerprint,
+                    title = "No passkeys yet",
+                    text = "Sites you sign up to with Dern, created or imported passkeys appear here.",
+                )
+            }
+            else -> itemsIndexed(
+                state.passkeys,
+                key = { _, it -> it.vault + "/" + it.itemId + "/" + it.credentialIdB64 },
+            ) { index, passkey ->
+                PasskeyRow(
+                    passkey,
+                    shape = groupShape(index, state.passkeys.size),
+                    enabled = !state.busy,
+                    onDelete = { actions.startDelete(passkey) },
+                )
+            }
+        }
+        item {
+            DernGroup(Modifier.padding(top = 20.dp), title = "Move passkeys") {
+                DernRow(
+                    title = "Import from a file",
+                    subtitle = "From another app's CXF file",
+                    enabled = !state.busy && state.vaults.isNotEmpty(),
+                    onClick = actions::startImport,
+                    modifier = Modifier.testTag(PasskeysTags.IMPORT),
+                    leading = { RowIcon(DernIcons.Download) },
+                )
+                DernRow(
+                    title = "Export to a file",
+                    subtitle = "To a CXF file you save. It is never shown on screen or copied.",
+                    enabled = !state.busy && state.passkeys.isNotEmpty(),
+                    onClick = actions::startExport,
+                    modifier = Modifier.testTag(PasskeysTags.EXPORT),
+                    leading = { RowIcon(DernIcons.Upload) },
+                )
             }
         }
     }
@@ -140,18 +166,18 @@ private fun PasskeysContent(state: PasskeysUiState, actions: PasskeysViewModel, 
 }
 
 @Composable
-private fun PasskeyRow(passkey: PasskeySummary, enabled: Boolean, onDelete: () -> Unit) {
-    ListItem(
-        headlineContent = { Text(passkey.rpId) },
-        supportingContent = {
-            val attached = if (passkey.attached) " · on ${passkey.itemName}" else ""
-            Text("${passkey.userName} · ${passkey.vaultName}$attached")
-        },
-        trailingContent = {
+private fun PasskeyRow(passkey: PasskeySummary, shape: Shape, enabled: Boolean, onDelete: () -> Unit) {
+    val attached = if (passkey.attached) " · on ${passkey.itemName}" else ""
+    DernRow(
+        title = passkey.rpId,
+        subtitle = "${passkey.userName} · ${passkey.vaultName}$attached",
+        shape = shape,
+        leading = { ItemIcon(title = passkey.rpId) },
+        action = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 AlgorithmBadge(PasskeyAlgorithm.labelOf(passkey.algorithm))
                 IconButton(onClick = onDelete, enabled = enabled) {
-                    Icon(Icons.Filled.Delete, contentDescription = "Delete passkey for ${passkey.rpId}")
+                    Icon(DernIcons.Delete, contentDescription = "Delete passkey for ${passkey.rpId}")
                 }
             }
         },

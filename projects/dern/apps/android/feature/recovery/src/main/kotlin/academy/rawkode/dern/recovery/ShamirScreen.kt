@@ -1,6 +1,13 @@
 package academy.rawkode.dern.recovery
 
 import academy.rawkode.dern.data.SensitiveClipboard
+import academy.rawkode.dern.ui.components.Callout
+import academy.rawkode.dern.ui.components.CalloutTone
+import academy.rawkode.dern.ui.components.DernGroup
+import academy.rawkode.dern.ui.components.DernRow
+import academy.rawkode.dern.ui.components.GroupPanel
+import academy.rawkode.dern.ui.components.SectionHeader
+import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.qr.QrCode
 import academy.rawkode.dern.ui.text.SecretTextField
 import academy.rawkode.dern.ui.text.SecretValueText
@@ -17,10 +24,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -82,17 +90,16 @@ fun ShamirScreen(viewModel: ShamirViewModel, modifier: Modifier = Modifier) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text("Recovery shares", style = MaterialTheme.typography.headlineSmall)
         Text(
-            "Split a secret into shares for people you trust. Any of them, up to the number you choose, " +
-                "recover it together; fewer learn nothing.",
+            "Split a secret into shares and give each to someone you trust. You choose how many shares " +
+                "bring it back; anyone with fewer learns nothing.",
             style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         SplitSection(state, viewModel)
-        HorizontalDivider()
         RecoverSection(state, viewModel)
         state.error?.let { error ->
-            Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+            Callout(error, tone = CalloutTone.Danger)
         }
     }
 
@@ -116,20 +123,22 @@ fun ShamirScreen(viewModel: ShamirViewModel, modifier: Modifier = Modifier) {
 private fun SplitSection(state: ShamirUiState, viewModel: ShamirViewModel) {
     val secret = rememberSecretFieldState()
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Split a secret", style = MaterialTheme.typography.titleMedium)
+        SectionHeader("Split a secret")
         SecretTextField(state = secret, label = SECRET_TO_SPLIT_LABEL, enabled = !state.busy)
-        Stepper(
-            label = "Shares needed",
-            value = state.threshold,
-            onChange = viewModel::setThreshold,
-            enabled = !state.busy,
-        )
-        Stepper(
-            label = "Shares in total",
-            value = state.total,
-            onChange = viewModel::setTotal,
-            enabled = !state.busy,
-        )
+        DernGroup {
+            Stepper(
+                label = "Shares needed",
+                value = state.threshold,
+                onChange = viewModel::setThreshold,
+                enabled = !state.busy,
+            )
+            Stepper(
+                label = "Shares in total",
+                value = state.total,
+                onChange = viewModel::setTotal,
+                enabled = !state.busy,
+            )
+        }
         Button(
             onClick = {
                 // Read once and empty the field at once: the typed secret
@@ -158,18 +167,17 @@ private fun SplitShares(split: SplitShares, viewModel: ShamirViewModel) {
             style = MaterialTheme.typography.bodySmall,
         )
         for (share in split.shares) {
-            OutlinedCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp)) {
+            DernGroup {
+                GroupPanel {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             "Share ${share.index} of ${split.total}",
                             style = MaterialTheme.typography.titleSmall,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(
-                            onClick = { viewModel.showQr(share.index) },
-                            modifier = Modifier.semantics { contentDescription = "Show QR code of share ${share.index}" },
-                        ) { Text("Show QR") }
+                        IconButton(onClick = { viewModel.showQr(share.index) }) {
+                            Icon(DernIcons.QrCode, contentDescription = "Show QR code of share ${share.index}")
+                        }
                     }
                     SecretValueText(
                         value = share.encoded,
@@ -187,7 +195,7 @@ private fun SplitShares(split: SplitShares, viewModel: ShamirViewModel) {
 private fun RecoverSection(state: ShamirUiState, viewModel: ShamirViewModel) {
     val pasted = rememberSecretFieldState()
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Recover a secret", style = MaterialTheme.typography.titleMedium)
+        SectionHeader("Recover a secret")
         SecretTextField(
             state = pasted,
             label = PASTED_SHARES_LABEL,
@@ -204,8 +212,8 @@ private fun RecoverSection(state: ShamirUiState, viewModel: ShamirViewModel) {
             enabled = !state.busy && !pasted.isEmpty,
         ) { Text(RECOVER_LABEL) }
         state.recovered?.let { recovered ->
-            OutlinedCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            DernGroup {
+                GroupPanel {
                     Text(
                         "Recovered from ${recovered.sharesUsed} shares, all checked " +
                             "(the split needs ${recovered.threshold})",
@@ -226,22 +234,28 @@ private fun RecoverSection(state: ShamirUiState, viewModel: ShamirViewModel) {
 /** A whole number with − and + buttons. */
 @Composable
 private fun Stepper(label: String, value: Int, onChange: (Int) -> Unit, enabled: Boolean) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-        TextButton(
-            onClick = { onChange(value - 1) },
-            enabled = enabled && value > MINIMUM_SHARES,
-            modifier = Modifier.semantics { contentDescription = "Decrease $label" },
-        ) { Text("−") }
-        Text(
-            value.toString(),
-            style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier.semantics { contentDescription = "$label: $value" },
-        )
-        TextButton(
-            onClick = { onChange(value + 1) },
-            enabled = enabled && value < MAXIMUM_SHARES,
-            modifier = Modifier.semantics { contentDescription = "Increase $label" },
-        ) { Text("+") }
+    DernRow(
+        title = label,
+        trailing = {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) { StepperButtons(label, value, onChange, enabled) }
+        },
+    )
+}
+
+@Composable
+private fun StepperButtons(label: String, value: Int, onChange: (Int) -> Unit, enabled: Boolean) {
+    FilledTonalIconButton(onClick = { onChange(value - 1) }, enabled = enabled && value > MINIMUM_SHARES) {
+        Icon(DernIcons.Remove, contentDescription = "Decrease $label")
+    }
+    Text(
+        value.toString(),
+        style = MaterialTheme.typography.titleMedium,
+        modifier = Modifier.semantics { contentDescription = "$label: $value" },
+    )
+    FilledTonalIconButton(onClick = { onChange(value + 1) }, enabled = enabled && value < MAXIMUM_SHARES) {
+        Icon(DernIcons.Add, contentDescription = "Increase $label")
     }
 }
