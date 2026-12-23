@@ -10,7 +10,7 @@ test("the module names the repository and pins the extension modules", () => {
 	const text = moduleCue("acme", "api");
 	expect(text).toContain('module: "tartan.example/acme/api"');
 	expect(text).toContain('"tartan.rawkode.academy/issues@v0": v: "v0.11.1"');
-	expect(text).toContain('"tartan.rawkode.academy/kanban@v0": v: "v0.4.3"');
+	expect(text).toContain('"tartan.rawkode.academy/kanban@v0": v: "v0.4.4"');
 });
 
 test("top-level repositories have a valid module path and can opt into delivery", () => {

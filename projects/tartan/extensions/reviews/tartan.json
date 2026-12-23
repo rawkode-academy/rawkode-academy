@@ -3,7 +3,7 @@
 	"id": "reviews.tartan.rawkode.academy",
 	"name": "Reviews",
 	"description": "Request review on an exact branch tip. Decisions follow the push log and expire when the branch moves.",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
@@ -15,7 +15,8 @@
 	},
 	"subscribe": [
 		{
-			"event": "ref.updated"
+			"event": "ref.updated",
+			"history": true
 		}
 	],
 	"permissions": {

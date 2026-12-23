@@ -3,7 +3,7 @@
 	"id": "releases.tartan.rawkode.academy",
 	"name": "Releases",
 	"description": "Version a repository or one of its projects: notes written from the commits, a Git tag and the files that go with it.",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
@@ -15,7 +15,8 @@
 	},
 	"subscribe": [
 		{
-			"event": "ref.updated"
+			"event": "ref.updated",
+			"history": true
 		}
 	],
 	"permissions": {
