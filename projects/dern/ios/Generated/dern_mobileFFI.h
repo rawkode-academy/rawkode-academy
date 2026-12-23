@@ -1399,6 +1399,11 @@ uint64_t uniffi_dern_mobile_fn_func_sensitive_clipboard_ttl_secs(RustCallStatus 
 RustBuffer uniffi_dern_mobile_fn_func_inspect_dern_backup(RustBuffer backup_bytes, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_IS_SECRET_CUSTOM_FIELD
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_IS_SECRET_CUSTOM_FIELD
+int8_t uniffi_dern_mobile_fn_func_is_secret_custom_field(RustBuffer kind, RustBuffer field_kind, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_IS_SECRET_FIELD
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_IS_SECRET_FIELD
 int8_t uniffi_dern_mobile_fn_func_is_secret_field(RustBuffer kind, RustBuffer key, RustCallStatus *_Nonnull out_status
@@ -1749,6 +1754,12 @@ uint16_t uniffi_dern_mobile_checksum_func_sensitive_clipboard_ttl_secs(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_INSPECT_DERN_BACKUP
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_INSPECT_DERN_BACKUP
 uint16_t uniffi_dern_mobile_checksum_func_inspect_dern_backup(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_IS_SECRET_CUSTOM_FIELD
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_IS_SECRET_CUSTOM_FIELD
+uint16_t uniffi_dern_mobile_checksum_func_is_secret_custom_field(void
     
 );
 #endif

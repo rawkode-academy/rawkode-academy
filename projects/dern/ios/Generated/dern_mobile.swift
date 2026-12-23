@@ -20164,6 +20164,20 @@ public func inspectDernBackup(backupBytes: Data)throws  -> DernBackupHeaderInfo 
 })
 }
 /**
+ * Whether a custom field of kind `field_kind` (as in
+ * [`CustomFieldEntry::kind`]) on an item of type `kind` is masked until
+ * revealed. A kind this version does not know is.
+ */
+public func isSecretCustomField(kind: String, fieldKind: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_is_secret_custom_field(
+        FfiConverterString.lower(kind),
+        FfiConverterString.lower(fieldKind),uniffiCallStatus
+    )
+})
+}
+/**
  * Whether the field `key` of an item of type `kind` is secret, knowing
  * nothing more about the type: every key not on a short list of
  * descriptive ones is, every value of an open type such as `#Env` is, and
@@ -20362,6 +20376,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_inspect_dern_backup() != 20498) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_func_is_secret_custom_field() != 12265) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_is_secret_field() != 61690) {
