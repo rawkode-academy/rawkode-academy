@@ -51,6 +51,11 @@ let _deployInputs = [
 	"wrangler.jsonc",
 ]
 
+// The pull request's number, read from the event that started the run.
+// GITHUB_REF_NAME won't do: once a pull request closes it names the base
+// branch, so the cleanup job would delete "pr-main".
+let _previewName = #"pr-$(bun -e 'console.log(require(process.env.GITHUB_EVENT_PATH).pull_request.number)')"#
+
 let _previewInputs = list.Concat([_buildInputs, [
 	"env.cue",
 	"ids.cue",
@@ -166,12 +171,11 @@ tasks: {
 			inputs: _previewInputs
 		}
 
-		// On pull_request runs GITHUB_REF_NAME is "<number>/merge".
 		deploy: schema.#Task & {
 			description: "Create or update the Worker Preview for this pull request"
 			hermetic:    false
-			env: GITHUB_REF_NAME: schema.#EnvPassthrough
-			script:      "bun x wrangler preview --name \"pr-${GITHUB_REF_NAME%%/*}\" --json"
+			env: GITHUB_EVENT_PATH: schema.#EnvPassthrough
+			script: "bun x wrangler preview --name \"\(_previewName)\" --json"
 			dependsOn: [_t.build, _t.previews.migrate]
 			inputs: _previewInputs
 			// `--json` reports `preview_urls` (or `preview.urls`).
@@ -181,8 +185,8 @@ tasks: {
 		delete: schema.#Task & {
 			description: "Delete the Worker Preview for a closed pull request"
 			hermetic:    false
-			env: GITHUB_REF_NAME: schema.#EnvPassthrough
-			script:      "bun x wrangler preview delete --name \"pr-${GITHUB_REF_NAME%%/*}\" --skip-confirmation"
+			env: GITHUB_EVENT_PATH: schema.#EnvPassthrough
+			script: "bun x wrangler preview delete --name \"\(_previewName)\" --skip-confirmation"
 		}
 	}
 }
