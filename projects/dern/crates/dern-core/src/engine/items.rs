@@ -3012,6 +3012,7 @@ pub(super) fn indexed_meta_for(
         trashed: pt.is_trashed(),
         has_totp: pt.has_totp(),
         username: pt.username().map(ToOwned::to_owned),
+        card_ending: pt.card_ending(),
         updated_at: pt.updated_at.max(rec.created_at.unwrap_or(0)),
     }
 }

@@ -42,6 +42,12 @@ pub const USERNAME_FIELDS: [(&str, &str); 6] = [
     ("#WirelessRouter", "adminUsername"),
 ];
 
+/// A card number shorter than this would give away too much with its end.
+const SHORTEST_CARD_NUMBER: usize = 12;
+
+/// How many digits of a card number a receipt prints, and a list shows.
+const CARD_ENDING_DIGITS: usize = 4;
+
 /// An item's type: the name of a CUE definition in the vault's config, such
 /// as `#Passport`, or one of Dern's reserved internal types.
 ///
@@ -519,6 +525,20 @@ impl ItemPlaintext {
             .filter(|v| !v.is_empty())
     }
 
+    /// The last four digits of a `#CreditCard`'s number, for lists: enough to
+    /// tell two cards apart, and not enough to pay with. `None` for every
+    /// other type, and for a number that is not a whole card number.
+    #[must_use]
+    pub fn card_ending(&self) -> Option<String> {
+        if self.kind.as_str() != "#CreditCard" {
+            return None;
+        }
+        let number = self.fields.get("number")?;
+        let digits = || number.chars().filter(char::is_ascii_digit);
+        let count = digits().count();
+        (count >= SHORTEST_CARD_NUMBER).then(|| digits().skip(count - CARD_ENDING_DIGITS).collect())
+    }
+
     /// Whether the item holds a non-empty TOTP secret in `fields` or custom sections.
     #[must_use]
     pub fn has_totp(&self) -> bool {
@@ -748,6 +768,25 @@ mod tests {
         assert_eq!(with("#Env", "username", "hunter2"), None);
         assert_eq!(with("#Custom", "username", "hunter2"), None);
         assert_eq!(with("#CreditCard", "number", "4111"), None);
+    }
+
+    #[test]
+    fn only_a_whole_card_number_shows_its_end() {
+        let with = |kind: &str, number: &str| {
+            let mut pt = ItemPlaintext::new("item", ItemType::parse(kind).unwrap());
+            pt.fields.insert("number".into(), number.into());
+            pt.card_ending()
+        };
+        assert_eq!(
+            with("#CreditCard", "4242 4242 4242 4417").as_deref(),
+            Some("4417")
+        );
+        assert_eq!(with("#CreditCard", "424242424417").as_deref(), Some("4417"));
+        assert_eq!(with("#CreditCard", "4242 4417"), None);
+        assert_eq!(with("#CreditCard", ""), None);
+        // A number of any other type is secret as a whole.
+        assert_eq!(with("#Passport", "424242424242"), None);
+        assert_eq!(with("#Custom", "4242424242424417"), None);
     }
 
     #[test]

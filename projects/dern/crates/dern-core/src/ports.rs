@@ -427,6 +427,10 @@ pub struct IndexedItemMeta {
     /// secret: see [`crate::item::ItemPlaintext::username`].
     #[serde(default)]
     pub username: Option<String>,
+    /// How a payment card's number ends: see
+    /// [`crate::item::ItemPlaintext::card_ending`].
+    #[serde(default)]
+    pub card_ending: Option<String>,
     /// Last modification timestamp in Unix seconds.
     #[serde(default)]
     pub updated_at: u64,
@@ -450,6 +454,7 @@ impl Zeroize for IndexedItemMeta {
         self.trashed.zeroize();
         self.has_totp.zeroize();
         self.username.zeroize();
+        self.card_ending.zeroize();
         self.updated_at.zeroize();
     }
 }

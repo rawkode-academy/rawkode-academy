@@ -308,6 +308,9 @@ pub struct SearchItemSummary {
     /// secret.
     #[uniffi(default = None)]
     pub username: Option<String>,
+    /// The last four digits of a payment card's number.
+    #[uniffi(default = None)]
+    pub card_ending: Option<String>,
 }
 
 /// A vault this device can open.
@@ -359,6 +362,9 @@ pub struct ItemSummary {
     /// secret.
     #[uniffi(default = None)]
     pub username: Option<String>,
+    /// The last four digits of a payment card's number.
+    #[uniffi(default = None)]
+    pub card_ending: Option<String>,
 }
 
 /// One named field of an item.
@@ -1101,6 +1107,7 @@ impl DernClient {
                 trashed: m.trashed,
                 has_totp: m.has_totp,
                 username: m.username.clone(),
+                card_ending: m.card_ending.clone(),
                 updated_at: m.updated_at,
             })
             .collect())
@@ -2385,6 +2392,7 @@ pub(crate) fn summary_of_view_item(i: &ViewItem) -> ItemSummary {
         has_totp: pt.has_totp(),
         has_passkey: pt.has_passkey(),
         username: pt.username().map(ToOwned::to_owned),
+        card_ending: pt.card_ending(),
         updated_at: pt.updated_at,
         deleted_at: pt.deleted_at,
     }
@@ -3241,6 +3249,7 @@ mod tests {
                 trashed: false,
                 has_totp: true,
                 username: Some("deploy-bot".into()),
+                card_ending: None,
                 updated_at: 100,
             };
             let archived_item = IndexedItemMeta {
@@ -3255,6 +3264,7 @@ mod tests {
                 trashed: false,
                 has_totp: false,
                 username: None,
+                card_ending: None,
                 updated_at: 90,
             };
             store
