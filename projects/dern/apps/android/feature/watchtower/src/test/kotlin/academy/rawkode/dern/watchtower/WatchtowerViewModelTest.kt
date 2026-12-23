@@ -93,16 +93,27 @@ class WatchtowerViewModelTest {
     }
 
     @Test
-    fun theSeverityChipsFilterTheActiveFindings() {
-        val audits = FakeWatchtowerAudits(listOf(finding("a", "critical"), finding("b", "low")))
+    fun theFindingsAreGroupedByRemedyAndTheUrgentOnesComeFirst() {
+        val shared = finding("a", "high").copy(category = "reusedPassword", reuseGroup = "one")
+        val audits = FakeWatchtowerAudits(
+            listOf(
+                finding("later", "low").copy(category = "passkeyAvailable"),
+                shared,
+                shared.copy(dismissalId = "b"),
+                shared.copy(dismissalId = "c", reuseGroup = "two"),
+            ),
+        )
         val viewModel = viewModel(audits)
+
         viewModel.send(WatchtowerEvent.Run)
 
-        viewModel.send(WatchtowerEvent.FilterSeverity("low"))
-
-        assertEquals(listOf("b"), viewModel.state.value.shownFindings.map { it.dismissalId })
-        viewModel.send(WatchtowerEvent.FilterSeverity(null))
-        assertEquals(listOf("a", "b"), viewModel.state.value.shownFindings.map { it.dismissalId })
+        val groups = viewModel.state.value.shownGroups
+        assertEquals(
+            listOf(listOf("a", "b"), listOf("c"), listOf("later")),
+            groups.map { group -> group.findings.map { it.dismissalId } },
+        )
+        assertEquals(listOf(true, true, false), groups.map { it.urgent })
+        assertEquals("Two logins share a password", groups.first().title)
     }
 
     @Test
