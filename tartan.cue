@@ -147,5 +147,8 @@ extensions: "releases.tartan.rawkode.academy": {
 // branches and open pull requests; main stays closed to them.
 access: {
 	roles: contributor: permissions: ["branches.push", "pulls.open", "builds.read"]
-	users: icepuma: roles: ["contributor"]
+	users: {
+		icepuma: roles: ["contributor"]
+		randax: roles: ["contributor"]
+	}
 }
