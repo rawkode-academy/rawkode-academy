@@ -9,7 +9,7 @@ let issues = extensions."issues.tartan.rawkode.academy"
 
 extensions: "issues.tartan.rawkode.academy": {
 	id:      "issues.tartan.rawkode.academy"
-	version: "0.11.0"
+	version: "0.12.0"
 	settings: properties: {
 		// What an issue is. No default: an issue without one has not been sorted yet.
 		type: {
@@ -81,7 +81,7 @@ extensions: "delivery.tartan.rawkode.academy": {
 // administer the forge may still push, so that a mistake here can be fixed. Fast-forward is for
 // catching up with commits that were merged on GitHub.
 extensions: "pulls.tartan.rawkode.academy": {
-	version: "0.5.0"
+	version: "0.5.2"
 	settings: {
 		protected: ["main"]
 		strategies: ["rebase", "squash", "fast_forward"]
@@ -103,7 +103,7 @@ extensions: "adr.tartan.rawkode.academy": {
 let build = extensions."cuenv-build.tartan.rawkode.academy"
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.5.3"
+	version: "0.6.0"
 	settings: {}
 }
 
@@ -112,7 +112,7 @@ projects: extensions: "cuenv-build.tartan.rawkode.academy": build
 // Main, and the tags on it, are copied to GitHub after every push. A rebased main is copied too,
 // unless somebody else changed it on GitHub. The deploy key is in the repository's Settings.
 extensions: "mirrors.tartan.rawkode.academy": {
-	version: "0.1.3"
+	version: "0.2.0"
 	settings: mirrors: github: {
 		url:  "git@github.com:rawkode-academy/rawkode-academy.git"
 		push: "force-with-lease"
@@ -122,6 +122,6 @@ extensions: "mirrors.tartan.rawkode.academy": {
 // Releases of the repository as a whole: a version, its notes and its Git tag (`v1.2.0`). A
 // project that releases on its own installs it in its own tartan.cue.
 extensions: "releases.tartan.rawkode.academy": {
-	version: "0.1.0"
+	version: "0.2.0"
 	settings: {}
 }
