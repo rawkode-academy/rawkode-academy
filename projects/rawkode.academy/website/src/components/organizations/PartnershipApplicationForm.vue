@@ -405,7 +405,9 @@ async function submit() {
 			path: path.value,
 			message: message.value,
 			website: website.value,
-			"cf-turnstile-response": turnstileToken.value,
+			...(turnstileToken.value
+				? { "cf-turnstile-response": turnstileToken.value }
+				: {}),
 		});
 
 		if (result.error) {
