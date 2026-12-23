@@ -29,6 +29,9 @@ interface ItemDetailSource {
     /** The item, decrypted. */
     suspend fun item(vault: String, itemId: String): ItemDetail
 
+    /** The name of [vault], or `null` when it is not known here. */
+    suspend fun vaultName(vault: String): String?
+
     /** The item types the vault defines, for the field tiers. */
     suspend fun itemTypes(vault: String): List<ItemTypeInfo>
 
@@ -90,6 +93,9 @@ class RepositoryItemDetailSource(private val repository: DernRepository) : ItemD
     private val secrecy = FieldSecrecy(repository)
 
     override suspend fun item(vault: String, itemId: String): ItemDetail = repository.item(vault, itemId)
+
+    override suspend fun vaultName(vault: String): String? =
+        repository.cachedVaults().firstOrNull { it.reference == vault }?.name
 
     override suspend fun itemTypes(vault: String): List<ItemTypeInfo> = repository.itemTypes(vault)
 

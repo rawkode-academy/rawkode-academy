@@ -22,6 +22,7 @@ import academy.rawkode.dern.core.TotpCode
 import academy.rawkode.dern.core.UnlockOrigin
 import academy.rawkode.dern.core.UrlBindingEntry
 import academy.rawkode.dern.data.BoundedBytes
+import academy.rawkode.dern.data.CopiedClip
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.DocumentIo
 import academy.rawkode.dern.data.EditedItem
@@ -129,6 +130,8 @@ class FakeItemDetailSource(var detail: ItemDetail = loginDetail()) : ItemDetailS
         onItem?.invoke()
         return detail
     }
+
+    override suspend fun vaultName(vault: String): String? = "Personal"
 
     override suspend fun itemTypes(vault: String): List<ItemTypeInfo> {
         calls += "itemTypes"
@@ -261,7 +264,13 @@ class FakeItemDetailSource(var detail: ItemDetail = loginDetail()) : ItemDetailS
 /** A [SensitiveClipboard] that records how each copy was asked for. */
 class RecordingClipboard : SensitiveClipboard {
     val copies = mutableListOf<String>()
-    override val expiry: StateFlow<Long?> = MutableStateFlow(null)
+    /** Set to act as if a secret clip is live after each copy. */
+    override val expiry = MutableStateFlow<Long?>(null)
+    val described = mutableListOf<CopiedClip>()
+
+    override fun describe(clip: CopiedClip) {
+        described += clip
+    }
 
     override suspend fun copyField(vault: String, item: String, field: String) {
         copies += "field:$field"

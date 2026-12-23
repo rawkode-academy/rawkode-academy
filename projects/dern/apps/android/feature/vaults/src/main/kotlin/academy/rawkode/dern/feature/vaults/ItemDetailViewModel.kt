@@ -9,8 +9,10 @@ import academy.rawkode.dern.core.SecretCopyKind
 import academy.rawkode.dern.core.SshKeyCheck
 import academy.rawkode.dern.core.UrlBindingEntry
 import academy.rawkode.dern.data.BoundedBytes
+import academy.rawkode.dern.data.CopiedClip
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.DocumentContent
+import academy.rawkode.dern.data.ItemReference
 import academy.rawkode.dern.data.edited
 import academy.rawkode.dern.data.exportToDocument
 import academy.rawkode.dern.security.SecretInput
@@ -78,6 +80,7 @@ data class DetailSection(val title: String, val fields: List<DetailSectionField>
  * What the item detail shows. It holds decrypted values, so it lives only
  * in this session's ViewModel and is dropped on the first lock.
  *
+ * @property vaultName the vault's name, when it is known.
  * @property secretKeys the keys of the stored fields Rust calls secret.
  * @property defaultContactCard the item is the stored default contact card.
  * @property sshKey for an `#SshKey` item, whether Rust found a usable
@@ -85,6 +88,7 @@ data class DetailSection(val title: String, val fields: List<DetailSectionField>
  */
 data class ItemDetailView(
     val vault: String,
+    val vaultName: String?,
     val itemId: String,
     val name: String,
     val kind: String,
@@ -99,6 +103,7 @@ data class ItemDetailView(
     val attachments: List<AttachmentSummary>,
     val secretKeys: Set<String>,
     val defaultContactCard: Boolean,
+    val updatedAt: Long,
     val sshKey: SshKeyCheck? = null,
 ) {
     /** The item is a contact card candidate, with its actions. */
@@ -183,6 +188,9 @@ const val TOTP_KIND = "totp"
 /** The stored field that holds a TOTP secret. */
 const val TOTP_FIELD = "totp"
 
+/** The stored field that holds a login's password. */
+private const val PASSWORD_FIELD = "password"
+
 /** What a secret's change shows in the history: never the value. */
 const val CONCEALED_CHANGE = "[concealed value changed]"
 
@@ -262,7 +270,16 @@ class ItemDetailViewModel(
     // ── Copies ────────────────────────────────────────────────────────────
 
     /** Copies a stored field: Rust reads it and decides whether it is a secret. */
-    override fun copyField(field: DetailField) = copy("Copied ${fieldLabelInSentence(field.key)}") {
+    override fun copyField(field: DetailField) = copy(
+        message = "Copied ${fieldLabelInSentence(field.key)}",
+        // After a password the login's one-time code is what is needed next.
+        clip = CopiedClip(
+            fieldLabel(field.key),
+            ItemReference(vault, itemId).takeIf {
+                field.key == PASSWORD_FIELD && mutableState.value.item?.fields.orEmpty().any { it.totp }
+            },
+        ),
+    ) {
         dependencies.clipboard.copyField(vault, itemId, field.key)
     }
 
@@ -270,14 +287,16 @@ class ItemDetailViewModel(
      * Copies a custom field: Rust reads it by position, checks the position
      * still holds this section and label, and copies it as a secret.
      */
-    override fun copySectionField(field: DetailSectionField) = copy("Copied ${field.label}") {
+    override fun copySectionField(field: DetailSectionField) = copy("Copied ${field.label}", CopiedClip(field.label)) {
         dependencies.clipboard.copySectionField(vault, itemId, field.section, field.index, field.sectionTitle, field.label)
     }
 
     /** Copies a live TOTP code, as a secret. */
     override fun copyTotp(key: String) {
         val code = mutableState.value.totpCodes[key]?.code ?: return
-        copy("Copied the one-time code") { dependencies.clipboard.copySecret(SecretCopyKind.TOTP_CODE, code) }
+        copy("Copied the one-time code", CopiedClip("Code")) {
+            dependencies.clipboard.copySecret(SecretCopyKind.TOTP_CODE, code)
+        }
     }
 
     /** Copies a URL: public, not a secret. */
@@ -582,6 +601,13 @@ class ItemDetailViewModel(
         } catch (_: DernFailure) {
             emptyMap()
         }
+        val vaultName = try {
+            source.vaultName(vault)
+        } catch (e: DernFailure.Locked) {
+            throw e
+        } catch (_: DernFailure) {
+            null
+        }
         val secretKeys = source.secretKeys(detail)
         val secretCustomKinds = source.secretCustomKinds(detail)
         val link = dependencies.contactCardLinks.load()
@@ -597,7 +623,8 @@ class ItemDetailViewModel(
         } else {
             null
         }
-        return detail.view(tiers, secretKeys, secretCustomKinds, link?.vault == vault && link.itemId == itemId, sshKey)
+        val contactCard = link?.vault == vault && link.itemId == itemId
+        return detail.view(vaultName, tiers, secretKeys, secretCustomKinds, contactCard, sshKey)
     }
 
     private suspend fun refreshCodes() {
@@ -616,11 +643,16 @@ class ItemDetailViewModel(
         mutableState.update { it.copy(totpCodes = codes) }
     }
 
-    private fun copy(message: String, block: suspend () -> Unit) {
+    /** Runs a copy. The shell's countdown says what [clip] was; a copy without one gets [message]. */
+    private fun copy(message: String, clip: CopiedClip? = null, block: suspend () -> Unit) {
         if (locked) return
         viewModelScope.launch {
             guarded(lockEpoch, ::fail) { block() }?.getOrNull() ?: return@launch
-            effects.trySend(ItemDetailEffect.Message(message))
+            if (clip != null && dependencies.clipboard.expiry.value != null) {
+                dependencies.clipboard.describe(clip)
+            } else {
+                effects.trySend(ItemDetailEffect.Message(message))
+            }
         }
     }
 
@@ -676,6 +708,7 @@ class ItemDetailViewModel(
 }
 
 private fun ItemDetail.view(
+    vaultName: String?,
     tiers: Map<String, FieldTier>,
     secretKeys: Set<String>,
     secretCustomKinds: Set<String>,
@@ -684,6 +717,7 @@ private fun ItemDetail.view(
 ) =
     ItemDetailView(
         vault = vault,
+        vaultName = vaultName,
         itemId = itemId,
         name = name,
         kind = kind,
@@ -724,6 +758,7 @@ private fun ItemDetail.view(
         attachments = attachments,
         secretKeys = secretKeys,
         defaultContactCard = defaultContactCard,
+        updatedAt = updatedAt.toLong(),
         sshKey = sshKey,
     )
 
