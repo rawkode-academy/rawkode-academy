@@ -9,7 +9,7 @@ A Talos Kubernetes cluster on Scaleway Elastic Metal, declared in [infrastructur
 | Websites, such as Tartan | Ports 80 and 443 of every node | Each website |
 | Private apps and databases | Warpgate in the cluster (not built yet) | Warpgate, using Academy |
 
-It has two nodes until a third server is available. **With two, losing either one stops the Kubernetes API.** Talos uses the first disk of each server without RAID, and the second disk holds [local volumes](#storage).
+It has three nodes and keeps working when one stops. Talos uses the first disk of each server without RAID, and the second disk holds [local volumes](#storage).
 
 [warpgate/](warpgate) still holds the files for the earlier Warpgate server. Nothing here deploys them.
 
@@ -34,18 +34,16 @@ Two admin credentials are saved in Infisical under `/projects/rawkode-cloud`: `S
    scripts/scaleway-network.sh <server-id> <private-ip>
    ```
 
-3. Add it to `_scaleway.controlPlanes` with the VLAN that prints and the MAC address of its public interface.
-4. Create `operator.cue` with your public address, as in [If NetBird is down](#if-netbird-is-down). A node joins NetBird only after its first configuration.
-5. Install Talos. **This erases both disks.** Without `--erase` it only shows what it would do.
+3. Add it to `_scaleway.controlPlanes` with its ID in a comment above it, the VLAN that prints and the MAC address of its public interface.
+4. Install Talos and join it. **This erases both disks.** Without `--erase` it checks the server and shows the plan.
 
    ```sh
-   scripts/scaleway-install.sh <server-id> --erase <server-name>
+   scripts/scaleway-join.sh <NN> --erase <server-name>
    ```
 
-6. As soon as port 50000 answers, apply. Until then anyone who finds the node can configure it, because Elastic Metal has no firewall in front of it.
-7. Delete `operator.cue` and apply again.
+It takes 30 to 45 minutes and is safe to run again. It opens the new node's Talos API to your public address until the node is on NetBird. Between the install and its first configuration anyone who finds the node can configure it, because Elastic Metal has no firewall in front of it, so leave the script running.
 
-If the server is still running Ubuntu 10 minutes after Scaleway finishes, run the install again.
+If the server is still running Ubuntu 10 minutes after Scaleway finishes, stop the script and run it again.
 
 ## Use kubectl
 
@@ -73,7 +71,7 @@ package cuenv
 _operatorCIDRs: ["203.0.113.7/32"]
 ```
 
-Applying it opens the Talos API to that address and connects to the nodes' public addresses. The nodes only accept that change over NetBird, so this works for adding nodes, or before NetBird goes down. If it is already down, use the Kubernetes API or reinstall the node. Delete the file and apply again to close it.
+Applying it opens the Talos API to that address and connects to the nodes' public addresses. The nodes only accept that change over NetBird, so this works before NetBird goes down. If it is already down, use the Kubernetes API or reinstall the node. Delete the file and apply again to close it.
 
 ## Websites
 

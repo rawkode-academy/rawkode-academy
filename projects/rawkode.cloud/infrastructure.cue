@@ -64,6 +64,8 @@ _netbirdDomain: "rka.internal" // Set in the NetBird account
 // Public addresses allowed to use the Talos API without NetBird. Set them in
 // operator.cue, which Git ignores.
 _operatorCIDRs: *[] | [...string]
+// The nodes to reach on their public address then. Empty means all of them.
+_operatorNodes: *[] | [...string]
 
 _infisical: {
 	projectId:   "6575a392d7a5ef0555ade86b"
@@ -90,23 +92,25 @@ _scaleway: {
 	installer:      "factory.talos.dev/metal-installer/\(talosSchematic):\(_talosVersion)"
 
 	// Ordered in the Scaleway console, attached to the private network with
-	// scripts/scaleway-network.sh, which prints the VLAN, and installed with
-	// scripts/scaleway-install.sh. Nodes use private addresses between them.
+	// scripts/scaleway-network.sh, which prints the VLAN, and installed and joined
+	// with scripts/scaleway-join.sh, which reads this list. Nodes use private addresses between them.
 	controlPlanes: {
 		// EM-A610R-NVMe, server c8f6cc6d-05c6-451a-9c2e-e16a54693944 in fr-par-1
 		"01": {name: "rawkode-cloud-control-plane-01", publicIP: "62.210.216.250", ip: "10.78.0.11", mac: "d8:5e:d3:49:98:9c", vlan: 2347}
 		// EM-A610R-NVMe, server fd8fbd1e-e4bb-4dd0-bb4d-65d10f4d3c63 in fr-par-1
 		// `after` makes configuration changes and upgrades roll one node at a time.
 		"02": {name: "rawkode-cloud-control-plane-02", publicIP: "62.210.216.237", ip: "10.78.0.12", mac: "d8:5e:d3:49:91:5c", vlan: 2347, after: "01"}
+		// EM-A610R-NVMe, server d4aa99df-feab-49f7-b000-d8190334bd6c in fr-par-1
+		"03": {name: "rawkode-cloud-control-plane-03", publicIP: "62.210.172.131", ip: "10.78.0.13", mac: "d8:5e:d3:49:99:ec", vlan: 2347, after: "02"}
 	}
 
 	// The Talos API is reached over NetBird, or on the public address when
-	// operator.cue lists yours. The first apply needs operator.cue, because
+	// operator.cue lists yours. A node's first apply needs operator.cue, because
 	// NetBird only starts once the node has its configuration.
 	endpoints: {
 		for k, n in controlPlanes {
 			(k): [
-				if len(_operatorCIDRs) > 0 {n.publicIP},
+				if len(_operatorCIDRs) > 0 && (len(_operatorNodes) == 0 || list.Contains(_operatorNodes, k)) {n.publicIP},
 				"\(n.name).\(_netbirdDomain)",
 			][0]
 		}

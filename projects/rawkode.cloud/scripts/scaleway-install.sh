@@ -113,6 +113,9 @@ install="$(jq --arg os "$os_id" '
     }
   }' <<<"$server")"
 
+jq -e '.ssh_key_ids | length > 0' <<<"$install" >/dev/null ||
+  { echo "The server has no SSH key, and Scaleway needs one to install. Start any install of it in the console with a key first." >&2; exit 1; }
+
 if [[ -z "$confirm" ]]; then
   jq . <<<"$install"
   echo "Nothing changed. To erase both disks and install Talos ${TALOS_VERSION}: $0 ${server_id} --erase ${name}"
