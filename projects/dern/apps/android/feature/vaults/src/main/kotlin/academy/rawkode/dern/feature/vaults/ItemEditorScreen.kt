@@ -98,7 +98,7 @@ object ItemEditorTexts {
     const val REMOVE_VARIABLE = "Remove variable"
     const val DETAILS = "Details"
     const val MORE_FIELDS = "Show more fields"
-    const val LESS_COMMON_FIELDS = "Show less common fields"
+    const val LESS_COMMON_FIELDS = "Show rarely used fields"
     const val GENERATE = "Generate"
     const val GENERATOR_OPTIONS = "Generator options"
     const val ORGANISE = "Notes and tags"
