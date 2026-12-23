@@ -1449,8 +1449,9 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     /**
      * Parses an import payload in memory and applies it into Dern vaults,
      * creating missing vaults and uploading passkeys and encrypted attachments.
+     * Pass the `destinations` that were previewed.
      */
-    func applyImport(data: Data, source: ImportSourceFormat, password: String?, keyfileBytes: Data?, defaultVaultName: String?, duplicatePolicy: ImportDuplicatePolicy, sharedNewVaults: Bool, continueOnItemError: Bool) async throws  -> ImportApplyResult
+    func applyImport(data: Data, source: ImportSourceFormat, password: String?, keyfileBytes: Data?, defaultVaultName: String?, duplicatePolicy: ImportDuplicatePolicy, sharedNewVaults: Bool, continueOnItemError: Bool, destinations: [ImportDestinationChoice]) async throws  -> ImportApplyResult
     
     /**
      * Exports all readable vaults, configs, items, passkeys, and decrypted
@@ -1492,9 +1493,11 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     
     /**
      * Parses an import payload in memory and builds a dry-run preview against
-     * existing vaults without mutating any vault records.
+     * existing vaults without mutating any vault records. `destinations`
+     * says where each source vault goes; if empty, each goes to the vault
+     * of its name.
      */
-    func previewImport(data: Data, source: ImportSourceFormat, password: String?, keyfileBytes: Data?, defaultVaultName: String?) async throws  -> ImportPreviewInfo
+    func previewImport(data: Data, source: ImportSourceFormat, password: String?, keyfileBytes: Data?, defaultVaultName: String?, destinations: [ImportDestinationChoice]) async throws  -> ImportPreviewInfo
     
     /**
      * Decrypts a `.dern-backup` archive and restores its vaults, configs,
@@ -3448,13 +3451,14 @@ open func websiteIconsEnabled()async throws  -> Bool  {
     /**
      * Parses an import payload in memory and applies it into Dern vaults,
      * creating missing vaults and uploading passkeys and encrypted attachments.
+     * Pass the `destinations` that were previewed.
      */
-open func applyImport(data: Data, source: ImportSourceFormat, password: String?, keyfileBytes: Data?, defaultVaultName: String?, duplicatePolicy: ImportDuplicatePolicy, sharedNewVaults: Bool, continueOnItemError: Bool)async throws  -> ImportApplyResult  {
+open func applyImport(data: Data, source: ImportSourceFormat, password: String?, keyfileBytes: Data?, defaultVaultName: String?, duplicatePolicy: ImportDuplicatePolicy, sharedNewVaults: Bool, continueOnItemError: Bool, destinations: [ImportDestinationChoice] = [])async throws  -> ImportApplyResult  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_apply_import(
-                        self.uniffiCloneHandle(),FfiConverterData.lower(data),FfiConverterTypeImportSourceFormat_lower(source),FfiConverterOptionString.lower(password),FfiConverterOptionData.lower(keyfileBytes),FfiConverterOptionString.lower(defaultVaultName),FfiConverterTypeImportDuplicatePolicy_lower(duplicatePolicy),FfiConverterBool.lower(sharedNewVaults),FfiConverterBool.lower(continueOnItemError)
+                        self.uniffiCloneHandle(),FfiConverterData.lower(data),FfiConverterTypeImportSourceFormat_lower(source),FfiConverterOptionString.lower(password),FfiConverterOptionData.lower(keyfileBytes),FfiConverterOptionString.lower(defaultVaultName),FfiConverterTypeImportDuplicatePolicy_lower(duplicatePolicy),FfiConverterBool.lower(sharedNewVaults),FfiConverterBool.lower(continueOnItemError),FfiConverterSequenceTypeImportDestinationChoice.lower(destinations)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -3561,14 +3565,16 @@ open func exportPlaintextWithReauth(format: String, reauth: ReauthTicket, exactC
     
     /**
      * Parses an import payload in memory and builds a dry-run preview against
-     * existing vaults without mutating any vault records.
+     * existing vaults without mutating any vault records. `destinations`
+     * says where each source vault goes; if empty, each goes to the vault
+     * of its name.
      */
-open func previewImport(data: Data, source: ImportSourceFormat, password: String?, keyfileBytes: Data?, defaultVaultName: String?)async throws  -> ImportPreviewInfo  {
+open func previewImport(data: Data, source: ImportSourceFormat, password: String?, keyfileBytes: Data?, defaultVaultName: String?, destinations: [ImportDestinationChoice] = [])async throws  -> ImportPreviewInfo  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_preview_import(
-                        self.uniffiCloneHandle(),FfiConverterData.lower(data),FfiConverterTypeImportSourceFormat_lower(source),FfiConverterOptionString.lower(password),FfiConverterOptionData.lower(keyfileBytes),FfiConverterOptionString.lower(defaultVaultName)
+                        self.uniffiCloneHandle(),FfiConverterData.lower(data),FfiConverterTypeImportSourceFormat_lower(source),FfiConverterOptionString.lower(password),FfiConverterOptionData.lower(keyfileBytes),FfiConverterOptionString.lower(defaultVaultName),FfiConverterSequenceTypeImportDestinationChoice.lower(destinations)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -9810,6 +9816,77 @@ public func FfiConverterTypeImportConflictInfo_lift(_ buf: RustBuffer) throws ->
 
 
 /**
+ * Where the user wants one vault of the import file to go.
+ */
+public struct ImportDestinationChoice: Equatable, Hashable {
+    /**
+     * The vault's name in the file, from [`ImportPreviewInfo::source_vaults`].
+     */
+    public var sourceVault: String
+    /**
+     * The reference of the existing vault to use, from
+     * [`ImportPreviewInfo::target_vaults`], or `None` for a new vault.
+     */
+    public var existingVault: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The vault's name in the file, from [`ImportPreviewInfo::source_vaults`].
+         */sourceVault: String, 
+        /**
+         * The reference of the existing vault to use, from
+         * [`ImportPreviewInfo::target_vaults`], or `None` for a new vault.
+         */existingVault: String?) {
+        self.sourceVault = sourceVault
+        self.existingVault = existingVault
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ImportDestinationChoice: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeImportDestinationChoice: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ImportDestinationChoice {
+        return
+            try ImportDestinationChoice(
+                sourceVault: FfiConverterString.read(from: &buf), 
+                existingVault: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ImportDestinationChoice, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.sourceVault, into: &buf)
+        FfiConverterOptionString.write(value.existingVault, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeImportDestinationChoice_lift(_ buf: RustBuffer) throws -> ImportDestinationChoice {
+    return try FfiConverterTypeImportDestinationChoice.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeImportDestinationChoice_lower(_ value: ImportDestinationChoice) -> RustBuffer {
+    return FfiConverterTypeImportDestinationChoice.lower(value)
+}
+
+
+/**
  * Dry-run preview of an import file prior to mutating any vault.
  */
 public struct ImportPreviewInfo: Equatable, Hashable {
@@ -9825,6 +9902,20 @@ public struct ImportPreviewInfo: Equatable, Hashable {
      * `true` when the input file is unencrypted plaintext.
      */
     public var isPlaintextSource: Bool
+    /**
+     * `true` when the user should choose a destination for each of
+     * `source_vaults`: the file is another password manager's export.
+     */
+    public var asksDestination: Bool
+    /**
+     * The vaults in the file, before any destination is applied.
+     */
+    public var sourceVaults: [ImportSourceVaultInfo]
+    /**
+     * The existing vaults the import can go into: this account's own, not
+     * shared with anyone.
+     */
+    public var targetVaults: [ImportTargetVaultInfo]
     /**
      * Planned vaults and item counts.
      */
@@ -9875,6 +9966,17 @@ public struct ImportPreviewInfo: Equatable, Hashable {
          * `true` when the input file is unencrypted plaintext.
          */isPlaintextSource: Bool, 
         /**
+         * `true` when the user should choose a destination for each of
+         * `source_vaults`: the file is another password manager's export.
+         */asksDestination: Bool, 
+        /**
+         * The vaults in the file, before any destination is applied.
+         */sourceVaults: [ImportSourceVaultInfo], 
+        /**
+         * The existing vaults the import can go into: this account's own, not
+         * shared with anyone.
+         */targetVaults: [ImportTargetVaultInfo], 
+        /**
          * Planned vaults and item counts.
          */plannedVaults: [PlannedImportVaultInfo], 
         /**
@@ -9904,6 +10006,9 @@ public struct ImportPreviewInfo: Equatable, Hashable {
         self.source = source
         self.sourceLabel = sourceLabel
         self.isPlaintextSource = isPlaintextSource
+        self.asksDestination = asksDestination
+        self.sourceVaults = sourceVaults
+        self.targetVaults = targetVaults
         self.plannedVaults = plannedVaults
         self.totalItems = totalItems
         self.totalAttachments = totalAttachments
@@ -9934,6 +10039,9 @@ public struct FfiConverterTypeImportPreviewInfo: FfiConverterRustBuffer {
                 source: FfiConverterString.read(from: &buf), 
                 sourceLabel: FfiConverterString.read(from: &buf), 
                 isPlaintextSource: FfiConverterBool.read(from: &buf), 
+                asksDestination: FfiConverterBool.read(from: &buf), 
+                sourceVaults: FfiConverterSequenceTypeImportSourceVaultInfo.read(from: &buf), 
+                targetVaults: FfiConverterSequenceTypeImportTargetVaultInfo.read(from: &buf), 
                 plannedVaults: FfiConverterSequenceTypePlannedImportVaultInfo.read(from: &buf), 
                 totalItems: FfiConverterUInt32.read(from: &buf), 
                 totalAttachments: FfiConverterUInt32.read(from: &buf), 
@@ -9950,6 +10058,9 @@ public struct FfiConverterTypeImportPreviewInfo: FfiConverterRustBuffer {
         FfiConverterString.write(value.source, into: &buf)
         FfiConverterString.write(value.sourceLabel, into: &buf)
         FfiConverterBool.write(value.isPlaintextSource, into: &buf)
+        FfiConverterBool.write(value.asksDestination, into: &buf)
+        FfiConverterSequenceTypeImportSourceVaultInfo.write(value.sourceVaults, into: &buf)
+        FfiConverterSequenceTypeImportTargetVaultInfo.write(value.targetVaults, into: &buf)
         FfiConverterSequenceTypePlannedImportVaultInfo.write(value.plannedVaults, into: &buf)
         FfiConverterUInt32.write(value.totalItems, into: &buf)
         FfiConverterUInt32.write(value.totalAttachments, into: &buf)
@@ -9975,6 +10086,156 @@ public func FfiConverterTypeImportPreviewInfo_lift(_ buf: RustBuffer) throws -> 
 #endif
 @Sendable public func FfiConverterTypeImportPreviewInfo_lower(_ value: ImportPreviewInfo) -> RustBuffer {
     return FfiConverterTypeImportPreviewInfo.lower(value)
+}
+
+
+/**
+ * A vault found in an import file.
+ */
+public struct ImportSourceVaultInfo: Equatable, Hashable {
+    /**
+     * Its name in the file.
+     */
+    public var name: String
+    /**
+     * Items in it.
+     */
+    public var itemCount: UInt32
+    /**
+     * Reference of the vault an earlier import of it went into. Choosing
+     * that one again updates the items.
+     */
+    public var previousVault: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Its name in the file.
+         */name: String, 
+        /**
+         * Items in it.
+         */itemCount: UInt32, 
+        /**
+         * Reference of the vault an earlier import of it went into. Choosing
+         * that one again updates the items.
+         */previousVault: String?) {
+        self.name = name
+        self.itemCount = itemCount
+        self.previousVault = previousVault
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ImportSourceVaultInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeImportSourceVaultInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ImportSourceVaultInfo {
+        return
+            try ImportSourceVaultInfo(
+                name: FfiConverterString.read(from: &buf), 
+                itemCount: FfiConverterUInt32.read(from: &buf), 
+                previousVault: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ImportSourceVaultInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterUInt32.write(value.itemCount, into: &buf)
+        FfiConverterOptionString.write(value.previousVault, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeImportSourceVaultInfo_lift(_ buf: RustBuffer) throws -> ImportSourceVaultInfo {
+    return try FfiConverterTypeImportSourceVaultInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeImportSourceVaultInfo_lower(_ value: ImportSourceVaultInfo) -> RustBuffer {
+    return FfiConverterTypeImportSourceVaultInfo.lower(value)
+}
+
+
+/**
+ * An existing vault that an import can go into.
+ */
+public struct ImportTargetVaultInfo: Equatable, Hashable {
+    /**
+     * Full `at:space/...` reference.
+     */
+    public var reference: String
+    /**
+     * Display name.
+     */
+    public var name: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Full `at:space/...` reference.
+         */reference: String, 
+        /**
+         * Display name.
+         */name: String) {
+        self.reference = reference
+        self.name = name
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ImportTargetVaultInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeImportTargetVaultInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ImportTargetVaultInfo {
+        return
+            try ImportTargetVaultInfo(
+                reference: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ImportTargetVaultInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.reference, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeImportTargetVaultInfo_lift(_ buf: RustBuffer) throws -> ImportTargetVaultInfo {
+    return try FfiConverterTypeImportTargetVaultInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeImportTargetVaultInfo_lower(_ value: ImportTargetVaultInfo) -> RustBuffer {
+    return FfiConverterTypeImportTargetVaultInfo.lower(value)
 }
 
 
@@ -19128,6 +19389,81 @@ fileprivate struct FfiConverterSequenceTypeImportConflictInfo: FfiConverterRustB
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeImportDestinationChoice: FfiConverterRustBuffer {
+    typealias SwiftType = [ImportDestinationChoice]
+
+    public static func write(_ value: [ImportDestinationChoice], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeImportDestinationChoice.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ImportDestinationChoice] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ImportDestinationChoice]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeImportDestinationChoice.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeImportSourceVaultInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [ImportSourceVaultInfo]
+
+    public static func write(_ value: [ImportSourceVaultInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeImportSourceVaultInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ImportSourceVaultInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ImportSourceVaultInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeImportSourceVaultInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeImportTargetVaultInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [ImportTargetVaultInfo]
+
+    public static func write(_ value: [ImportTargetVaultInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeImportTargetVaultInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ImportTargetVaultInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ImportTargetVaultInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeImportTargetVaultInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeImportTypeCount: FfiConverterRustBuffer {
     typealias SwiftType = [ImportTypeCount]
 
@@ -20238,7 +20574,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_website_icons_enabled() != 49060) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_apply_import() != 18468) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_apply_import() != 28181) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup() != 36692) {
@@ -20253,7 +20589,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_export_plaintext_with_reauth() != 34067) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_preview_import() != 60655) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_preview_import() != 48311) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_restore_dern_backup() != 1346) {

@@ -760,8 +760,27 @@ mod tests {
     }
 
     #[test]
+    fn an_sso_login_needs_a_provider_and_takes_no_password() {
+        let module = core_types::module_with(&core_types::names()).unwrap();
+        let evaluates = |fields: &[(&str, &str)]| {
+            let items = BTreeMap::from([("x".to_owned(), item("#SsoLogin", fields))]);
+            CueEvaluator.evaluate(&module, &items).is_ok()
+        };
+        assert!(evaluates(&[("provider", "GitHub")]));
+        assert!(evaluates(&[
+            ("provider", "Google"),
+            ("username", "alice"),
+            ("url", "https://neon.example"),
+        ]));
+        assert!(!evaluates(&[("username", "alice")]));
+        assert!(!evaluates(&[("provider", "")]));
+        assert!(!evaluates(&[("provider", "GitHub"), ("password", "p")]));
+        assert!(!evaluates(&[("provider", "GitHub"), ("url", "nope")]));
+    }
+
+    #[test]
     fn validates_new_identity_and_financial_core_types() {
-        assert_eq!(core_types::names().len(), 20);
+        assert_eq!(core_types::names().len(), 21);
         assert_core_types_evaluate(&[
             (
                 "passkey",

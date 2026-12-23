@@ -643,6 +643,8 @@ fn read_bounded_zip_entry<R: Read>(
 struct ExtractedPuxFields {
     login_username: Option<String>,
     login_password: Option<String>,
+    /// The account the item signs in with, such as `GitHub`.
+    sso_provider: Option<String>,
     totp: Option<String>,
     all_fields: BTreeMap<String, String>,
     sections: Vec<CustomSection>,
@@ -892,6 +894,10 @@ fn extract_pux_field(
         .map_or_else(|| synthesized_label(&field.value), ToOwned::to_owned);
     let key_norm = normalize_lookup_key(&field.id, &field.title);
 
+    if extract_sso_provider(vault_name, item_name, field, &label, out, warnings) {
+        return;
+    }
+
     if let Some(obj) = field.value.as_object()
         && handle_pux_object_field(
             vault_name,
@@ -924,6 +930,114 @@ fn extract_pux_field(
             kind,
         });
     }
+}
+
+/// Takes the account from a "sign in with" field. `false` leaves the field to
+/// be kept as it is.
+///
+/// 1Password does not document the shape of `ssoLogin`, so one that names no
+/// provider is kept and reported by its keys, which are not secret.
+fn extract_sso_provider(
+    vault_name: &str,
+    item_name: &str,
+    field: &PuxSectionField,
+    label: &str,
+    out: &mut ExtractedPuxFields,
+    warnings: &mut Vec<ImportWarning>,
+) -> bool {
+    let sso = field.value.get("ssoLogin").filter(|v| !json_is_empty(v));
+    let named = [&field.title, &field.id]
+        .iter()
+        .any(|l| normalize_lookup_key("", l) == "signinwith");
+    let provider = match sso {
+        Some(value) => sso_provider_name(value),
+        None if named && !field.guarded => ["string", "menu"]
+            .iter()
+            .find_map(|key| field.value.get(key)?.as_str())
+            .and_then(display_provider),
+        None => return false,
+    };
+    let Some(provider) = provider else {
+        if let Some(value) = sso {
+            let keys: Vec<&str> = value
+                .as_object()
+                .map_or_default(|o| o.keys().map(String::as_str).collect());
+            warnings.push(ImportWarning::new(
+                Some(vault_name),
+                Some(item_name),
+                WarningCode::MalformedField,
+                format!("sign-in field {label:?} names no provider this importer knows; kept as it is (keys: {keys:?})"),
+            ));
+        }
+        return false;
+    };
+    if out.sso_provider.is_some() {
+        return false;
+    }
+    out.sso_provider = Some(provider);
+    // Anything besides the provider, such as a link to another item, is kept.
+    !sso.and_then(serde_json::Value::as_object).is_some_and(|o| {
+        o.iter()
+            .any(|(key, v)| !SSO_PROVIDER_KEYS.contains(&key.as_str()) && !json_is_empty(v))
+    })
+}
+
+/// Keys of an `ssoLogin` value that name the provider, best first.
+const SSO_PROVIDER_KEYS: [&str; 3] = ["provider", "providerName", "name"];
+
+fn sso_provider_name(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => display_provider(s),
+        serde_json::Value::Object(obj) => SSO_PROVIDER_KEYS
+            .iter()
+            .filter_map(|key| obj.get(*key))
+            .find_map(sso_provider_name),
+        _ => None,
+    }
+}
+
+/// A provider's name as people write it: exports use identifiers such as
+/// `github`. One not listed is kept as it is.
+fn display_provider(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let known = [
+        "Amazon",
+        "Apple",
+        "Atlassian",
+        "Bitbucket",
+        "Discord",
+        "Facebook",
+        "GitHub",
+        "GitLab",
+        "Google",
+        "LinkedIn",
+        "Microsoft",
+        "Okta",
+        "Slack",
+        "Twitter",
+    ];
+    let name = known
+        .into_iter()
+        .find(|name| name.eq_ignore_ascii_case(raw))
+        .unwrap_or(raw);
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// The first web address of an item that may be matched for filling. The
+/// primary `url` is matched in domain mode, so it never takes a URL the export
+/// limited to "never".
+fn primary_login_url(item: &PuxItem, pt: &ItemPlaintext) -> Option<String> {
+    pt.urls
+        .iter()
+        .filter(|b| b.mode != UrlMatchMode::Never)
+        .find_map(|b| normalize_login_url(&b.url))
+        .or_else(|| {
+            normalize_login_url(&item.overview.url).filter(|u| {
+                !pt.urls
+                    .iter()
+                    .any(|b| b.mode == UrlMatchMode::Never && b.url == *u)
+            })
+        })
 }
 
 /// A label for a field with neither title nor id, from its value's type key.
@@ -1049,6 +1163,15 @@ fn preserve_unmapped_pux_values(ext: &mut ExtractedPuxFields, pt: &ItemPlaintext
             label: "password".into(),
             value: p.clone(),
             kind: CustomFieldKind::Concealed,
+        });
+    }
+    if let Some(provider) = &ext.sso_provider
+        && !stored(provider)
+    {
+        kept.push(CustomField {
+            label: "sign in with".into(),
+            value: provider.clone(),
+            kind: CustomFieldKind::Text,
         });
     }
     if !kept.is_empty() {
@@ -1391,6 +1514,13 @@ fn map_pux_category(
         "001" => {
             if extracted.login_password.is_none() && !extracted.passkeys.is_empty() {
                 PASSKEY_ITEM_TYPE
+            } else if extracted.sso_provider.is_some()
+                && extracted.login_password.is_none()
+                && !["password", "pass"]
+                    .iter()
+                    .any(|key| extracted.all_fields.contains_key(*key))
+            {
+                "#SsoLogin"
             } else {
                 "#Login"
             }
@@ -1446,7 +1576,7 @@ fn map_pux_category(
     ItemType::parse(type_name).expect("core type name is valid")
 }
 
-#[allow(clippy::too_many_lines)] // Straightforward 1-to-1 field mapping across Dern's 20 core types.
+#[allow(clippy::too_many_lines)] // Straightforward 1-to-1 field mapping across Dern's 21 core types.
 fn populate_cue_fields(
     vault_name: &str,
     item_name: &str,
@@ -1489,26 +1619,24 @@ fn populate_cue_fields(
                     "login item has no password",
                 ));
             }
-            // The primary `url` is matched in domain mode, so it never
-            // takes a URL the export limited to "never".
-            if let Some(u) = pt
-                .urls
-                .iter()
-                .filter(|b| b.mode != UrlMatchMode::Never)
-                .find_map(|b| normalize_login_url(&b.url))
-                .or_else(|| {
-                    normalize_login_url(&item.overview.url).filter(|u| {
-                        !pt.urls
-                            .iter()
-                            .any(|b| b.mode == UrlMatchMode::Never && b.url == *u)
-                    })
-                })
-            {
+            if let Some(u) = primary_login_url(item, pt) {
                 pt.fields.insert("url".into(), u);
             }
             if let Some(t) = ext.totp.clone() {
                 pt.fields.insert("totp".into(), t);
             }
+        }
+        "#SsoLogin" => {
+            insert_opt(&mut pt.fields, "provider", ext.sso_provider.clone());
+            insert_opt(
+                &mut pt.fields,
+                "username",
+                ext.login_username
+                    .clone()
+                    .or_else(|| get_any(&["username", "email", "user"])),
+            );
+            let url = primary_login_url(item, pt);
+            insert_opt(&mut pt.fields, "url", url);
         }
         "#Passkey" => {
             if let Some(cred) = ext.passkeys.first() {

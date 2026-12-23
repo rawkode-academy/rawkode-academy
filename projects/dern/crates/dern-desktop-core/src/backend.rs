@@ -68,13 +68,13 @@ use dern_cue::CueEvaluator;
 use dern_cue::core_types;
 use dern_import::{
     ApplyOptions, ApplyReport, BackupHeader, BackupOptions, ConflictReason, DotEnvMode,
-    DuplicatePolicy, ExistingItemSummary, ImportBatch, ImportLimits, ImportPreview,
-    KdbxCredentials, MAX_BACKUP_BYTES, WarningCode, apply_import, build_preview,
-    collect_engine_batch, export_backup, import_1password_csv, import_1pux_with_limits,
-    import_apple_passwords_csv, import_backup, import_bitwarden_csv, import_bitwarden_json,
-    import_browser_csv, import_chrome_csv, import_cxf_batch, import_dotenv, import_edge_csv,
-    import_firefox_csv, import_json_secrets, import_kdbx_with_limits, inspect_backup_header,
-    restore_engine_backup,
+    DuplicatePolicy, ExistingItemSummary, ImportBatch, ImportDestination, ImportLimits,
+    ImportPreview, KdbxCredentials, MAX_BACKUP_BYTES, WarningCode, apply_import, build_preview,
+    can_receive_import, collect_engine_batch, export_backup, import_1password_csv,
+    import_1pux_with_limits, import_apple_passwords_csv, import_backup, import_bitwarden_csv,
+    import_bitwarden_json, import_browser_csv, import_chrome_csv, import_cxf_batch, import_dotenv,
+    import_edge_csv, import_firefox_csv, import_json_secrets, import_kdbx_with_limits,
+    inspect_backup_header, previous_destination, restore_engine_backup, route_import,
 };
 use dern_pairing::{
     JoinerHooks, MailboxChannel, PairingTicket, SponsorHooks, drive_joiner, drive_sponsor,
@@ -110,10 +110,11 @@ use crate::state::{
     ConflictBranchDto, CueEvalPreviewDto, CustomFieldDto, CustomSectionDto, DesktopError,
     DesktopStatusDto, DeviceTreeDto, DeviceTreeNodeDto, FieldDiffDto, FieldSpecDto,
     GeneratedSecretDto, GeneratorHistorySummaryDto, GeneratorInput, GeneratorStrengthDto,
-    ImportApplyReportDto, ImportConflictDto, ImportConflictPolicyDto, ImportFormatDto,
-    ImportItemPreviewDto, ImportOverrideInput, ImportPlannedVaultDto, ImportPreviewDto,
-    ImportPreviewInput, ImportWarningDto, ItemConflictDto, ItemDetailDto, ItemFieldDto,
-    ItemSummaryDto, ItemTypeSpecDto, ItemVersionDto, LockReasonDto, MemberDto, OnboardingInitInput,
+    ImportApplyReportDto, ImportConflictDto, ImportConflictPolicyDto, ImportDestinationInput,
+    ImportFormatDto, ImportItemPreviewDto, ImportOverrideInput, ImportPlannedVaultDto,
+    ImportPreviewDto, ImportPreviewInput, ImportSourceVaultDto, ImportTargetVaultDto,
+    ImportWarningDto, ItemConflictDto, ItemDetailDto, ItemFieldDto, ItemSummaryDto,
+    ItemTypeSpecDto, ItemVersionDto, LockReasonDto, MemberDto, OnboardingInitInput,
     OnboardingInitResultDto, OnboardingPairInput, OnboardingRecoverInput,
     OnboardingRecoverResultDto, PairingSessionDto, PasskeySummaryDto, ProfileSummaryDto,
     ProtectorKind, PutItemInput, QrMatrixDto, ReauthInput, Result, RevealedFieldDto,
@@ -707,6 +708,13 @@ where
     }
 }
 
+/// A parsed import waiting for [`DesktopBackend::commit_import`].
+struct StagedImport {
+    batch: ImportBatch,
+    /// The existing vaults the user chose, by name.
+    destinations: BTreeMap<String, VaultRef>,
+}
+
 /// Unlocked per-account engine session stored in Rust memory only.
 pub struct UnlockedSession {
     contents: ZeroizingKeyringWrapper,
@@ -716,7 +724,7 @@ pub struct UnlockedSession {
     /// Optional per-DID test/recovery account keys (never exported over IPC).
     account_keys: BTreeMap<String, AccountKeys>,
     /// Parsed import batches staged for dry-run preview (wiped & zeroized on lock).
-    staged_imports: BTreeMap<String, ImportBatch>,
+    staged_imports: BTreeMap<String, StagedImport>,
     /// Cached `AccountIndex::watchtower_dismissals` for offline resilience.
     cached_dismissals: BTreeSet<String>,
     /// Optional explicit factory rebuild hook for `LiveDesktopFactory`.
@@ -4694,22 +4702,56 @@ impl DesktopBackend {
     /// the zeroizing batch in Rust memory for `commit_import`.
     pub async fn preview_import(&self, input: ImportPreviewInput) -> Result<ImportPreviewDto> {
         let engine = self.active_engine().await?;
-        let batch = parse_import_input(&input)?;
+        let mut batch = parse_import_input(&input)?;
 
-        let mut existing = Vec::new();
+        let mut views = Vec::new();
         for vref in engine.list_vaults().await? {
             if let Ok(view) = engine.read_vault(&vref).await {
-                existing.extend(ExistingItemSummary::from_vault_view(&view));
+                views.push(view);
             }
         }
+        let source_vaults = batch
+            .vaults
+            .iter()
+            .map(|v| ImportSourceVaultDto {
+                name: v.name.clone(),
+                item_count: v.items.len(),
+                previous_vault: previous_destination(v, &views, engine.did())
+                    .map(|p| p.vault.as_str().to_owned()),
+            })
+            .collect();
+        let target_vaults = views
+            .iter()
+            .filter(|v| can_receive_import(v, engine.did()))
+            .map(|v| ImportTargetVaultDto {
+                vault: v.vault.to_string(),
+                name: v.name.clone(),
+            })
+            .collect();
+        let destinations = if input.destinations.is_empty() {
+            BTreeMap::new()
+        } else {
+            let choices = map_import_destinations(&input.destinations)?;
+            route_import(&mut batch, &views, engine.did(), &choices)?
+        };
+        let existing: Vec<_> = views
+            .iter()
+            .flat_map(ExistingItemSummary::from_vault_view)
+            .collect();
         let preview = build_preview(&batch, &existing);
         let preview_id = format!("imp-{}", hex(&random::<8>()));
-        let dto = map_import_preview(&preview_id, &batch, &preview);
+        let dto = map_import_preview(&preview_id, &batch, &preview, source_vaults, target_vaults);
 
         {
             let mut guard = self.session.lock().await;
             let rt = guard.as_mut().ok_or(DesktopError::Locked)?;
-            rt.staged_imports.insert(preview_id, batch);
+            rt.staged_imports.insert(
+                preview_id,
+                StagedImport {
+                    batch,
+                    destinations,
+                },
+            );
         }
         self.touch_activity().await;
         Ok(dto)
@@ -4726,7 +4768,10 @@ impl DesktopBackend {
         continue_on_item_error: bool,
     ) -> Result<ImportApplyReportDto> {
         let engine = self.active_engine().await?;
-        let batch = {
+        let StagedImport {
+            batch,
+            destinations,
+        } = {
             let mut guard = self.session.lock().await;
             let rt = guard.as_mut().ok_or(DesktopError::Locked)?;
             rt.staged_imports
@@ -4742,7 +4787,7 @@ impl DesktopBackend {
         }
         let options = ApplyOptions {
             destination: None,
-            destinations: BTreeMap::new(),
+            destinations,
             allow_shared: false,
             duplicate_policy: map_conflict_policy(default_policy),
             per_item_overrides,
@@ -5573,6 +5618,7 @@ fn default_vault_module() -> ConfigModule {
     core_types::module_with(&[
         "Secret",
         "Login",
+        "SsoLogin",
         "Database",
         "ApiKey",
         "CreditCard",
@@ -6321,6 +6367,15 @@ fn type_info_from_name(name: &str) -> ItemTypeSpecDto {
             ],
             false,
         ),
+        "SsoLogin" => (
+            "An account signed in to with another one, such as GitHub or Google.",
+            vec![
+                hinted(f("provider", true, false), "GitHub, Google..."),
+                f("username", false, false),
+                hinted(f("url", false, false), "https://..."),
+            ],
+            false,
+        ),
         "Note" => ("Free text.", vec![multiline(f("text", true, false))], false),
         "Env" => ("Environment variables, one per field.", Vec::new(), true),
         "ApiKey" => (
@@ -6573,6 +6628,13 @@ fn build_masked_item_hint(pt: &ItemPlaintext) -> Option<String> {
                     .filter(|s| !s.is_empty())
                     .map(|_| "••••••••••••".to_owned())
             }),
+        "#SsoLogin" => {
+            let provider = pt.fields.get("provider").filter(|s| !s.is_empty())?;
+            Some(match pt.fields.get("username").filter(|s| !s.is_empty()) {
+                Some(user) => format!("{user} · {provider}"),
+                None => provider.clone(),
+            })
+        }
         "#Database" => {
             let user = pt.fields.get("user").map_or("", String::as_str);
             let host = pt.fields.get("host").map_or("", String::as_str);
@@ -6977,10 +7039,27 @@ fn map_warning_dto(w: &dern_import::ImportWarning) -> ImportWarningDto {
     }
 }
 
+fn map_import_destinations(
+    choices: &[ImportDestinationInput],
+) -> Result<BTreeMap<String, ImportDestination>> {
+    choices
+        .iter()
+        .map(|c| {
+            let to = match &c.existing_vault {
+                Some(vault) => ImportDestination::Existing(VaultRef::parse(vault)?),
+                None => ImportDestination::NewVault(None),
+            };
+            Ok((c.source_vault.clone(), to))
+        })
+        .collect()
+}
+
 fn map_import_preview(
     preview_id: &str,
     batch: &ImportBatch,
     preview: &ImportPreview,
+    source_vaults: Vec<ImportSourceVaultDto>,
+    target_vaults: Vec<ImportTargetVaultDto>,
 ) -> ImportPreviewDto {
     let mut items = Vec::new();
     for v in &batch.vaults {
@@ -7006,6 +7085,9 @@ fn map_import_preview(
     ImportPreviewDto {
         preview_id: preview_id.to_owned(),
         source: preview.source.label().to_owned(),
+        asks_destination: preview.source.is_password_manager(),
+        source_vaults,
+        target_vaults,
         planned_vaults: preview
             .planned_vaults
             .iter()

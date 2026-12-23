@@ -7,7 +7,7 @@ sync.
 
 It covers both individual and team workflows:
 
-- **Individual:** personal and shared vaults on your PDS, 20 built-in typed
+- **Individual:** personal and shared vaults on your PDS, 21 built-in typed
   item schemas (logins, passkeys, TOTP, cards, passports, SSH keys and custom
   CUE types), QR device pairing through your PDS, WebAuthn PRF account
   recovery, Watchtower audits, migration
@@ -101,7 +101,7 @@ apps (`apps/desktop`, `apps/extension`, `apps/android`, `ios/`).
 | `dern-store` | `crates/dern-store` | `Keyring` (v3 multi-account, `fd-lock`, `O_NOFOLLOW`, `0600` atomic write) with `PassphraseProtector` / `DeviceKeyProtector`; `TursoTrustStore` (Turso AEGIS-256 + schema v4 XChaCha20-Poly1305 column AEAD) |
 | `dern-atproto` | `crates/dern-atproto` | PDS adapter: `AtprotoNetwork`, `Session`, loopback OAuth (`PAR`, `PKCE S256`, `ES256 DPoP`, singleflight refresh), `PlcResolver` (`did:plc:` / `did:web:`), identity space reads, writes and read grants, RFC 9421 `SpaceCredentials`, SSRF guards, Jetstream `EventStream`, PDS purge inventory/reset |
 | `dern-pairing` | `crates/dern-pairing` | `PairingChannel` (`MailboxChannel` / `MemoryChannel`), `SponsorHooks` / `JoinerHooks`, `drive_sponsor` / `drive_joiner`, and `PairingTicket` (`dernpair:...` + QR) |
-| `dern-cue` | `crates/dern-cue` | `CueEvaluator` on [rscue](https://github.com/rawkode/rscue) (pure Rust, pinned git rev) over a wiped-on-drop in-memory file system; refuses registry dependencies, enforces source size, timeout/output/depth/node budgets and refuses a config's new evaluations while its timed-out ones still run (with a process-wide backstop); 20 optional built-in `core_types`, `redact_secrets` error scrubbing, and `Workspace` working copy (`pull` / `push`) |
+| `dern-cue` | `crates/dern-cue` | `CueEvaluator` on [rscue](https://github.com/rawkode/rscue) (pure Rust, pinned git rev) over a wiped-on-drop in-memory file system; refuses registry dependencies, enforces source size, timeout/output/depth/node budgets and refuses a config's new evaluations while its timed-out ones still run (with a process-wide backstop); 21 optional built-in `core_types`, `redact_secrets` error scrubbing, and `Workspace` working copy (`pull` / `push`) |
 | `dern-agent` | `crates/dern-agent` | Unlock daemon (`AgentServer`/`AgentClient`, idle TTL, sleep-jump/OS lock auto-lock, `Zeroize`), OS `KeyProtector`s (macOS Keychain, Linux Secret Service, Windows DPAPI, FIDO2 `hmac-secret`), `ConcealedClipboard`, OpenSSH `SSH_AUTH_SOCK` + Git `SSHSIG` (`ssh-key` 0.7 with `ssh-mldsa44-ed25519`, `ssh-ed25519`, `ecdsa-sha2-nistp256`, explicit `no-rsa` deferral; keys load from OpenSSH and PKCS#8, which is what 1Password exports), and `dern-nmh`; it opens no TCP listener, only local IPC sockets and Native Messaging over standard input and output |
 | `dern-session` | `crates/dern-session` | Sans-IO security policy every client shares: boot-clock session deadlines and lock reasons, the lock generation, the wrong-secret limiter, clipboard policy, re-auth tickets, and the secret-field, file-name, website-icon and autofill rules and trusted browsers ([client conformance](docs/client-conformance.md)) |
 | `dern-watchtower` | `crates/dern-watchtower` | `WatchtowerEngine`: k-Anonymity HIBP `/range` (`Add-Padding: true`), local password strength scorer, ephemeral `HKDF`/`HMAC-SHA256` reuse detector, `http://` checks, offline `2fa.directory` / `passkeys.directory`, lifecycle alerts, and `WatchtowerDismissal`s |
@@ -255,7 +255,7 @@ dern login                                      # re-approve OAuth session (2-we
 ### 2. Vaults, CUE Schemas, Items, TOTP, Generator & Editing
 
 ```sh
-dern types                                      # list 20 built-in core CUE types
+dern types                                      # list 21 built-in core CUE types
 $EDITOR ~/dern/personal/wifi.cue                # define custom CUE types or env
 dern push
 
@@ -365,6 +365,25 @@ dern export -o ./backup.dern-backup --format dern-backup
 # Unencrypted CSV/JSON and FIDO CXF exports require keyring re-auth + explicit risk acknowledgement
 dern export -o ./passkeys.cxf.json --format cxf --acknowledge-risk
 ```
+
+A 1Password login that signs in with another account, such as GitHub or
+Google, becomes an `#SsoLogin`, which names the provider and needs no
+password. A vault whose own types predate `#SsoLogin` keeps it as a note.
+
+The same import can be run again, or a newer export of the same accounts
+imported into the same vault. The prompt offers the vault used last time. An item that changed in the source since it was
+imported is updated in place, and one that did not is left alone, so edits
+made in Dern stay. `--on-conflict skip` and `overwrite` apply to these items
+too.
+
+An export of another password manager or a browser asks where each vault in it
+goes: a new vault or one you have. On a terminal `dern import` asks unless
+`--vault` or `--destination` already says, and scripts keep the automatic
+choice described below. A new vault whose name is taken gets the suffix
+`(imported)`. Items are written in atomic batches of up to 100. A PDS still
+limits how many records an account may write (about 1,600 new items an hour by
+default); an import that is stopped by it can be run again and continues where
+it left off.
 
 For an existing vault, supply its exact `at:space/…` reference with
 `dern import --destination`. Only your own sole-member Personal vault can

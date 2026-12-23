@@ -1,5 +1,6 @@
 package academy.rawkode.dern.transfer
 
+import academy.rawkode.dern.core.ImportDestinationChoice
 import academy.rawkode.dern.core.ImportDuplicatePolicy
 import academy.rawkode.dern.core.ImportPreviewInfo
 import academy.rawkode.dern.core.ImportSourceFormat
@@ -18,6 +19,15 @@ import kotlinx.coroutines.launch
 /** The data an import reads: a picked file or pasted text. Its bytes stay in the view model. */
 data class ImportSelection(val displayName: String, val byteCount: Int, val fromFile: Boolean)
 
+/** A vault in the import file. [previousVault] is the one an earlier import of it went into. */
+data class ImportSourceVault(val name: String, val itemCount: Int, val previousVault: String?)
+
+/** Where a vault in the file can go: an existing vault, or a new one if [reference] is null. */
+data class ImportTarget(val reference: String?, val name: String)
+
+/** The new vault every import can go into. */
+val NEW_VAULT_TARGET = ImportTarget(reference = null, name = "A new vault")
+
 /** A dry run's findings, as the preview card shows them. Item and vault names only, no values. */
 data class ImportPreviewSummary(
     val sourceLabel: String,
@@ -30,6 +40,9 @@ data class ImportPreviewSummary(
     val warnings: List<String>,
     val securityReminder: String,
     val plaintextSource: Boolean,
+    val asksDestination: Boolean,
+    val sourceVaults: List<ImportSourceVault>,
+    val targets: List<ImportTarget>,
 )
 
 /**
@@ -37,6 +50,7 @@ data class ImportPreviewSummary(
  *
  * @property preview the dry run of the current data and format; an import
  *   applies only after one.
+ * @property destinations where each vault in the file goes, by its name there.
  * @property suggestDeletingSource the import came from an unencrypted file,
  *   which the user should now delete.
  */
@@ -45,6 +59,7 @@ data class ImportUiState(
     val format: ImportSourceFormat = ImportSourceFormat.ONE_PASSWORD1_PUX,
     val duplicatePolicy: ImportDuplicatePolicy = DEFAULT_DUPLICATE_POLICY,
     val preview: ImportPreviewSummary? = null,
+    val destinations: Map<String, ImportTarget> = emptyMap(),
     val result: ImportResultSummary? = null,
     val suggestDeletingSource: Boolean = false,
     val busy: Boolean = false,
@@ -58,9 +73,13 @@ data class ImportUiState(
     val canPreview: Boolean
         get() = selection != null && !busy
 
-    /** Whether the import may be applied: only after a dry run of the same data and format. */
+    /** Whether the user still has to say where a vault in the file goes. */
+    val needsDestination: Boolean
+        get() = preview != null && preview.asksDestination && preview.sourceVaults.any { it.name !in destinations }
+
+    /** Whether the import may be applied: only after a dry run of the same data, format and destinations. */
     val canApply: Boolean
-        get() = selection != null && preview != null && !busy
+        get() = selection != null && preview != null && !needsDestination && !busy
 }
 
 /** Pasted text gets this name in the selection. */
@@ -153,6 +172,7 @@ class ImportViewModel(private val dependencies: TransferDependencies) : ViewMode
                 selection = selection,
                 format = format,
                 preview = null,
+                destinations = emptyMap(),
                 result = null,
                 suggestDeletingSource = false,
                 errorMessage = null,
@@ -170,7 +190,21 @@ class ImportViewModel(private val dependencies: TransferDependencies) : ViewMode
     /** Overrides the detected format; the dry run must run again. */
     fun selectFormat(format: ImportSourceFormat) {
         if (busy) return
-        mutableState.update { it.copy(format = format, preview = null) }
+        mutableState.update { it.copy(format = format, preview = null, destinations = emptyMap()) }
+    }
+
+    /**
+     * Sends the file's vault [source] to [target]. Once every vault has a
+     * destination the dry run runs again, as the duplicates depend on it.
+     * [password] (KeePass) is wiped.
+     */
+    fun chooseDestination(source: String, target: ImportTarget, password: SecretInput?) {
+        if (busy) {
+            password?.wipe()
+            return
+        }
+        mutableState.update { it.copy(destinations = it.destinations + (source to target)) }
+        if (mutableState.value.needsDestination) password?.wipe() else preview(password)
     }
 
     /** Chooses what happens to items the vaults already have. */
@@ -187,10 +221,11 @@ class ImportViewModel(private val dependencies: TransferDependencies) : ViewMode
         }
         val format = mutableState.value.format
         val secret = passwordFor(format, password)
+        val destinations = mutableState.value.destinationChoices()
         mutableState.update { it.copy(busy = true, preview = null, result = null, errorMessage = null) }
         job = viewModelScope.launch {
             try {
-                val preview = dependencies.operations.previewImport(bytes, format, secret)
+                val preview = dependencies.operations.previewImport(bytes, format, secret, destinations)
                 mutableState.update { it.copy(busy = false, preview = preview.toSummary()) }
             } catch (e: CancellationException) {
                 throw e
@@ -213,13 +248,20 @@ class ImportViewModel(private val dependencies: TransferDependencies) : ViewMode
         mutableState.update { it.copy(busy = true, result = null, errorMessage = null) }
         job = viewModelScope.launch {
             try {
-                val result = dependencies.operations.applyImport(bytes, current.format, secret, current.duplicatePolicy)
+                val result = dependencies.operations.applyImport(
+                    bytes,
+                    current.format,
+                    secret,
+                    current.duplicatePolicy,
+                    current.destinationChoices(),
+                )
                 dropData()
                 mutableState.update {
                     it.copy(
                         busy = false,
                         selection = null,
                         preview = null,
+                        destinations = emptyMap(),
                         result = result.toSummary(),
                         suggestDeletingSource = fromPlaintextFile,
                     )
@@ -256,6 +298,14 @@ class ImportViewModel(private val dependencies: TransferDependencies) : ViewMode
     }
 }
 
+/** Every vault's destination, or none while one is still to be chosen. */
+private fun ImportUiState.destinationChoices(): List<ImportDestinationChoice> =
+    if (needsDestination) {
+        emptyList()
+    } else {
+        destinations.map { (source, target) -> ImportDestinationChoice(source, target.reference) }
+    }
+
 /** The longest warning text a card shows. */
 private const val MAXIMUM_WARNING_LENGTH = 200
 
@@ -276,4 +326,7 @@ internal fun ImportPreviewInfo.toSummary() = ImportPreviewSummary(
     warnings = shownWarnings(warnings.map { it.message }),
     securityReminder = securityReminder,
     plaintextSource = isPlaintextSource,
+    asksDestination = asksDestination,
+    sourceVaults = sourceVaults.map { ImportSourceVault(it.name, it.itemCount.toInt(), it.previousVault) },
+    targets = listOf(NEW_VAULT_TARGET) + targetVaults.map { ImportTarget(it.reference, it.name) },
 )

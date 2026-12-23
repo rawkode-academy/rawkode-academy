@@ -38,8 +38,8 @@ use dern_desktop_core::clipboard::DesktopClipboard;
 use dern_desktop_core::commands::validate_launch_url;
 use dern_desktop_core::state::{
     ApprovalKindDto, CustomFieldPosition, DesktopError, GeneratorInput, ImportConflictPolicyDto,
-    ImportFormatDto, ImportPreviewInput, ItemDetailDto, ItemRevisionInput, LockReasonDto,
-    OnboardingInitInput, OnboardingPairInput, OnboardingRecoverInput, ProtectorKind,
+    ImportDestinationInput, ImportFormatDto, ImportPreviewInput, ItemDetailDto, ItemRevisionInput,
+    LockReasonDto, OnboardingInitInput, OnboardingPairInput, OnboardingRecoverInput, ProtectorKind,
     PutCustomFieldInput, PutItemInput, PutSectionInput, ReauthInput, SavedFilesFolderDto,
     SignInSessionDto, UnlockInput,
 };
@@ -1706,6 +1706,7 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
             vault_name: None,
             item_name: None,
             smart_split: None,
+            destinations: vec![],
         })
         .await
         .expect("preview bitwarden");
@@ -1752,6 +1753,7 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
             vault_name: Some("Personal".into()),
             item_name: Some("app-env".into()),
             smart_split: Some(true),
+            destinations: vec![],
         })
         .await
         .expect("preview dotenv");
@@ -1800,6 +1802,7 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
             vault_name: Some("Personal".into()),
             item_name: None,
             smart_split: None,
+            destinations: vec![],
         })
         .await
         .expect("preview cxf");
@@ -1829,6 +1832,7 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
             vault_name: None,
             item_name: None,
             smart_split: None,
+            destinations: vec![],
         })
         .await
         .expect("preview chrome csv");
@@ -1939,6 +1943,70 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
         .await
         .expect("restore backup");
     assert_eq!(restored.skipped_items, exported.item_count);
+
+    // The destination is asked for, and the user's choice is what is imported.
+    assert!(bw_preview.asks_destination);
+    let source = bw_preview.source_vaults[0].name.clone();
+    assert_eq!(bw_preview.source_vaults[0].item_count, 2);
+    assert!(
+        bw_preview
+            .target_vaults
+            .iter()
+            .any(|t| t.vault == rig.personal_vault)
+    );
+    let choose = |existing_vault: Option<String>| ImportPreviewInput {
+        format: ImportFormatDto::BitwardenJson,
+        data_b64: Some(BASE64_STD.encode(bw_json.as_bytes())),
+        password: None,
+        keyfile_b64: None,
+        vault_name: None,
+        item_name: None,
+        smart_split: None,
+        destinations: vec![ImportDestinationInput {
+            source_vault: source.clone(),
+            existing_vault,
+        }],
+    };
+    let existing = rig
+        .backend
+        .preview_import(choose(Some(rig.personal_vault.clone())))
+        .await
+        .expect("preview into the existing vault");
+    assert_ne!(existing.conflicts.len(), 0);
+    rig.backend
+        .cancel_import(&existing.preview_id)
+        .await
+        .expect("cancel");
+    let fresh = rig
+        .backend
+        .preview_import(choose(None))
+        .await
+        .expect("preview into a new vault");
+    assert_eq!(fresh.conflicts.len(), 0);
+    let personal_items = rig
+        .backend
+        .list_items(Some(&rig.personal_vault), false, false)
+        .await
+        .expect("list")
+        .len();
+    let commit = rig
+        .backend
+        .commit_import(
+            &fresh.preview_id,
+            ImportConflictPolicyDto::Merge,
+            vec![],
+            true,
+            false,
+        )
+        .await
+        .expect("commit into a new vault");
+    assert_eq!(commit.written_items, 2);
+    let after = rig
+        .backend
+        .list_items(Some(&rig.personal_vault), false, false)
+        .await
+        .expect("list");
+    assert_eq!(after.len(), personal_items, "Personal is untouched");
 }
 
 struct MockOnboardingFactory {

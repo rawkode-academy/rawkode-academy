@@ -3,6 +3,7 @@ package academy.rawkode.dern.transfer
 import academy.rawkode.dern.core.DernBackupExport
 import academy.rawkode.dern.core.DernBackupHeaderInfo
 import academy.rawkode.dern.core.ImportApplyResult
+import academy.rawkode.dern.core.ImportDestinationChoice
 import academy.rawkode.dern.core.ImportDuplicatePolicy
 import academy.rawkode.dern.core.ImportPreviewInfo
 import academy.rawkode.dern.core.ImportSourceFormat
@@ -21,15 +22,24 @@ import academy.rawkode.dern.security.SecretInput
  * result when Dern locked while it ran.
  */
 interface TransferOperations {
-    /** Parses [data] as [source] and previews what an import would change. */
-    suspend fun previewImport(data: ByteArray, source: ImportSourceFormat, password: String?): ImportPreviewInfo
+    /**
+     * Parses [data] as [source] and previews what an import would change,
+     * with its vaults going to [destinations] (all of them, or none yet).
+     */
+    suspend fun previewImport(
+        data: ByteArray,
+        source: ImportSourceFormat,
+        password: String?,
+        destinations: List<ImportDestinationChoice>,
+    ): ImportPreviewInfo
 
-    /** Imports [data] as [source], resolving duplicates with [duplicatePolicy]. */
+    /** Imports [data] as [source] into [destinations], resolving duplicates with [duplicatePolicy]. */
     suspend fun applyImport(
         data: ByteArray,
         source: ImportSourceFormat,
         password: String?,
         duplicatePolicy: ImportDuplicatePolicy,
+        destinations: List<ImportDestinationChoice>,
     ): ImportApplyResult
 
     /** An encrypted `.dern-backup` sealed with [backupPassword], authorised by an export ticket. */

@@ -19,21 +19,7 @@ const NOTE_TYPE: &str = "#Note";
 /// Developer secrets are refused instead, since whatever reads them expects
 /// their type, and a backup must restore exactly what it holds.
 pub(crate) const fn falls_back_to_notes(source: ImportSource) -> bool {
-    match source {
-        ImportSource::OnePassword1Pux
-        | ImportSource::OnePasswordCsv
-        | ImportSource::BitwardenJson
-        | ImportSource::BitwardenCsv
-        | ImportSource::KeePassKdbx
-        | ImportSource::ApplePasswordsCsv
-        | ImportSource::ChromeCsv
-        | ImportSource::EdgeCsv
-        | ImportSource::FirefoxCsv => true,
-        ImportSource::DotEnv
-        | ImportSource::JsonSecrets
-        | ImportSource::FidoCxf
-        | ImportSource::DernBackup => false,
-    }
+    source.is_password_manager()
 }
 
 /// `item` as a `#Note`, with its typed fields moved into a custom section and

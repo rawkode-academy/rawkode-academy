@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { createPreviewHost } from './api/previewHost';
@@ -395,7 +395,22 @@ describe('Dern Desktop UI', () => {
     fireEvent.click(screen.getByRole('button', { name: /Run Dry-Run Preview/i }));
 
     expect(await screen.findByText(/Dry-Run Preview \(bitwardenJson\)/i)).toBeInTheDocument();
-    expect(screen.getByText(/Detected Conflicts \(1\)/i)).toBeInTheDocument();
+    // Nothing is imported until the user says which vault it goes into.
+    expect(screen.getByRole('button', { name: /Commit Import/i })).toBeDisabled();
+    const target = screen.getByLabelText(/Import "Personal" \(2 items\) into/i);
+    fireEvent.change(target, { target: { value: 'new' } });
+    expect(await screen.findByText(/Vault "Personal \(imported\)": 2 items/)).toBeInTheDocument();
+    expect(screen.queryByText(/Detected Conflicts/i)).not.toBeInTheDocument();
+    const personal = within(screen.getByLabelText(/Import "Personal"/i)).getByRole('option', {
+      name: 'Personal',
+    }) as HTMLOptionElement;
+    fireEvent.change(screen.getByLabelText(/Import "Personal"/i), {
+      target: { value: personal.value },
+    });
+    expect(await screen.findByText(/Detected Conflicts \(1\)/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Commit Import/i })).toBeEnabled();
+    });
     // Never leak imported secrets in preview DOM
     expect(screen.queryByText('bw-secret-no-leak')).not.toBeInTheDocument();
     expect(screen.queryByText('bw-proton-secret')).not.toBeInTheDocument();

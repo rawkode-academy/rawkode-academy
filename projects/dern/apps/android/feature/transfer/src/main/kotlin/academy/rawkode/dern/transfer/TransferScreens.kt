@@ -191,12 +191,50 @@ fun ImportScreen(viewModel: ImportViewModel) {
         }
 
         state.errorMessage?.let { TransferNotice(it, tone = NoticeTone.Error, onDismiss = viewModel::dismissError) }
-        state.preview?.let { ImportPreviewCard(it) }
+        state.preview?.let { preview ->
+            if (preview.asksDestination) {
+                ImportDestinationCard(preview, state.destinations, enabled = !state.busy) { source, target ->
+                    viewModel.chooseDestination(source, target, if (state.needsPassword) password.read() else null)
+                }
+            }
+            ImportPreviewCard(preview)
+        }
         state.result?.let { result ->
             TransferNotice(result.headline)
             result.warnings.forEach { TransferNotice(it, tone = NoticeTone.Warning) }
         }
         if (state.suggestDeletingSource) TransferNotice(DELETE_SOURCE_TEXT, tone = NoticeTone.Warning)
+    }
+}
+
+/** Asks where each vault in the file goes: a new vault or an existing one. */
+@Composable
+private fun ImportDestinationCard(
+    preview: ImportPreviewSummary,
+    destinations: Map<String, ImportTarget>,
+    enabled: Boolean,
+    onChoose: (String, ImportTarget) -> Unit,
+) {
+    TransferSection(
+        title = "Choose where the items go",
+        description = "Make a new vault or use one you have. Shared vaults are not offered.",
+    ) {
+        for (source in preview.sourceVaults) {
+            ChoiceSelector(
+                label = "${source.name} (${source.itemCount} items)",
+                selected = destinations[source.name],
+                options = preview.targets,
+                optionLabel = {
+                    when {
+                        it == null -> "Choose a vault"
+                        it.reference != null && it.reference == source.previousVault -> "${it.name} (imported here before)"
+                        else -> it.name
+                    }
+                },
+                onSelect = { target -> target?.let { onChoose(source.name, it) } },
+                enabled = enabled,
+            )
+        }
     }
 }
 

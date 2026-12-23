@@ -3,19 +3,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dern_core::item::{
-    AttachmentRef, ItemPlaintext, PASSKEY_ITEM_TYPE, PASSKEY_SECTION_TITLE, PastPassword,
-    UrlBinding,
+    AttachmentRef, CustomField, CustomFieldKind, CustomSection, ItemPlaintext, PASSKEY_ITEM_TYPE,
+    PASSKEY_SECTION_TITLE, PastPassword, UrlBinding,
 };
 use dern_core::passkey::{attach_passkey, item_passkeys};
 use dern_core::view::VaultView;
+use dern_session::fields::{FieldSpecification, SSO_LOGIN_KIND, is_secret_field};
 use serde::{Deserialize, Serialize};
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::Result;
 use crate::model::{
-    ImportBatch, ImportSource, ImportWarning, ImportedAttachment, ImportedItem, ImportedVault,
-    WarningCode, import_source_ids, stored_passkey_ids,
+    IMPORT_SOURCE_SECTION_TITLE, ImportBatch, ImportSource, ImportWarning, ImportedAttachment,
+    ImportedItem, ImportedVault, WarningCode, import_source_ids, stored_passkey_ids,
 };
 
 /// Prominent security reminder displayed when importing from plaintext exports.
@@ -28,6 +29,11 @@ pub const ENCRYPTED_CLEANUP_REMINDER: &str = "Reminder: verify your imported vau
     retiring or archiving the source encrypted file.";
 
 /// How an import conflict against an existing vault item should be handled.
+///
+/// An item that an earlier import from another password manager wrote is not a
+/// conflict with the same item in a later export.
+/// Unless the policy is [`Self::Skip`] or [`Self::Overwrite`], it is updated in
+/// place if its source changed since, and otherwise left as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DuplicatePolicy {
@@ -437,6 +443,9 @@ impl ZeroizeOnDrop for ResolvedBatch {}
 struct VaultResolver<'a> {
     vault_name: &'a str,
     existing_items: &'a [(String, ItemPlaintext)],
+    /// Whether items imported before are updated in place. A backup is not: it
+    /// restores what it holds.
+    updates_imported: bool,
     taken_names: BTreeSet<String>,
     /// Existing item index -> slot in `items` already writing onto it.
     claimed: BTreeMap<usize, usize>,
@@ -589,8 +598,218 @@ impl VaultResolver<'_> {
             self.record(&item.plaintext.name, ResolutionAction::Unchanged);
             return Ok(None);
         }
-        self.resolve_against(item, first, policy, true)?;
+        let updates = matches!(
+            policy,
+            DuplicatePolicy::Merge | DuplicatePolicy::CreateConflictCopy
+        );
+        if updates && self.updates_imported {
+            self.update_imported(item, &prepared, first)?;
+        } else {
+            self.resolve_against(item, first, policy, true)?;
+        }
         Ok(None)
+    }
+
+    /// Updates existing item `target`, which an earlier run imported from the
+    /// same source item. `prepared` is `item` with its passkeys attached.
+    ///
+    /// Every write in Dern stamps the item with the current time, so a source
+    /// item that is not newer has not changed since it was imported: what
+    /// differs was edited in Dern, and stays. Only a missing attachment is
+    /// added then, and a login that needs no password gets its proper type.
+    /// A source without times counts as changed.
+    fn update_imported(
+        &mut self,
+        item: ImportedItem,
+        prepared: &ItemPlaintext,
+        target: usize,
+    ) -> Result<()> {
+        if self.claimed.contains_key(&target) {
+            return self.resolve_against(item, target, DuplicatePolicy::Merge, true);
+        }
+        let existing = &self.existing_items[target].1;
+        if item.plaintext.deleted_at.is_some() {
+            // In the source's trash since, but still in use here.
+            self.record(&existing.name.clone(), ResolutionAction::Unchanged);
+            return Ok(());
+        }
+        let changed =
+            item.plaintext.updated_at == 0 || item.plaintext.updated_at > existing.updated_at;
+        let is_passkey = |pt: &ItemPlaintext| pt.kind.as_str() == PASSKEY_ITEM_TYPE;
+        let retype = existing.kind != prepared.kind
+            && !is_passkey(existing)
+            && !is_passkey(prepared)
+            && (changed || was_passwordless_login(existing, prepared));
+        let mut updated = item;
+        let plaintext = if retype {
+            retyped(existing, prepared, changed)
+        } else if !changed {
+            updated.passkeys.clear();
+            existing.clone()
+        } else if mergeable(existing, &updated) {
+            let mut merged = merge_item_plaintexts(
+                &without_replaced_values(existing, prepared),
+                &updated.plaintext,
+                &updated.passkeys,
+            )?;
+            merged.archived = updated.plaintext.archived;
+            merged
+        } else {
+            self.conflict_copy(updated);
+            return Ok(());
+        };
+        updated.attachments = split_attachments(&existing.attachments, &updated.attachments).1;
+        let name = existing.name.clone();
+        if content_matches(existing, &plaintext) && updated.attachments.is_empty() {
+            self.record(&name, ResolutionAction::Unchanged);
+            return Ok(());
+        }
+        updated.plaintext = plaintext;
+        self.claimed.insert(target, self.items.len());
+        self.items.push(updated);
+        self.record(&name, ResolutionAction::Merge);
+        Ok(())
+    }
+}
+
+/// Whether `existing` is what an importer that did not know `#SsoLogin` made
+/// of `incoming`: a login without a password, or a note.
+fn was_passwordless_login(existing: &ItemPlaintext, incoming: &ItemPlaintext) -> bool {
+    incoming.kind.as_str() == SSO_LOGIN_KIND
+        && match existing.kind.as_str() {
+            "#Login" => existing.fields.get("password").is_none_or(String::is_empty),
+            "#Note" => true,
+            _ => false,
+        }
+}
+
+/// `existing` without the notes and custom fields that `incoming` has a newer
+/// value for, so that a merge replaces them instead of keeping both.
+fn without_replaced_values(existing: &ItemPlaintext, incoming: &ItemPlaintext) -> ItemPlaintext {
+    let mut base = existing.clone();
+    if incoming.notes.is_some() {
+        base.notes = None;
+    }
+    for section in base
+        .sections
+        .iter_mut()
+        .filter(|s| s.title != PASSKEY_SECTION_TITLE && s.title != IMPORT_SOURCE_SECTION_TITLE)
+    {
+        if let Some(newer) = incoming.sections.iter().find(|s| s.title == section.title) {
+            section
+                .fields
+                .retain(|f| !newer.fields.iter().any(|n| n.label == f.label));
+        }
+    }
+    base
+}
+
+/// `incoming` in place of `existing`, which has another type, with everything
+/// that only `existing` has kept. `prefer_incoming` decides whose notes and
+/// custom field values win.
+fn retyped(
+    existing: &ItemPlaintext,
+    incoming: &ItemPlaintext,
+    prefer_incoming: bool,
+) -> ItemPlaintext {
+    let mut out = incoming.clone();
+    out.name.clone_from(&existing.name);
+    out.created_at = existing.created_at;
+    out.favorite |= existing.favorite;
+    out.attachments.clone_from(&existing.attachments);
+    if !prefer_incoming {
+        out.archived = existing.archived;
+        out.deleted_at = existing.deleted_at;
+    }
+    if existing.notes.is_some() && (!prefer_incoming || out.notes.is_none()) {
+        out.notes.clone_from(&existing.notes);
+    }
+    for tag in &existing.tags {
+        if !out.tags.contains(tag) {
+            out.tags.push(tag.clone());
+        }
+    }
+    for binding in &existing.urls {
+        if !out.urls.iter().any(|b| b.url == binding.url) {
+            out.urls.push(binding.clone());
+        }
+    }
+    for past in &existing.past_passwords {
+        if !out.past_passwords.iter().any(|p| p.value == past.value) {
+            out.past_passwords.push(past.clone());
+        }
+    }
+
+    // The raw provider an earlier importer kept is now a field.
+    let provider = out
+        .fields
+        .get("provider")
+        .filter(|_| out.kind.as_str() == SSO_LOGIN_KIND)
+        .map(|p| p.to_ascii_lowercase());
+    let superseded = |f: &CustomField| {
+        f.label.eq_ignore_ascii_case("sign in with")
+            && provider
+                .as_ref()
+                .is_some_and(|p| f.value.to_ascii_lowercase().contains(p))
+    };
+    for section in &existing.sections {
+        if section.title == PASSKEY_SECTION_TITLE || section.title == IMPORT_SOURCE_SECTION_TITLE {
+            if !out.sections.contains(section) {
+                out.sections.push(section.clone());
+            }
+            continue;
+        }
+        for field in &section.fields {
+            if !superseded(field) && out.fields.get(&field.label) != Some(&field.value) {
+                keep_field(&mut out, &section.title, field, prefer_incoming);
+            }
+        }
+    }
+
+    // Typed values the new type has no place for.
+    for (key, value) in &existing.fields {
+        let kept = value.is_empty()
+            || out.fields.values().any(|v| v == value)
+            || out.notes.as_ref() == Some(value)
+            || (key == "text" && *value == existing.name)
+            || out
+                .sections
+                .iter()
+                .flat_map(|s| &s.fields)
+                .any(|f| f.value == *value);
+        if !kept {
+            let kind = existing.kind.as_str();
+            let secret = is_secret_field(kind, key, FieldSpecification::Unknown);
+            let field = CustomField {
+                label: key.clone(),
+                value: value.clone(),
+                kind: if secret {
+                    CustomFieldKind::Concealed
+                } else {
+                    CustomFieldKind::Text
+                },
+            };
+            let title = format!("{} Details", kind.trim_start_matches('#'));
+            keep_field(&mut out, &title, &field, false);
+        }
+    }
+    out
+}
+
+/// Adds `field` to the section `title` of `out`. If the section has a field
+/// with its label, that one stays if `keep_current`, else `field` replaces it.
+fn keep_field(out: &mut ItemPlaintext, title: &str, field: &CustomField, keep_current: bool) {
+    let Some(section) = out.sections.iter_mut().find(|s| s.title == title) else {
+        out.sections.push(CustomSection {
+            title: title.to_owned(),
+            fields: vec![field.clone()],
+        });
+        return;
+    };
+    match section.fields.iter_mut().find(|f| f.label == field.label) {
+        Some(_) if keep_current => {}
+        Some(current) => *current = field.clone(),
+        None => section.fields.push(field.clone()),
     }
 }
 
@@ -669,6 +888,7 @@ pub fn resolve_import_batch(
         let mut resolver = VaultResolver {
             vault_name: &vault.name,
             existing_items,
+            updates_imported: batch.source.is_password_manager(),
             taken_names: existing_items
                 .iter()
                 .filter(|(vn, _)| vn.eq_ignore_ascii_case(&vault.name))

@@ -29,6 +29,17 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
 "#,
     ),
     (
+        "SsoLogin",
+        r#"// An account signed in to through another one, such as "Sign in with
+// GitHub". It has no password of its own.
+#SsoLogin: {
+	provider:  string & !="" @dern(primary)
+	username?: string @dern(primary)
+	url?:      =~"^(https?://[^\\s\\p{Z}\\p{C}]+|androidapp://[A-Za-z0-9_]+(\\.[A-Za-z0-9_-]+)*([?#][^\\s\\p{Z}\\p{C}]+)?)$" @dern(secondary)
+}
+"#,
+    ),
+    (
         "Note",
         r"// Free text.
 #Note: {

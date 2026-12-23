@@ -2,7 +2,7 @@
 //! encrypted `.dern-backup` archives, FIDO CXF, and re-auth-gated plaintext exports.
 
 use std::collections::BTreeMap;
-use std::io::{IsTerminal as _, Read as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -12,15 +12,17 @@ use dern_core::export_auth::{ExportAuthorization, ExportFormat};
 use dern_core::ports::{Clock, Network, SpacePolicy, SystemClock, TrustStore};
 use dern_core::records::Argon2Params;
 use dern_core::vault::VaultRef;
+use dern_core::view::VaultView;
 use dern_import::{
     ApplyOptions, BackupOptions, ConflictReason, DotEnvMode, DuplicatePolicy, ExistingItemSummary,
-    ImportBatch, ImportLimits, ImportPreview, ImportSource, ImportWarning, ImportedVault,
-    KdbxCredentials, MAX_BACKUP_BYTES, PLAINTEXT_EXPORT_WARNING, PlaintextCsvMode, apply_import,
-    build_preview, collect_engine_batch, export_backup, export_plaintext_csv_authorized,
-    export_plaintext_json_authorized, import_1password_csv, import_1pux_with_limits,
-    import_apple_passwords_csv, import_backup_with_limits, import_bitwarden_csv,
-    import_bitwarden_json, import_browser_csv, import_chrome_csv, import_cxf_batch, import_dotenv,
-    import_edge_csv, import_firefox_csv, import_json_secrets, import_kdbx_with_limits, plan_import,
+    ImportBatch, ImportDestination, ImportLimits, ImportPreview, ImportSource, ImportWarning,
+    ImportedVault, KdbxCredentials, MAX_BACKUP_BYTES, PLAINTEXT_EXPORT_WARNING, PlaintextCsvMode,
+    apply_import, build_preview, can_receive_import, collect_engine_batch, export_backup,
+    export_plaintext_csv_authorized, export_plaintext_json_authorized, free_vault_name,
+    import_1password_csv, import_1pux_with_limits, import_apple_passwords_csv,
+    import_backup_with_limits, import_bitwarden_csv, import_bitwarden_json, import_browser_csv,
+    import_chrome_csv, import_cxf_batch, import_dotenv, import_edge_csv, import_firefox_csv,
+    import_json_secrets, import_kdbx_with_limits, plan_import, previous_destination, route_import,
 };
 use dern_store::sealed_scheme;
 use zeroize::{Zeroize as _, Zeroizing};
@@ -499,17 +501,27 @@ fn remap_batch_vault(batch: &mut ImportBatch, target_vault: &str) {
 pub async fn collect_existing_summaries<N: Network, T: TrustStore, C: Clock>(
     engine: &Engine<N, T, C>,
 ) -> Result<Vec<ExistingItemSummary>> {
-    let mut existing = Vec::new();
+    let views = readable_vaults(engine).await?;
+    Ok(views
+        .iter()
+        .flat_map(ExistingItemSummary::from_vault_view)
+        .collect())
+}
+
+async fn readable_vaults<N: Network, T: TrustStore, C: Clock>(
+    engine: &Engine<N, T, C>,
+) -> Result<Vec<VaultView>> {
+    let mut views = Vec::new();
     for vref in engine.list_vaults().await? {
         match engine.open_vault(&vref).await {
-            Ok(view) => existing.extend(ExistingItemSummary::from_vault_view(&view)),
+            Ok(view) => views.push(view),
             // Another account may have deleted a vault it shared. An import
             // never writes there unless told to, so the preview does without.
             Err(_) if vref.authority() != engine.identity().did => {}
             Err(e) => return Err(e.into()),
         }
     }
-    Ok(existing)
+    Ok(views)
 }
 
 /// Approved destinations: `REF` alone for a single source vault, or
@@ -578,6 +590,114 @@ async fn approve_destination<N: Network, T: TrustStore, C: Clock>(
     Ok(approved)
 }
 
+/// Whether to ask where the items go: someone is at the terminal and has not
+/// said. Scripts keep the automatic choice.
+fn asks_destination(ctx: &Ctx, args: &ImportArgs, source: ImportSource) -> bool {
+    source.is_password_manager()
+        && args.destination.is_empty()
+        && args.vault.is_none()
+        && args.file != Path::new("-")
+        && !ctx.is_json()
+        && !ctx.is_test_mode()
+        && std::io::stdin().is_terminal()
+}
+
+/// Asks where each vault of an export goes, in a new vault or one of the
+/// account's own, and renames the vaults in `batch` to match. Returns the
+/// existing destinations.
+async fn ask_destinations<N: Network, T: TrustStore, C: Clock>(
+    engine: &Engine<N, T, C>,
+    batch: &mut ImportBatch,
+) -> Result<BTreeMap<String, VaultRef>> {
+    let did = engine.identity().did.as_str();
+    let views = readable_vaults(engine).await?;
+    let own: Vec<&VaultView> = views
+        .iter()
+        .filter(|v| can_receive_import(v, did))
+        .collect();
+    let mut choices = BTreeMap::new();
+    for vault in &batch.vaults {
+        eprintln!(
+            "Where should the {} item(s) in {:?} go?",
+            vault.items.len(),
+            sanitize_terminal(&vault.name)
+        );
+        let previous = previous_destination(vault, &views, did)
+            .and_then(|p| own.iter().position(|v| v.vault == p.vault));
+        eprintln!("  1) Create a new vault");
+        for (i, view) in own.iter().enumerate() {
+            // The reference only helps to tell two vaults of one name apart.
+            let reference = if own.iter().filter(|v| v.name == view.name).count() > 1 {
+                format!(" ({})", sanitize_terminal(view.vault.as_str()))
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "  {}) {}{reference}{}",
+                i + 2,
+                sanitize_terminal(&view.name),
+                if previous == Some(i) {
+                    " - imported here before, updates those items"
+                } else {
+                    ""
+                }
+            );
+        }
+        let picked = loop {
+            match previous {
+                Some(i) => eprint!("Choose 1-{} [{}]: ", own.len() + 1, i + 2),
+                None => eprint!("Choose 1-{}: ", own.len() + 1),
+            }
+            std::io::stderr().flush()?;
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line)? == 0 {
+                bail!("no destination chosen, so nothing was imported");
+            }
+            if let Some(picked) = parse_choice(&line, own.len() + 1, previous.map(|i| i + 2)) {
+                break picked;
+            }
+        };
+        let choice = match picked.checked_sub(2) {
+            None => ImportDestination::NewVault(Some(ask_vault_name(&vault.name, &views)?)),
+            Some(i) => ImportDestination::Existing(own[i].vault.clone()),
+        };
+        choices.insert(vault.name.clone(), choice);
+    }
+    Ok(route_import(batch, &views, did, &choices)?)
+}
+
+/// Asks for the name of a new vault, offering the first free one like `name`.
+fn ask_vault_name(name: &str, views: &[VaultView]) -> Result<String> {
+    let suggested = free_vault_name(name, views);
+    loop {
+        eprint!(
+            "Name of the new vault [{}]: ",
+            sanitize_terminal(&suggested)
+        );
+        std::io::stderr().flush()?;
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line)? == 0 {
+            bail!("no name chosen, so nothing was imported");
+        }
+        let typed = line.trim();
+        if typed.is_empty() {
+            return Ok(suggested);
+        }
+        if free_vault_name(typed, views) == typed {
+            return Ok(typed.to_owned());
+        }
+        eprintln!("You already have a vault with that name.");
+    }
+}
+
+/// A menu answer from 1 to `max`, or `default` for an empty line.
+fn parse_choice(line: &str, max: usize, default: Option<usize>) -> Option<usize> {
+    if line.trim().is_empty() {
+        return default;
+    }
+    line.trim().parse().ok().filter(|n| (1..=max).contains(n))
+}
+
 /// One warning for human output, naming the vault and item it concerns.
 fn describe_warning(w: &ImportWarning) -> String {
     let place = match (w.vault_name.as_deref(), w.item_name.as_deref()) {
@@ -641,7 +761,10 @@ pub async fn run_import(ctx: &Ctx, args: &ImportArgs) -> Result<i32> {
 
     let (engine, _) = ctx.engine().await?;
 
-    let approved = approve_destination(&engine, args, &mut batch).await?;
+    let mut approved = approve_destination(&engine, args, &mut batch).await?;
+    if asks_destination(ctx, args, batch.source) {
+        approved.by_vault = ask_destinations(&engine, &mut batch).await?;
+    }
     let options = ApplyOptions {
         destination: approved.single.clone(),
         destinations: approved.by_vault.clone(),
@@ -1293,6 +1416,16 @@ mod tests {
             detect_import_format(PathBuf::from(".env.prod").as_path(), b"API_KEY=secret\n"),
             ImportFormatArg::DotEnv
         );
+    }
+
+    #[test]
+    fn menu_answers_must_be_on_the_menu() {
+        assert_eq!(super::parse_choice(" 2\n", 3, None), Some(2));
+        for bad in ["", "0", "4", "-1", "y"] {
+            assert_eq!(super::parse_choice(bad, 3, None), None);
+        }
+        assert_eq!(super::parse_choice("\n", 3, Some(2)), Some(2));
+        assert_eq!(super::parse_choice("x", 3, Some(2)), None);
     }
 
     #[tokio::test]

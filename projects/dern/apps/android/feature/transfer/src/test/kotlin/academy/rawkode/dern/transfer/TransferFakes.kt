@@ -5,9 +5,12 @@ import academy.rawkode.dern.core.DernBackupExport
 import academy.rawkode.dern.core.DernBackupHeaderInfo
 import academy.rawkode.dern.core.ImportApplyResult
 import academy.rawkode.dern.core.ImportConflictInfo
+import academy.rawkode.dern.core.ImportDestinationChoice
 import academy.rawkode.dern.core.ImportDuplicatePolicy
 import academy.rawkode.dern.core.ImportPreviewInfo
 import academy.rawkode.dern.core.ImportSourceFormat
+import academy.rawkode.dern.core.ImportSourceVaultInfo
+import academy.rawkode.dern.core.ImportTargetVaultInfo
 import academy.rawkode.dern.core.ImportWarningInfo
 import academy.rawkode.dern.core.LockReason
 import academy.rawkode.dern.core.PlaintextExportResult
@@ -105,6 +108,9 @@ class FakeOperations(private val steps: Steps) : TransferOperations {
     var policySeen: ImportDuplicatePolicy? = null
     var restoreBytesSeen: ByteArray? = null
     var plaintextSource = true
+    var asksDestination = false
+    var previewDestinationsSeen: List<ImportDestinationChoice>? = null
+    var applyDestinationsSeen: List<ImportDestinationChoice>? = null
 
     private fun record(name: String) {
         steps += name
@@ -112,12 +118,18 @@ class FakeOperations(private val steps: Steps) : TransferOperations {
         failure?.let { throw it }
     }
 
-    override suspend fun previewImport(data: ByteArray, source: ImportSourceFormat, password: String?): ImportPreviewInfo {
+    override suspend fun previewImport(
+        data: ByteArray,
+        source: ImportSourceFormat,
+        password: String?,
+        destinations: List<ImportDestinationChoice>,
+    ): ImportPreviewInfo {
+        previewDestinationsSeen = destinations
         dataSeen = data.copyOf()
         formatSeenForImport = source
         previewPasswordSeen = password
         record("preview")
-        return preview(plaintextSource)
+        return preview(plaintextSource, asksDestination)
     }
 
     override suspend fun applyImport(
@@ -125,7 +137,9 @@ class FakeOperations(private val steps: Steps) : TransferOperations {
         source: ImportSourceFormat,
         password: String?,
         duplicatePolicy: ImportDuplicatePolicy,
+        destinations: List<ImportDestinationChoice>,
     ): ImportApplyResult {
+        applyDestinationsSeen = destinations
         dataSeen = data.copyOf()
         applyPasswordSeen = password
         policySeen = duplicatePolicy
@@ -164,10 +178,13 @@ class FakeOperations(private val steps: Steps) : TransferOperations {
     }
 
     companion object {
-        fun preview(plaintext: Boolean) = ImportPreviewInfo(
+        fun preview(plaintext: Boolean, asksDestination: Boolean = false) = ImportPreviewInfo(
             source = "browserCsv",
             sourceLabel = "Browser CSV",
             isPlaintextSource = plaintext,
+            asksDestination = asksDestination,
+            sourceVaults = listOf(ImportSourceVaultInfo("Private", 1u, null), ImportSourceVaultInfo("Work", 1u, null)),
+            targetVaults = listOf(ImportTargetVaultInfo("at:space/did:plc:me/vault/home", "Home")),
             plannedVaults = listOf(PlannedImportVaultInfo("Imported", 2u, 0u, 0u, emptyList())),
             totalItems = 2u,
             totalAttachments = 0u,

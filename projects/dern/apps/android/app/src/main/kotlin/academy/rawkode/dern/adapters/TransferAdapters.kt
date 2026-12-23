@@ -3,6 +3,7 @@ package academy.rawkode.dern.adapters
 import academy.rawkode.dern.core.DernBackupExport
 import academy.rawkode.dern.core.DernBackupHeaderInfo
 import academy.rawkode.dern.core.ImportApplyResult
+import academy.rawkode.dern.core.ImportDestinationChoice
 import academy.rawkode.dern.core.ImportDuplicatePolicy
 import academy.rawkode.dern.core.ImportPreviewInfo
 import academy.rawkode.dern.core.ImportSourceFormat
@@ -22,14 +23,20 @@ import academy.rawkode.dern.transfer.TransferOperations
  * Flutter defaults); KeePass key files are not offered.
  */
 class RepositoryTransferOperations(private val repository: DernRepository) : TransferOperations {
-    override suspend fun previewImport(data: ByteArray, source: ImportSourceFormat, password: String?): ImportPreviewInfo =
-        repository.previewImport(data, source, password, keyfileBytes = null, defaultVaultName = null)
+    override suspend fun previewImport(
+        data: ByteArray,
+        source: ImportSourceFormat,
+        password: String?,
+        destinations: List<ImportDestinationChoice>,
+    ): ImportPreviewInfo =
+        repository.previewImport(data, source, password, keyfileBytes = null, defaultVaultName = null, destinations = destinations)
 
     override suspend fun applyImport(
         data: ByteArray,
         source: ImportSourceFormat,
         password: String?,
         duplicatePolicy: ImportDuplicatePolicy,
+        destinations: List<ImportDestinationChoice>,
     ): ImportApplyResult = repository.applyImport(
         data,
         source,
@@ -39,6 +46,7 @@ class RepositoryTransferOperations(private val repository: DernRepository) : Tra
         duplicatePolicy = duplicatePolicy,
         sharedNewVaults = false,
         continueOnItemError = true,
+        destinations = destinations,
     )
 
     override suspend fun exportDernBackup(reauthentication: ReauthTicket, backupPassword: String): DernBackupExport =

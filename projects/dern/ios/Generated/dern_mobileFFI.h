@@ -715,7 +715,7 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_website_icons_enabled(uint64_t 
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_APPLY_IMPORT
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_APPLY_IMPORT
-uint64_t uniffi_dern_mobile_fn_method_dernclient_apply_import(uint64_t ptr, RustBuffer data, RustBuffer source, RustBuffer password, RustBuffer keyfile_bytes, RustBuffer default_vault_name, RustBuffer duplicate_policy, int8_t shared_new_vaults, int8_t continue_on_item_error
+uint64_t uniffi_dern_mobile_fn_method_dernclient_apply_import(uint64_t ptr, RustBuffer data, RustBuffer source, RustBuffer password, RustBuffer keyfile_bytes, RustBuffer default_vault_name, RustBuffer duplicate_policy, int8_t shared_new_vaults, int8_t continue_on_item_error, RustBuffer destinations
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_EXPORT_DERN_BACKUP
@@ -740,7 +740,7 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_export_plaintext_with_reauth(ui
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PREVIEW_IMPORT
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PREVIEW_IMPORT
-uint64_t uniffi_dern_mobile_fn_method_dernclient_preview_import(uint64_t ptr, RustBuffer data, RustBuffer source, RustBuffer password, RustBuffer keyfile_bytes, RustBuffer default_vault_name
+uint64_t uniffi_dern_mobile_fn_method_dernclient_preview_import(uint64_t ptr, RustBuffer data, RustBuffer source, RustBuffer password, RustBuffer keyfile_bytes, RustBuffer default_vault_name, RustBuffer destinations
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_RESTORE_DERN_BACKUP

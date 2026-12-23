@@ -15,6 +15,7 @@ import academy.rawkode.dern.core.GeneratorHistoryInfo
 import academy.rawkode.dern.core.GeneratorParams
 import academy.rawkode.dern.core.GeneratorStrengthInfo
 import academy.rawkode.dern.core.ImportApplyResult
+import academy.rawkode.dern.core.ImportDestinationChoice
 import academy.rawkode.dern.core.ImportDuplicatePolicy
 import academy.rawkode.dern.core.ImportPreviewInfo
 import academy.rawkode.dern.core.ImportSourceFormat
@@ -931,8 +932,9 @@ class DernRepository(
         password: String?,
         keyfileBytes: ByteArray?,
         defaultVaultName: String?,
+        destinations: List<ImportDestinationChoice>,
     ): ImportPreviewInfo = call(CallKind.Read.redactedAsImport()) {
-        it.previewImport(data, source, password, keyfileBytes, defaultVaultName)
+        it.previewImport(data, source, password, keyfileBytes, defaultVaultName, destinations)
     }
 
     /** Imports data. Errors never quote the input. */
@@ -945,6 +947,7 @@ class DernRepository(
         duplicatePolicy: ImportDuplicatePolicy,
         sharedNewVaults: Boolean,
         continueOnItemError: Boolean,
+        destinations: List<ImportDestinationChoice>,
     ): ImportApplyResult = call(CallKind.change(PostOperation.ClearLoginIndex).redactedAsImport()) {
         it.applyImport(
             data,
@@ -955,6 +958,7 @@ class DernRepository(
             duplicatePolicy,
             sharedNewVaults,
             continueOnItemError,
+            destinations,
         )
     }
 

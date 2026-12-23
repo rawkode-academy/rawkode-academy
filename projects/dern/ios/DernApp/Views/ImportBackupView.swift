@@ -24,6 +24,13 @@ private let importFormats: [ImportFormatOption] = [
     ImportFormatOption(format: .jsonSecrets, title: "Developer JSON Secrets", needsPassword: false, supportsKeyfile: false),
 ]
 
+/// Where a vault in the import file goes, as its picker holds it.
+private enum ImportTarget: Hashable {
+    case undecided
+    case newVault
+    case existing(String)
+}
+
 struct ImportBackupView: View {
     @Bindable var model: DernAppModel
 
@@ -35,6 +42,8 @@ struct ImportBackupView: View {
     @State private var keyfileName: String?
     @State private var sourcePassword = ""
     @State private var defaultVaultName = "Personal"
+    /// Where each vault in the file goes, by its name there.
+    @State private var importTargets: [String: ImportTarget] = [:]
     @State private var duplicatePolicy: ImportDuplicatePolicy = .createConflictCopy
     @State private var sharedNewVaults = false
     @State private var continueOnError = false
@@ -64,6 +73,36 @@ struct ImportBackupView: View {
     @State private var exportingSensitiveFile = false
     @State private var showingPassphrasePrompt = false
     @State private var reauthPassphrase = ""
+
+    /// The destination of every vault in the file, or none until all are chosen.
+    private func destinations(for preview: ImportPreviewInfo) -> [ImportDestinationChoice] {
+        let choices = preview.sourceVaults.compactMap { source -> ImportDestinationChoice? in
+            switch importTargets[source.name] ?? .undecided {
+            case .undecided: nil
+            case .newVault: ImportDestinationChoice(sourceVault: source.name, existingVault: nil)
+            case .existing(let reference): ImportDestinationChoice(sourceVault: source.name, existingVault: reference)
+            }
+        }
+        return choices.count == preview.sourceVaults.count ? choices : []
+    }
+
+    /// Chooses where `source` goes. Once every vault has a destination the dry
+    /// run runs again, as the duplicates depend on it.
+    private func choose(_ target: ImportTarget, for source: String, in preview: ImportPreviewInfo) {
+        importTargets[source] = target
+        let choices = destinations(for: preview)
+        guard !choices.isEmpty, let data = pickedData else { return }
+        Task {
+            await model.previewImport(
+                data: data,
+                source: selectedFormat.format,
+                password: sourcePassword.isEmpty ? nil : sourcePassword,
+                keyfileBytes: keyfileData,
+                defaultVaultName: defaultVaultName,
+                destinations: choices
+            )
+        }
+    }
 
     var body: some View {
         List {
@@ -115,6 +154,7 @@ struct ImportBackupView: View {
 
                 Button("Dry-Run Preview") {
                     guard let data = pickedData else { return }
+                    importTargets = [:]
                     Task {
                         await model.previewImport(
                             data: data,
@@ -138,6 +178,30 @@ struct ImportBackupView: View {
                         Label(preview.securityReminder, systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
                             .foregroundStyle(.orange)
+                    }
+
+                    if preview.asksDestination {
+                        ForEach(preview.sourceVaults, id: \.name) { source in
+                            Picker(
+                                "Import \(source.name) (\(source.itemCount) items) into",
+                                selection: Binding(
+                                    get: { importTargets[source.name] ?? .undecided },
+                                    set: { choose($0, for: source.name, in: preview) }
+                                )
+                            ) {
+                                Text("Choose a vault").tag(ImportTarget.undecided)
+                                Text("A new vault").tag(ImportTarget.newVault)
+                                ForEach(preview.targetVaults, id: \.reference) { vault in
+                                    Text(
+                                        vault.reference == source.previousVault
+                                            ? "\(vault.name) (imported here before)"
+                                            : vault.name
+                                    )
+                                    .tag(ImportTarget.existing(vault.reference))
+                                }
+                            }
+                            .disabled(model.busy)
+                        }
                     }
 
                     ForEach(preview.plannedVaults, id: \.name) { vault in
@@ -187,12 +251,13 @@ struct ImportBackupView: View {
                                 defaultVaultName: defaultVaultName,
                                 duplicatePolicy: duplicatePolicy,
                                 sharedNewVaults: sharedNewVaults,
-                                continueOnItemError: continueOnError
+                                continueOnItemError: continueOnError,
+                                destinations: preview.asksDestination ? destinations(for: preview) : []
                             )
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(model.busy)
+                    .disabled(model.busy || (preview.asksDestination && destinations(for: preview).isEmpty))
                 }
             }
 

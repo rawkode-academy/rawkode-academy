@@ -16,6 +16,7 @@ pub mod backup;
 pub mod bitwarden;
 pub mod csv_browsers;
 pub mod cxf;
+pub mod destination;
 pub mod dotenv;
 pub mod error;
 mod fallback;
@@ -41,6 +42,9 @@ pub use csv_browsers::{
     import_firefox_csv,
 };
 pub use cxf::import_cxf_batch;
+pub use destination::{
+    ImportDestination, can_receive_import, free_vault_name, previous_destination, route_import,
+};
 pub use dotenv::{DotEnvMode, import_dotenv, import_json_secrets};
 pub use error::{ImportError, Result};
 pub use kdbx::{KdbxCredentials, import_kdbx, import_kdbx_with_limits};

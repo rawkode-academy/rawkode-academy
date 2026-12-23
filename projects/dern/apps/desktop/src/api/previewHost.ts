@@ -2512,6 +2512,24 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
         }
       }
 
+      const own = vaultsByDid[activeDid] ?? [];
+      const sourceVaults = [...new Set(parsedItems.map((i) => i.vaultName))].map((name) => ({
+        name,
+        itemCount: parsedItems.filter((i) => i.vaultName === name).length,
+        previousVault: null,
+      }));
+      const renamed = new Map<string, string>();
+      for (const d of input.destinations ?? []) {
+        const existing = own.find((v) => v.vault === d.existingVault)?.name;
+        const taken = (name: string) => own.some((v) => v.name.toLowerCase() === name.toLowerCase());
+        let fresh = d.sourceVault;
+        for (let n = 1; taken(fresh); n += 1) {
+          fresh = `${d.sourceVault} (imported${n > 1 ? ` ${n}` : ''})`;
+        }
+        renamed.set(d.sourceVault, existing ?? fresh);
+      }
+      for (const it of parsedItems) it.vaultName = renamed.get(it.vaultName) ?? it.vaultName;
+
       const previewId = randomPreviewId('imp');
       stagedImports.set(previewId, {
         source: input.format,
@@ -2556,6 +2574,9 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       return {
         previewId,
         source: input.format,
+        asksDestination: !['dotEnv', 'jsonSecrets', 'fidoCxf', 'dernBackup'].includes(input.format),
+        sourceVaults,
+        targetVaults: own.filter((v) => v.role === 'owner').map((v) => ({ vault: v.vault, name: v.name })),
         plannedVaults: Array.from(vaultMap.entries()).map(([name, vItems]) => {
           const tc: Record<string, number> = {};
           for (const x of vItems) tc[x.kind] = (tc[x.kind] ?? 0) + 1;

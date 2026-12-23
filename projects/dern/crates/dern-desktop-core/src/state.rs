@@ -1740,6 +1740,45 @@ pub struct ImportPreviewInput {
     /// When `true` for `.env`, splits `DATABASE_URL` and API keys into `#Database` / `#ApiKey`.
     #[serde(default)]
     pub smart_split: Option<bool>,
+    /// Where each source vault goes. Empty until the user has chosen, when
+    /// each goes to the vault of its name.
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub destinations: Vec<ImportDestinationInput>,
+}
+
+/// Where the user wants one vault of an import file to go.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportDestinationInput {
+    /// The vault's name in the file.
+    pub source_vault: String,
+    /// Reference of the existing vault to use, or `None` for a new vault.
+    #[serde(default)]
+    pub existing_vault: Option<String>,
+}
+
+/// A vault found in an import file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSourceVaultDto {
+    /// Its name in the file.
+    pub name: String,
+    /// Items in it.
+    pub item_count: usize,
+    /// Reference of the vault an earlier import of it went into. Choosing
+    /// that one again updates the items.
+    pub previous_vault: Option<String>,
+}
+
+/// An existing vault that an import can go into.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportTargetVaultDto {
+    /// Full `at:space/...` reference.
+    pub vault: String,
+    /// Display name.
+    pub name: String,
 }
 
 impl std::fmt::Debug for ImportPreviewInput {
@@ -1752,6 +1791,7 @@ impl std::fmt::Debug for ImportPreviewInput {
             .field("vault_name", &self.vault_name)
             .field("item_name", &self.item_name)
             .field("smart_split", &self.smart_split)
+            .field("destinations", &self.destinations)
             .finish()
     }
 }
@@ -1840,6 +1880,14 @@ pub struct ImportPreviewDto {
     pub preview_id: String,
     /// Human-readable source label.
     pub source: String,
+    /// Whether the user should choose a destination for each source vault:
+    /// the file is another password manager's export.
+    pub asks_destination: bool,
+    /// The vaults in the file, before any destination is applied.
+    pub source_vaults: Vec<ImportSourceVaultDto>,
+    /// Existing vaults the import can go into: this account's own, not
+    /// shared with anyone.
+    pub target_vaults: Vec<ImportTargetVaultDto>,
     /// Planned target vaults.
     pub planned_vaults: Vec<ImportPlannedVaultDto>,
     /// Total items across all planned vaults.

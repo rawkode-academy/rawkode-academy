@@ -6,16 +6,18 @@ use std::collections::BTreeMap;
 use dern_core::export_auth::{ExportAuthorization, ExportFormat};
 use dern_core::passkey::item_passkeys;
 use dern_core::ports::{Clock as _, SpacePolicy, SystemClock};
+use dern_core::vault::VaultRef;
 use dern_core::view::VaultView;
 use dern_import::{
     ApplyOptions, BackupOptions, DotEnvMode, DuplicatePolicy, ExistingItemSummary, ImportBatch,
-    ImportLimits, ImportSource, ImportedAttachment, ImportedItem, ImportedVault, KdbxCredentials,
-    PlaintextCsvMode, apply_import as apply_batch, build_preview, export_backup,
-    export_plaintext_csv_authorized, export_plaintext_json_authorized, import_1password_csv,
-    import_1pux_with_limits, import_apple_passwords_csv, import_backup_with_limits,
-    import_bitwarden_csv, import_bitwarden_json, import_browser_csv, import_chrome_csv,
-    import_cxf_batch, import_dotenv, import_edge_csv, import_firefox_csv, import_json_secrets,
-    import_kdbx_with_limits, inspect_backup_header,
+    ImportDestination, ImportLimits, ImportSource, ImportedAttachment, ImportedItem, ImportedVault,
+    KdbxCredentials, PlaintextCsvMode, apply_import as apply_batch, build_preview,
+    can_receive_import, export_backup, export_plaintext_csv_authorized,
+    export_plaintext_json_authorized, import_1password_csv, import_1pux_with_limits,
+    import_apple_passwords_csv, import_backup_with_limits, import_bitwarden_csv,
+    import_bitwarden_json, import_browser_csv, import_chrome_csv, import_cxf_batch, import_dotenv,
+    import_edge_csv, import_firefox_csv, import_json_secrets, import_kdbx_with_limits,
+    inspect_backup_header, previous_destination, route_import,
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -113,6 +115,37 @@ pub struct PlannedImportVaultInfo {
     pub type_counts: Vec<ImportTypeCount>,
 }
 
+/// A vault found in an import file.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ImportSourceVaultInfo {
+    /// Its name in the file.
+    pub name: String,
+    /// Items in it.
+    pub item_count: u32,
+    /// Reference of the vault an earlier import of it went into. Choosing
+    /// that one again updates the items.
+    pub previous_vault: Option<String>,
+}
+
+/// An existing vault that an import can go into.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ImportTargetVaultInfo {
+    /// Full `at:space/...` reference.
+    pub reference: String,
+    /// Display name.
+    pub name: String,
+}
+
+/// Where the user wants one vault of the import file to go.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ImportDestinationChoice {
+    /// The vault's name in the file, from [`ImportPreviewInfo::source_vaults`].
+    pub source_vault: String,
+    /// The reference of the existing vault to use, from
+    /// [`ImportPreviewInfo::target_vaults`], or `None` for a new vault.
+    pub existing_vault: Option<String>,
+}
+
 /// A potential duplicate detected during dry-run import preview.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ImportConflictInfo {
@@ -156,6 +189,14 @@ pub struct ImportPreviewInfo {
     pub source_label: String,
     /// `true` when the input file is unencrypted plaintext.
     pub is_plaintext_source: bool,
+    /// `true` when the user should choose a destination for each of
+    /// `source_vaults`: the file is another password manager's export.
+    pub asks_destination: bool,
+    /// The vaults in the file, before any destination is applied.
+    pub source_vaults: Vec<ImportSourceVaultInfo>,
+    /// The existing vaults the import can go into: this account's own, not
+    /// shared with anyone.
+    pub target_vaults: Vec<ImportTargetVaultInfo>,
     /// Planned vaults and item counts.
     pub planned_vaults: Vec<PlannedImportVaultInfo>,
     /// Total item count across all vaults.
@@ -261,7 +302,10 @@ pub fn inspect_dern_backup(backup_bytes: Vec<u8>) -> Result<DernBackupHeaderInfo
 #[uniffi::export(async_runtime = "tokio")]
 impl DernClient {
     /// Parses an import payload in memory and builds a dry-run preview against
-    /// existing vaults without mutating any vault records.
+    /// existing vaults without mutating any vault records. `destinations`
+    /// says where each source vault goes; if empty, each goes to the vault
+    /// of its name.
+    #[uniffi::method(default(destinations = []))]
     pub async fn preview_import(
         &self,
         data: Vec<u8>,
@@ -269,16 +313,44 @@ impl DernClient {
         password: Option<String>,
         keyfile_bytes: Option<Vec<u8>>,
         default_vault_name: Option<String>,
+        destinations: Vec<ImportDestinationChoice>,
     ) -> Result<ImportPreviewInfo> {
         let engine = self.engine().await?;
-        let batch =
+        let mut batch =
             parse_import_async(data, source, password, keyfile_bytes, default_vault_name).await?;
-        let existing = collect_existing_summaries(&engine).await?;
+        let views = readable_vaults(&engine).await?;
+        let did = &engine.identity().did;
+        let source_vaults = batch
+            .vaults
+            .iter()
+            .map(|v| ImportSourceVaultInfo {
+                name: v.name.clone(),
+                item_count: sat_u32(v.items.len()),
+                previous_vault: previous_destination(v, &views, did)
+                    .map(|p| p.vault.as_str().to_owned()),
+            })
+            .collect();
+        let target_vaults = views
+            .iter()
+            .filter(|v| can_receive_import(v, did))
+            .map(|v| ImportTargetVaultInfo {
+                reference: v.vault.to_string(),
+                name: v.name.clone(),
+            })
+            .collect();
+        route(&mut batch, &views, did, destinations)?;
+        let existing: Vec<_> = views
+            .iter()
+            .flat_map(ExistingItemSummary::from_vault_view)
+            .collect();
         let preview = build_preview(&batch, &existing);
         Ok(ImportPreviewInfo {
             source: source_code(preview.source).to_owned(),
             source_label: preview.source.label().to_owned(),
             is_plaintext_source: preview.source.is_plaintext_file(),
+            asks_destination: preview.source.is_password_manager(),
+            source_vaults,
+            target_vaults,
             planned_vaults: preview
                 .planned_vaults
                 .into_iter()
@@ -316,6 +388,8 @@ impl DernClient {
 
     /// Parses an import payload in memory and applies it into Dern vaults,
     /// creating missing vaults and uploading passkeys and encrypted attachments.
+    /// Pass the `destinations` that were previewed.
+    #[uniffi::method(default(destinations = []))]
     #[allow(clippy::too_many_arguments)] // UniFFI flat parameter list for Swift/Kotlin ergonomics.
     pub async fn apply_import(
         &self,
@@ -327,13 +401,20 @@ impl DernClient {
         duplicate_policy: ImportDuplicatePolicy,
         shared_new_vaults: bool,
         continue_on_item_error: bool,
+        destinations: Vec<ImportDestinationChoice>,
     ) -> Result<ImportApplyResult> {
         let engine = self.engine().await?;
-        let batch =
+        let mut batch =
             parse_import_async(data, source, password, keyfile_bytes, default_vault_name).await?;
+        let destinations = if destinations.is_empty() {
+            BTreeMap::new()
+        } else {
+            let views = readable_vaults(&engine).await?;
+            route(&mut batch, &views, &engine.identity().did, destinations)?
+        };
         let options = ApplyOptions {
             destination: None,
-            destinations: BTreeMap::new(),
+            destinations,
             allow_shared: false,
             duplicate_policy: duplicate_policy.into(),
             per_item_overrides: BTreeMap::new(),
@@ -399,6 +480,7 @@ impl DernClient {
             duplicate_policy,
             shared_new_vaults,
             continue_on_item_error,
+            vec![],
         )
         .await
     }
@@ -736,17 +818,36 @@ fn parse_import_sync(
     batch.map_err(map_import_error)
 }
 
-async fn collect_existing_summaries(engine: &MobileEngine) -> Result<Vec<ExistingItemSummary>> {
-    let vaults = crate::items::known_or_listed_vaults(engine).await?;
-    let mut existing = Vec::new();
-    for vref in vaults {
-        let view: VaultView = match engine.read_vault(&vref).await {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        existing.extend(ExistingItemSummary::from_vault_view(&view));
+async fn readable_vaults(engine: &MobileEngine) -> Result<Vec<VaultView>> {
+    let mut views = Vec::new();
+    for vref in crate::items::known_or_listed_vaults(engine).await? {
+        if let Ok(view) = engine.read_vault(&vref).await {
+            views.push(view);
+        }
     }
-    Ok(existing)
+    Ok(views)
+}
+
+/// Sends the vaults of `batch` where `choices` says, or leaves them as they
+/// are without any. Returns the existing destinations.
+fn route(
+    batch: &mut ImportBatch,
+    views: &[VaultView],
+    did: &str,
+    choices: Vec<ImportDestinationChoice>,
+) -> Result<BTreeMap<String, VaultRef>> {
+    if choices.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut destinations = BTreeMap::new();
+    for choice in choices {
+        let to = match choice.existing_vault {
+            Some(reference) => ImportDestination::Existing(VaultRef::parse(&reference)?),
+            None => ImportDestination::NewVault(None),
+        };
+        destinations.insert(choice.source_vault, to);
+    }
+    route_import(batch, views, did, &destinations).map_err(map_import_error)
 }
 
 fn sat_u32(n: usize) -> u32 {
@@ -980,6 +1081,7 @@ mod tests {
                 None,
                 None,
                 None,
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -987,6 +1089,32 @@ mod tests {
         assert!(preview.is_plaintext_source);
         assert_eq!(preview.conflicts.len(), 1);
         assert_eq!(preview.conflicts[0].existing_name, "Existing Service");
+
+        // The app asks where the items go; the dry run follows the answer.
+        assert!(preview.asks_destination);
+        assert_eq!(preview.source_vaults.len(), 1);
+        assert_eq!(preview.source_vaults[0].item_count, 2);
+        assert_eq!(preview.target_vaults.len(), 1);
+        for (existing_vault, conflicts) in [
+            (Some(preview.target_vaults[0].reference.clone()), 1),
+            (None, 0),
+        ] {
+            let chosen = client
+                .preview_import(
+                    csv_bytes.to_vec(),
+                    ImportSourceFormat::ApplePasswordsCsv,
+                    None,
+                    None,
+                    None,
+                    vec![ImportDestinationChoice {
+                        source_vault: preview.source_vaults[0].name.clone(),
+                        existing_vault,
+                    }],
+                )
+                .await
+                .unwrap();
+            assert_eq!(chosen.conflicts.len(), conflicts);
+        }
 
         // Exporting a backup needs the current unlock secret: the holder of
         // an unlocked phone picks the backup password, so a wrong secret or

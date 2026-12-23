@@ -1294,6 +1294,18 @@ fn core_spec(kind: &str) -> Option<(&'static str, Vec<FieldSpec>, bool)> {
             ],
             false,
         ),
+        "SsoLogin" => (
+            "An account signed in to with another one, such as GitHub or Google.",
+            vec![
+                hinted(
+                    f("provider", true, false, FieldTier::Primary),
+                    "GitHub, Google…",
+                ),
+                f("username", false, false, FieldTier::Primary),
+                hinted(f("url", false, false, FieldTier::Secondary), "https://…"),
+            ],
+            false,
+        ),
         "Note" => (
             "Free text.",
             vec![multiline(f("text", true, false, FieldTier::Primary))],

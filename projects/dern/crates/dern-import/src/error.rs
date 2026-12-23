@@ -39,8 +39,20 @@ pub enum ImportError {
         describe_rejections(.0)
     )]
     SchemaRejected(Vec<crate::model::ImportWarning>),
+    /// The import stopped part-way. The items written so far stay, and running
+    /// it again into the same vault writes the rest.
+    #[error(
+        "the import stopped after writing {written} item(s), which are saved. \
+         Import the same file into the same vault again to carry on"
+    )]
+    Interrupted {
+        /// Items written before it stopped.
+        written: usize,
+        /// What stopped it.
+        source: dern_core::Error,
+    },
     /// Error from `dern-core`.
-    #[error("core error: {0}")]
+    #[error(transparent)]
     Core(#[from] dern_core::Error),
     /// Underlying I/O error.
     #[error("I/O error: {0}")]

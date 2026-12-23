@@ -578,6 +578,14 @@ export interface ImportPreviewInput {
   vaultName?: string | null;
   itemName?: string | null;
   smartSplit?: boolean | null;
+  /** Where each source vault goes; empty until the user has chosen. */
+  destinations?: ImportDestinationInput[];
+}
+
+export interface ImportDestinationInput {
+  sourceVault: string;
+  /** Reference of the existing vault to use, or null for a new vault. */
+  existingVault: string | null;
 }
 
 export interface ImportPlannedVault {
@@ -621,6 +629,12 @@ export interface ImportItemPreview {
 export interface ImportPreview {
   previewId: string;
   source: string;
+  /** The file is another password manager's export: ask where it goes. */
+  asksDestination: boolean;
+  /** The vaults in the file, before any destination is applied. */
+  sourceVaults: Array<{ name: string; itemCount: number; previousVault: string | null }>;
+  /** The account's own unshared vaults, which the import can go into. */
+  targetVaults: Array<{ vault: string; name: string }>;
   plannedVaults: ImportPlannedVault[];
   totalItems: number;
   totalAttachments: number;

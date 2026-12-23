@@ -1,5 +1,6 @@
 package academy.rawkode.dern.transfer
 
+import academy.rawkode.dern.core.ImportDestinationChoice
 import academy.rawkode.dern.core.ImportDuplicatePolicy
 import academy.rawkode.dern.core.ImportSourceFormat
 import academy.rawkode.dern.data.BoundedBytes
@@ -90,6 +91,33 @@ class ImportViewModelTest {
         assertTrue("an unencrypted source file should be deleted", done.suggestDeletingSource)
         assertFalse(viewModel.holdsData)
         assertTrue("the imported bytes were zeroed", file.all { it == 0.toByte() })
+    }
+
+    @Test
+    fun anExportIsImportedOnlyOnceEveryVaultInItHasADestination() {
+        harness.operations.asksDestination = true
+        harness.documents.opened = BoundedBytes("export.csv", csv.copyOf())
+        viewModel.chooseFile()
+        viewModel.preview(null)
+        val preview = viewModel.state.value.preview!!
+        assertEquals(listOf("A new vault", "Home"), preview.targets.map { it.name })
+        assertFalse(viewModel.state.value.canApply)
+
+        viewModel.chooseDestination("Private", NEW_VAULT_TARGET, null)
+        assertFalse("Work has nowhere to go yet", viewModel.state.value.canApply)
+        viewModel.apply(null)
+        assertEquals(listOf("open", "preview"), harness.steps.all)
+
+        viewModel.chooseDestination("Work", preview.targets.last(), null)
+        val choices = listOf(
+            ImportDestinationChoice("Private", null),
+            ImportDestinationChoice("Work", "at:space/did:plc:me/vault/home"),
+        )
+        assertEquals("the dry run runs again", choices, harness.operations.previewDestinationsSeen)
+        assertTrue(viewModel.state.value.canApply)
+        viewModel.apply(null)
+        assertEquals(choices, harness.operations.applyDestinationsSeen)
+        assertTrue(viewModel.state.value.destinations.isEmpty())
     }
 
     @Test

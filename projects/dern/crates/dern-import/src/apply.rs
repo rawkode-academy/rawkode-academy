@@ -123,6 +123,17 @@ fn reusable_vault(view: &VaultView, source: &ImportedVault) -> bool {
     if view.name != source.name {
         return false;
     }
+    let empty = !view
+        .items()
+        .into_values()
+        .chain(view.archived_items())
+        .any(|i| !i.plaintext.kind.is_internal());
+    empty || last_import(view, source).is_some()
+}
+
+/// When the latest item in `view` that an import of `source` wrote was last
+/// written, or `None` if it has none.
+pub(crate) fn last_import(view: &VaultView, source: &ImportedVault) -> Option<u64> {
     let base = |id: &str| id.split('#').next().unwrap_or(id).to_owned();
     let ours: BTreeSet<String> = source
         .items
@@ -130,14 +141,12 @@ fn reusable_vault(view: &VaultView, source: &ImportedVault) -> bool {
         .flat_map(|i| import_source_ids(&i.plaintext))
         .map(base)
         .collect();
-    let mut items = view
-        .items()
+    view.items()
         .into_values()
         .chain(view.archived_items())
-        .filter(|i| !i.plaintext.kind.is_internal())
-        .peekable();
-    items.peek().is_none()
-        || items.any(|i| import_source_ids(&i.plaintext).any(|id| ours.contains(&base(id))))
+        .filter(|i| import_source_ids(&i.plaintext).any(|id| ours.contains(&base(id))))
+        .map(|i| i.plaintext.updated_at)
+        .max()
 }
 
 async fn preflight<N: Network, T: TrustStore, C: Clock>(
@@ -322,6 +331,66 @@ fn convert_refused_items<'a, N: Network, T: TrustStore, C: Clock>(
     Ok((batch, converted))
 }
 
+/// Takes out of `batch` the items that an earlier import wrote and that are in
+/// the destination's trash now, unless the source has a newer one in use.
+/// Returns what happened to them: nothing. Trashed items take no part in
+/// duplicate matching, so each run would otherwise write them again.
+fn leave_in_trash(
+    batch: &mut Cow<'_, ImportBatch>,
+    targets: &Destinations,
+) -> Vec<(String, String, ResolutionAction)> {
+    let mut left = Vec::new();
+    if !batch.source.is_password_manager() {
+        return left;
+    }
+    for index in 0..batch.vaults.len() {
+        let Some(target) = targets
+            .vaults
+            .get(&batch.vaults[index].name.to_ascii_lowercase())
+        else {
+            continue;
+        };
+        let trashed: BTreeMap<&str, u64> = target
+            .view
+            .trashed_items()
+            .into_iter()
+            .flat_map(|i| import_source_ids(&i.plaintext).map(|id| (id, i.plaintext.updated_at)))
+            .collect();
+        let in_use: BTreeSet<&str> = target
+            .view
+            .items()
+            .into_values()
+            .chain(target.view.archived_items())
+            .flat_map(|i| import_source_ids(&i.plaintext))
+            .collect();
+        let stays = |item: &ImportedItem| {
+            item.source_id().is_some_and(|id| {
+                !in_use.contains(id)
+                    && trashed.get(id).is_some_and(|written| {
+                        item.plaintext.deleted_at.is_some() || item.plaintext.updated_at <= *written
+                    })
+            })
+        };
+        if !batch.vaults[index].items.iter().any(stays) {
+            continue;
+        }
+        let vault = &mut batch.to_mut().vaults[index];
+        let name = vault.name.clone();
+        vault.items.retain(|item| {
+            let stay = stays(item);
+            if stay {
+                left.push((
+                    name.clone(),
+                    item.plaintext.name.clone(),
+                    ResolutionAction::Unchanged,
+                ));
+            }
+            !stay
+        });
+    }
+    left
+}
+
 /// Resolves `batch` against its destinations and checks every item to write
 /// against the destination vaults' CUE types, without writing anything.
 async fn plan<N: Network, T: TrustStore, C: Clock>(
@@ -330,13 +399,16 @@ async fn plan<N: Network, T: TrustStore, C: Clock>(
     options: &ApplyOptions,
 ) -> Result<(Destinations, ImportPlan)> {
     let targets = preflight(engine, batch, options).await?;
-    let (batch, converted) = convert_refused_items(engine, batch, &targets)?;
+    let (mut batch, converted) = convert_refused_items(engine, batch, &targets)?;
+    let in_trash = leave_in_trash(&mut batch, &targets);
     let mut resolved = resolve_import_batch(
         &batch,
         &targets.items,
         options.duplicate_policy,
         &options.per_item_overrides,
     )?;
+
+    resolved.actions.extend(in_trash);
 
     let mut rejected = Vec::new();
     for vault in &mut resolved.vaults {
@@ -577,6 +649,12 @@ fn record_batch_results(
                     WarningCode::MalformedField,
                     "skipped item rejected by vault schema",
                 ));
+            }
+            Err(e) if report.written_items > 0 => {
+                return Err(ImportError::Interrupted {
+                    written: report.written_items,
+                    source: e,
+                });
             }
             Err(e) => return Err(e.into()),
         }

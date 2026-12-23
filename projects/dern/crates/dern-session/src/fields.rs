@@ -12,6 +12,13 @@
 /// secret.
 pub const ENV_KIND: &str = "#Env";
 
+/// The item type of an account signed in to through another one.
+pub const SSO_LOGIN_KIND: &str = "#SsoLogin";
+
+/// The field that names the account an [`SSO_LOGIN_KIND`] item signs in with.
+/// Public there only: `#MedicalRecord` has a `provider` too, which is secret.
+pub const SSO_PROVIDER_FIELD: &str = "provider";
+
 /// The item type that holds a passkey.
 pub const PASSKEY_KIND: &str = "#Passkey";
 
@@ -54,7 +61,7 @@ pub fn is_secret_field(kind: &str, key: &str, specification: FieldSpecification)
         | FieldSpecification::Declared { secret: true, .. }
         | FieldSpecification::Declared { derived: true, .. } => true,
         FieldSpecification::Declared { .. } | FieldSpecification::Unknown => {
-            !is_non_secret_key(key)
+            !(is_non_secret_key(key) || kind == SSO_LOGIN_KIND && key == SSO_PROVIDER_FIELD)
         }
     }
 }
@@ -129,6 +136,18 @@ mod tests {
         ] {
             assert!(!is_secret_field("#Login", key, UNKNOWN), "{key}");
         }
+    }
+
+    #[test]
+    fn a_sign_in_provider_is_public_only_on_an_sso_login() {
+        assert!(!is_secret_field("#SsoLogin", "provider", PLAIN));
+        assert!(!is_secret_field("#SsoLogin", "provider", UNKNOWN));
+        assert!(is_secret_field(
+            "#SsoLogin",
+            "provider",
+            FieldSpecification::Open
+        ));
+        assert!(is_secret_field("#MedicalRecord", "provider", PLAIN));
     }
 
     #[test]

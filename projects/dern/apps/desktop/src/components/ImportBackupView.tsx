@@ -64,6 +64,8 @@ const IMPORT_FORMATS: Array<{ value: ImportFormat; label: string; accept: string
   { value: 'dernBackup', label: 'Dern Backup (.dern-backup)', accept: '.dern-backup' },
 ];
 
+const NEW_VAULT = 'new';
+
 function arrayBufferToBase64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
   let bin = '';
@@ -111,6 +113,9 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
   const [smartSplit, setSmartSplit] = useState(true);
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [defaultPolicy, setDefaultPolicy] = useState<ImportConflictPolicy>('rename');
+  // Where each vault in the file goes, by its name there: a vault reference,
+  // or NEW_VAULT. Missing until the user chooses.
+  const [targets, setTargets] = useState<Record<string, string>>({});
   const [overrides, setOverrides] = useState<Record<string, ImportConflictPolicy>>({});
   const [newVaultPersonal, setNewVaultPersonal] = useState(true);
   const [continueOnError, setContinueOnError] = useState(false);
@@ -151,7 +156,7 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
     setKeyfileB64(arrayBufferToBase64(buf));
   }
 
-  async function handleRunPreview() {
+  async function handleRunPreview(chosen: Record<string, string> = {}) {
     if (!fileB64) {
       setError('Select an import file first.');
       return;
@@ -168,14 +173,32 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
         vaultName,
         itemName,
         smartSplit,
+        destinations: Object.entries(chosen).map(([sourceVault, target]) => ({
+          sourceVault,
+          existingVault: target === NEW_VAULT ? null : target,
+        })),
       });
+      // The earlier dry run is still staged: drop it.
+      if (preview) await onCancelImport(preview.previewId);
       setPreview(res);
+      setTargets(chosen);
       setOverrides({});
     } catch (err) {
+      // What is staged may not match the choices any more: ask again.
+      setTargets({});
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
+  }
+
+  // The duplicates depend on the destinations, so once every vault has one
+  // the dry run runs again.
+  function handleChooseTarget(sourceVault: string, target: string) {
+    if (!preview) return;
+    const chosen = { ...targets, [sourceVault]: target };
+    setTargets(chosen);
+    if (preview.sourceVaults.every((v) => chosen[v.name])) void handleRunPreview(chosen);
   }
 
   async function handleCommit() {
@@ -292,6 +315,10 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
     }
   }
 
+  const needsTarget =
+    preview !== null &&
+    preview.asksDestination &&
+    preview.sourceVaults.some((v) => !targets[v.name]);
   const activeFormatSpec = IMPORT_FORMATS.find((f) => f.value === format);
   const needsPassword = format === 'kdbx' || format === 'dernBackup';
   const supportsVaultTarget =
@@ -482,6 +509,36 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
                 <span>{preview.securityReminder}</span>
               </div>
 
+              {preview.asksDestination &&
+                preview.sourceVaults.map((v) => (
+                  <div key={v.name}>
+                    <label
+                      htmlFor={`import-target-${v.name}`}
+                      style={{ fontSize: 11, color: 'var(--text-secondary)', display: 'block', marginBottom: 4 }}
+                    >
+                      Import "{v.name}" ({v.itemCount} items) into
+                    </label>
+                    <select
+                      id={`import-target-${v.name}`}
+                      className="select"
+                      disabled={busy}
+                      value={targets[v.name] ?? ''}
+                      onChange={(e) => handleChooseTarget(v.name, e.target.value)}
+                    >
+                      <option value="" disabled>
+                        Choose a vault
+                      </option>
+                      <option value={NEW_VAULT}>A new vault</option>
+                      {preview.targetVaults.map((t) => (
+                        <option key={t.vault} value={t.vault}>
+                          {t.name}
+                          {t.vault === v.previousVault && ' (imported here before, updates those items)'}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ))}
+
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 {preview.plannedVaults.map((v) => (
                   <span key={v.name} className="pill info">
@@ -591,7 +648,7 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={busy}
+                  disabled={busy || needsTarget}
                   onClick={() => void handleCommit()}
                 >
                   <CheckCircle2 size={14} />

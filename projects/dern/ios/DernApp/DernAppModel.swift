@@ -1579,7 +1579,8 @@ public final class DernAppModel {
         source: ImportSourceFormat,
         password: String?,
         keyfileBytes: Data?,
-        defaultVaultName: String?
+        defaultVaultName: String?,
+        destinations: [ImportDestinationChoice] = []
     ) async {
         importApplyResult = nil
         await performBusyAction {
@@ -1588,7 +1589,8 @@ public final class DernAppModel {
                 source: source,
                 password: password,
                 keyfileBytes: keyfileBytes,
-                defaultVaultName: defaultVaultName
+                defaultVaultName: defaultVaultName,
+                destinations: destinations
             )
         }
     }
@@ -1601,7 +1603,8 @@ public final class DernAppModel {
         defaultVaultName: String?,
         duplicatePolicy: ImportDuplicatePolicy,
         sharedNewVaults: Bool,
-        continueOnItemError: Bool
+        continueOnItemError: Bool,
+        destinations: [ImportDestinationChoice] = []
     ) async {
         await performBusyAction {
             let res = try await client.applyImport(
@@ -1612,7 +1615,8 @@ public final class DernAppModel {
                 defaultVaultName: defaultVaultName,
                 duplicatePolicy: duplicatePolicy,
                 sharedNewVaults: sharedNewVaults,
-                continueOnItemError: continueOnItemError
+                continueOnItemError: continueOnItemError,
+                destinations: destinations
             )
             importApplyResult = res
             importPreview = nil

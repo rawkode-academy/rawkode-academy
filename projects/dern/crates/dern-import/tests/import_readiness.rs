@@ -13,7 +13,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use dern_core::encoding::Bytes;
 use dern_core::engine::{Engine, PERSONAL_SKEY, RichItemInput};
-use dern_core::item::{CustomFieldKind, ItemPlaintext, ItemType, UrlMatchMode};
+use dern_core::item::{
+    CustomField, CustomFieldKind, CustomSection, ItemPlaintext, ItemType, UrlMatchMode,
+};
 use dern_core::nsid;
 use dern_core::passkey::{PasskeyCreateRequest, create_credential};
 use dern_core::ports::SystemClock;
@@ -634,6 +636,257 @@ async fn items_a_strict_vault_refuses_become_notes_and_a_rerun_adds_nothing() {
         .unwrap();
     assert_eq!(again.written_items, 0);
     assert_eq!(again.unchanged_items, 3);
+}
+
+#[tokio::test]
+async fn sign_in_with_another_account_needs_no_password() {
+    let login = |uuid: &str, title: &str, value: serde_json::Value| {
+        serde_json::json!({
+            "uuid": uuid, "categoryUuid": "001",
+            "overview": { "title": title, "url": "https://app.example" },
+            "details": {
+                "loginFields": [{ "designation": "username", "value": "alice" }],
+                "sections": [{ "fields": [{ "title": "sign in with", "value": value }] }]
+            }
+        })
+    };
+    let mut both = login(
+        "both",
+        "Both",
+        serde_json::json!({ "ssoLogin": { "provider": "google" } }),
+    );
+    both["details"]["password"] = "pw".into();
+    let archive = onepux(&[
+        login(
+            "object",
+            "Object",
+            serde_json::json!({ "ssoLogin": { "provider": "github", "item": null } }),
+        ),
+        login("text", "Text", serde_json::json!({ "ssoLogin": "google" })),
+        login("plain", "Plain", serde_json::json!({ "string": "Acme ID" })),
+        login(
+            "linked",
+            "Linked",
+            serde_json::json!({ "ssoLogin": { "provider": "apple", "item": { "itemUuid": "abc" } } }),
+        ),
+        both,
+        login(
+            "odd",
+            "Odd",
+            serde_json::json!({ "ssoLogin": { "surprise": "hidden-value" } }),
+        ),
+    ]);
+    let batch = import_1pux(&archive).unwrap();
+    for (name, provider) in [
+        ("Object", "GitHub"),
+        ("Text", "Google"),
+        ("Plain", "Acme ID"),
+        ("Linked", "Apple"),
+    ] {
+        let pt = &item(&batch, name).plaintext;
+        assert_eq!(pt.kind.as_str(), "#SsoLogin", "{name}");
+        assert_eq!(pt.fields["provider"], provider);
+        assert_eq!(pt.fields["username"], "alice");
+        assert!(pt.fields["url"].starts_with("https://app.example"));
+    }
+    // Only the source identity: the provider is not kept twice.
+    assert_eq!(item(&batch, "Object").plaintext.sections.len(), 1);
+    assert!(
+        kept_values(&item(&batch, "Linked").plaintext)["sign in with"]
+            .0
+            .contains("abc")
+    );
+
+    // One with a password stays a login, and still says how to sign in.
+    let both = &item(&batch, "Both").plaintext;
+    assert_eq!(both.kind.as_str(), "#Login");
+    assert_eq!(custom(both, "sign in with").0, "Google");
+
+    // A shape nobody has described is kept and reported without its value.
+    let odd = &item(&batch, "Odd").plaintext;
+    assert_eq!(odd.kind.as_str(), "#Login");
+    assert!(kept_values(odd)["sign in with"].0.contains("hidden-value"));
+    let warned: Vec<_> = batch
+        .warnings
+        .iter()
+        .map(|w| w.item_name.as_deref().unwrap())
+        .collect();
+    assert_eq!(warned, ["Odd", "Odd"]);
+    assert!(batch.warnings[0].message.contains("surprise"));
+    assert!(
+        batch
+            .warnings
+            .iter()
+            .all(|w| !w.message.contains("hidden-value"))
+    );
+
+    // A vault with the core types takes them as they are.
+    let net = MemoryNetwork::new();
+    let engine = make_engine(&net, "did:plc:alice").await;
+    let personal = strict_personal_vault(&engine).await;
+    apply_import(&engine, &batch, &ApplyOptions::default())
+        .await
+        .unwrap();
+    let stored = engine.get_item(&personal, "Object").await.unwrap();
+    assert_eq!(stored.plaintext.kind.as_str(), "#SsoLogin");
+    assert_eq!(stored.plaintext.fields["provider"], "GitHub");
+}
+
+/// A login in an export, last changed at `updated`.
+fn dated_login(uuid: &str, title: &str, password: &str, updated: u64) -> serde_json::Value {
+    serde_json::json!({
+        "uuid": uuid, "categoryUuid": "001", "createdAt": 1, "updatedAt": updated,
+        "overview": { "title": title },
+        "details": {
+            "notesPlain": format!("notes of {password}"),
+            "loginFields": [
+                { "designation": "username", "value": "alice" },
+                { "designation": "password", "value": password }
+            ],
+            "sections": [{ "title": "Extra", "fields": [
+                { "title": "hint", "value": { "string": format!("hint of {password}") } }
+            ] }]
+        }
+    })
+}
+
+#[tokio::test]
+async fn importing_again_updates_what_changed_at_the_source_and_nothing_else() {
+    const FUTURE: u64 = 4_000_000_000;
+    let net = MemoryNetwork::new();
+    let engine = make_engine(&net, "did:plc:alice").await;
+    let personal = strict_personal_vault(&engine).await;
+    let options = ApplyOptions::default();
+    let mut trashed = dated_login("trash", "Trashed", "t", 5);
+    trashed["state"] = "trashed".into();
+    let first = onepux(&[
+        dated_login("same", "Same", "same-1", 5),
+        dated_login("edited", "Edited", "edited-1", 5),
+        dated_login("newer", "Newer", "newer-1", 5),
+        trashed.clone(),
+    ]);
+    let first = import_1pux(&first).unwrap();
+    apply_import(&engine, &first, &options).await.unwrap();
+
+    // Edited in Dern after the import.
+    let mut input = import_1pux(&onepux(&[dated_login("x", "Edited", "in-dern", 5)])).unwrap();
+    let mut mine = input.vaults[0].items.remove(0);
+    let stored = engine
+        .get_item(&personal, "Edited")
+        .await
+        .unwrap()
+        .plaintext;
+    mine.plaintext.sections.clone_from(&stored.sections);
+    engine
+        .put_rich_item(&personal, mine.to_rich_item_input().unwrap())
+        .await
+        .unwrap();
+
+    let second = onepux(&[
+        dated_login("same", "Same", "same-1", 5),
+        dated_login("edited", "Edited", "edited-1", 5),
+        dated_login("newer", "Newer", "newer-2", FUTURE),
+        dated_login("added", "Added", "added-1", 5),
+        trashed,
+    ]);
+    let second = import_1pux(&second).unwrap();
+    let names = async || {
+        let view = engine.open_vault(&personal).await.unwrap();
+        view.items()
+            .keys()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    let before = names().await.len();
+    let report = apply_import(&engine, &second, &options).await.unwrap();
+    assert_eq!(
+        (
+            report.written_items,
+            report.merged_items,
+            report.unchanged_items
+        ),
+        (2, 1, 3)
+    );
+    assert_eq!(names().await.len(), before + 1, "no copies");
+
+    let get = async |name: &str| engine.get_item(&personal, name).await.unwrap().plaintext;
+    assert_eq!(get("Edited").await.fields["password"], "in-dern");
+    let newer = get("Newer").await;
+    assert_eq!(newer.fields["password"], "newer-2");
+    assert_eq!(newer.notes.as_deref(), Some("notes of newer-2"));
+    assert_eq!(custom(&newer, "hint").0, "hint of newer-2");
+    assert_eq!(kept_values(&newer)["hint"].0, "hint of newer-2");
+    assert_eq!(newer.past_passwords[0].value, "newer-1");
+
+    let view = engine.open_vault(&personal).await.unwrap();
+    assert_eq!(view.trashed_items().len(), 1, "trash does not grow");
+
+    // Deleted in Dern: an import does not bring it back.
+    engine.trash_item(&personal, "Same").await.unwrap();
+    let again = apply_import(&engine, &second, &options).await.unwrap();
+    assert!(engine.get_item(&personal, "Same").await.is_err());
+    assert_eq!(again.unchanged_items + again.merged_items, 5);
+
+    let skip = ApplyOptions {
+        duplicate_policy: DuplicatePolicy::Skip,
+        ..ApplyOptions::default()
+    };
+    let skipped = apply_import(&engine, &second, &skip).await.unwrap();
+    assert_eq!(skipped.written_items, 0);
+}
+
+#[tokio::test]
+async fn importing_again_turns_a_login_without_a_password_into_an_sso_login() {
+    let net = MemoryNetwork::new();
+    let engine = make_engine(&net, "did:plc:alice").await;
+    let personal = strict_personal_vault(&engine).await;
+    let options = ApplyOptions::default();
+    let archive = onepux(&[serde_json::json!({
+        "uuid": "sso", "categoryUuid": "001", "updatedAt": 5,
+        "overview": { "title": "Neon", "url": "https://neon.example" },
+        "details": {
+            "loginFields": [{ "designation": "username", "value": "alice" }],
+            "sections": [{ "fields": [
+                { "title": "sign in with", "value": { "ssoLogin": { "provider": "github" } } }
+            ] }]
+        }
+    })]);
+    let batch = import_1pux(&archive).unwrap();
+
+    // What an importer that did not know `#SsoLogin` wrote: a note, as the
+    // vault refuses a login without a password.
+    let mut old = batch.clone();
+    let pt = &mut old.vaults[0].items[0].plaintext;
+    pt.kind = ItemType::parse("#Login").unwrap();
+    pt.fields.remove("provider");
+    pt.tags.push("mine".into());
+    pt.sections.insert(
+        0,
+        CustomSection {
+            title: "Details".into(),
+            fields: vec![CustomField {
+                label: "sign in with".into(),
+                value: r#"{"provider":"github"}"#.into(),
+                kind: CustomFieldKind::Text,
+            }],
+        },
+    );
+    apply_import(&engine, &old, &options).await.unwrap();
+    let note = engine.get_item(&personal, "Neon").await.unwrap();
+    assert_eq!(note.plaintext.kind.as_str(), "#Note");
+
+    let report = apply_import(&engine, &batch, &options).await.unwrap();
+    assert_eq!((report.written_items, report.merged_items), (1, 1));
+    let sso = engine.get_item(&personal, "Neon").await.unwrap().plaintext;
+    assert_eq!(sso.kind.as_str(), "#SsoLogin");
+    assert_eq!(sso.fields["provider"], "GitHub");
+    assert_eq!(sso.fields["username"], "alice");
+    assert_eq!(sso.tags, ["mine"]);
+    assert!(!kept_values(&sso).contains_key("sign in with"));
+    assert!(!kept_values(&sso).contains_key("username"));
+
+    let again = apply_import(&engine, &batch, &options).await.unwrap();
+    assert_eq!((again.written_items, again.unchanged_items), (0, 1));
 }
 
 #[tokio::test]

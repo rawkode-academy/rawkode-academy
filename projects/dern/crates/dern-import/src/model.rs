@@ -113,6 +113,25 @@ impl ImportSource {
         !matches!(self, Self::KeePassKdbx | Self::DernBackup)
     }
 
+    /// `true` for an export of another password manager or a browser, whose
+    /// vaults the user should be asked to place, rather than developer
+    /// secrets, passkeys or Dern's own backup.
+    #[must_use]
+    pub const fn is_password_manager(self) -> bool {
+        match self {
+            Self::OnePassword1Pux
+            | Self::OnePasswordCsv
+            | Self::BitwardenJson
+            | Self::BitwardenCsv
+            | Self::KeePassKdbx
+            | Self::ApplePasswordsCsv
+            | Self::ChromeCsv
+            | Self::EdgeCsv
+            | Self::FirefoxCsv => true,
+            Self::DotEnv | Self::JsonSecrets | Self::FidoCxf | Self::DernBackup => false,
+        }
+    }
+
     /// Human-readable label for previews and warnings.
     #[must_use]
     pub const fn label(self) -> &'static str {
