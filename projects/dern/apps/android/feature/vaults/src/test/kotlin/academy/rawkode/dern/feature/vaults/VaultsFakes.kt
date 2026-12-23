@@ -39,6 +39,7 @@ fun searchItem(
     archived: Boolean = false,
     trashed: Boolean = false,
     itemId: String = "id-$name",
+    username: String? = null,
 ) = SearchItemSummary(
     vault = vault,
     itemId = itemId,
@@ -51,6 +52,7 @@ fun searchItem(
     trashed = trashed,
     hasTotp = false,
     updatedAt = 0u,
+    username = username,
 )
 
 fun itemSummary(
@@ -58,6 +60,7 @@ fun itemSummary(
     favorite: Boolean = false,
     archived: Boolean = false,
     trashed: Boolean = false,
+    username: String? = null,
 ) = ItemSummary(
     itemId = "id-$name",
     name = name,
@@ -71,6 +74,7 @@ fun itemSummary(
     hasPasskey = false,
     updatedAt = 0u,
     deletedAt = if (trashed) 1u else null,
+    username = username,
 )
 
 fun itemDetail(input: RichItemInput, vault: String, itemId: String) = ItemDetail(

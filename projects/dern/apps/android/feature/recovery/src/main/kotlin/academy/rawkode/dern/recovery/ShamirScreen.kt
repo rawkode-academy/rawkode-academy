@@ -12,6 +12,7 @@ import academy.rawkode.dern.ui.qr.QrCode
 import academy.rawkode.dern.ui.text.SecretTextField
 import academy.rawkode.dern.ui.text.SecretValueText
 import academy.rawkode.dern.ui.text.rememberSecretFieldState
+import academy.rawkode.dern.ui.theme.mono
 import academy.rawkode.dern.ui.window.DernAlertDialog
 import academy.rawkode.dern.ui.window.LocalSnackbarHostState
 import androidx.compose.foundation.layout.Arrangement
@@ -38,7 +39,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -163,8 +163,7 @@ private fun SplitShares(split: SplitShares, viewModel: ShamirViewModel) {
         )
         Text(
             "Split ${split.fingerprint}",
-            fontFamily = FontFamily.Monospace,
-            style = MaterialTheme.typography.bodySmall,
+            style = MaterialTheme.typography.bodySmall.mono(),
         )
         for (share in split.shares) {
             DernGroup {

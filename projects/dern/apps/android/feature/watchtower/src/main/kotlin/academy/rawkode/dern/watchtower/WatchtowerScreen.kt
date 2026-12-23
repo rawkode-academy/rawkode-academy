@@ -10,7 +10,6 @@ import academy.rawkode.dern.ui.components.CalloutTone
 import academy.rawkode.dern.ui.components.DernGroup
 import academy.rawkode.dern.ui.components.DernRow
 import academy.rawkode.dern.ui.components.EmptyState
-import academy.rawkode.dern.ui.components.GroupGap
 import academy.rawkode.dern.ui.components.RowIcon
 import academy.rawkode.dern.ui.components.SwitchRow
 import academy.rawkode.dern.ui.components.groupShape
@@ -112,7 +111,6 @@ fun WatchtowerScreen(
     LazyColumn(
         modifier = modifier.fillMaxSize().testTag(WatchtowerTags.SCREEN),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(GroupGap),
     ) {
         item {
             Box(Modifier.fillMaxWidth().height(4.dp)) {
@@ -358,8 +356,7 @@ private fun FindingRow(
                     "medium" -> DernIcons.Warning
                     else -> DernIcons.Info
                 },
-                container = color.copy(alpha = 0.16f),
-                content = color,
+                tint = color,
             )
         },
         below = {

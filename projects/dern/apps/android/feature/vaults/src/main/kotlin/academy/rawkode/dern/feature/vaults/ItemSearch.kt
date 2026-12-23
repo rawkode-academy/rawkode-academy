@@ -5,10 +5,10 @@ import java.util.Locale
 
 /**
  * The quick search, in memory: an item matches when every word of the
- * query appears, ignoring case, in its name, its type, a tag or a URL. The
- * index is read from Rust once (`searchItems("")`) and after each change,
- * so typing never calls Rust. Items in Trash are never hits; archived ones
- * are, as in the Flutter app.
+ * query appears, ignoring case, in its name, its type, a tag, a URL or its
+ * user name. The index is read from Rust once (`searchItems("")`) and after
+ * each change, so typing never calls Rust. Items in Trash are never hits;
+ * archived ones are.
  */
 object ItemSearch {
     /** The hits for [query] in [index]; an empty list for a blank query. */
@@ -25,5 +25,6 @@ object ItemSearch {
         name.lowercase(Locale.ROOT).contains(word) ||
             kind.lowercase(Locale.ROOT).contains(word) ||
             tags.any { it.lowercase(Locale.ROOT).contains(word) } ||
-            urls.any { it.lowercase(Locale.ROOT).contains(word) }
+            urls.any { it.lowercase(Locale.ROOT).contains(word) } ||
+            username?.lowercase(Locale.ROOT)?.contains(word) == true
 }

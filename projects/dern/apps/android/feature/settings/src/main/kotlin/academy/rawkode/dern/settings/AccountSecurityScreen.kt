@@ -13,6 +13,7 @@ import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.icons.ItemIcon
 import academy.rawkode.dern.ui.reauthentication.ReauthenticationDialog
 import academy.rawkode.dern.ui.text.CopyButton
+import academy.rawkode.dern.ui.theme.mono
 import academy.rawkode.dern.ui.window.ConfirmDialog
 import academy.rawkode.dern.ui.window.LocalSnackbarHostState
 import androidx.compose.foundation.layout.Arrangement
@@ -36,7 +37,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -287,8 +287,7 @@ private fun TrustAnchorSection(state: AccountSecurityUiState, viewModel: Account
             below = {
                 Text(
                     state.trustAnchor ?: "—",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodyMedium.mono(),
                     modifier = Modifier.padding(top = 4.dp),
                 )
             },
@@ -308,8 +307,7 @@ private fun DangerZone(onOpenPurge: () -> Unit) {
             leading = {
                 RowIcon(
                     DernIcons.Delete,
-                    container = MaterialTheme.colorScheme.errorContainer,
-                    content = MaterialTheme.colorScheme.onErrorContainer,
+                    tint = MaterialTheme.colorScheme.error,
                 )
             },
         )

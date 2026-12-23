@@ -14,6 +14,7 @@ import academy.rawkode.dern.ui.text.SecretValueText
 import academy.rawkode.dern.ui.text.TechnicalTextField
 import academy.rawkode.dern.ui.text.rememberSecretFieldState
 import academy.rawkode.dern.ui.theme.LocalDernSemanticColors
+import academy.rawkode.dern.ui.theme.mono
 import academy.rawkode.dern.ui.window.ConfirmDialog
 import academy.rawkode.dern.ui.window.LocalSnackbarHostState
 import androidx.compose.foundation.horizontalScroll
@@ -55,7 +56,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -168,8 +168,7 @@ private fun OutputCard(state: GeneratorUiState, onEvent: (GeneratorEvent) -> Uni
                 output.kind.isSshKey -> SshKeyOutput(output, onEvent)
                 else -> Text(
                     text = readable(output.value),
-                    fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.headlineSmall,
+                    style = MaterialTheme.typography.headlineSmall.mono(),
                     // Room for two lines, so the buttons stay put while the length changes.
                     modifier = Modifier.heightIn(min = 64.dp),
                 )
@@ -213,8 +212,7 @@ private fun SshKeyOutput(output: GeneratedOutput, onEvent: (GeneratorEvent) -> U
         }
         Text(
             text = output.publicKey.orEmpty(),
-            fontFamily = FontFamily.Monospace,
-            style = MaterialTheme.typography.bodySmall,
+            style = MaterialTheme.typography.bodySmall.mono(),
             maxLines = 4,
             overflow = TextOverflow.Ellipsis,
         )
@@ -410,7 +408,7 @@ private fun History(entries: List<HistoryEntry>, onEvent: (GeneratorEvent) -> Un
                         // Masked, with a mask that does not give the length away.
                         Text(
                             text = SECRET_MASK,
-                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.bodyLarge.mono(),
                             modifier = Modifier.semantics { password() },
                         )
                     },

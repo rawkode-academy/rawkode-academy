@@ -1,11 +1,14 @@
 package academy.rawkode.dern.ui.icons
 
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -53,6 +56,20 @@ class ItemIconTest {
         compose.onNodeWithText("B").assertExists()
         compose.onNodeWithText("M").assertExists()
         compose.onNodeWithTag(ITEM_ICON_IMAGE_TAG).assertDoesNotExist()
+    }
+
+    @Test
+    fun everyTileIsReadableInLightAndDark() {
+        for (dark in listOf(false, true)) {
+            for (primary in listOf(Color(0xFF3A6EA5), Color(0xFFB3261E), Color(0xFF7DD3B8))) {
+                for (hue in 0 until 360 step 15) {
+                    val (container, content) = tileColors(hue.toFloat(), primary, dark)
+                    val lighter = maxOf(container.luminance(), content.luminance()) + 0.05f
+                    val darker = minOf(container.luminance(), content.luminance()) + 0.05f
+                    assertTrue("hue $hue, dark $dark", lighter / darker >= 4.5f)
+                }
+            }
+        }
     }
 
     @Test

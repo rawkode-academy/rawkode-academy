@@ -1,7 +1,6 @@
 package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.ui.components.DernRow
-import academy.rawkode.dern.ui.components.GroupGap
 import academy.rawkode.dern.ui.components.GroupPanel
 import academy.rawkode.dern.ui.components.SectionHeader
 import academy.rawkode.dern.ui.components.groupShape
@@ -99,7 +98,6 @@ internal fun ItemHistorySheet(history: HistoryState, actions: ItemDetailActions)
             }
             LazyColumn(
                 contentPadding = PaddingValues(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(GroupGap),
             ) {
                 itemsIndexed(history.versions, key = { _, it -> it.version.toString() }) { index, version ->
                     VersionRow(

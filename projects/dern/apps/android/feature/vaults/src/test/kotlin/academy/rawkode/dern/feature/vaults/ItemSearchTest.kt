@@ -4,10 +4,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** The in-memory quick search over names, types, tags and URLs. */
+/** The in-memory quick search over names, types, tags, URLs and user names. */
 class ItemSearchTest {
     private val index = listOf(
-        searchItem("GitHub", urls = listOf("https://github.com/login")),
+        searchItem("GitHub", urls = listOf("https://github.com/login"), username = "Sam@example.com"),
         searchItem("Bank of Example", kind = "#CreditCard", tags = listOf("finance")),
         searchItem("Archived bank", tags = listOf("finance"), archived = true),
         searchItem("Trashed bank", tags = listOf("finance"), trashed = true),
@@ -29,6 +29,11 @@ class ItemSearchTest {
         assertEquals(listOf("Bank of Example"), names("creditcard"))
         assertEquals(listOf("Home Wi-Fi"), names("wifi"))
         assertEquals(listOf("Bank of Example", "Archived bank"), names("finance"))
+    }
+
+    @Test
+    fun aUserNameIsAHit() {
+        assertEquals(listOf("GitHub"), names("sam@"))
     }
 
     @Test

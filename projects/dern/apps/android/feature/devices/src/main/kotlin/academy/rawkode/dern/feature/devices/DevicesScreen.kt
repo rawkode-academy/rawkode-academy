@@ -18,6 +18,7 @@ import academy.rawkode.dern.ui.reauthentication.ReauthenticationDialog
 import academy.rawkode.dern.ui.text.CopyButton
 import academy.rawkode.dern.ui.text.SecretValueText
 import academy.rawkode.dern.ui.text.TechnicalTextField
+import academy.rawkode.dern.ui.theme.mono
 import academy.rawkode.dern.ui.window.ConfirmDialog
 import academy.rawkode.dern.ui.window.DernAlertDialog
 import academy.rawkode.dern.ui.window.DernDropdownMenu
@@ -55,7 +56,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -481,8 +481,7 @@ private fun SponsorPanel(sponsor: SponsorUi, busy: Boolean, actions: DevicesActi
                     Text("Pairing code", style = MaterialTheme.typography.labelMedium)
                     Text(
                         sponsor.code.orEmpty(),
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.headlineMedium.mono(),
                         modifier = Modifier.testTag(DevicesTags.PAIRING_CODE),
                     )
                     Text("Approve only if the new device shows exactly this code.")

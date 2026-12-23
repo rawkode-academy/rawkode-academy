@@ -4,6 +4,7 @@ import academy.rawkode.dern.ui.text.SecretTextField
 import academy.rawkode.dern.ui.text.TechnicalTextField
 import academy.rawkode.dern.ui.text.TypedConfirmationField
 import academy.rawkode.dern.ui.text.rememberSecretFieldState
+import academy.rawkode.dern.ui.theme.mono
 import academy.rawkode.dern.ui.window.DernAlertDialog
 import academy.rawkode.dern.ui.window.DernBottomSheet
 import androidx.activity.compose.BackHandler
@@ -36,7 +37,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -248,7 +248,7 @@ private fun PlanCard(plan: PurgePlan) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             // Not selectable: the user types it to confirm.
-            Text(plan.did, fontFamily = FontFamily.Monospace)
+            Text(plan.did, style = MaterialTheme.typography.bodyLarge.mono())
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
             CountRow("Public Dern records", plan.publicRecords)
             CountRow("Owned vault spaces", plan.vaultSpaces)

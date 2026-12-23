@@ -2,7 +2,6 @@ package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.ui.components.EmptyState
-import academy.rawkode.dern.ui.components.GroupGap
 import academy.rawkode.dern.ui.components.ScreenBar
 import academy.rawkode.dern.ui.components.SectionHeader
 import academy.rawkode.dern.ui.components.groupShape
@@ -190,7 +189,6 @@ private fun ItemList(
         modifier = Modifier.fillMaxSize().testTag(VaultItemsTexts.LIST_TAG),
         // Room for the New item button under the last row.
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
-        verticalArrangement = Arrangement.spacedBy(GroupGap),
     ) {
         for ((letter, rows) in sections) {
             if (letter != null) {
@@ -218,7 +216,13 @@ private fun ItemRowView(
         itemId = row.itemId,
         name = row.name,
         kind = row.kind,
-        subtitle = itemSubtitle(row.kind, row.site, row.vaultName, "Needs rotation".takeIf { row.needsRotation }),
+        subtitle = itemSubtitle(
+            row.kind,
+            row.username,
+            row.site,
+            row.vaultName,
+            "Needs rotation".takeIf { row.needsRotation },
+        ),
         websiteIcon = websiteIcon,
         shape = shape,
         favorite = row.favorite && !row.trashed,

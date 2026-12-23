@@ -19,6 +19,7 @@ import academy.rawkode.dern.ui.icons.ItemIcon
 import academy.rawkode.dern.ui.icons.itemKindLabel
 import academy.rawkode.dern.ui.text.CopyButton
 import academy.rawkode.dern.ui.text.SecretValueText
+import academy.rawkode.dern.ui.theme.mono
 import academy.rawkode.dern.ui.window.ConfirmDialog
 import academy.rawkode.dern.ui.window.DernDropdownMenu
 import academy.rawkode.dern.ui.window.LocalSnackbarHostState
@@ -60,7 +61,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -487,8 +487,7 @@ private fun TotpCodeView(label: String, code: TotpDisplay?, onCopy: () -> Unit) 
             code.code == null -> Text(ItemDetailTexts.INVALID_TOTP, color = MaterialTheme.colorScheme.error)
             else -> Text(
                 code.code.chunked(3).joinToString(" "),
-                fontFamily = FontFamily.Monospace,
-                style = MaterialTheme.typography.titleLarge,
+                style = MaterialTheme.typography.titleLarge.mono(),
                 color = MaterialTheme.colorScheme.primary,
             )
         }

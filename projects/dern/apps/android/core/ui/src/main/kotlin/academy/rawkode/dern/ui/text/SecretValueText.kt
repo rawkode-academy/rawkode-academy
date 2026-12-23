@@ -3,6 +3,7 @@ package academy.rawkode.dern.ui.text
 import academy.rawkode.dern.ui.components.LabelledValue
 import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.secure.LocalWindowProtection
+import academy.rawkode.dern.ui.theme.mono
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -17,8 +18,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.password
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 
@@ -87,8 +88,7 @@ fun SecretValueText(
         Text(
             text = if (revealed) value else SECRET_MASK,
             // Dots in the monospace face are spread too far apart.
-            fontFamily = if (revealed) FontFamily.Monospace else null,
-            style = MaterialTheme.typography.bodyLarge,
+            style = MaterialTheme.typography.bodyLarge.run { if (revealed) mono() else copy(letterSpacing = 1.sp) },
             modifier = Modifier.semantics { if (!revealed) password() },
         )
     }
