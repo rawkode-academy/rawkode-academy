@@ -37,8 +37,8 @@ let _env = {
 
 let _rust = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "crates/**", "lexicons/**", "cue/**", "scripts/**", "flake.nix", "flake.lock"]
 
-// Pull request jobs run code anyone with write access can change, so the pipelines
-// beside pullRequest get the same read-only token.
+// Pull request jobs run code anyone with write access can change, so they get a read-only
+// token.
 let _readOnly = {
 	provider: github: permissions: {
 		contents: "read"
@@ -60,18 +60,6 @@ let _onPullRequestAndMain = {
 // The checks are quick; the workspace's tests and the end-to-end suites take the longest, so
 // each gets a job (workflow) of its own and the three run side by side.
 ci: pipelines: {
-	pullRequest: {
-		when: pullRequest: true
-		tasks: [_t.rust, _t.extensions, _t.web, _t.docs]
-	}
-	default: {
-		when: {
-			branch:        ["main"]
-			defaultBranch: true
-			manual:        true
-		}
-		tasks: [_t.rust, _t.extensions, _t.web, _t.docs]
-	}
 	integration: _readOnly & _onPullRequestAndMain & {
 		tasks: [_t.integration]
 	}
@@ -85,8 +73,8 @@ ci: pipelines: {
 		when: branch: ["main"]
 		tasks: [_t.image]
 	}
-	// The quick checks on Tartan CI, beside GitHub's until they have proved themselves. Then
-	// main requires them (`checks` in the repository's tartan.cue) and GitHub's go.
+	// The quick checks, on Tartan CI. Main requires them (`checks` in the repository's
+	// tartan.cue).
 	test: {
 		providers: ["tartan"]
 		tasks: [_t.rust, _t.extensions, _t.web, _t.docs]
