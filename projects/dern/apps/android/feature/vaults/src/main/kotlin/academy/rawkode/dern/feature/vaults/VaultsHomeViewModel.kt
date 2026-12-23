@@ -406,7 +406,8 @@ class VaultsHomeViewModel(
             // the sign-in expired).
             if (!locked && lockEpoch.value == openedEpoch) {
                 mutableState.update { it.copy(loaded = true, unchecked = true) }
-                fail(e)
+                // [VaultsHomeUiState.unchecked] says as much for as long as it is true.
+                if (e !is DernFailure.Unreachable) fail(e)
             }
         }
     }

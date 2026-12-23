@@ -38,6 +38,18 @@ class DernFailureTest {
     }
 
     @Test
+    fun aServerThatCannotBeReachedIsSaidInPlainWords() {
+        val failure = DernException.Failed(
+            "network error: com.atproto.space.listSpaces: error sending request for url (https://pds.example/xrpc)",
+        ).toFailure(ErrorRedaction.None)
+        assertTrue(failure is DernFailure.Unreachable)
+        assertFalse(failure.userMessage.contains("https://"))
+
+        val refused = DernException.Failed("rollback detected for vault").toFailure(ErrorRedaction.None)
+        assertEquals("rollback detected for vault", refused.userMessage)
+    }
+
+    @Test
     fun otherExceptionsNeverShowTheirText() {
         val failure = IllegalStateException("token=abc123").toFailure(ErrorRedaction.None)
         assertTrue(failure is DernFailure.Failed)

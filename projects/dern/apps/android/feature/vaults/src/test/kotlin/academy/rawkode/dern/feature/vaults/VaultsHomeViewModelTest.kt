@@ -136,7 +136,7 @@ class VaultsHomeViewModelTest {
         val card = searchItem("Card", kind = "#CreditCard")
 
         assertEquals(listOf("Password", "Username", "Code"), login.quickCopies.map { it.label })
-        assertEquals("Card number", card.mainCopy?.label)
+        assertEquals("Number", card.mainCopy?.label)
         assertNull("a note has nothing to copy", searchItem("Note", kind = "#SecureNote").mainCopy)
 
         login.quickCopies.forEach { model.copy(login, it) }
@@ -482,7 +482,7 @@ class VaultsHomeViewModelTest {
         val source = object : VaultsSource by fakes.source {
             override fun observeVaults() = flow {
                 emit(VaultList(fakes.source.cached, verified = false))
-                if (!online) throw DernFailure.Failed("no network")
+                if (!online) throw DernFailure.Unreachable()
                 emit(VaultList(fakes.source.verified, verified = true))
             }
         }
@@ -490,6 +490,7 @@ class VaultsHomeViewModelTest {
         model.onShown()
         assertTrue(model.state.value.unchecked)
         assertFalse(model.state.value.verified)
+        assertTrue("the notice says it", model.effects().none { it is VaultsEffect.Failure })
 
         online = true
         model.onShown()

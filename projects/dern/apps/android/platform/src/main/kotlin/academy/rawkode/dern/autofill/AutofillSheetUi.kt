@@ -238,10 +238,12 @@ internal class SheetScaffold(
         root.markAccessibilityDataSensitive()
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val bars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime(),
-            )
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val keyboard = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            v.setPadding(bars.left, bars.top, bars.right, keyboard)
+            // The sheet reaches the edge of the screen, and its content stays above the gesture bar.
+            val gestures = (bars.bottom - keyboard).coerceAtLeast(0)
+            sheet.setPadding(sheet.paddingLeft, sheet.paddingTop, sheet.paddingRight, dp(activity, 16) + gestures)
             insets
         }
 
@@ -504,6 +506,8 @@ internal fun tonalButton(
         setColor(colors.secondaryContainer)
         cornerRadius = dp(context, 24).toFloat()
     }
+    // Flat, as Material's tonal button is.
+    stateListAnimator = null
     minimumHeight = dp(context, 48)
     val size = dp(context, 18)
     val glyph = context.getDrawable(icon)?.mutate()?.apply {
