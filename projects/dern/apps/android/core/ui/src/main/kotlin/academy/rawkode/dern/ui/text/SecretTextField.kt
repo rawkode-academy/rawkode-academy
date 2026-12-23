@@ -6,6 +6,7 @@ import academy.rawkode.dern.ui.secure.LocalSessionActivity
 import academy.rawkode.dern.ui.secure.LocalWindowProtection
 import academy.rawkode.dern.ui.theme.DernRadius
 import android.graphics.Typeface
+import android.os.Build
 import android.util.TypedValue
 import android.view.ViewGroup
 import androidx.compose.foundation.background
@@ -231,6 +232,7 @@ internal fun SecretEditText(
 ) {
     val activity = LocalSessionActivity.current
     val textColor = MaterialTheme.colorScheme.onSurface.toArgb()
+    val cursorColor = MaterialTheme.colorScheme.primary.toArgb()
     // Every field keeps its hint for accessibility services; it is drawn only
     // where no label above the field already says the same.
     val hintColor = if (showHint) MaterialTheme.colorScheme.onSurfaceVariant.toArgb() else android.graphics.Color.TRANSPARENT
@@ -261,6 +263,10 @@ internal fun SecretEditText(
             field.hint = hint
             field.setTextColor(textColor)
             field.setHintTextColor(hintColor)
+            // The platform would draw the cursor in the window's fixed accent colour.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                field.textCursorDrawable = field.textCursorDrawable?.mutate()?.apply { setTint(cursorColor) }
+            }
             field.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSize)
             update(field)
         },

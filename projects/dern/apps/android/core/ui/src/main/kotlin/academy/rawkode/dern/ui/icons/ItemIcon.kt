@@ -118,7 +118,7 @@ fun iconColors(text: String): Pair<Color, Color> {
     val known = ITEM_KINDS.indexOf(text)
     val step = if (known >= 0) known * 137.5f else text.lowercase().hashCode().mod(TINTS) * (360f / TINTS)
     val hue = hueOf(scheme.primary) + step
-    val content = Color.hsl(hue % 360f, saturation = if (dark) 0.6f else 0.5f, lightness = if (dark) 0.84f else 0.25f)
+    val content = Color.hsl(hue % 360f, saturation = if (dark) 0.6f else 0.5f, lightness = if (dark) 0.88f else 0.25f)
     val base = if (dark) scheme.surfaceContainerHigh else scheme.surface
     return content.copy(alpha = if (dark) 0.22f else 0.2f).compositeOver(base) to content
 }
