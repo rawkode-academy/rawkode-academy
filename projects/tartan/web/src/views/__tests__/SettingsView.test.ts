@@ -67,6 +67,14 @@ test("a non-owner is offered the scopes some repository may allow", async () => 
 	expect(wrapper.text()).toContain("at most what you can do there");
 });
 
+test("somebody whose username the forge knows has nothing to send", async () => {
+	as({ ...sampleOwner(), username: "alice-l" });
+	const { wrapper } = await mountAt("/-/settings");
+	await settle();
+	expect(wrapper.find("[data-access-username]").text()).toContain("alice-l");
+	expect(wrapper.find("[data-access-line]").exists()).toBe(false);
+});
+
 test("the account card shows the provider identity and the linked ATProto account", async () => {
 	as(sampleOwner());
 	const { wrapper } = await mountAt("/-/settings");

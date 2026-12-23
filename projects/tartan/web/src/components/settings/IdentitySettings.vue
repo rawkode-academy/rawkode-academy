@@ -160,7 +160,17 @@ const styles = {
 				</li>
 			</ul>
 
-			<template v-if="oidc[0]">
+			<template v-if="signedIn.username">
+				<div :class="panel.divider" />
+				<div :class="styles.heading">Join a repository</div>
+				<div :class="panel.body" data-access-username>
+					<p :class="[panel.text, styles.code]">
+						An owner of the repository can add you by your username, <code>{{ signedIn.username }}</code>. You
+						don't need to send them anything.
+					</p>
+				</div>
+			</template>
+			<template v-else-if="oidc[0]">
 				<div :class="panel.divider" />
 				<div :class="styles.heading">Join a repository</div>
 				<div :class="panel.body" data-access-line>

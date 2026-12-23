@@ -114,6 +114,9 @@ pub struct OidcProvider {
     /// Whether the forge is a public client of the provider (`public: true`): it proves the
     /// code exchange with PKCE alone and has no client secret.
     pub public: bool,
+    /// Whether its `preferred_username` names one person at a time (`usernames: true`), so that
+    /// configuration can name people by it ([`IdentityRef::Username`]). At most one provider.
+    pub usernames: bool,
 }
 
 /// The scopes asked for when a provider lists none.
@@ -453,6 +456,9 @@ pub fn parse(value: Value) -> Result<Deployment, DeploymentError> {
                         let provider = oidc_provider(&id, provider)?;
                         deployment.oidc.insert(id, provider);
                     }
+                    if deployment.oidc.values().filter(|p| p.usernames).count() > 1 {
+                        return invalid("auth.oidc: only one provider can have usernames".into());
+                    }
                 }
                 Some(other) => return invalid(format!("auth.oidc is {other}, not a struct")),
             }
@@ -677,14 +683,18 @@ fn oidc_provider(id: &str, value: Value) -> Result<OidcProvider, DeploymentError
         }
         Some(other) => return invalid(format!("scopes is {other}, not a list")),
     };
-    let public = match fields.remove("public") {
-        None => false,
-        Some(Value::Bool(public)) => public,
-        Some(other) => return invalid(format!("public is {other}, not true or false")),
+    let mut flag = |name: &str| match fields.remove(name) {
+        None => Ok(false),
+        Some(Value::Bool(flag)) => Ok(flag),
+        Some(other) => Err(DeploymentError::Invalid(format!(
+            "auth.oidc.{id}: {name} is {other}, not true or false"
+        ))),
     };
+    let public = flag("public")?;
+    let usernames = flag("usernames")?;
     if let Some(key) = fields.keys().next() {
         return invalid(format!(
-            "{key} is not a setting: a provider has issuer, client_id, name, scopes and public (its secret is {})",
+            "{key} is not a setting: a provider has issuer, client_id, name, scopes, public and usernames (its secret is {})",
             oidc_secret_variable(id)
         ));
     }
@@ -694,6 +704,7 @@ fn oidc_provider(id: &str, value: Value) -> Result<OidcProvider, DeploymentError
         name,
         scopes,
         public,
+        usernames,
     })
 }
 
@@ -718,6 +729,13 @@ fn references(
         {
             return Err(DeploymentError::Invalid(format!(
                 "{setting}[{index}]: {reference} names the provider {provider:?}, which auth.oidc does not list"
+            )));
+        }
+        if matches!(reference, IdentityRef::Username(_))
+            && !deployment.oidc.values().any(|provider| provider.usernames)
+        {
+            return Err(DeploymentError::Invalid(format!(
+                "{setting}[{index}]: {reference} is a username, and no provider in auth.oidc has usernames: true"
             )));
         }
         if references.contains(&reference) {
@@ -832,6 +850,7 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
                 name: "Google".into(),
                 scopes: vec!["openid".into(), "email".into(), "profile".into()],
                 public: false,
+                usernames: false,
             }
         );
         assert_eq!(deployment.readers, Readers::Owners, "the default");
@@ -841,6 +860,27 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
     }
 
     const OWNER: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+
+    #[test]
+    fn usernames_come_from_one_provider() {
+        let provider = |usernames: bool| json!({"issuer": "https://id.example.com", "client_id": "forge", "usernames": usernames});
+        let with = |a: bool, b: bool| {
+            parse(json!({
+                "auth": {"oidc": {"a": provider(a), "b": provider(b)}},
+                "owners": ["user:Ada"],
+            }))
+        };
+        let deployment = with(false, true).expect("valid");
+        assert!(!deployment.oidc["a"].usernames && deployment.oidc["b"].usernames);
+        assert!(deployment.is_owner(&["user:ada"]));
+        for (refused, says) in [
+            (with(true, true), "only one"),
+            (with(false, false), "usernames: true"),
+        ] {
+            let problem = refused.expect_err("refused").to_string();
+            assert!(problem.contains(says), "{problem}");
+        }
+    }
 
     #[test]
     fn owners_alone_make_a_configuration() {

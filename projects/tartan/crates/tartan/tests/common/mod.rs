@@ -199,6 +199,7 @@ pub fn devnet_provider(issuer: &str) -> BTreeMap<String, OidcProvider> {
                 .map(|scope| (*scope).to_owned())
                 .collect(),
             public: false,
+            usernames: true,
         },
     )])
 }

@@ -74,6 +74,13 @@ const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS identities_email ON identities (provider, email);
     CREATE UNIQUE INDEX IF NOT EXISTS identities_one_did ON identities (account)
         WHERE kind = 'atproto';
+    -- A username stays with the first account that signed in with it, whoever has it later.
+    CREATE TABLE IF NOT EXISTS usernames (
+        username TEXT PRIMARY KEY,
+        account TEXT NOT NULL,
+        claimed_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS usernames_account ON usernames (account, claimed_at);
     CREATE TABLE IF NOT EXISTS people (
         did TEXT PRIMARY KEY,
         handle TEXT,

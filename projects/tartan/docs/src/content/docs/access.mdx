@@ -21,14 +21,14 @@ access: {
 		triage: {members: ["bob"], roles: ["moderator"], permissions: ["builds.run"]}
 	}
 	users: {
-		alice: identity: "corp:sub:248289761001"
-		bob: identity:   "corp:sub:248289761002"
-		carol: {identity: "corp:sub:248289761003", roles: ["admin"]}
+		alice: {}
+		bob: {}
+		carol: roles: ["admin"]
 	}
 }
 ```
 
-- `users` gives each person a name for this file and their [identity reference](/identity/#owners-and-readers).
+- `users` lists people by [username](#usernames), in lower case. On `code.rawkode.academy` that is their GitHub username.
 - `groups` lists `members` by those names.
 - `roles` are named sets of permissions. Tartan has none of its own, so `contributor` is only a name.
 - Groups and users take `roles`, `permissions` or both. A person has everything that any of them gives. Nothing takes a permission away.
@@ -39,11 +39,18 @@ Only `main` counts, and only once the forge has [applied it](/configuration/#whe
 
 ## Invite somebody
 
-1. Ask them to sign in to the forge once and open **Settings**. Under **Join a repository** they copy a line such as `alice: identity: "corp:sub:248289761001"`.
-2. Add the line below `access: users:` and give them a role, or add their name to a group.
-3. Land the change on `main`.
+1. Add their username below `access: users:` with a role, such as `alice: roles: ["contributor"]`, or add it to a group too.
+2. Land the change on `main`.
 
-They can use the repository as soon as the configuration applies. To remove somebody, delete their line. Their next push is refused at once, and everything else stops within 30 seconds.
+They needn't have signed in to the forge before. They can use the repository as soon as the configuration applies and they sign in. To remove somebody, delete their line. Their next push is refused at once, and everything else stops within 30 seconds.
+
+## Usernames
+
+A username belongs to the first account that signs in with it, for good. If that person is renamed at the provider, they keep what the old name gives them. If somebody else takes the old name later, they get nothing from it.
+
+Usernames work when the forge's operator has set [`usernames: true`](/identity/#owners-and-readers) for a sign-in provider. Somebody who signed in before that has to sign in once more.
+
+To name a person in another way, give an [identity reference](/identity/#owners-and-readers), such as `alice: {identity: "corp:sub:248289761001", roles: ["contributor"]}`. The name is then only a name for this file. When the forge doesn't know a person's username, their **Settings** shows this line under **Join a repository**.
 
 ## Permissions
 

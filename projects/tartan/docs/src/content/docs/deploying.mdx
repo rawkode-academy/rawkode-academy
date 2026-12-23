@@ -52,6 +52,7 @@ People sign in with any OpenID Connect provider listed under `auth: oidc:`. Each
 | `name` | the button's label on the sign-in page (the id when left out) |
 | `scopes` | the scopes asked for, default `["openid", "email", "profile"]` |
 | `public` | `true` when the forge is a public client of the provider, with no client secret (default `false`) |
+| `usernames` | `true` for the one provider whose `preferred_username` configuration may name people by, as in [`access`](/access/#usernames) (default `false`) |
 
 Register the forge at the provider as a confidential web client with the redirect URI `<TARTAN_PUBLIC_URL>/-/auth/oidc/callback`, and give the forge its client secret in `TARTAN_OIDC_<ID>_CLIENT_SECRET` (the id upper-cased, `-` as `_`: `TARTAN_OIDC_GOOGLE_CLIENT_SECRET`). The forge refuses to start when a listed provider has no secret. For a provider that registers the forge as a public client (token endpoint authentication `none`), set `public: true` and no secret: PKCE alone then proves the code exchange, and the forge refuses to start if the secret variable is set anyway. Either way it uses the authorization code flow with PKCE, `state` and `nonce`, verifies the ID token, and keeps no provider tokens. It accepts ID tokens signed with the asymmetric algorithms (RS, PS, ES256, ES384 or EdDSA) that the provider's discovery document lists, and never HMAC or `none`; a provider that lists none of those cannot sign anyone in.
 
@@ -67,6 +68,7 @@ auth: oidc: "rawkode-academy": {
 	client_id: "tartan"
 	name:      "Rawkode Academy"
 	public:    true
+	usernames: true // GitHub usernames
 }
 owners: ["rawkode-academy:sub:<your user id>"]
 ```
@@ -83,6 +85,7 @@ Each person is a forge account (`acct_…`), created at their first sign-in. Onc
 | --- | --- |
 | `<provider>:sub:<subject>` | the account that signs in with that provider's `sub` claim: the most precise reference |
 | `<provider>:email:<address>` | the account whose provider asserted that address as verified at its latest sign-in |
+| `user:<username>` | the first account that signed in with that username, at the provider that has `usernames: true` |
 | a DID | the account that linked that ATProto identity, while the DID's account status is active |
 
 A DID is a `did:plc` (`did:plc:` and 24 characters from `a-z` and `2-7`) or a hostname-level `did:web` (`did:web:rawkode.dev`); a `did:web` with a path, such as `did:web:example.com:alice`, is refused. Find a person's DID from their handle with `tt identity resolve <handle>`, or any ATProto tool. A reference must name a listed provider.

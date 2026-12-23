@@ -4,9 +4,11 @@
 //! access: {
 //!     roles: contributor: permissions: ["branches.push", "pulls.open"]
 //!     groups: friends: {members: ["alice"], roles: ["contributor"]}
-//!     users: alice: identity: "example:sub:1029"
+//!     users: alice: {}
 //! }
 //! ```
+//!
+//! A person is the account whose username is their name here, unless `identity` says otherwise.
 //!
 //! No role is built in. A person has every permission of their roles, of their groups and of
 //! their own; nothing takes one away. The forge's owners are in the deployment's configuration
@@ -372,7 +374,7 @@ pub(crate) fn check(value: Value) -> Result<Access, ConfigError> {
                 Err(problem) => return invalid(format!("{path}.identity: {problem}")),
             },
             Some(other) => return invalid(format!("{path}.identity is {other}, not a string")),
-            None => return invalid(format!("{path} has no identity")),
+            None => IdentityRef::user(&name),
         };
         let permissions = given(&path, &mut user, &roles)?;
         closed(&path, &user, "identity, roles and permissions")?;
@@ -431,7 +433,7 @@ mod tests {
                 "alice": {"identity": "example:sub:1"},
                 "bob": {"identity": "example:email:Bob@Example.com"},
                 "carol": {"identity": "example:sub:3", "roles": ["admin"]},
-                "dave": {"identity": "example:sub:4"},
+                "dave": {},
             },
         })
     }
@@ -449,10 +451,7 @@ mod tests {
         assert!(
             bob.allow("branches.push") && bob.allow("issues.manage") && bob.allow("builds.run")
         );
-        assert!(
-            access.of(&["example:sub:4"]).is_empty(),
-            "no role, no access"
-        );
+        assert!(access.of(&["user:dave"]).is_empty(), "no role, no access");
         assert!(access.of(&["example:sub:5"]).is_empty());
     }
 
@@ -536,7 +535,7 @@ mod tests {
                 "only branches.push",
             ),
             (json!({"roles": {"a": {"members": []}}}), "\"members\""),
-            (user(json!({})), "has no identity"),
+            (user(json!({"identity": 1})), "not a string"),
             (user(json!({"identity": "alice"})), "identity reference"),
             (
                 user(json!({"identity": "example:sub:1", "roles": ["admin"]})),

@@ -494,6 +494,7 @@ struct Verified {
     subject: String,
     name: Option<String>,
     email: Option<String>,
+    username: Option<String>,
 }
 
 /// The person's name from verified claims: `name`, else `preferred_username`.
@@ -605,6 +606,7 @@ async fn callback(
             subject: verified.subject,
             name: verified.name,
             email: verified.email,
+            username: verified.username,
             device,
         })
         .await
@@ -651,6 +653,7 @@ async fn exchange(
 ) -> Result<Verified, Failure> {
     let (client, config) = providers.client(provider_id, redirect).await?;
     let issuer = config.issuer.clone();
+    let usernames = config.usernames;
     let http = TracingHttpClient(providers.http.clone());
     let started = Instant::now();
     let span = tracing::Span::current();
@@ -688,6 +691,10 @@ async fn exchange(
                 subject: claims.subject().as_str().to_owned(),
                 name: claimed_name(claims),
                 email,
+                username: claims
+                    .preferred_username()
+                    .filter(|_| usernames)
+                    .map(|name| name.as_str().to_owned()),
             })))
         }
         .instrument(span)
@@ -760,6 +767,7 @@ mod tests {
                 name: "Devnet".to_owned(),
                 scopes: vec!["openid".into(), "email".into(), "profile".into()],
                 public,
+                usernames: false,
             },
         )])
     }
@@ -869,6 +877,7 @@ mod tests {
                 name: "Corp".into(),
                 scopes: vec!["openid".into()],
                 public: false,
+                usernames: false,
             },
         )]);
         let error = OidcProviders::new(&configured, &|_| None).expect_err("no secret");

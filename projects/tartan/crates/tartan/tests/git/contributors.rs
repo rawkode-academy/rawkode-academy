@@ -143,7 +143,7 @@ access: {{
 	}}
 	groups: friends: {{members: [\"bob\", \"carol\"], roles: [\"contributor\"]}}
 	users: {{
-		bob: {{identity: \"devnet:sub:bob\", {bob}}}
+		bob: {{{bob}}}
 		carol: {{identity: \"devnet:sub:carol\", roles: [\"maintainer\"]}}
 	}}
 }}
@@ -283,7 +283,7 @@ pub(super) async fn contributors(
     assert_eq!(
         difference,
         json!({"valid": true, "changes": [{
-            "name": "bob", "identity": "devnet:sub:bob", "gains": ["tags.push"], "loses": [],
+            "name": "bob", "identity": "user:bob", "gains": ["tags.push"], "loses": [],
         }]})
     );
     let (_, opened) = bob

@@ -66,6 +66,8 @@ auth: oidc: "rawkode-academy": {
 	client_id: "tartan"
 	name:      "Rawkode Academy"
 	public:    true
+	// GitHub usernames, which the identity service checks at every sign-in.
+	usernames: true
 }
 
 // David's Rawkode Academy subject, from GET /-/api/me under `identities`.

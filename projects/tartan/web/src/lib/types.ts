@@ -259,6 +259,8 @@ export type Me =
 		name: string | null;
 		did: string | null;
 		handle: string | null;
+		/** What `access.users` in a `tartan.cue` can call the person, if the forge knows it. */
+		username?: string | null;
 		identities: AccountIdentity[];
 		owner: boolean;
 		/** `browser` or `cli` for a session, `token` for an access token, `guest` for anonymous guest reads. */

@@ -304,6 +304,16 @@ impl World {
     /// Signs `subject` in at [`PROVIDER`]: answers its account, whether the sign-in created
     /// it, and the browser session's secret.
     async fn sign_in(&self, subject: &str, email: Option<&str>) -> (String, bool, String) {
+        self.sign_in_as(subject, email, None).await
+    }
+
+    /// [`Self::sign_in`] when the provider says that the username is `username`.
+    async fn sign_in_as(
+        &self,
+        subject: &str,
+        email: Option<&str>,
+        username: Option<&str>,
+    ) -> (String, bool, String) {
         let signed_in = self
             .identity()
             .send(SignInOidc {
@@ -311,6 +321,7 @@ impl World {
                 subject: subject.to_owned(),
                 name: Some(subject.to_uppercase()),
                 email: email.map(str::to_owned),
+                username: username.map(str::to_owned),
                 device: Some("Firefox".to_owned()),
             })
             .await
@@ -441,6 +452,7 @@ async fn identity_actor() {
 
     owners_are_known_and_strangers_are_not(&world).await;
     accounts_and_linked_identities(&mut world).await;
+    usernames_stay_with_their_first_account(&world).await;
     runner = the_sweep_is_scheduled_once(&world, runner).await;
     let secrets = sessions(&world).await;
     let token_secrets = tokens(&world).await;
@@ -504,6 +516,51 @@ async fn owners_are_known_and_strangers_are_not(world: &World) {
 
     // Nobody has linked the owner's DID yet.
     assert_eq!(world.person(&world.stranger.did).await, None);
+}
+
+async fn usernames_stay_with_their_first_account(world: &World) {
+    let references = async |secret: &str| {
+        world
+            .authenticated(secret, CredentialKind::BrowserSession)
+            .await
+            .expect("the session")
+            .references
+    };
+    let (first, _, session) = world.sign_in_as("u-1", None, Some("Ada-L")).await;
+    assert_eq!(
+        references(&session).await,
+        vec![subject_ref("u-1"), "user:ada-l".to_owned()]
+    );
+
+    // Renamed at the provider: the account keeps the old username and gets the new one.
+    let (again, _, session) = world.sign_in_as("u-1", None, Some("ada")).await;
+    assert_eq!(again, first);
+    assert_eq!(
+        references(&session).await,
+        vec![
+            subject_ref("u-1"),
+            "user:ada-l".to_owned(),
+            "user:ada".to_owned()
+        ]
+    );
+    let accounts = world
+        .identity()
+        .send(Accounts {
+            ids: vec![first.clone()],
+        })
+        .await
+        .expect("accounts");
+    let account = accounts[0].clone().expect("the account");
+    assert_eq!(account.username.as_deref(), Some("ada"));
+
+    // Somebody else who took the old username signs in, but isn't who it names here.
+    let (other, created, session) = world.sign_in_as("u-2", None, Some("ada-l")).await;
+    assert!(created && other != first);
+    assert_eq!(references(&session).await, vec![subject_ref("u-2")]);
+
+    // What can't be a username is left out.
+    let (_, _, session) = world.sign_in_as("u-3", None, Some("a b")).await;
+    assert_eq!(references(&session).await, vec![subject_ref("u-3")]);
 }
 
 async fn accounts_and_linked_identities(world: &mut World) {

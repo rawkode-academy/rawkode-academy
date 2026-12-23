@@ -83,6 +83,7 @@ async fn mcp_connector_stays_connected_until_its_session_ends() {
             subject: "alice".to_owned(),
             name: None,
             email: None,
+            username: None,
             device: Some("Firefox".to_owned()),
         })
         .await

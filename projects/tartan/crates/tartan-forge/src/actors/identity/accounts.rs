@@ -121,6 +121,15 @@ pub(super) async fn credential_facts(
             _ => {}
         }
     }
+    let usernames = tx
+        .execute(
+            "SELECT username FROM usernames WHERE account = ? ORDER BY claimed_at, username",
+            Some(vec![param_text(account)]),
+        )
+        .await?;
+    for row in &usernames.rows {
+        references.push(IdentityRef::user(&text(row, 0)?));
+    }
     Ok(Some(CredentialFacts {
         name,
         did,
@@ -163,7 +172,8 @@ async fn create_account(tx: &SqliteTransaction, name: Option<String>, now: i64) 
 
 /// The account holding the identity `owner` names (a canonical identity reference), creating
 /// it when `create` is set and the reference is a subject or a DID. An email reference only
-/// finds the account whose identity last asserted that verified email.
+/// finds the account whose identity last asserted that verified email, and a username the
+/// account that has it.
 pub(super) async fn account_for_owner(
     tx: &SqliteTransaction,
     owner: &str,
@@ -176,6 +186,15 @@ pub(super) async fn account_for_owner(
     let (kind, provider, subject) = match &reference {
         IdentityRef::Subject { provider, subject } => ("oidc", provider.as_str(), subject.clone()),
         IdentityRef::Did(did) => ("atproto", "", did.as_str().to_owned()),
+        IdentityRef::Username(username) => {
+            let found = tx
+                .execute(
+                    "SELECT account FROM usernames WHERE username = ?",
+                    Some(vec![param_text(username.as_str())]),
+                )
+                .await?;
+            return found.rows.first().map(|row| text(row, 0)).transpose();
+        }
         IdentityRef::Email { provider, email } => {
             let found = tx
                 .execute(
@@ -239,6 +258,38 @@ async fn insert_identity(
     Ok(())
 }
 
+/// Gives `username` to `account`, unless another account has had it: a provider may let somebody
+/// else take a username that was given up, and they must not get what its first holder has.
+async fn claim_username(
+    tx: &SqliteTransaction,
+    username: &str,
+    account: &str,
+    now: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO usernames (username, account, claimed_at) VALUES (?, ?, ?)
+         ON CONFLICT (username) DO NOTHING",
+        Some(vec![
+            param_text(username),
+            param_text(account),
+            param_integer(now),
+        ]),
+    )
+    .await?;
+    let holder = tx
+        .execute(
+            "SELECT account FROM usernames WHERE username = ?",
+            Some(vec![param_text(username)]),
+        )
+        .await?;
+    if let Some(row) = holder.rows.first()
+        && text(row, 0)? != account
+    {
+        tracing::warn!(username, account, "the username belongs to another account");
+    }
+    Ok(())
+}
+
 impl Handler<SignInOidc> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SignInOidc) -> Result<SignedInOidc> {
         let caller = CallerSpan::of(&ctx);
@@ -255,6 +306,9 @@ impl Handler<SignInOidc> for Identity {
                 }
                 let name = clean_name(action.name);
                 let email = clean_email(action.email);
+                let username = action
+                    .username
+                    .and_then(|name| tartan_config::identity_ref::username(&name));
                 let now = now_ms();
                 let signed_in = run_tx(ctx.sql(), "sign_in_oidc", move |tx| async move {
                     let found = tx
@@ -310,6 +364,9 @@ impl Handler<SignInOidc> for Identity {
                         ]),
                     )
                     .await?;
+                    if let Some(username) = username {
+                        claim_username(&tx, &username, &account, now).await?;
+                    }
                     let session =
                         insert_session(&tx, &account, SessionKind::Browser, action.device, now)
                             .await?;
@@ -506,7 +563,12 @@ impl Handler<Accounts> for Identity {
                 let account_rows = ctx
                     .sql()
                     .query(
-                        &format!("SELECT id, name, created_at FROM accounts WHERE id IN ({marks})"),
+                        &format!(
+                            "SELECT id, name, created_at,
+                                    (SELECT username FROM usernames WHERE account = accounts.id
+                                     ORDER BY claimed_at DESC LIMIT 1)
+                             FROM accounts WHERE id IN ({marks})"
+                        ),
                         Some(params.clone()),
                     )
                     .await?;
@@ -519,6 +581,7 @@ impl Handler<Accounts> for Identity {
                             name: optional_text(row, 1)?,
                             did: None,
                             handle: None,
+                            username: optional_text(row, 3)?,
                             identities: Vec::new(),
                             created_at: integer(row, 2)?,
                         },

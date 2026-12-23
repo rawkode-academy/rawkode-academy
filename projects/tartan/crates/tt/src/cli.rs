@@ -432,7 +432,7 @@ pub enum AdminTokenCommand {
     /// Create a token for an owner; its secret is printed once.
     Create {
         /// The owner, as listed in `owners`: `<provider>:sub:<subject>`,
-        /// `<provider>:email:<address>` or a DID. A `sub` or DID reference no account holds
+        /// `<provider>:email:<address>`, `user:<username>` or a DID. A `sub` or DID reference no account holds
         /// yet gets a new account.
         #[arg(long)]
         owner: String,

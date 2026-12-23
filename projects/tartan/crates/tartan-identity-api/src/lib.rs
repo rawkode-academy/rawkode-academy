@@ -257,6 +257,9 @@ pub struct Account {
     pub did: Option<String>,
     /// The linked DID's verified handle, if known.
     pub handle: Option<String>,
+    /// The username it got last, if any.
+    #[serde(default)]
+    pub username: Option<String>,
     /// Its identities.
     pub identities: Vec<AccountIdentity>,
     /// When it was created (clock milliseconds).
@@ -276,6 +279,9 @@ pub struct SignInOidc {
     pub name: Option<String>,
     /// The email, only when the provider marked it verified.
     pub email: Option<String>,
+    /// The username, only from the provider whose usernames the forge uses.
+    #[serde(default)]
+    pub username: Option<String>,
     /// The browser's user agent.
     pub device: Option<String>,
 }
@@ -485,7 +491,7 @@ pub struct Authenticated {
     pub did: Option<String>,
     /// The account's identity references in canonical form (design `oidc-accounts` D2): one
     /// `<provider>:sub:<subject>` per OIDC identity, a `<provider>:email:<address>` for each
-    /// verified email, and the linked DID while its status is active.
+    /// verified email, a `user:<username>` for each username it was first to sign in with, and the linked DID while its status is active.
     pub references: Vec<String>,
     /// The credential.
     pub credential: Credential,

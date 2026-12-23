@@ -46,18 +46,20 @@ async fn me(
         .into_iter()
         .flatten()
         .next();
-    let (handle, identities) = match &account {
+    let (handle, username, identities) = match &account {
         Some(account) => (
             account.handle.clone(),
+            account.username.clone(),
             serde_json::to_value(&account.identities).unwrap_or_default(),
         ),
-        None => (None, json!([])),
+        None => (None, None, json!([])),
     };
     Ok(Json(json!({
         "account": principal.account,
         "name": principal.name,
         "did": principal.did,
         "handle": handle,
+        "username": username,
         "identities": identities,
         "owner": principal.owner,
         "kind": principal.kind_name(),

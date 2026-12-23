@@ -65,6 +65,7 @@ The deployment configuration (package `forge`, read from `TARTAN_CONFIG`) lists 
 | --- | --- |
 | `<provider>:sub:<subject>` | signs in with that provider and `sub` claim |
 | `<provider>:email:<address>` | was last asserted that verified email by that provider |
+| `user:<username>` | was the first to sign in with that username, at the provider that has `usernames: true` |
 | a DID | has linked that ATProto identity, while the DID's account is active |
 
 ```cue
@@ -87,7 +88,9 @@ readers: "owners"                       // the default: nobody else
 
 These lists are for the whole forge. Who may do more in one repository, and who sees it while it is private, is set in that repository: see [Repository access](/access/).
 
-Prefer `sub` references: an email can be reassigned at a provider. Owners and readers change only when the forge restarts with a new configuration. At startup the forge logs the read mode in force and each owner reference.
+One provider can have `usernames: true`: the forge then keeps the `preferred_username` claim, and configuration can name people by it. Set it only for a provider where a username belongs to one person at a time and people can't choose somebody else's. Without the claim, sign-in still works and gives no username.
+
+Prefer `sub` references for owners: an email can be reassigned at a provider. Owners and readers change only when the forge restarts with a new configuration. At startup the forge logs the read mode in force and each owner reference.
 
 ## Who may do what
 
