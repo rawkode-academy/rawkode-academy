@@ -53,6 +53,17 @@ data class IdentityFields(
             birthDateIds + companyIds + docNumberIds + docExpiryIds
 }
 
+/**
+ * The page an app says it shows, when Dern does not have it built in as a
+ * browser. Nothing is matched, shown or saved for it unless the user trusts
+ * the app ([LoginForm.believingPage]).
+ */
+data class ClaimedPage(
+    val webDomain: String,
+    val webScheme: String?,
+    val title: String? = null,
+)
+
 /** The autofill fields of a screen, and what was typed in login fields. */
 data class LoginForm(
     val usernameIds: List<AutofillId>,
@@ -73,7 +84,26 @@ data class LoginForm(
     /** Focused visible text target for explicit `FillRequest.FLAG_MANUAL_REQUEST` when the field is unrecognised. */
     val manualIds: List<AutofillId> = emptyList(),
     val pageTitle: String? = null,
+    /** What an app that is not a built-in browser says it shows; never both this and [webDomain]. */
+    val claimedPage: ClaimedPage? = null,
+    /** The app is a browser only because the user trusts it. */
+    val chosenByUser: Boolean = false,
 ) {
+    /** The page as the app names it, believed or not: Rust decides at the release. */
+    val reportedDomain get() = webDomain ?: claimedPage?.webDomain
+    val reportedScheme get() = if (webDomain != null) webScheme else claimedPage?.webScheme
+    val reportedTitle get() = if (webDomain != null) pageTitle else claimedPage?.title
+
+    /** This form for an app the user trusts: the page it names is where it is. */
+    fun believingPage(): LoginForm = copy(
+        webDomain = claimedPage?.webDomain,
+        webScheme = claimedPage?.webScheme,
+        pageTitle = claimedPage?.title,
+        trustedBrowser = true,
+        claimedPage = null,
+        chosenByUser = true,
+    )
+
     val usernameOnly get() = usernameIds.isNotEmpty() && passwordIds.isEmpty() && otpIds.isEmpty()
     val canCreateLogin get() = passwordIds.isNotEmpty() || usernameIds.isNotEmpty()
     val hasLogin get() = canCreateLogin || otpIds.isNotEmpty()
@@ -143,8 +173,10 @@ internal enum class Kind {
  * through inputs it keeps far from the one the user is filling (a page can
  * still hide fields with stylesheet opacity or clipping, which the structure
  * does not report, so the identity sheet also lists what it will fill).
- * [webDomain] and [webScheme] are accepted ONLY from verified trusted browsers
- * and rejected if conflicting origins appear across windows or nodes.
+ * [LoginForm.webDomain] and [LoginForm.webScheme] are accepted ONLY from
+ * verified built-in browsers and rejected if conflicting origins appear across
+ * windows or nodes. What any other app names is kept apart, as
+ * [LoginForm.claimedPage], and dropped when it names more than one page.
  */
 fun parseLoginForm(
     context: Context,
@@ -194,7 +226,7 @@ fun parseLoginForm(
         // unscrolled position ends above the window (`top: -9999px`) cannot
         // be reached by the user.
         val documentTop = parentDocumentTop + node.top
-        if (trustedBrowser && documentTitle == null) {
+        if (documentTitle == null) {
             val html = node.htmlInfo
             val candidate = when (html?.tag?.lowercase()) {
                 "title" -> node.text
@@ -268,7 +300,7 @@ fun parseLoginForm(
 
     for (i in 0 until structure.windowNodeCount) {
         val window = structure.getWindowNodeAt(i)
-        if (trustedBrowser && structure.windowNodeCount == 1) {
+        if (structure.windowNodeCount == 1) {
             windowTitle = cleanPageTitle(window.title?.toString())
         }
         visit(
@@ -281,9 +313,10 @@ fun parseLoginForm(
         )
     }
 
+    val page = claimedPage(seenDomains, seenSchemes, documentTitle ?: windowTitle)
     val conflicting = trustedBrowser && (seenDomains.size > 1 || seenSchemes.size > 1)
-    val webDomain = if (trustedBrowser && !conflicting) seenDomains.firstOrNull() else null
-    val webScheme = if (trustedBrowser && !conflicting && webDomain != null) seenSchemes.firstOrNull() else null
+    val webDomain = page?.webDomain?.takeIf { trustedBrowser }
+    val webScheme = page?.webScheme?.takeIf { trustedBrowser }
 
     val passwords = ordered.filter { it.second == Kind.PASSWORD || it.second == Kind.NEW_PASSWORD }.map { it.first }
     val usernames = ordered.filter { it.second == Kind.USERNAME || it.second == Kind.ID_EMAIL }.map { it.first }.toMutableList()
@@ -354,9 +387,8 @@ fun parseLoginForm(
         passwordIds = passwordIds,
         otpIds = otpIds,
         newPassword = newPassword,
-        pageTitle = (documentTitle ?: windowTitle)?.takeIf {
-            webDomain != null && !it.equals(webDomain, ignoreCase = true)
-        },
+        pageTitle = page?.title?.takeIf { trustedBrowser },
+        claimedPage = page?.takeIf { !trustedBrowser },
         webDomain = webDomain,
         webScheme = webScheme,
         packageName = packageName,
@@ -382,6 +414,16 @@ fun parseLoginForm(
         identity = IdentityFields(),
         manualIds = listOf(target),
     )
+}
+
+/**
+ * The one page named by [domains] and [schemes], or null when they name none
+ * or more than one. A [title] that only repeats the domain is dropped.
+ */
+internal fun claimedPage(domains: Set<String>, schemes: Set<String>, title: String?): ClaimedPage? {
+    if (domains.size != 1 || schemes.size > 1) return null
+    val domain = domains.first()
+    return ClaimedPage(domain, schemes.firstOrNull(), title?.takeIf { !it.equals(domain, ignoreCase = true) })
 }
 
 /**

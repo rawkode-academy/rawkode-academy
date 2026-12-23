@@ -13,6 +13,8 @@ class PendingSave(
     val packageName: String?,
     val certSha256: String?,
     val pageTitle: String? = null,
+    /** The page the app names, believed only once the user is known to trust the app. */
+    val claimedPage: ClaimedPage? = null,
 ) {
     fun wipe() {
         password.fill('\u0000')

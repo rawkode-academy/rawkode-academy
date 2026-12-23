@@ -63,7 +63,8 @@ export const allowed = new Set([
   'assertPasskeyForCaller', 'assertPasskeyForCallerWithPresence', 'autofillCopyField', 'autofillFields',
   'autofillFill', 'autofillFillField', 'autofillUpdateLogin', 'cachedVaults', 'clearClipboard', 'copySecret',
   'createLogin', 'createPasskeyForCaller', 'createPasskeyForCallerWithPresence', 'creditCards', 'generatePassword',
-  'identities', 'items', 'listPasskeys', 'logins', 'pinAppBinding', 'presenceKeyEnrolled', 'presenceKeyEnrolledIs',
+  'identities', 'isTrustedApp', 'items', 'listPasskeys', 'logins', 'pinAppBinding', 'presenceKeyEnrolled',
+  'presenceKeyEnrolledIs',
   'status', 'totpCode', 'totpEntries', 'unlockFrom', 'unlockMethod', 'vaults', 'writableVaults',
 ])
 

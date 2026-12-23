@@ -53,6 +53,8 @@ pub enum ReauthScope {
     DeletePasskey,
     /// Revoking a device.
     RevokeDevice,
+    /// Trusting an app to name the website it shows.
+    TrustApp,
 }
 
 impl From<ReauthScope> for reauth::ReauthScope {
@@ -67,6 +69,7 @@ impl From<ReauthScope> for reauth::ReauthScope {
             ReauthScope::LoosenPolicy => Self::LoosenPolicy,
             ReauthScope::DeletePasskey => Self::DeletePasskey,
             ReauthScope::RevokeDevice => Self::RevokeDevice,
+            ReauthScope::TrustApp => Self::TrustApp,
         }
     }
 }
@@ -84,6 +87,7 @@ impl From<reauth::ReauthScope> for ReauthScope {
             Scope::LoosenPolicy => Self::LoosenPolicy,
             Scope::DeletePasskey => Self::DeletePasskey,
             Scope::RevokeDevice => Self::RevokeDevice,
+            Scope::TrustApp => Self::TrustApp,
         }
     }
 }

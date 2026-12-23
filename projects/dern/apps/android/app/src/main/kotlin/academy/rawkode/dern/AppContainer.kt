@@ -24,6 +24,7 @@ import academy.rawkode.dern.adapters.StoredAppearanceSettings
 import academy.rawkode.dern.adapters.SystemAutofillSettingsIntents
 import academy.rawkode.dern.adapters.SystemContactPicker
 import academy.rawkode.dern.adapters.SystemDeviceName
+import academy.rawkode.dern.adapters.SystemInstalledApps
 import academy.rawkode.dern.adapters.ThrottledSessionActivity
 import academy.rawkode.dern.adapters.toDernAppearance
 import academy.rawkode.dern.core.TotpCode
@@ -79,6 +80,7 @@ import academy.rawkode.dern.root.SessionUpkeep
 import academy.rawkode.dern.root.ShellSyncSource
 import academy.rawkode.dern.settings.RepositoryAccountSecurity
 import academy.rawkode.dern.settings.RepositorySettingsHub
+import academy.rawkode.dern.settings.RepositoryTrustedApps
 import academy.rawkode.dern.settings.SettingsDependencies
 import academy.rawkode.dern.transfer.TransferDependencies
 import academy.rawkode.dern.ui.theme.DernAppearance
@@ -337,6 +339,8 @@ class AppContainer internal constructor(
             deviceKeys = deviceKeys,
         ),
         autofill = autofillSettings,
+        trustedApps = RepositoryTrustedApps(repository, protection),
+        installedApps = SystemInstalledApps(application),
         lock = lockController,
         clipboard = sensitiveClipboard,
     )

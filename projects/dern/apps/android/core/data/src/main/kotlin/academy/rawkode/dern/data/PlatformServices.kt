@@ -310,6 +310,29 @@ interface AutofillSettingsIntents {
     fun openChromeAutofillSettings(packageName: String): Boolean
 }
 
+/** An installed app the user can choose to trust as a browser. */
+data class InstalledApp(
+    val packageName: String,
+    val label: String,
+    /** It opens any website, as a browser does. */
+    val browser: Boolean,
+)
+
+/** The apps on this phone, for the trusted browsers setting. Every call blocks. */
+interface InstalledApps {
+    /**
+     * The apps the user could trust as browsers, by name: neither Dern nor
+     * one it already has built in.
+     */
+    fun candidates(): List<InstalledApp>
+
+    /** The name of the installed app [packageName], or `null` when it is not installed. */
+    fun label(packageName: String): String?
+
+    /** The SHA-256 digests of the certificates [packageName] is signed with now, in lower-case hex. */
+    fun certSha256s(packageName: String): List<String>
+}
+
 /** The name the user gave this device. */
 fun interface DeviceName {
     /** The configured device name, else the model. */

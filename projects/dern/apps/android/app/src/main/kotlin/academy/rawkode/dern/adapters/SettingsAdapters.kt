@@ -1,6 +1,7 @@
 package academy.rawkode.dern.adapters
 
 import academy.rawkode.dern.data.AutofillSettingsIntents
+import academy.rawkode.dern.data.InstalledApps
 import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.PreferencesStore
 import academy.rawkode.dern.data.SensitiveClipboard
@@ -9,6 +10,7 @@ import academy.rawkode.dern.settings.AccountSecuritySource
 import academy.rawkode.dern.settings.AppearanceSettings
 import academy.rawkode.dern.settings.SettingsDependencies
 import academy.rawkode.dern.settings.SettingsHubSource
+import academy.rawkode.dern.settings.TrustedAppsSource
 import academy.rawkode.dern.ui.theme.DernAppearance
 import kotlinx.coroutines.flow.StateFlow
 
@@ -35,6 +37,8 @@ class ContainerSettingsDependencies(
     override val appearance: AppearanceSettings,
     override val accountSecurity: AccountSecuritySource,
     override val autofill: AutofillSettingsIntents,
+    override val trustedApps: TrustedAppsSource,
+    override val installedApps: InstalledApps,
     override val lock: LockController,
     override val clipboard: SensitiveClipboard,
 ) : SettingsDependencies

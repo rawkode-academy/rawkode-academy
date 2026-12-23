@@ -36,23 +36,27 @@ class DernAutofillService : AutofillService() {
         app.checkAutoLockDeadline()
 
         val manualRequest = (request.flags and FillRequest.FLAG_MANUAL_REQUEST) != 0
-        val form = parseLoginForm(
+        val reported = parseLoginForm(
             context = this,
             structure = request.fillContexts.last().structure,
             allowHidden = false,
             manualRequest = manualRequest,
         )
-        if (form.conflictingWebDomain || form.isEmpty || form.packageName == packageName) {
+        if (reported.conflictingWebDomain || reported.isEmpty || reported.packageName == packageName) {
             callback.onSuccess(null)
             return
         }
         val keyboard = keyboardRequest(request)
-        val certs = TrustedBrowsers.apkCertSha256s(this, form.packageName)
+        val certs = TrustedBrowsers.apkCertSha256s(this, reported.packageName)
         val client = app.client
         val job = scope.launch {
             val response = try {
+                val unlocked = client.status() == DeviceStatus.UNLOCKED
+                // The apps the user trusts are sealed with the keyring, so
+                // while locked the sheet settles this after the unlock.
+                val form = if (unlocked) reported.asUserTrusts(client, certs) else reported
                 val suggestions = Suggestions(this@DernAutofillService, form, keyboard)
-                if (client.status() == DeviceStatus.UNLOCKED) {
+                if (unlocked) {
                     val isOtpOnly = form.isOtpOnly
                     val totpMatches: List<TotpEntry>
                     val matches: List<academy.rawkode.dern.core.LoginEntry>
@@ -135,8 +139,8 @@ class DernAutofillService : AutofillService() {
                 val parsed = parseLoginForm(this, ctx.structure, allowHidden = true)
                 DelayedSaveContext(
                     packageName = parsed.packageName,
-                    webDomain = parsed.webDomain,
-                    webScheme = parsed.webScheme,
+                    webDomain = parsed.reportedDomain,
+                    webScheme = parsed.reportedScheme,
                     conflictingWebDomain = parsed.conflictingWebDomain,
                     username = parsed.username,
                 )
@@ -147,8 +151,8 @@ class DernAutofillService : AutofillService() {
         val resolvedUsername = resolveDelayedUsername(
             latest = DelayedSaveContext(
                 packageName = latest.packageName,
-                webDomain = latest.webDomain,
-                webScheme = latest.webScheme,
+                webDomain = latest.reportedDomain,
+                webScheme = latest.reportedScheme,
                 conflictingWebDomain = latest.conflictingWebDomain,
                 username = latest.username,
             ),
@@ -164,6 +168,7 @@ class DernAutofillService : AutofillService() {
                 webScheme = latest.webScheme,
                 packageName = latest.packageName,
                 certSha256 = certSha256,
+                claimedPage = latest.claimedPage,
             ),
         )
         callback.onSuccess(Suggestions.pending(this, AutofillSaveActivity.intent(this, token), oneShot = true))

@@ -204,7 +204,7 @@ pub fn save_target(
     }
 }
 
-fn is_valid_app_package(package: &str) -> bool {
+pub(crate) fn is_valid_app_package(package: &str) -> bool {
     !package.is_empty()
         && !package.starts_with('.')
         && !package.ends_with('.')

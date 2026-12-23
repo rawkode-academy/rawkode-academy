@@ -53,6 +53,9 @@ import kotlinx.coroutines.launch
 class AutofillActivity : FragmentActivity() {
     private lateinit var app: DernApplication
     private lateinit var client: DernClient
+
+    /** The form as the view structure gave it, before asking whether the user trusts its app. */
+    private lateinit var reported: LoginForm
     private lateinit var form: LoginForm
     private lateinit var scaffold: SheetScaffold
     private var certs: List<String> = emptyList()
@@ -86,8 +89,9 @@ class AutofillActivity : FragmentActivity() {
 
         val pkg = intent.getStringExtra(EXTRA_PACKAGE)
         val trustedBrowser = TrustedBrowsers.isTrustedBrowser(this, pkg)
-        val webDomain = intent.getStringExtra(EXTRA_WEB_DOMAIN)?.takeIf { trustedBrowser }
-        val webScheme = intent.getStringExtra(EXTRA_WEB_SCHEME)?.takeIf { trustedBrowser && webDomain != null }
+        val page = intent.getStringExtra(EXTRA_WEB_DOMAIN)?.takeIf { it.isNotBlank() }?.let {
+            ClaimedPage(it, intent.getStringExtra(EXTRA_WEB_SCHEME), intent.getStringExtra(EXTRA_PAGE_TITLE))
+        }
         certs = TrustedBrowsers.apkCertSha256s(this, pkg)
         // Rust decides for itself whether the caller is a browser that may
         // name a page, so it gets the page as the view structure named it.
@@ -123,14 +127,15 @@ class AutofillActivity : FragmentActivity() {
             docExpiryIds = ids(EXTRA_ID_DOC_EXPIRY_IDS),
         )
 
-        form = LoginForm(
+        reported = LoginForm(
             usernameIds = ids(EXTRA_USERNAME_IDS),
             passwordIds = ids(EXTRA_PASSWORD_IDS),
             otpIds = ids(EXTRA_OTP_IDS),
             newPassword = intent.getBooleanExtra(EXTRA_NEW_PASSWORD, false),
-            pageTitle = intent.getStringExtra(EXTRA_PAGE_TITLE)?.takeIf { webDomain != null },
-            webDomain = webDomain,
-            webScheme = webScheme,
+            pageTitle = page?.title?.takeIf { trustedBrowser },
+            webDomain = page?.webDomain?.takeIf { trustedBrowser },
+            webScheme = page?.webScheme?.takeIf { trustedBrowser },
+            claimedPage = page?.takeIf { !trustedBrowser },
             packageName = pkg,
             trustedBrowser = trustedBrowser,
             conflictingWebDomain = false,
@@ -140,6 +145,7 @@ class AutofillActivity : FragmentActivity() {
             identity = identityFields,
             manualIds = ids(EXTRA_MANUAL_IDS),
         )
+        form = reported
         keyboard = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             parcel<InlineSuggestionsRequest>(EXTRA_KEYBOARD)
         } else {
@@ -210,6 +216,9 @@ class AutofillActivity : FragmentActivity() {
     }
 
     private suspend fun onUnlockedReady() {
+        // Read on every unlock: the list is sealed while Dern is locked.
+        form = reported.asUserTrusts(client, certs)
+        targetDisplay = buildTargetDisplay(form)
         if (generateMode) {
             showGenerateAndSave()
             return
@@ -681,10 +690,11 @@ class AutofillActivity : FragmentActivity() {
                 },
             )
         }
+        val browserKind = if (form.chosenByUser) "browser you trust" else "verified browser"
         form.packageName?.let { pkg ->
             originBox.addView(
                 sheetText(this).apply {
-                    text = "App: $pkg" + if (form.trustedBrowser) " (verified browser)" else ""
+                    text = "App: $pkg" + if (form.trustedBrowser) " ($browserKind)" else ""
                     setTextColor(colors.onSurfaceVariant)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     typeface = android.graphics.Typeface.MONOSPACE
@@ -1128,7 +1138,8 @@ class AutofillActivity : FragmentActivity() {
 
     private fun AlwaysAllow.note(): String? = when (this) {
         AlwaysAllow.OFFERED -> alwaysAllowNote(form.packageName.orEmpty())
-        AlwaysAllow.BROWSER -> BROWSER_NOT_ALLOWED_NOTE
+        AlwaysAllow.BROWSER ->
+            if (form.trustedBrowser) BROWSER_NOT_ALLOWED_NOTE else "$BROWSER_NOT_ALLOWED_NOTE $TRUST_BROWSER_HINT"
         AlwaysAllow.UNAVAILABLE -> null
     }
 
@@ -1531,9 +1542,9 @@ class AutofillActivity : FragmentActivity() {
                 .putParcelableArrayListExtra(EXTRA_ID_DOC_NUMBER_IDS, ArrayList(form.identity.docNumberIds))
                 .putParcelableArrayListExtra(EXTRA_ID_DOC_EXPIRY_IDS, ArrayList(form.identity.docExpiryIds))
                 .putExtra(EXTRA_NEW_PASSWORD, form.newPassword)
-                .putExtra(EXTRA_PAGE_TITLE, form.pageTitle)
-                .putExtra(EXTRA_WEB_DOMAIN, form.webDomain)
-                .putExtra(EXTRA_WEB_SCHEME, form.webScheme)
+                .putExtra(EXTRA_PAGE_TITLE, form.reportedTitle)
+                .putExtra(EXTRA_WEB_DOMAIN, form.reportedDomain)
+                .putExtra(EXTRA_WEB_SCHEME, form.reportedScheme)
                 .putExtra(EXTRA_PACKAGE, form.packageName)
 
         fun unlockIntent(context: Context, form: LoginForm, keyboard: InlineSuggestionsRequest?): Intent =

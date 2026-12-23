@@ -57,7 +57,7 @@ class RepositoryHooksTest {
                 "setSessionPolicy", "reauthorize", "submitOauthCallback", "cancelPendingOauth", "cancelPendingOauthNow",
                 "dismissWatchtowerAlert", "clearGeneratorHistory", "addDevice", "beginReauthentication",
                 "completeReauthentication", "enrolPresenceKey", "confirmAccount", "confirmAccountWithCode", "setWebsiteIconsEnabled",
-                "setWatchtowerBreachCheckEnabled",
+                "setWatchtowerBreachCheckEnabled", "trustApp", "untrustApp",
             )
         ) {
             put(name, emptyList())
@@ -82,7 +82,7 @@ class RepositoryHooksTest {
         "exportPasskeysCxfWithReauth", "exportDernBackupWithReauth", "exportPlaintextWithReauth",
         "presenceKeyEnrolled", "presenceKeyEnrolledIs", "checkAccount", "websiteIconsEnabled", "websiteIcon",
         "shamirSplit", "shamirCombine", "qrMatrix",
-        "watchtowerBreachCheckEnabled",
+        "watchtowerBreachCheckEnabled", "trustedApps",
     )
 
     /** Client calls after which the autofill login index must be dropped. */

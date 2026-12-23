@@ -5,6 +5,7 @@ import academy.rawkode.dern.core.AccountProfileSummary
 import academy.rawkode.dern.data.AutofillSettingsIntents
 import academy.rawkode.dern.data.DeviceKeyVault
 import academy.rawkode.dern.data.DernRepository
+import academy.rawkode.dern.data.InstalledApps
 import academy.rawkode.dern.data.KeyringProtection
 import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.ProtectionChoice
@@ -35,6 +36,12 @@ interface SettingsDependencies {
 
     /** The autofill and passkey provider settings for the Autofill & Passkeys card. */
     val autofill: AutofillSettingsIntents
+
+    /** The apps the user trusts as browsers, which Rust seals. */
+    val trustedApps: TrustedAppsSource
+
+    /** The apps on this phone, to choose a trusted browser from. */
+    val installedApps: InstalledApps
 
     /** The lock entry point and the screenshot opt-in. */
     val lock: LockController

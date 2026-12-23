@@ -80,14 +80,6 @@ class AutofillSaveActivity : FragmentActivity() {
             finish()
             return
         }
-        val target = autofillSaveTarget(
-            payload.webDomain,
-            payload.webScheme,
-            payload.packageName,
-            payload.certSha256,
-        )
-        suggestedName = suggestedLoginName(payload.webDomain, payload.pageTitle, target.name)
-        targetUrl = target.url
         typedUsername = payload.username.orEmpty()
         typedPassword = String(payload.password)
 
@@ -140,8 +132,29 @@ class AutofillSaveActivity : FragmentActivity() {
         }
     }
 
+    /**
+     * Where the login was typed: the page a built-in browser or an app the
+     * user trusts names, or else the app itself. Read once Dern is unlocked,
+     * since the apps the user trusts are sealed until then.
+     */
+    private suspend fun readTarget(payload: PendingSave) {
+        val certs = TrustedBrowsers.apkCertSha256s(this, payload.packageName)
+        val page = payload.claimedPage?.takeIf { userTrusts(client, payload.packageName, certs) }
+        val webDomain = page?.webDomain ?: payload.webDomain
+        val target = autofillSaveTarget(
+            webDomain,
+            if (page != null) page.webScheme else payload.webScheme,
+            payload.packageName,
+            payload.certSha256,
+        )
+        suggestedName = suggestedLoginName(webDomain, page?.title ?: payload.pageTitle, target.name)
+        targetUrl = target.url
+    }
+
     private suspend fun showSaveForm() {
         scaffold.showLoading()
+        // A lock wiped it: the sheet is closing.
+        readTarget(saveVm.payload ?: return)
         val vaults: List<VaultSummary> = try {
             client.writableVaults()
         } catch (e: CancellationException) {

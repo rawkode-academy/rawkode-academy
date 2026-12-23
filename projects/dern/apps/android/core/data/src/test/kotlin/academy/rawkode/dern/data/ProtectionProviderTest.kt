@@ -218,6 +218,7 @@ class ProtectionProviderTest {
             ReauthScope.LOOSEN_POLICY -> "loosen-policy"
             ReauthScope.DELETE_PASSKEY -> "delete-passkey"
             ReauthScope.REVOKE_DEVICE -> "revoke-device"
+            ReauthScope.TRUST_APP -> "trust-app"
         }
 
         private fun ByteArray.toHex() = joinToString("") { "%02x".format(it) }

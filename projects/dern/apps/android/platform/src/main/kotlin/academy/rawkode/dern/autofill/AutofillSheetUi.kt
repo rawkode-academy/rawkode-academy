@@ -837,6 +837,11 @@ internal fun alwaysAllowNote(packageName: String): String =
 internal const val BROWSER_NOT_ALLOWED_NOTE =
     "This app is a browser and can show any website, so it cannot be always allowed."
 
+/** Added to [BROWSER_NOT_ALLOWED_NOTE] for a browser Dern does not take the site from. */
+internal const val TRUST_BROWSER_HINT =
+    "If you trust it with every login, add it in Dern's settings, under Autofill, as a trusted browser: " +
+        "Dern then fills by the site it shows."
+
 /**
  * The buttons that settle a login that does not fit the app: [onOnce] fills
  * it this time, and [onAlways] also adds the app to the login's accepted

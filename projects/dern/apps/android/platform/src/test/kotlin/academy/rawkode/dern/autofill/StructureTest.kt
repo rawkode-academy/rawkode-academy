@@ -42,6 +42,17 @@ class StructureTest {
         assertTrue(fieldIsNearFocus(fieldTop = 99999, focusedTop = 600, windowHeight = 0))
     }
 
+    @Test fun anAppNamesOnePageOrNone() {
+        assertEquals(
+            ClaimedPage("github.com", "https", "Sign in"),
+            claimedPage(setOf("github.com"), setOf("https"), "Sign in"),
+        )
+        assertNull(claimedPage(setOf("github.com"), setOf("https"), "GitHub.com")?.title)
+        assertNull(claimedPage(emptySet(), setOf("https"), null))
+        assertNull(claimedPage(setOf("github.com", "evil.example"), setOf("https"), null))
+        assertNull(claimedPage(setOf("github.com"), setOf("https", "http"), null))
+    }
+
     @Test fun nativeAndWebContactHints() {
         assertEquals(Kind.ID_FIRST_NAME, hintKind(listOf("personGivenName")))
         assertEquals(Kind.ID_LAST_NAME, hintKind(listOf("personFamilyName")))

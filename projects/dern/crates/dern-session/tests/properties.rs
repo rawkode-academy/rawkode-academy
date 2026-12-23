@@ -213,7 +213,7 @@ proptest! {
     fn a_ticket_is_redeemed_at_most_once_and_only_as_issued(
         wait in 0u64..120,
         lock in any::<bool>(),
-        scope_index in 0usize..9,
+        scope_index in 0usize..ReauthScope::ALL.len(),
         same_did in any::<bool>(),
     ) {
         let (mut tickets, generation, clock) =

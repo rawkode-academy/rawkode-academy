@@ -62,6 +62,7 @@ import academy.rawkode.dern.core.SponsorListener
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.core.SshKeyCheck
 import academy.rawkode.dern.core.TotpCode
+import academy.rawkode.dern.core.TrustedApp
 import academy.rawkode.dern.core.UnlockMethod
 import academy.rawkode.dern.core.UnlockOrigin
 import academy.rawkode.dern.core.VaultConflictEntry
@@ -294,6 +295,20 @@ class DernRepository(
      */
     override suspend fun setSessionPolicy(policy: SessionPolicy, reauthentication: ReauthTicket?): SessionPolicy =
         call(CallKind.change()) { it.setSessionPolicyWithReauth(policy, reauthentication) }
+
+    /** The apps the user trusts to name the website they show, on this phone. */
+    suspend fun trustedApps(): List<TrustedApp> = call(CallKind.Read) { it.trustedApps() }
+
+    /**
+     * Trusts [packageName], signed with [certSha256s], to name the website it
+     * shows, authorised by [reauthentication], a [ReauthScope.TRUST_APP]
+     * ticket: autofill then offers it any login.
+     */
+    suspend fun trustApp(packageName: String, certSha256s: List<String>, reauthentication: ReauthTicket) =
+        call(CallKind.change()) { it.trustApp(packageName, certSha256s, reauthentication) }
+
+    /** Stops trusting [packageName] at once; it needs no proof. */
+    suspend fun untrustApp(packageName: String) = call(CallKind.change()) { it.untrustApp(packageName) }
 
     /**
      * Re-seals the keyring with [protection], authorised by

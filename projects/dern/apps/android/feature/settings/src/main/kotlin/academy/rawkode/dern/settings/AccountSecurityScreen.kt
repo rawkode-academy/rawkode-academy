@@ -93,7 +93,7 @@ enum class AccountSecurityPage {
     /** When Dern locks, how it unlocks, and what others may see of it. */
     Locking,
 
-    /** Filling in other apps: the state of Android's and Chrome's settings, and the way to them. */
+    /** Filling in other apps: the state of Android's and Chrome's settings, and the browsers the user trusts. */
     Autofill,
 
     /** The account and its profiles, signing in again, the trust anchor and the Danger Zone entry. */
@@ -141,7 +141,10 @@ fun AccountSecurityScreen(
                 AutoLockSection(state, viewModel)
                 PrivacySection(state, viewModel)
             }
-            AccountSecurityPage.Autofill -> AutofillPasskeysCard(state.autofill, viewModel)
+            AccountSecurityPage.Autofill -> {
+                AutofillPasskeysCard(state.autofill, viewModel)
+                TrustedAppsSection(dependencies)
+            }
             AccountSecurityPage.Account -> {
                 AccountSection(state, viewModel, onSwitchAccount, onSignInAgain)
                 TrustAnchorSection(state, viewModel)

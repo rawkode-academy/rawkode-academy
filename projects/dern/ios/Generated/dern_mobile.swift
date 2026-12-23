@@ -1417,8 +1417,8 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * Refused for a page, for an app whose certificate is unknown, for a
      * card or an identity (they name no target), and for a browser, which
      * would pass the login to any site: one on the trusted-browser table,
-     * or one the platform reports with `opens_any_website`. The write is
-     * queued like any offline edit.
+     * one the user trusts as a browser, or one the platform reports with
+     * `opens_any_website`. The write is queued like any offline edit.
      */
     func pinAppBinding(vault: String, item: String, target: AutofillTarget, opensAnyWebsite: Bool) async throws 
     
@@ -1975,6 +1975,42 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * shown or the pairing mailbox is opened.
      */
     func addDeviceWithReauth(reauth: ReauthTicket, ticket: String?, listener: SponsorListener) async throws  -> DeviceSummary
+    
+    /**
+     * Whether the user trusts the installed app `package_name`, whose signing
+     * certificates have the digests `cert_sha256s`, to name the website
+     * it shows. A hint for what a sheet offers: a release decides again.
+     * Needs the app unlocked.
+     */
+    func isTrustedApp(packageName: String, certSha256s: [String]) async throws  -> Bool
+    
+    /**
+     * Trusts the installed app `package_name`, whose signing certificates have
+     * the digests `cert_sha256s`, to name the website it shows, on this
+     * device, until [`DernClient::untrust_app`]. Autofill then offers and
+     * fills any login saved for a site the app names. Needs `reauth`, a
+     * [`crate::ReauthScope::TrustApp`] ticket. Trusting an app again
+     * replaces its certificate.
+     *
+     * Refused for an app without exactly one certificate Dern can see,
+     * and for a built-in browser's package name, whatever its
+     * certificate. A refusal leaves the ticket unspent.
+     */
+    func trustApp(packageName: String, certSha256s: [String], reauth: ReauthTicket) async throws 
+    
+    /**
+     * The apps the user trusts to name the website they show, in the
+     * order they were chosen. The built-in browsers are not listed. Needs
+     * the app unlocked.
+     */
+    func trustedApps() async throws  -> [TrustedApp]
+    
+    /**
+     * Stops trusting the app `package_name` to name the website it shows, from
+     * the next fill on. Does nothing for an app that is not trusted.
+     * Needs the app unlocked.
+     */
+    func untrustApp(packageName: String) async throws 
     
     /**
      * Resolves a handle or DID and fetches the fingerprint it publishes,
@@ -3356,8 +3392,8 @@ open func autofillUpdateLogin(vault: String, item: String, username: String?, pa
      * Refused for a page, for an app whose certificate is unknown, for a
      * card or an identity (they name no target), and for a browser, which
      * would pass the login to any site: one on the trusted-browser table,
-     * or one the platform reports with `opens_any_website`. The write is
-     * queued like any offline edit.
+     * one the user trusts as a browser, or one the platform reports with
+     * `opens_any_website`. The write is queued like any offline edit.
      */
 open func pinAppBinding(vault: String, item: String, target: AutofillTarget, opensAnyWebsite: Bool)async throws   {
     return
@@ -4991,6 +5027,98 @@ open func addDeviceWithReauth(reauth: ReauthTicket, ticket: String?, listener: S
             completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeDeviceSummary_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Whether the user trusts the installed app `package_name`, whose signing
+     * certificates have the digests `cert_sha256s`, to name the website
+     * it shows. A hint for what a sheet offers: a release decides again.
+     * Needs the app unlocked.
+     */
+open func isTrustedApp(packageName: String, certSha256s: [String])async throws  -> Bool  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_is_trusted_app(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(packageName),FfiConverterSequenceString.lower(certSha256s)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_i8,
+            completeFunc: ffi_dern_mobile_rust_future_complete_i8,
+            freeFunc: ffi_dern_mobile_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Trusts the installed app `package_name`, whose signing certificates have
+     * the digests `cert_sha256s`, to name the website it shows, on this
+     * device, until [`DernClient::untrust_app`]. Autofill then offers and
+     * fills any login saved for a site the app names. Needs `reauth`, a
+     * [`crate::ReauthScope::TrustApp`] ticket. Trusting an app again
+     * replaces its certificate.
+     *
+     * Refused for an app without exactly one certificate Dern can see,
+     * and for a built-in browser's package name, whatever its
+     * certificate. A refusal leaves the ticket unspent.
+     */
+open func trustApp(packageName: String, certSha256s: [String], reauth: ReauthTicket)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_trust_app(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(packageName),FfiConverterSequenceString.lower(certSha256s),FfiConverterTypeReauthTicket_lower(reauth)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * The apps the user trusts to name the website they show, in the
+     * order they were chosen. The built-in browsers are not listed. Needs
+     * the app unlocked.
+     */
+open func trustedApps()async throws  -> [TrustedApp]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_trusted_apps(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeTrustedApp.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Stops trusting the app `package_name` to name the website it shows, from
+     * the next fill on. Does nothing for an app that is not trusted.
+     * Needs the app unlocked.
+     */
+open func untrustApp(packageName: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_untrust_app(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(packageName)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -7619,7 +7747,8 @@ public struct AutofillTarget: Equatable, Hashable {
     /**
      * The web page's domain (Android `ViewNode.webDomain`, or the origin
      * a credential request named). Used only when the caller is a trusted
-     * browser; any other app that names a page is treated as itself.
+     * browser, built in or chosen by the user; any other app that names a
+     * page is treated as itself.
      */
     public var webDomain: String?
     /**
@@ -7652,7 +7781,8 @@ public struct AutofillTarget: Equatable, Hashable {
         /**
          * The web page's domain (Android `ViewNode.webDomain`, or the origin
          * a credential request named). Used only when the caller is a trusted
-         * browser; any other app that names a page is treated as itself.
+         * browser, built in or chosen by the user; any other app that names a
+         * page is treated as itself.
          */webDomain: String?, 
         /**
          * The web page's scheme, `https` or `http`.
@@ -15332,6 +15462,79 @@ public func FfiConverterTypeTotpEntry_lift(_ buf: RustBuffer) throws -> TotpEntr
 
 
 /**
+ * An app the user trusts to name the website it shows.
+ */
+public struct TrustedApp: Equatable, Hashable {
+    /**
+     * The app's Android package name.
+     */
+    public var packageName: String
+    /**
+     * The SHA-256 digest of its signing certificate when the user chose
+     * it, as 64 lower-case hex digits. An installed app with another
+     * certificate is not trusted.
+     */
+    public var certSha256: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The app's Android package name.
+         */packageName: String, 
+        /**
+         * The SHA-256 digest of its signing certificate when the user chose
+         * it, as 64 lower-case hex digits. An installed app with another
+         * certificate is not trusted.
+         */certSha256: String) {
+        self.packageName = packageName
+        self.certSha256 = certSha256
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension TrustedApp: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrustedApp: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrustedApp {
+        return
+            try TrustedApp(
+                packageName: FfiConverterString.read(from: &buf), 
+                certSha256: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TrustedApp, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.packageName, into: &buf)
+        FfiConverterString.write(value.certSha256, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrustedApp_lift(_ buf: RustBuffer) throws -> TrustedApp {
+    return try FfiConverterTypeTrustedApp.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeTrustedApp_lower(_ value: TrustedApp) -> RustBuffer {
+    return FfiConverterTypeTrustedApp.lower(value)
+}
+
+
+/**
  * A website URL or app URI binding on an item.
  */
 public struct UrlBindingEntry: Equatable, Hashable {
@@ -17929,6 +18132,10 @@ public enum ReauthScope: Equatable, Hashable {
      * Revoking a device.
      */
     case revokeDevice
+    /**
+     * Trusting an app to name the website it shows.
+     */
+    case trustApp
 
 
 
@@ -17967,6 +18174,8 @@ public struct FfiConverterTypeReauthScope: FfiConverterRustBuffer {
         case 8: return .deletePasskey
         
         case 9: return .revokeDevice
+        
+        case 10: return .trustApp
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -18010,6 +18219,10 @@ public struct FfiConverterTypeReauthScope: FfiConverterRustBuffer {
         
         case .revokeDevice:
             writeInt(&buf, Int32(9))
+        
+        
+        case .trustApp:
+            writeInt(&buf, Int32(10))
         
         }
     }
@@ -19959,6 +20172,31 @@ fileprivate struct FfiConverterSequenceTypeTotpEntry: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeTrustedApp: FfiConverterRustBuffer {
+    typealias SwiftType = [TrustedApp]
+
+    public static func write(_ value: [TrustedApp], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeTrustedApp.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [TrustedApp] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [TrustedApp]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeTrustedApp.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeUrlBindingEntry: FfiConverterRustBuffer {
     typealias SwiftType = [UrlBindingEntry]
 
@@ -20676,7 +20914,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_autofill_update_login() != 40126) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_pin_app_binding() != 40788) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_pin_app_binding() != 2617) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_totp_code() != 46837) {
@@ -20908,6 +21146,18 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_add_device_with_reauth() != 61708) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_is_trusted_app() != 44472) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_trust_app() != 42591) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_trusted_apps() != 59249) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_untrust_app() != 44457) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_check_account() != 58279) {
