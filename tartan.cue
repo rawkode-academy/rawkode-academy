@@ -1,5 +1,7 @@
 package tartan
 
+image: "assets/icon.svg"
+
 // Tartan's configuration for this repository: the Issues extension, with a `type` for every
 // issue, and the repository's GitHub labels as a `labels` property so imported issues keep
 // them. Every cuenv project gets the same Issues as its own (`projects`), so issues can be
