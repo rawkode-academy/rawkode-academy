@@ -80,7 +80,7 @@ fun TransferHubScreen(onOpen: (DernRoute) -> Unit) {
             TransferHubEntry(
                 icon = DernIcons.Lock,
                 title = "Encrypted backup",
-                description = "Save a password-protected .dern-backup to a file, or restore one.",
+                description = "Save or restore a password-protected .dern-backup file.",
             ) { onOpen(DernRoute.Backup) }
             TransferHubEntry(
                 icon = DernIcons.Upload,

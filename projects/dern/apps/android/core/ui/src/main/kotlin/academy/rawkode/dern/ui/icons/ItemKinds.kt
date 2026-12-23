@@ -46,3 +46,28 @@ fun itemKindLabel(kind: String): String = when (kind) {
         .lowercase()
         .replaceFirstChar { it.uppercase() }
 }
+
+/** The built-in kinds, in the order their tile colours are given out. */
+internal val ITEM_KINDS = listOf(
+    "#Login",
+    "#SsoLogin",
+    "#Note",
+    "#Secret",
+    "#ApiKey",
+    "#Database",
+    "#SshKey",
+    "#CreditCard",
+    "#Passport",
+    "#DrivingLicence",
+    "#Passkey",
+    "#BankAccount",
+    "#CryptoWallet",
+    "#SoftwareLicense",
+    "#Identity",
+    "#Server",
+    "#WirelessRouter",
+    "#MedicalRecord",
+    "#Membership",
+    "#Document",
+    "#Env",
+)
