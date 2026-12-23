@@ -61,6 +61,7 @@ modules: [
 	"tartan.rawkode.academy/environments@v0.1.0",
 	"github.com/cuenv/cuenv@v0.86.0",
 	"github.com/cuenv/cuenv@v0.92.0",
+	"github.com/cuenv/cuenv@v0.94.0",
 ]
 
 auth: oidc: "rawkode-academy": {
