@@ -141,6 +141,7 @@ class ItemEditorRouteTest {
     }
 
     @Test
+    @Config(qualifiers = "w800dp-h900dp")
     fun aTabAsksBeforeItDropsChangesAndKeepEditingStays() {
         val session = newItemSession()
         show(session)

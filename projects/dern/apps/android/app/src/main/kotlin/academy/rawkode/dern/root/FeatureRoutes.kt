@@ -14,6 +14,7 @@ import academy.rawkode.dern.recovery.ShamirScreen
 import academy.rawkode.dern.transfer.TransferRoute
 import academy.rawkode.dern.transfer.isTransferRoute
 import academy.rawkode.dern.ui.navigation.DernRoute
+import academy.rawkode.dern.ui.navigation.ItemShelf
 import academy.rawkode.dern.watchtower.WatchtowerRoute
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -50,7 +51,7 @@ internal fun FeatureRouteScreen(
     val navigator = remember(session) { SessionVaultsNavigator(session) }
     when {
         vaults != null && route == DernRoute.Vaults -> VaultsHomeRoute(vaults, navigator)
-        vaults != null && route is DernRoute.VaultItems -> VaultItemsRoute(route.vault, vaults, navigator)
+        vaults != null && route is DernRoute.VaultItems -> VaultItemsRoute(route.vault, route.shelf, vaults, navigator)
         itemDetail != null && route is DernRoute.Item -> ItemDetailRoute(
             vault = route.vault,
             itemId = route.itemId,
@@ -88,7 +89,7 @@ internal fun FeatureRouteScreen(
 
 /** The vaults screens' navigation, as pushes on [session]'s back stack. */
 internal class SessionVaultsNavigator(private val session: SessionHolder) : VaultsNavigator {
-    override fun openItems(vault: String?) = session.open(DernRoute.VaultItems(vault))
+    override fun openShelf(vault: String?, shelf: ItemShelf) = session.open(DernRoute.VaultItems(vault, shelf))
 
     override fun openItem(vault: String, itemId: String) = session.open(DernRoute.Item(vault, itemId))
 
@@ -150,7 +151,7 @@ internal fun PlaceholderRouteScreen(route: DernRoute) {
         DernRoute.Watchtower -> RootPlaceholder("Watchtower", "Weak, reused and exposed passwords appear here.")
         DernRoute.Generator -> RootPlaceholder("Generator", "Generate passwords and passphrases here.")
         DernRoute.Settings -> RootPlaceholder("Settings", "Account, security and appearance settings appear here.")
-        is DernRoute.VaultItems -> RootPlaceholder("Items", "This vault's items appear here.")
+        is DernRoute.VaultItems -> RootPlaceholder(route.shelf.label, "Items you put away appear here.")
         is DernRoute.Item -> RootPlaceholder("Item", "The item's details appear here.")
         is DernRoute.NewItem -> RootPlaceholder("New item", "The item editor appears here.")
         is DernRoute.EditItem -> RootPlaceholder("Edit item", "The item editor appears here.")

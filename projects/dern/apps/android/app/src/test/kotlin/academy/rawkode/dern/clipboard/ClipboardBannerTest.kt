@@ -1,6 +1,9 @@
 package academy.rawkode.dern.clipboard
 
 import academy.rawkode.dern.core.SecretCopyKind
+import academy.rawkode.dern.core.TotpCode
+import academy.rawkode.dern.data.CopiedClip
+import academy.rawkode.dern.data.ItemReference
 import academy.rawkode.dern.data.SensitiveClipboard
 import academy.rawkode.dern.root.DernRoot
 import academy.rawkode.dern.root.Root
@@ -21,7 +24,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 
-/** The clipboard countdown: Rust's TTL, "Wipe now", and the expiry at zero. */
+/** The panel after a copy: Rust's TTL, clearing at once, the expiry at zero, and the code that comes next. */
 @RunWith(AndroidJUnit4::class)
 @Config(application = TestRootApplication::class)
 class ClipboardBannerTest {
@@ -35,8 +38,16 @@ class ClipboardBannerTest {
         val deadline = MutableStateFlow<Long?>(null)
         val calls = mutableListOf<String>()
         override val expiry: StateFlow<Long?> = deadline
+        override val copied = MutableStateFlow<CopiedClip?>(null)
+        override fun describe(clip: CopiedClip) {
+            copied.value = clip
+        }
+
         override suspend fun copyField(vault: String, item: String, field: String) {}
-        override suspend fun copySecret(kind: SecretCopyKind, value: String) {}
+        override suspend fun copySecret(kind: SecretCopyKind, value: String) {
+            calls += "$kind:$value"
+        }
+
         override suspend fun copyPublic(value: String) {}
         override suspend fun clearNow() {
             calls += "clearNow"
@@ -58,7 +69,9 @@ class ClipboardBannerTest {
                 captureAllowed = false,
                 sessionActivity = SessionActivity.None,
                 onLock = {},
-                clipboardBanner = { SensitiveClipboardBanner(clipboard) { now } },
+                clipboardBanner = {
+                    SensitiveClipboardBanner(clipboard, totpCode = { TotpCode("482913", 30u, 18u) }) { now }
+                },
             )
         }
     }
@@ -77,16 +90,35 @@ class ClipboardBannerTest {
     }
 
     @Test
-    fun wipeNowClearsTheClip() {
+    fun clearingWipesTheClip() {
         val clipboard = FakeClipboard()
         clipboard.deadline.value = now + 30_000L
         showShell(clipboard)
 
-        compose.onNodeWithText(WIPE_NOW_LABEL).performClick()
+        compose.onNodeWithText(clipboardCountdownText(30)).performClick()
         compose.waitForIdle()
 
         assertEquals(listOf("clearNow"), clipboard.calls)
         compose.onNodeWithTag(CLIPBOARD_BANNER_TAG).assertDoesNotExist()
+    }
+
+    @Test
+    fun aCopiedPasswordOffersTheItemsCodeNext() {
+        val clipboard = FakeClipboard()
+        clipboard.deadline.value = now + 30_000L
+        clipboard.describe(CopiedClip("Password", ItemReference("vault", "item")))
+        compose.mainClock.autoAdvance = false
+        showShell(clipboard)
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+
+        compose.onNodeWithText(copiedText("Password")).assertExists()
+        compose.onNodeWithText("482 913").assertExists()
+        compose.onNodeWithText(COPY_CODE_LABEL).performClick()
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+
+        assertEquals(listOf("TOTP_CODE:482913"), clipboard.calls)
+        compose.onNodeWithText(copiedText("Code")).assertExists()
+        compose.onNodeWithText("482 913").assertDoesNotExist()
     }
 
     @Test

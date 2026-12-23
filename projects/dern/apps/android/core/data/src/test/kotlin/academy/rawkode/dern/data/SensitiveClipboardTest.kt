@@ -102,6 +102,35 @@ class SensitiveClipboardTest {
     }
 
     @Test
+    fun whatWasCopiedIsForgottenWithTheClip() {
+        val fakes = Fakes(
+            clientBehaviour = mapOf(
+                "copyItemField" to { _ -> status(30) },
+                "clearClipboard" to { _ -> status(null) },
+            ),
+        )
+        val clipboard = clipboard(fakes)
+        val password = CopiedClip("Password", ItemReference("vault", "item"))
+        clipboard.describe(password)
+        assertNull("nothing was copied yet", clipboard.copied.value)
+
+        runBlocking { clipboard.copyField("vault", "item", "password") }
+        clipboard.describe(password)
+        assertEquals(password, clipboard.copied.value)
+        runBlocking { clipboard.copyField("vault", "item", "pin") }
+        assertNull("another copy has a name of its own", clipboard.copied.value)
+
+        clipboard.describe(password)
+        runBlocking { clipboard.clearNow() }
+        assertNull(clipboard.copied.value)
+
+        runBlocking { clipboard.copyField("vault", "item", "password") }
+        clipboard.describe(password)
+        fakes.lock.lockNow(LockReason.EXPLICIT)
+        assertNull(clipboard.copied.value)
+    }
+
+    @Test
     fun aLockEndsTheCountdown() {
         val fakes = Fakes(clientBehaviour = mapOf("copySecret" to { _ -> status(30) }))
         val clipboard = clipboard(fakes)

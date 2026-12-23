@@ -1,6 +1,8 @@
 package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.data.ContactPicker
+import academy.rawkode.dern.data.SensitiveClipboard
+import academy.rawkode.dern.ui.navigation.ItemShelf
 import androidx.compose.ui.graphics.ImageBitmap
 import kotlinx.coroutines.flow.StateFlow
 
@@ -13,6 +15,7 @@ import kotlinx.coroutines.flow.StateFlow
  *   when it moves, before the session store is cleared.
  * @property contactPicker the system contact picker, for the contact card.
  * @property contactCardLinks where the contact card link is kept.
+ * @property clipboard the copy API, for the copy buttons in the list and in search.
  * @property websiteIcon an item's website icon, `null` while icons are off;
  *   `null` itself draws monograms only.
  */
@@ -21,6 +24,7 @@ class VaultsDependencies(
     val lockEpoch: StateFlow<Long>,
     val contactPicker: ContactPicker,
     val contactCardLinks: ContactCardLinkStore,
+    val clipboard: SensitiveClipboard,
     val websiteIcon: (suspend (vault: String, itemId: String) -> ImageBitmap?)? = null,
 )
 
@@ -29,8 +33,8 @@ class VaultsDependencies(
  * the session back stack.
  */
 interface VaultsNavigator {
-    /** Opens the item list of [vault], or of every vault when `null`. */
-    fun openItems(vault: String?)
+    /** Opens what was put away on [shelf] in [vault], or in every vault when `null`. */
+    fun openShelf(vault: String?, shelf: ItemShelf)
 
     /** Opens an item's detail. */
     fun openItem(vault: String, itemId: String)

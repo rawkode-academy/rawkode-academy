@@ -89,6 +89,7 @@ class MainActivity : FragmentActivity() {
 
         val lock = dependencies.lockController
         val clipboard = dependencies.sensitiveClipboard
+        val totpCode = dependencies.totpCode
         val storedAppearance = dependencies.appearance
         val onboarding = dependencies.onboarding
         val unlock = dependencies.unlockSource
@@ -111,7 +112,7 @@ class MainActivity : FragmentActivity() {
                 captureAllowed = captureAllowed,
                 sessionActivity = uiSessionActivity,
                 onLock = { lock.lockNow(LockReason.EXPLICIT) },
-                clipboardBanner = { if (clipboard != null) SensitiveClipboardBanner(clipboard) },
+                clipboardBanner = { if (clipboard != null) SensitiveClipboardBanner(clipboard, totpCode) },
                 appearance = appearance,
                 onboarding = onboarding?.let { { OnboardingRoot(it, purge) } },
                 // A successful unlock reads the status again, which starts

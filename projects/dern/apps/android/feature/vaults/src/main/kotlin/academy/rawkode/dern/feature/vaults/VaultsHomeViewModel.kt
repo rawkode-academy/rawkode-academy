@@ -2,10 +2,13 @@ package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.core.AccountCheck
 import academy.rawkode.dern.core.SearchItemSummary
+import academy.rawkode.dern.core.SecretCopyKind
 import academy.rawkode.dern.core.VaultSummary
+import academy.rawkode.dern.data.CopiedClip
 import academy.rawkode.dern.data.DernFailure
-import academy.rawkode.dern.data.edited
+import academy.rawkode.dern.data.ItemReference
 import academy.rawkode.dern.data.PendingApproval
+import academy.rawkode.dern.data.edited
 import academy.rawkode.dern.security.SecretInput
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -23,9 +26,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-
-/** The list the wide layout shows beside the home list: one vault's items, or every vault's (`null`). */
-data class ListSelection(val vault: String?)
 
 /** The vault dialog that is open. */
 sealed interface VaultDialog {
@@ -62,32 +62,47 @@ sealed interface OwnerCode {
  * @property vaults the vaults, cached first, then verified.
  * @property loaded a vault list arrived, cached or verified.
  * @property verified the list was verified against the PDS.
- * @property query the quick search's text.
- * @property hits the items matching [query], filtered in memory.
- * @property favourites the pinned favourites.
+ * @property vault the vault whose items are listed, or `null` for every vault.
+ * @property kind the only type listed, or `null` for every type.
+ * @property kinds the types there are items of, the most common first.
+ * @property items the items listed, by name; archived ones and Trash are left out.
+ * @property favourites the pinned favourites of [vault].
  * @property activeItemCount the live items across every vault.
+ * @property searching the search is open.
+ * @property query the quick search's text.
+ * @property hits the items matching [query], best first, filtered in memory.
  * @property contactCard the contact card, when there is one.
- * @property contactCardLinkedName the system contact it is linked to.
  * @property pendingWrites writes waiting in the outbox.
  * @property busy a contact card sync is running.
- * @property selection what the wide layout's list pane shows.
  * @property dialog the open vault dialog.
  */
 data class VaultsHomeUiState(
     val vaults: List<VaultSummary> = emptyList(),
     val loaded: Boolean = false,
     val verified: Boolean = false,
-    val query: String = "",
-    val hits: List<SearchItemSummary> = emptyList(),
+    val vault: String? = null,
+    val kind: String? = null,
+    val kinds: List<String> = emptyList(),
+    val items: List<SearchItemSummary> = emptyList(),
     val favourites: List<SearchItemSummary> = emptyList(),
     val activeItemCount: Int = 0,
+    val searching: Boolean = false,
+    val query: String = "",
+    val hits: List<SearchItemSummary> = emptyList(),
     val contactCard: SearchItemSummary? = null,
-    val contactCardLinkedName: String? = null,
     val pendingWrites: Int = 0,
     val busy: Boolean = false,
-    val selection: ListSelection? = null,
     val dialog: VaultDialog? = null,
-)
+) {
+    /** Where a new item goes: the vault shown, else the first one this account may write to. */
+    val newItemVault: String?
+        get() {
+            val writable = vaults.filter { it.role != READER_ROLE }
+            return (writable.firstOrNull { it.reference == vault } ?: writable.firstOrNull())?.reference
+        }
+}
+
+private const val READER_ROLE = "reader"
 
 /**
  * The vaults home: local-first vaults, the in-memory search, favourites,
@@ -143,13 +158,48 @@ class VaultsHomeViewModel(
 
     /** Filters the search index; never calls Rust. */
     fun onQueryChange(query: String) {
-        if (locked) return
-        mutableState.update { it.copy(query = query, hits = ItemSearch.filter(index, query)) }
+        if (!locked) mutableState.update { it.copy(query = query).listed() }
     }
 
-    /** Shows [selection] in the wide layout's list pane. */
-    fun select(selection: ListSelection?) {
-        if (!locked) mutableState.update { it.copy(selection = selection) }
+    /** Opens the search, with nothing typed. */
+    fun openSearch() {
+        if (!locked) mutableState.update { it.copy(searching = true) }
+    }
+
+    /** Closes the search and forgets what was typed. */
+    fun closeSearch() {
+        if (!locked) mutableState.update { it.copy(searching = false, query = "", kind = null).listed() }
+    }
+
+    /** Lists the items of [vault], or of every vault when `null`. */
+    fun showVault(vault: String?) {
+        if (!locked) mutableState.update { it.copy(vault = vault).listed() }
+    }
+
+    /** Lists only the items of type [kind], or of every type when `null`. */
+    fun showKind(kind: String?) {
+        if (!locked) mutableState.update { it.copy(kind = kind).listed() }
+    }
+
+    /** Copies [what] of [item]. After a login's password the shell offers its one-time code. */
+    fun copy(item: SearchItemSummary, what: QuickCopy) = launchGuarded {
+        val clipboard = dependencies.clipboard
+        guarded(lockEpoch, ::fail) {
+            when (what) {
+                is QuickCopy.Field -> clipboard.copyField(item.vault, item.itemId, what.key)
+                QuickCopy.Username -> clipboard.copyPublic(item.username.orEmpty())
+                QuickCopy.Code -> clipboard.copySecret(
+                    SecretCopyKind.TOTP_CODE,
+                    source.totpCode(item.vault, item.itemId),
+                )
+            }
+        }?.getOrNull() ?: return@launchGuarded
+        if (what == QuickCopy.Username || clipboard.expiry.value == null) {
+            effects.trySend(VaultsEffect.Message("${what.label} copied"))
+        } else {
+            val next = ItemReference(item.vault, item.itemId).takeIf { item.hasTotp && what is QuickCopy.Field }
+            clipboard.describe(CopiedClip(what.label, next))
+        }
     }
 
     /** Opens the create vault dialog. */
@@ -303,8 +353,8 @@ class VaultsHomeViewModel(
             ?.getOrNull() ?: return@busy
         val card = mutableState.value.contactCard
         val vault = card?.vault
-            ?: mutableState.value.selection?.vault
-            ?: mutableState.value.vaults.firstOrNull { it.role != "reader" }?.reference
+            ?: mutableState.value.vault
+            ?: mutableState.value.vaults.firstOrNull { it.role != READER_ROLE }?.reference
         if (vault == null) {
             fail(DernFailure.Failed("Create a vault before saving a contact card."))
             return@busy
@@ -361,22 +411,32 @@ class VaultsHomeViewModel(
         val fresh = guarded(lockEpoch, ::fail) { source.searchIndex() }?.getOrNull()
         if (fresh != null && !locked) {
             index = fresh
-            val active = fresh.filter { !it.archived && !it.trashed }
-            val link = dependencies.contactCardLinks.load()
-            val card = ContactCards.find(fresh, link)
-            mutableState.update {
-                it.copy(
-                    hits = ItemSearch.filter(fresh, it.query),
-                    favourites = active.filter { item -> item.favorite }.sortedBy { item -> item.name.lowercase() },
-                    activeItemCount = active.size,
-                    contactCard = card,
-                    contactCardLinkedName = link?.takeIf { card != null && it.itemId == card.itemId }
-                        ?.systemDisplayName?.takeIf { name -> name.isNotBlank() },
-                )
-            }
+            val card = ContactCards.find(fresh, dependencies.contactCardLinks.load())
+            mutableState.update { it.copy(contactCard = card).listed() }
         }
         val pending = guarded(lockEpoch, {}) { source.pendingWrites() }?.getOrNull()
         if (pending != null && !locked) mutableState.update { it.copy(pendingWrites = pending.size) }
+    }
+
+    /** This state with the lists the [index] gives for its vault, type and query. */
+    private fun VaultsHomeUiState.listed(): VaultsHomeUiState {
+        val active = index.filter { !it.archived && !it.trashed }
+        // A vault or a type that is gone would leave an empty list nobody asked for.
+        val vault = vault?.takeIf { wanted -> vaults.isEmpty() || vaults.any { it.reference == wanted } }
+        val shown = active.filter { vault == null || it.vault == vault }.sortedBy { it.name.lowercase() }
+        val kinds = active.groupingBy { it.kind }.eachCount().entries
+            .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+            .map { it.key }
+        val kind = kind?.takeIf { it in kinds }
+        return copy(
+            vault = vault,
+            kind = kind,
+            kinds = kinds,
+            items = shown.filter { kind == null || it.kind == kind },
+            favourites = shown.filter { it.favorite },
+            activeItemCount = active.size,
+            hits = ItemSearch.filter(index, query).filter { kind == null || it.kind == kind },
+        )
     }
 
     private fun busy(block: suspend () -> Unit) {

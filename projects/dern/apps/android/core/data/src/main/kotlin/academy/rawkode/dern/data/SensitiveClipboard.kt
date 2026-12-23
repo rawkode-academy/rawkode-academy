@@ -14,6 +14,15 @@ fun interface MonotonicClock {
     fun nowMillis(): Long
 }
 
+/** An item, named without anything it holds. */
+data class ItemReference(val vault: String, val itemId: String)
+
+/**
+ * What the user copied, never its value: the [label] of the field, and the
+ * item whose one-time code is needed next, when it has one.
+ */
+data class CopiedClip(val label: String, val nextCode: ItemReference? = null)
+
 /**
  * The only copy API the screens use (S8). Rust owns the policy: it decides
  * whether a copy is a secret, writes it through the registered clipboard
@@ -28,6 +37,13 @@ interface SensitiveClipboard {
      * after every copy and check; `null` after every lock.
      */
     val expiry: StateFlow<Long?>
+
+    /** What the live secret clip holds, as [describe] said, or `null`. */
+    val copied: StateFlow<CopiedClip?>
+        get() = NOTHING_COPIED
+
+    /** Says what was just copied, for the panel that counts down to the wipe. */
+    fun describe(clip: CopiedClip) = Unit
 
     /** Copies an item field. Rust reads the value and decides whether it is a secret. */
     suspend fun copyField(vault: String, item: String, field: String)
@@ -63,6 +79,8 @@ interface SensitiveClipboard {
     suspend fun refresh()
 }
 
+private val NOTHING_COPIED = MutableStateFlow<CopiedClip?>(null).asStateFlow()
+
 /**
  * [SensitiveClipboard] over the repository's WP-C3 calls. A copy that
  * finishes after a lock is wiped again: Rust's lock wipe may have run
@@ -76,11 +94,20 @@ class RustSensitiveClipboard(
 ) : SensitiveClipboard {
     private val deadline = MutableStateFlow<Long?>(null)
 
+    private val clip = MutableStateFlow<CopiedClip?>(null)
+
     override val expiry: StateFlow<Long?> = deadline.asStateFlow()
+
+    override val copied: StateFlow<CopiedClip?> = clip.asStateFlow()
+
+    override fun describe(clip: CopiedClip) {
+        // A public copy, or a clip a lock wiped, has no countdown to explain.
+        if (deadline.value != null) this.clip.value = clip
+    }
 
     init {
         // Rust wipes the clip in its own lock fan-out; the countdown goes too.
-        lock.registerLockHook(LockStage.Caches, "clipboard countdown") { deadline.value = null }
+        lock.registerLockHook(LockStage.Caches, "clipboard countdown") { forget() }
     }
 
     override suspend fun copyField(vault: String, item: String, field: String) =
@@ -108,7 +135,7 @@ class RustSensitiveClipboard(
         val epoch = lock.lockEpoch.value
         val status = block()
         if (lock.lockEpoch.value != epoch) {
-            deadline.value = null
+            forget()
             try {
                 repository.clearClipboard()
             } catch (e: CancellationException) {
@@ -118,12 +145,19 @@ class RustSensitiveClipboard(
             }
             throw DernFailure.Locked()
         }
+        clip.value = null
         publish(status)
+    }
+
+    private fun forget() {
+        deadline.value = null
+        clip.value = null
     }
 
     private fun publish(status: ClipboardStatus) {
         val seconds = status.expiresInSecs
         deadline.value = seconds?.let { clock.nowMillis() + it.toMillis() }
+        if (seconds == null) clip.value = null
     }
 
     private fun ULong.toMillis(): Long =

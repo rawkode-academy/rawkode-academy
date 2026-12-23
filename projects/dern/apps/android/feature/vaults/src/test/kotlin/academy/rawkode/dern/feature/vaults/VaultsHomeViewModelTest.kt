@@ -79,6 +79,101 @@ class VaultsHomeViewModelTest {
     }
 
     @Test
+    fun theListFollowsTheChosenVaultAndType() {
+        val work = vault("work")
+        val fakes = FakeVaults(
+            FakeVaultsSource(
+                verified = listOf(vault("personal"), work),
+                index = listOf(
+                    searchItem("zeta"),
+                    searchItem("Alpha", favorite = true),
+                    searchItem("Card", kind = "#CreditCard", vault = work.reference),
+                    searchItem("Office", vault = work.reference),
+                    searchItem("Put away", archived = true),
+                    searchItem("Gone", trashed = true),
+                ),
+            ),
+        )
+        val model = VaultsHomeViewModel(fakes.dependencies)
+        fun names() = model.state.value.items.map { it.name }
+
+        assertEquals(listOf("Alpha", "Card", "Office", "zeta"), names())
+        assertEquals(listOf("#Login", "#CreditCard"), model.state.value.kinds)
+
+        model.showVault(work.reference)
+        assertEquals(listOf("Card", "Office"), names())
+        assertTrue("favourites follow the vault", model.state.value.favourites.isEmpty())
+        assertEquals(work.reference, model.state.value.newItemVault)
+
+        model.showKind("#CreditCard")
+        assertEquals(listOf("Card"), names())
+
+        model.showKind(null)
+        model.showVault(null)
+        assertEquals(4, names().size)
+    }
+
+    @Test
+    fun aNewItemNeverGoesToAVaultThatIsReadOnly() {
+        val shared = vault("shared", role = "reader")
+        val fakes = FakeVaults(FakeVaultsSource(verified = listOf(shared, vault("personal"))))
+        val model = VaultsHomeViewModel(fakes.dependencies)
+        model.showVault(shared.reference)
+
+        assertEquals(vault("personal").reference, model.state.value.newItemVault)
+
+        val reader = FakeVaults(FakeVaultsSource(verified = listOf(shared)))
+        assertNull(VaultsHomeViewModel(reader.dependencies).state.value.newItemVault)
+    }
+
+    @Test
+    fun aRowCopiesWhatItsTypeIsOpenedForThroughTheClipboard() {
+        val fakes = FakeVaults()
+        val model = VaultsHomeViewModel(fakes.dependencies)
+        val login = searchItem("GitHub", username = "sam", hasTotp = true)
+        val card = searchItem("Card", kind = "#CreditCard")
+
+        assertEquals(listOf("Password", "Username", "Code"), login.quickCopies.map { it.label })
+        assertEquals("Card number", card.mainCopy?.label)
+        assertNull("a note has nothing to copy", searchItem("Note", kind = "#SecureNote").mainCopy)
+
+        login.quickCopies.forEach { model.copy(login, it) }
+        model.copy(card, card.mainCopy!!)
+
+        assertEquals(
+            listOf("field:password", "public:sam", "secret:TOTP_CODE:482913", "field:number"),
+            fakes.clipboard.copies,
+        )
+    }
+
+    @Test
+    fun aLockedHomeCopiesNothing() {
+        val fakes = FakeVaults()
+        val model = VaultsHomeViewModel(fakes.dependencies)
+        val login = searchItem("GitHub")
+        fakes.lock()
+
+        model.copy(login, login.mainCopy!!)
+
+        assertTrue(fakes.clipboard.copies.isEmpty())
+    }
+
+    @Test
+    fun closingTheSearchForgetsWhatWasTyped() {
+        val fakes = FakeVaults(FakeVaultsSource(index = listOf(searchItem("GitHub"))))
+        val model = VaultsHomeViewModel(fakes.dependencies)
+        model.openSearch()
+        model.onQueryChange("git")
+        assertTrue(model.state.value.searching)
+
+        model.closeSearch()
+
+        assertFalse(model.state.value.searching)
+        assertEquals("", model.state.value.query)
+        assertTrue(model.state.value.hits.isEmpty())
+    }
+
+    @Test
     fun aLockClearsTheSearchIndexAndEverythingShown() {
         val fakes = FakeVaults(FakeVaultsSource(index = listOf(searchItem("GitHub", favorite = true))))
         val model = VaultsHomeViewModel(fakes.dependencies)
@@ -289,7 +384,7 @@ class VaultsHomeViewModelTest {
             override suspend fun createVault(name: String, personal: Boolean) =
                 fakes.source.createVault(name, personal).also { personalSeen = personal }
         }
-        val model = VaultsHomeViewModel(VaultsDependencies(source, fakes.lockEpoch, fakes.picker, fakes.links))
+        val model = VaultsHomeViewModel(fakes.dependencies(source))
         model.openCreateVault()
 
         model.createVault("  Work  ", personal = true)
@@ -371,7 +466,7 @@ class VaultsHomeViewModelTest {
                 throw DernFailure.SessionExpired("Sign in again")
             }
         }
-        val model = VaultsHomeViewModel(VaultsDependencies(source, fakes.lockEpoch, fakes.picker, fakes.links))
+        val model = VaultsHomeViewModel(fakes.dependencies(source))
 
         assertEquals(listOf("cached"), model.state.value.vaults.map { it.name })
         val failure = model.effects().filterIsInstance<VaultsEffect.Failure>().single().failure

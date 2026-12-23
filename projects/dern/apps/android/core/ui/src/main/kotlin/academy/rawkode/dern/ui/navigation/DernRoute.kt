@@ -21,8 +21,8 @@ sealed interface DernRoute {
     /** The settings hub. */
     data object Settings : DernRoute
 
-    /** The item list of [vault] (an `at:space/...` reference), or of every vault when `null`. */
-    data class VaultItems(val vault: String?) : DernRoute
+    /** The items put away in [vault] (an `at:space/...` reference), or in every vault when `null`. */
+    data class VaultItems(val vault: String?, val shelf: ItemShelf) : DernRoute
 
     /** One item's detail. */
     data class Item(val vault: String, val itemId: String) : DernRoute
@@ -62,6 +62,12 @@ sealed interface DernRoute {
 
     /** Recovery shares (Shamir M-of-N): split a secret, recover it. Opened from Settings. */
     data object RecoveryShares : DernRoute
+}
+
+/** Where items that the vault list leaves out are kept. */
+enum class ItemShelf(val label: String) {
+    Archived("Archived"),
+    Trash("Trash"),
 }
 
 /** The unlocked app's top-level destinations, in the order the navigation shows them. */
