@@ -6,11 +6,13 @@ import academy.rawkode.dern.feature.vaults.ItemDetailNavigator
 import academy.rawkode.dern.feature.vaults.ItemDetailRoute
 import academy.rawkode.dern.feature.vaults.ItemEditorNavigator
 import academy.rawkode.dern.feature.vaults.ItemEditorRoute
+import academy.rawkode.dern.feature.vaults.PasswordForLogin
 import academy.rawkode.dern.feature.vaults.VaultItemsRoute
 import academy.rawkode.dern.feature.vaults.VaultsHomeRoute
 import academy.rawkode.dern.feature.vaults.VaultsNavigator
 import academy.rawkode.dern.purge.PurgeRunner
 import academy.rawkode.dern.recovery.ShamirScreen
+import academy.rawkode.dern.security.SecretInput
 import academy.rawkode.dern.transfer.TransferRoute
 import academy.rawkode.dern.transfer.isTransferRoute
 import academy.rawkode.dern.ui.navigation.DernRoute
@@ -63,6 +65,7 @@ internal fun FeatureRouteScreen(
             itemId = null,
             dependencies = itemEditor,
             navigator = remember(session, route) { SessionItemEditorNavigator(session, route) },
+            takePassword = session::takePassword,
         )
         itemEditor != null && route is DernRoute.EditItem -> ItemEditorRoute(
             vault = route.vault,
@@ -75,7 +78,12 @@ internal fun FeatureRouteScreen(
             lock = dependencies.lockController,
             onOpenItem = { vault, item -> session.open(DernRoute.Item(vault, item)) },
         )
-        generator != null && route == DernRoute.Generator -> GeneratorRoute(generator)
+        generator != null && route == DernRoute.Generator -> GeneratorRoute(
+            dependencies = generator,
+            onUseInLogin = { made ->
+                session.openLoginWith(PasswordForLogin(SecretInput.adopt(made.value.toCharArray()), made.strength.level))
+            },
+        )
         route == DernRoute.Passkeys -> PasskeysRoute(dependencies.passkeys)
         transfer != null && route.isTransferRoute -> TransferRoute(route, transfer, session::open)
         devices != null && route == DernRoute.DevicesSync -> DevicesAndSyncScreen(devices)

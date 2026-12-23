@@ -98,14 +98,15 @@ interface ItemEditorActions {
  */
 class ItemEditorViewModel(
     private val dependencies: ItemEditorDependencies,
-    vault: String,
+    vault: String?,
     private val itemId: String?,
+    private var handed: PasswordForLogin? = null,
 ) : ViewModel(), ItemEditorActions {
     private val source = dependencies.source
     private val generator = dependencies.generator
     private val lockEpoch = dependencies.lockEpoch
     private val openedEpoch = lockEpoch.value
-    private val mutableState = MutableStateFlow(ItemEditorUiState(isNew = itemId == null, vault = vault))
+    private val mutableState = MutableStateFlow(ItemEditorUiState(isNew = itemId == null, vault = vault.orEmpty()))
     private val effects = Channel<ItemEditorEffect>(Channel.BUFFERED)
     private val secrets = mutableMapOf<SecretSlot, SecretFieldState>()
     private var nextId = 0L
@@ -367,7 +368,9 @@ class ItemEditorViewModel(
             ?: throw DernFailure.Failed("This vault defines no item types.")
 
     private suspend fun read() {
-        val vault = mutableState.value.vault
+        val vaults = if (itemId == null) source.writableVaults() else emptyList()
+        val vault = mutableState.value.vault.ifEmpty { vaults.firstOrNull()?.reference }
+            ?: throw DernFailure.Failed("Create a vault first: there is none to save to.")
         val types = try {
             source.itemTypes(vault)
         } catch (e: DernFailure) {
@@ -377,7 +380,6 @@ class ItemEditorViewModel(
         }
         val item = itemId?.let { source.item(vault, it) }
         edited = item?.edited()
-        val vaults = if (item == null) source.writableVaults() else emptyList()
         val kind = item?.kind ?: startingType(types).kind
         val type = types.firstOrNull { it.kind == kind }
         val stored = item?.fields.orEmpty().filterNot { it.derived }
@@ -497,6 +499,13 @@ class ItemEditorViewModel(
         fun wanted(): Boolean = !locked && mutableState.value.let { it.isNew && it.kind == DEFAULT_KIND && !it.saving } &&
             generationOf(target) != null && secret(slot).isEmpty
         if (!wanted()) return
+        handed?.let { chosen ->
+            // The user chose this one: losing it is a change to ask about.
+            handed = null
+            chosen.value.use { secret(slot).replace(String(it)) }
+            mutableState.update { it.copy(changed = true, generated = GeneratedValue(target, chosen.strength)) }
+            return
+        }
         val made = guarded(lockEpoch, {}) {
             generator.generate(FieldGeneration.PasswordOrPassphrase, domain = null, record = false)
         }?.getOrNull() ?: return
@@ -645,6 +654,7 @@ class ItemEditorViewModel(
 
     private fun drop() {
         locked = true
+        handed?.value?.wipe()
         wipeSecrets()
         mutableState.value = ItemEditorUiState(isNew = itemId == null, loading = false, unavailable = true)
     }
@@ -654,7 +664,12 @@ class ItemEditorViewModel(
         fun savedNotice(name: String) = "Saved “$name” on this device. Sync pending."
 
         /** Builds the editor's ViewModel for a new item in [vault] ([itemId] `null`) or for one item. */
-        fun factory(dependencies: ItemEditorDependencies, vault: String, itemId: String?): ViewModelProvider.Factory =
-            viewModelFactory { initializer { ItemEditorViewModel(dependencies, vault, itemId) } }
+        fun factory(
+            dependencies: ItemEditorDependencies,
+            vault: String?,
+            itemId: String?,
+            takePassword: () -> PasswordForLogin?,
+        ): ViewModelProvider.Factory =
+            viewModelFactory { initializer { ItemEditorViewModel(dependencies, vault, itemId, takePassword()) } }
     }
 }

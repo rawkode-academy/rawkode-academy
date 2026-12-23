@@ -19,6 +19,7 @@ import academy.rawkode.dern.ui.text.DernSearchField
 import academy.rawkode.dern.ui.theme.DernRadius
 import academy.rawkode.dern.ui.theme.LocalDernMetrics
 import academy.rawkode.dern.ui.window.DernDropdownMenu
+import academy.rawkode.dern.ui.window.MenuChoice
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -66,7 +67,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -610,16 +610,6 @@ private fun VaultPane(state: VaultsHomeUiState, actions: VaultsHomeActions, modi
             )
         }
     }
-}
-
-/** One choice of a menu, which closes it. */
-@Composable
-private fun MenuChoice(label: String, icon: ImageVector?, onChoose: () -> Unit) {
-    DropdownMenuItem(
-        text = { Text(label) },
-        leadingIcon = icon?.let { { Icon(it, contentDescription = null) } },
-        onClick = onChoose,
-    )
 }
 
 /** A type to list on its own, and what the list leaves out. */

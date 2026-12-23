@@ -5,11 +5,15 @@ import academy.rawkode.dern.ui.secure.ProtectedWindowContent
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuBoxScope
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.PopupProperties
@@ -80,4 +84,14 @@ fun ExposedDropdownMenuBoxScope.DernExposedDropdownMenu(
     ) {
         ProtectedWindowContent { Column(content = content) }
     }
+}
+
+/** One choice of a [DernDropdownMenu]; [onChoose] closes the menu too. */
+@Composable
+fun MenuChoice(label: String, icon: ImageVector?, onChoose: () -> Unit) {
+    DropdownMenuItem(
+        text = { Text(label) },
+        leadingIcon = icon?.let { { Icon(it, contentDescription = null) } },
+        onClick = onChoose,
+    )
 }

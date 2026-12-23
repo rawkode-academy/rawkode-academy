@@ -10,6 +10,7 @@ import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.core.UrlBindingEntry
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.edited
+import academy.rawkode.dern.security.SecretInput
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -489,5 +490,20 @@ class ItemEditorViewModelTest {
             listOf(ItemField("username", "bob", false), ItemField("password", OFFERED_PASSWORD, false)),
             input.fields,
         )
+    }
+
+    @Test
+    fun aPasswordFromTheGeneratorStartsTheLoginInTheFirstVault() {
+        val fakes = FakeItemEditor()
+        val handed = PasswordForLogin(SecretInput.adopt("from-the-generator".toCharArray()), "good")
+        val model = ItemEditorViewModel(fakes.dependencies, vault = null, itemId = null, handed)
+        model.load()
+
+        assertEquals(vault("personal").reference, model.state.value.vault)
+        assertEquals("from-the-generator", model.secretText(SecretSlot.Field("password")))
+        assertEquals("good", model.state.value.generated?.strength)
+        assertTrue(handed.value.isWiped)
+        assertTrue("the user chose it, so leaving asks", model.hasUnsavedChanges)
+        assertTrue(fakes.generator.offers.isEmpty())
     }
 }
