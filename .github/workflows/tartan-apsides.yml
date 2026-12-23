@@ -1,0 +1,68 @@
+# Compiles Tartan's Apsides program (projects/tartan/apsides) and checks that it says the same as
+# the manifests Flux applies (projects/tartan/gitops). It deploys nothing.
+name: tartan-apsides
+on:
+  pull_request:
+    paths: &paths
+      - .github/workflows/tartan-apsides.yml
+      - projects/tartan/apsides/**
+      - projects/tartan/gitops/**
+  push:
+    branches: [main]
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+env:
+  APSIDES_VERSION: 0.1.0-pre1
+  APSIDES_SHA256: 2db9cd94cf538fe3f8df810c3f70922fec16a81e3b4ce6fef47ba6bc29cb7719
+
+jobs:
+  compile:
+    # Apsides needs glibc 2.39.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.9.5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Install Apsides
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o aps.tar.gz \
+            "https://github.com/rawkode/apsides/releases/download/$APSIDES_VERSION/aps-linux-amd64.tar.gz"
+          echo "$APSIDES_SHA256  aps.tar.gz" | sha256sum --check
+          tar -xzf aps.tar.gz
+          echo "$RUNNER_TEMP/aps/bin" >> "$GITHUB_PATH"
+          # `aps compile` resolves the controller's dependencies offline.
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup default 1.98.0
+          cargo fetch --locked --manifest-path aps/share/apsides/Cargo.toml
+      - name: Compile
+        working-directory: projects/tartan/apsides
+        env:
+          TARTAN_REVISION: ${{ github.sha }}
+        run: |
+          ./prepare.sh
+          aps compile --source program.tsx --output "$RUNNER_TEMP/tartan"
+      - name: Compare with the manifests Flux applies
+        working-directory: projects/tartan/apsides
+        run: bun compare.ts "$RUNNER_TEMP/tartan"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tartan-apsides
+          path: |
+            ${{ runner.temp }}/tartan/surface.json
+            ${{ runner.temp }}/tartan/rbac.json
+          if-no-files-found: error
