@@ -74,7 +74,7 @@ const NATIVE_PROVIDER: &str = "tartan";
 
 /// The refs a pipeline's `when` names, or `None` when it names none and so runs for all.
 fn trigger_refs(pipeline: &dyn rscue_core::ValueView) -> Option<Vec<String>> {
-    use rscue_core::{ValueView, ValueViewExt};
+    use rscue_core::{ValueKind, ValueView, ValueViewExt};
     fn concrete(value: &dyn ValueView) -> &dyn ValueView {
         value.default_view().unwrap_or(value)
     }
@@ -100,8 +100,12 @@ fn trigger_refs(pipeline: &dyn rscue_core::ValueView) -> Option<Vec<String>> {
     if refs.is_empty() {
         return None;
     }
+    // `true` or a struct of conditions. The schema's own `pullRequest?: bool | {…}` is found here
+    // too when the pipeline does not set it, and is neither.
     let pull_request = when.lookup_field("pullRequest").map(concrete);
-    if pull_request.is_some_and(|value| value.as_bool() != Some(false)) {
+    if pull_request
+        .is_some_and(|value| value.as_bool() == Some(true) || value.kind() == ValueKind::Struct)
+    {
         refs.push("refs/heads/**".to_owned());
         // A commit from another repository, once somebody approved it.
         refs.push("refs/pulls/*/checks".to_owned());
@@ -436,6 +440,30 @@ mod tests {
         assert!(problems.contains("\"Not Valid\""), "{problems}");
         assert!(problems.contains("a, b"), "{problems}");
         assert_eq!(found.problems.len(), 3, "{problems}");
+    }
+
+    #[tokio::test]
+    async fn a_field_the_schema_only_allows_starts_nothing() {
+        let found = discover(files(&[(
+            "apps/chat/env.cue",
+            "package cuenv\n#Pipeline: {\n\tproviders?: [...string]\n\twhen?: {\n\t\tbranch?: string | [...string]\n\t\ttag?: string | [...string]\n\t\tpullRequest?: bool | {paths: [...string]}\n\t}\n}\nname: \"chat\"\nci: pipelines: [string]: #Pipeline\nci: pipelines: image: {\n\tproviders: [\"tartan\"]\n\twhen: branch: [\"main\"]\n}\nci: pipelines: docs: {\n\tproviders: [\"tartan\"]\n\twhen: {\n\t\tbranch: \"main\"\n\t\tpullRequest: paths: [\"docs/**\"]\n\t}\n}\n",
+        )]))
+        .await
+        .expect("discovers");
+        assert_eq!(
+            found.projects[0].ci_refs,
+            BTreeMap::from([
+                (
+                    "docs".into(),
+                    vec![
+                        "refs/heads/**".into(),
+                        "refs/heads/main".into(),
+                        "refs/pulls/*/checks".into(),
+                    ],
+                ),
+                ("image".into(), vec!["refs/heads/main".into()]),
+            ])
+        );
     }
 
     #[tokio::test]
