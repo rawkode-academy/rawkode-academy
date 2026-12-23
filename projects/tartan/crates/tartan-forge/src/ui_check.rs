@@ -295,7 +295,7 @@ impl Walker<'_> {
             let tool = map.get("tool").and_then(Value::as_str).unwrap_or_default();
             let readable = contributes
                 .tool(tool)
-                .is_some_and(|declared| declared["access"] == "read");
+                .is_some_and(Contributes::tool_reads_only);
             if !readable {
                 return Err(format!(
                     "a query node names tool {tool:?}, which is not one of the extension's read tools"
@@ -533,7 +533,11 @@ mod tests {
             "pages": [{"id": "board", "route": "", "title": "Board"}],
             "slots": [{"slot": "repo.tab", "id": "boards", "page": "board"}],
             "actions": [{"id": "move"}],
-            "tools": [{"name": "list", "access": "read"}, {"name": "move", "access": "write"}],
+            "tools": [
+                {"name": "list", "access": "read"},
+                {"name": "move", "access": "write"},
+                {"name": "members", "access": "write", "readOnly": true},
+            ],
         })))
         .expect("valid")
     }
@@ -645,6 +649,9 @@ mod tests {
         let write_tool = json!({"t": "query", "tool": "move", "items": "x",
             "columns": [{"key": "a", "title": "A"}]});
         assert!(check(doc(write_tool)).is_err());
+        let members_only = json!({"t": "query", "tool": "members", "items": "x",
+            "columns": [{"key": "a", "title": "A"}]});
+        assert_eq!(check(doc(members_only)), Ok(()));
     }
 
     #[test]

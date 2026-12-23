@@ -1087,7 +1087,11 @@ impl Extension {
             });
         }
 
-        if reads_only(&local) {
+        let declared_read_only = manifest
+            .contributes
+            .tool(&action.tool)
+            .is_some_and(Contributes::tool_reads_only);
+        if declared_read_only || reads_only(&local) {
             let mut env =
                 self.environment(&spec, &loaded, CallEntry::Tool, self.read_only_sql(&ctx));
             env.caller = self.caller(
@@ -1095,7 +1099,7 @@ impl Extension {
                 &spec,
                 &loaded,
                 &action.viewer,
-                action.rights.clone(),
+                read_rights(),
                 call_stack,
             );
             env.git = self.git(&ctx, &spec, &loaded, None);

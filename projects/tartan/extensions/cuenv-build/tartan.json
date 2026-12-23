@@ -3,7 +3,7 @@
 	"id": "cuenv-build.tartan.rawkode.academy",
 	"name": "Cuenv Build",
 	"description": "Every cuenv CI run of the repository, queued, running, failed or passed: each attempt, why it failed, and the task graph cuenv ran with each task's state, cache result, time and output, live. Starts pipelines on their schedule or when somebody asks.",
-	"version": "0.7.0",
+	"version": "0.7.1",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
@@ -101,6 +101,7 @@
 			{
 				"name": "list",
 				"access": "write",
+				"readOnly": true,
 				"allow": [
 					"builds.read"
 				],
@@ -166,6 +167,7 @@
 			{
 				"name": "get",
 				"access": "write",
+				"readOnly": true,
 				"allow": [
 					"builds.read"
 				],
@@ -198,6 +200,7 @@
 			{
 				"name": "tasks",
 				"access": "write",
+				"readOnly": true,
 				"allow": [
 					"builds.read"
 				],
@@ -249,6 +252,7 @@
 			{
 				"name": "pipelines",
 				"access": "write",
+				"readOnly": true,
 				"allow": [
 					"builds.read"
 				],

@@ -656,6 +656,9 @@ impl Contributes {
                     }
                 }
             }
+            if obj.get("readOnly").is_some_and(|flag| !flag.is_boolean()) {
+                return Err(at("readOnly is true or false".to_owned()));
+            }
             if let Some(allow) = obj.get("allow") {
                 let names = allow
                     .as_array()
@@ -687,6 +690,12 @@ impl Contributes {
     /// The declared tool `name`.
     pub fn tool(&self, name: &str) -> Option<&Value> {
         self.tools.iter().find(|t| t["name"] == name)
+    }
+
+    /// Whether a tool changes nothing: its `access` is `read`, or it says `readOnly` because
+    /// only some people may see what it reads. The forge runs either without letting it write.
+    pub fn tool_reads_only(tool: &Value) -> bool {
+        tool["access"] == "read" || tool["readOnly"] == true
     }
 
     /// What a tool's manifest entry lists in `allow`: permissions that each do as well as its

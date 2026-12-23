@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use common::{Forge, package};
 use serde_json::{Value, json};
+use tartan_config::deployment::Readers;
 use tartan_forge::ci::registry::identity_secret;
 use tartan_forge::ci::{FakeRunnerBackend, FakeScript};
 use tartan_forge::{
@@ -109,6 +110,59 @@ impl World {
                 args,
             )
             .await
+    }
+
+    /// The forge accepts every page of the extension, on the repository and on the project, for
+    /// whoever may see builds and for no other reader, and the tool the list of builds names answers.
+    async fn pages_render(&self, run: &CiRunSummary) {
+        // Bob reads the repository, and holds no permission in it.
+        let open = self.forge.gateway(Readers::SignedIn, Vec::new()).await;
+        let bob = common::sign_in(&open, "bob.test", "/", None)
+            .await
+            .session();
+        let as_bob = async |path: &str, body: &Value| {
+            common::browser()
+                .post(format!("{open}{path}"))
+                .header("cookie", format!("tartan_session={bob}"))
+                .header("origin", &open)
+                .json(body)
+                .send()
+                .await
+                .expect("answers")
+                .status()
+                .as_u16()
+        };
+        for node in [format!("{REPO}/-"), format!("{REPO}/-/projects/web")] {
+            let base = format!("/-/api/tree/{node}/extensions/{EXTENSION}");
+            let pages = [
+                ("builds", json!({})),
+                ("pipelines", json!({"route": "pipelines"})),
+                ("build", json!({"route": run.run_id})),
+            ];
+            for (page, body) in pages {
+                let path = format!("{base}/render/{page}");
+                let (status, body_seen) = self.forge.post(&path, body.clone()).await;
+                assert_eq!(status, 200, "{path}: {body_seen}");
+                assert_eq!(as_bob(&path, &body).await, 403, "{path}");
+            }
+            let (_, page) = self
+                .forge
+                .post(&format!("{base}/render/builds"), json!({}))
+                .await;
+            let query = page["root"]["children"]
+                .as_array()
+                .and_then(|nodes| nodes.iter().find(|node| node["t"] == "query"))
+                .unwrap_or_else(|| panic!("no list of builds: {page:#}"));
+            let tool = query["tool"].as_str().expect("a tool");
+            let path = format!("{base}/tools/{tool}");
+            let (status, listed) = self.forge.post(&path, query["args"].clone()).await;
+            assert_eq!(status, 200, "{listed}");
+            let rows = listed[query["items"].as_str().expect("items")]
+                .as_array()
+                .expect("rows");
+            assert!(rows.iter().any(|row| row["run_id"] == run.run_id.as_str()));
+            assert_eq!(as_bob(&path, &query["args"]).await, 403, "{path}");
+        }
     }
 
     async fn pipeline(&self, name: &str, done: impl Fn(&Value) -> bool) -> Value {
@@ -236,6 +290,8 @@ async fn a_pipeline_starts_on_its_schedule_or_when_asked() {
         release["last_start"]["by"].as_str(),
         released[0].requested_by.as_deref()
     );
+
+    world.pages_render(&released[0]).await;
 
     // A later commit without the schedule takes it away.
     let without = PIPELINES.replace("scheduled: \"* * * * *\"", "manual: true");

@@ -268,7 +268,7 @@ impl ExtensionComponent {
     }
 
     /// Calls `call-tool` as a [`CallKind::ReadTool`] call: a tool the manifest declares
-    /// `access: "read"`, for someone who may only read.
+    /// `access: "read"` or `readOnly`, or one called by someone who may only read.
     pub async fn call_read_tool(
         &self,
         env: CallEnvironment,
