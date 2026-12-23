@@ -108,7 +108,7 @@ class AppearanceAndHubTest {
     }
 
     @Test
-    fun onAPhoneTheHubOpensEachPaneAsAScreenWithItsBadges() {
+    fun onAPhoneTheHubShowsWhatIsSetAndOpensEachPaneAsAScreen() {
         val opened = mutableListOf<DernRoute>()
         compose.setContent {
             SettingsHubScreen(dependencies, onOpen = { opened += it }, paneContent = { Text("pane $it") })
@@ -116,11 +116,13 @@ class AppearanceAndHubTest {
         compose.waitForIdle()
 
         compose.onNodeWithText("3").assertExists()
-        compose.onNodeWithText("2").assertExists()
+        compose.onNodeWithText("2 waiting").assertExists()
+        compose.onNodeWithText("5 minutes").assertExists()
+        compose.onNodeWithText("Off").assertExists()
         compose.onNodeWithTag(SettingsHubTags.DETAIL).assertDoesNotExist()
-        compose.onNodeWithText(SettingsPane.AccountSecurity.title).performClick()
+        compose.onNodeWithText(SettingsPane.Account.title).performClick()
 
-        assertEquals(listOf<DernRoute>(DernRoute.AccountSecurity), opened)
+        assertEquals(listOf<DernRoute>(DernRoute.Account), opened)
     }
 
     @Test
