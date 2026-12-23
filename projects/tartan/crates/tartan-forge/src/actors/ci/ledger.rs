@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -19,6 +20,7 @@ use sha2::{Digest, Sha256};
 use tartan_extensions::contributions::glob_matches;
 
 use crate::actors::ci::control::{AcquireCiSlot, ReleaseCiSlot, RenewCiSlot, SlotAcquireResult};
+use crate::actors::ci::trim;
 use crate::actors::oci::{ListOciTagged, PromoteOciImage};
 use crate::actors::projects::{ListProjects, ProjectInfo, ProjectQuery};
 use crate::actors::repo::RepoStatusQuery;
@@ -55,6 +57,11 @@ const LEASE_RENEW_MARGIN_MS: i64 = 120_000;
 const RECONCILE_POLL_MS: i64 = 5_000;
 /// How often it asks again whether a run may start in its environment, when nothing else runs.
 const HELD_POLL_MS: i64 = 30_000;
+/// How long after a failed reconcile the next one is due.
+const RECONCILE_RETRY_MS: i64 = 30_000;
+/// How often the ledger looks whether it has to delete old build output. The two builds that may
+/// run at once can print 32 MiB, far less than is left when it starts deleting.
+const TRIM_EVERY_MS: i64 = 10 * 60 * 1000;
 /// Maximum retry attempts for pending OCI image promotions before stopping automatic retries.
 const MAX_PROMOTION_RETRIES: i64 = 20;
 /// Where an event's data names the project it concerns.
@@ -217,6 +224,8 @@ pub struct CiLedger {
     outbox: Arc<Outbox>,
     driving: tokio::sync::Mutex<()>,
     schedule_lock: tokio::sync::Mutex<()>,
+    /// When the ledger last looked whether it has to delete old build output, in milliseconds.
+    trimmed_at: AtomicI64,
 }
 
 const SCHEMA: &str = "
@@ -1047,10 +1056,12 @@ impl Actor for CiLedger {
             outbox,
             driving: tokio::sync::Mutex::new(()),
             schedule_lock: tokio::sync::Mutex::new(()),
+            trimmed_at: AtomicI64::new(0),
         })
     }
 
     async fn on_start(self: Arc<Self>, ctx: Ctx<Self>) -> Result<()> {
+        self.trim_later(&ctx);
         if let Err(error) = self.backfill_run_snapshots(&ctx).await {
             tracing::warn!(repo_id = %self.repo_id, %error, "could not backfill CI run snapshots");
         }
@@ -1138,6 +1149,67 @@ impl CiLedger {
 
     fn pool(&self, ctx: &Ctx<Self>) -> Option<String> {
         ctx.inner().client_pool_name().map(str::to_owned)
+    }
+
+    /// Deletes old build output in the background when the database has grown too large, see
+    /// [`trim`]. It looks every [`TRIM_EVERY_MS`] at most.
+    fn trim_later(self: &Arc<Self>, ctx: &Ctx<Self>) {
+        let now = now_ms();
+        let last = self.trimmed_at.load(Ordering::Acquire);
+        if now < last.saturating_add(TRIM_EVERY_MS)
+            || self
+                .trimmed_at
+                .compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
+        }
+        let ledger = Arc::clone(self);
+        let ctx = ctx.clone();
+        ctx.clone().wait_until(async move {
+            let repo_id = &ledger.repo_id;
+            let trimming = async {
+                let archive = &services()?.objects;
+                trim::trim(ctx.sql(), archive.as_ref(), repo_id, now).await
+            };
+            // `wait_until` alone lets an idle actor sleep in the middle of it.
+            match ctx.keep_awake(trimming).await {
+                Ok(None) => {}
+                Ok(Some(trim::Trimmed { before, after })) => {
+                    tracing::info!(%repo_id, before, after, "deleted old build output");
+                    // What could not be written before may have stopped the builds.
+                    ledger.reconcile_soon(&ctx, now_ms()).await;
+                }
+                Err(error) => {
+                    tracing::warn!(%repo_id, %error, "could not delete old build output");
+                }
+            }
+        });
+    }
+
+    /// Reconciles, if anything is under way, at `at` or before.
+    async fn reconcile_soon(&self, ctx: &Ctx<Self>, at: i64) {
+        if self.has_active_attempts(ctx).await.unwrap_or(false)
+            && let Err(error) = self.ensure_reconcile_at(ctx, at).await
+        {
+            tracing::warn!(repo_id = %self.repo_id, %error, "could not schedule a reconcile");
+        }
+    }
+
+    /// [`CiLedger::run_reconcile`], which schedules the next one only when it succeeds: after a
+    /// failure another is due later, or nothing would go on with the builds.
+    async fn reconcile(
+        self: &Arc<Self>,
+        ctx: &Ctx<Self>,
+        sync_repo_events: bool,
+    ) -> Result<ReconcileSummary> {
+        self.trim_later(ctx);
+        let result = self.run_reconcile(ctx, sync_repo_events).await;
+        if result.is_err() {
+            self.reconcile_soon(ctx, now_ms().saturating_add(RECONCILE_RETRY_MS))
+                .await;
+        }
+        result
     }
 
     fn default_deadline_secs() -> u64 {
@@ -4851,7 +4923,7 @@ impl Handler<WakeFromRepo> for CiLedger {
     ) -> Result<ReconcileSummary> {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, "ci_ledger", WakeFromRepo::NAME, async move {
-            self.run_reconcile(&ctx, true).await
+            self.reconcile(&ctx, true).await
         })
         .await
     }
@@ -4875,7 +4947,7 @@ impl Handler<ReconcileCi> for CiLedger {
     ) -> Result<ReconcileSummary> {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, "ci_ledger", ReconcileCi::NAME, async move {
-            self.run_reconcile(&ctx, action.sync_repo_events).await
+            self.reconcile(&ctx, action.sync_repo_events).await
         })
         .await
     }

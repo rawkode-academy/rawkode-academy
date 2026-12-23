@@ -280,7 +280,7 @@ async fn m1_ci_ledger_end_to_end() {
 
     let mut registry = Registry::new();
     register_actors(&mut registry);
-    let actors = common::Actors::start(registry, "ciledger").await;
+    let mut actors = common::Actors::start(registry, "ciledger").await;
 
     let state = GatewayState {
         client: actors.client().clone(),
@@ -347,6 +347,10 @@ async fn m1_ci_ledger_end_to_end() {
     test_image_lane_quarantine_and_promotion(&env).await;
     test_jobs_get_a_signed_identity(&env).await;
     test_security_and_failover_hardening(&env).await;
+    // Filling 256 MiB takes three minutes: `TARTAN_TEST_FULL_LEDGER=1` runs it.
+    if std::env::var_os("TARTAN_TEST_FULL_LEDGER").is_some() {
+        test_a_full_ledger_makes_room_for_itself(&env, &mut actors).await;
+    }
 
     // Final invariant: zero leaked/unreaped runner instances across all scenarios!
     assert!(
@@ -2199,4 +2203,143 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv) {
         200,
         "pending promotion outbox must retry and promote the image once transient error clears"
     );
+}
+
+/// Records output for `attempt` from batch `seq` on until `most` batches are recorded or the
+/// ledger refuses one. Answers the next batch and whether it was refused.
+async fn print_output(
+    env: &CiTestEnv,
+    attempt: &str,
+    secret: &str,
+    seq: i64,
+    most: i64,
+) -> (i64, bool) {
+    let ledger = ci_ledger_handle(&env.client, &env.repo_id, None).expect("ledger handle");
+    // Not a line of a task's output, which each attempt may only print so much of.
+    let event = json!({ "category": { "type": "Ci" }, "pad": "x".repeat(30_000) });
+    for seq in seq..seq + most {
+        let recorded = ledger
+            .send(tartan_forge::RecordRunnerEvents {
+                attempt_id: attempt.to_owned(),
+                secret: secret.to_owned(),
+                seq,
+                events: vec![event.clone()],
+            })
+            .await;
+        match recorded {
+            Ok(recorded) => assert!(recorded, "the attempt runs"),
+            Err(_) => return (seq, true),
+        }
+    }
+    (seq + most, false)
+}
+
+/// The engine refuses writes that would make a database larger than 256 MiB. A ledger that got
+/// there can record nothing and end no attempt, until it deletes the output of old builds.
+async fn test_a_full_ledger_makes_room_for_itself(env: &CiTestEnv, actors: &mut common::Actors) {
+    let start = async |branch: &str| {
+        env.fake.push_script(FakeScript::Hanging);
+        let created: CiRunDetail = env
+            .dispatch_manual(
+                &env.writer_token,
+                json!({
+                    "project": "web",
+                    "pipeline": "ci",
+                    "ref_name": format!("refs/heads/{branch}"),
+                    "head_sha": SHA_A,
+                    "no_base_reason": "manual",
+                }),
+            )
+            .await
+            .json()
+            .await
+            .expect("created");
+        env.reconcile(&env.repo_id, false).await;
+        let attempt = created.attempts[0].attempt_id.clone();
+        let request = env
+            .fake
+            .create_calls()
+            .into_iter()
+            .find(|r| r.attempt_id == attempt)
+            .expect("dispatched");
+        let secret = tartan_forge::ci::registry::result_secret(&attempt, &request.lease_token);
+        (created.run.run_id, attempt, secret)
+    };
+
+    let (run, attempt, secret) = start("full").await;
+    let (seq, refused) = print_output(env, &attempt, &secret, 1, 12_000).await;
+    assert!(refused, "256 MiB are full after {seq} batches");
+    let (_, refused) = print_output(env, &attempt, &secret, seq, 1).await;
+    assert!(refused, "the ledger stays full");
+
+    env.clock.advance(Duration::from_secs(2 * 60 * 60));
+    // Nobody asks for anything but the run: a release restarts the ledger, and the rest it does
+    // by itself.
+    let mut registry = Registry::new();
+    register_actors(&mut registry);
+    actors.restart(registry).await;
+    let mut state = String::new();
+    for _ in 0..180 {
+        let detail: CiRunDetail = env
+            .get_run(&env.writer_token, &run)
+            .await
+            .json()
+            .await
+            .expect("the run");
+        state = detail.run.state;
+        if state == "timed_out" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(state, "timed_out", "the attempt it could not end has ended");
+
+    // What it deleted is stored: every row, in order, as it was.
+    let archive =
+        object_store::path::Path::from(format!("ci-ledger-archive/{}/events", env.repo_id));
+    let mut stored: Vec<_> =
+        futures_util::TryStreamExt::try_collect::<Vec<_>>(env.objects.list(Some(&archive)))
+            .await
+            .expect("lists")
+            .into_iter()
+            .map(|object| object.location)
+            .collect();
+    stored.sort();
+    let mut batches = Vec::new();
+    for path in &stored {
+        let body = env
+            .objects
+            .get(path)
+            .await
+            .expect("reads")
+            .bytes()
+            .await
+            .expect("reads");
+        for line in std::str::from_utf8(&body).expect("text").lines() {
+            let row: Value = serde_json::from_str(line).expect("a row");
+            let data: Value =
+                serde_json::from_str(row["data"].as_str().expect("text")).expect("json");
+            if data["attempt_id"] == attempt {
+                batches.push(data["seq"].as_i64().expect("a number"));
+            }
+        }
+    }
+    assert!(batches.len() > 4000, "{} batches", batches.len());
+    assert!(
+        batches.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "none is missing"
+    );
+
+    let (run, attempt, secret) = start("room").await;
+    let (_, refused) = print_output(env, &attempt, &secret, 1, 500).await;
+    assert!(!refused, "there is room again");
+    env.clock.advance(Duration::from_secs(10 * 60));
+    env.reconcile(&env.repo_id, false).await;
+    let detail: CiRunDetail = env
+        .get_run(&env.writer_token, &run)
+        .await
+        .json()
+        .await
+        .expect("the run");
+    assert_eq!(detail.run.state, "timed_out");
 }

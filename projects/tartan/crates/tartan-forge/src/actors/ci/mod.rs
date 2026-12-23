@@ -3,6 +3,7 @@
 
 pub(crate) mod control;
 pub(crate) mod ledger;
+mod trim;
 
 pub use control::{
     AcquireCiSlot, CiAdmissionsStatus, CiControl, CiLeaseSlot, GetCiAdmissions, ListCiSlots,

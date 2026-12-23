@@ -72,6 +72,7 @@ pub const DEADLINE: Duration = Duration::from_secs(60);
 /// that created it.
 pub struct Actors {
     engine: TestHandle,
+    pool: String,
     shutdown: CancellationToken,
     serving: tokio::task::JoinHandle<anyhow::Result<()>>,
     client: Client,
@@ -93,16 +94,7 @@ impl Actors {
         let engine = rivetkit::test::setup(Registry::new())
             .await
             .expect("engine");
-        let shutdown = CancellationToken::new();
-        let config = ServeConfig {
-            endpoint: ENGINE.to_owned(),
-            token: Some("default".to_owned()),
-            namespace: "default".to_owned(),
-            pool_name: pool.to_owned(),
-            engine_spawn: EngineSpawnMode::Never,
-            ..ServeConfig::default()
-        };
-        let serving = tokio::spawn(registry.serve_with_config(config, shutdown.clone()));
+        let (shutdown, serving) = serve_pool(registry, pool);
         let client = Client::new(
             ClientConfig::new(ENGINE)
                 .token("default")
@@ -111,10 +103,20 @@ impl Actors {
         );
         Self {
             engine,
+            pool: pool.to_owned(),
             shutdown,
             serving,
             client,
         }
+    }
+
+    /// Stops the pool's actors and serves `registry` in it instead, as a new release does: they
+    /// start again with what they stored.
+    #[allow(dead_code, reason = "not every test restarts its actors")]
+    pub async fn restart(&mut self, registry: Registry) {
+        self.shutdown.cancel();
+        let _ = (&mut self.serving).await;
+        (self.shutdown, self.serving) = serve_pool(registry, &self.pool);
     }
 
     pub fn client(&self) -> &Client {
@@ -127,6 +129,27 @@ impl Actors {
         let _ = self.serving.await;
         self.engine.shutdown().await;
     }
+}
+
+/// Serves `registry` in `pool` until the token is cancelled.
+fn serve_pool(
+    registry: Registry,
+    pool: &str,
+) -> (
+    CancellationToken,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let shutdown = CancellationToken::new();
+    let config = ServeConfig {
+        endpoint: ENGINE.to_owned(),
+        token: Some("default".to_owned()),
+        namespace: "default".to_owned(),
+        pool_name: pool.to_owned(),
+        engine_spawn: EngineSpawnMode::Never,
+        ..ServeConfig::default()
+    };
+    let serving = tokio::spawn(registry.serve_with_config(config, shutdown.clone()));
+    (shutdown, serving)
 }
 
 /// Where `rivetkit::test::setup` runs the engine.
