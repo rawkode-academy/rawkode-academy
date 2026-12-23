@@ -70,6 +70,10 @@ telemetry: {
 	}
 }
 
+// Crawlers that ask for every file at every commit although robots.txt disallows it. ExaSearchBot
+// made over 99% of the forge's page requests on 2026-12-23.
+refused_crawlers: ["ExaSearchBot"]
+
 // Native CI on Namespace Compute (docs/ci.mdx). Tartan signs in to Namespace as its own OIDC
 // issuer (self_issuer): Namespace fetches /.well-known/openid-configuration and
 // /-/oidc/jwks.json from code.rawkode.academy, and its trust relationship admits subject

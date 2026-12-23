@@ -658,7 +658,7 @@ async fn record_location<A: Actor>(ctx: &Ctx<A>, entry: &GitLocation) -> Result<
 impl Handler<InitGroup> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: InitGroup) -> Result<()> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", InitGroup::NAME, async move {
+        trace_actor_rpc(caller, crate::actors::GROUP, InitGroup::NAME, async move {
             if action.id != self.id {
                 bail!("init for group {} sent to group {}", action.id, self.id);
             }
@@ -701,9 +701,12 @@ impl Handler<CreateChild> for Group {
         action: CreateChild,
     ) -> Result<CreateChildReply> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", CreateChild::NAME, async move {
-            self.handle_create_child(ctx, action).await
-        })
+        trace_actor_rpc(
+            caller,
+            crate::actors::GROUP,
+            CreateChild::NAME,
+            async move { self.handle_create_child(ctx, action).await },
+        )
         .await
     }
 }
@@ -769,13 +772,18 @@ impl Handler<ResolveChild> for Group {
         action: ResolveChild,
     ) -> Result<Option<NodeInfo>> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", ResolveChild::NAME, async move {
-            let (_, own) = self.identity(&ctx).await?;
-            Ok(self
-                .child(&ctx, &own, &action.slug)
-                .await?
-                .and_then(|row| row.ready.then_some(row.info)))
-        })
+        trace_actor_rpc(
+            caller,
+            crate::actors::GROUP,
+            ResolveChild::NAME,
+            async move {
+                let (_, own) = self.identity(&ctx).await?;
+                Ok(self
+                    .child(&ctx, &own, &action.slug)
+                    .await?
+                    .and_then(|row| row.ready.then_some(row.info)))
+            },
+        )
         .await
     }
 }
@@ -787,27 +795,32 @@ impl Handler<ListChildren> for Group {
         _action: ListChildren,
     ) -> Result<Vec<NodeInfo>> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", ListChildren::NAME, async move {
-            let (_, own) = self.identity(&ctx).await?;
-            let result = ctx
-                .sql()
-                .query(
-                    "SELECT kind, id, pool, git_location, slug FROM children
+        trace_actor_rpc(
+            caller,
+            crate::actors::GROUP,
+            ListChildren::NAME,
+            async move {
+                let (_, own) = self.identity(&ctx).await?;
+                let result = ctx
+                    .sql()
+                    .query(
+                        "SELECT kind, id, pool, git_location, slug FROM children
                      WHERE ready = 1 ORDER BY slug",
-                    None,
-                )
-                .await?;
-            let counts = rollup::children(ctx.sql()).await?;
-            result
-                .rows
-                .iter()
-                .map(|row| {
-                    let mut info = self.child_info(&own, text(row, 4)?.parse()?, row)?;
-                    info.open_issues = counts.get(&info.id).copied().unwrap_or(0);
-                    Ok(info)
-                })
-                .collect()
-        })
+                        None,
+                    )
+                    .await?;
+                let counts = rollup::children(ctx.sql()).await?;
+                result
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let mut info = self.child_info(&own, text(row, 4)?.parse()?, row)?;
+                        info.open_issues = counts.get(&info.id).copied().unwrap_or(0);
+                        Ok(info)
+                    })
+                    .collect()
+            },
+        )
         .await
     }
 }
@@ -819,16 +832,21 @@ impl Handler<GroupStatusQuery> for Group {
         _action: GroupStatusQuery,
     ) -> Result<GroupStatus> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", GroupStatusQuery::NAME, async move {
-            let (parent_id, path) = self.identity(&ctx).await?;
-            Ok(GroupStatus {
-                id: self.id.clone(),
-                parent_id,
-                path,
-                pool: ctx.inner().client_pool_name().map(str::to_owned),
-                open_issues: rollup::total(ctx.sql()).await?.count,
-            })
-        })
+        trace_actor_rpc(
+            caller,
+            crate::actors::GROUP,
+            GroupStatusQuery::NAME,
+            async move {
+                let (parent_id, path) = self.identity(&ctx).await?;
+                Ok(GroupStatus {
+                    id: self.id.clone(),
+                    parent_id,
+                    path,
+                    pool: ctx.inner().client_pool_name().map(str::to_owned),
+                    open_issues: rollup::total(ctx.sql()).await?.count,
+                })
+            },
+        )
         .await
     }
 }
@@ -836,9 +854,12 @@ impl Handler<GroupStatusQuery> for Group {
 impl Handler<RecordLocation> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RecordLocation) -> Result<()> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", RecordLocation::NAME, async move {
-            record_location(&ctx, &action.location).await
-        })
+        trace_actor_rpc(
+            caller,
+            crate::actors::GROUP,
+            RecordLocation::NAME,
+            async move { record_location(&ctx, &action.location).await },
+        )
         .await
     }
 }
@@ -850,26 +871,31 @@ impl Handler<ResolveLocation> for Group {
         action: ResolveLocation,
     ) -> Result<Option<GitLocation>> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", ResolveLocation::NAME, async move {
-            let result = ctx
-                .sql()
-                .query(
-                    "SELECT repo_id, pool FROM git_locations WHERE location = ?",
-                    Some(vec![param_text(action.location.as_str())]),
-                )
-                .await?;
-            result
-                .rows
-                .first()
-                .map(|row| {
-                    Ok(GitLocation {
-                        location: action.location.clone(),
-                        repo_id: text(row, 0)?,
-                        pool: optional_text(row, 1)?,
+        trace_actor_rpc(
+            caller,
+            crate::actors::GROUP,
+            ResolveLocation::NAME,
+            async move {
+                let result = ctx
+                    .sql()
+                    .query(
+                        "SELECT repo_id, pool FROM git_locations WHERE location = ?",
+                        Some(vec![param_text(action.location.as_str())]),
+                    )
+                    .await?;
+                result
+                    .rows
+                    .first()
+                    .map(|row| {
+                        Ok(GitLocation {
+                            location: action.location.clone(),
+                            repo_id: text(row, 0)?,
+                            pool: optional_text(row, 1)?,
+                        })
                     })
-                })
-                .transpose()
-        })
+                    .transpose()
+            },
+        )
         .await
     }
 }
@@ -877,7 +903,7 @@ impl Handler<ResolveLocation> for Group {
 impl Handler<Adopt> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Adopt) -> Result<Vec<GitLocation>> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", Adopt::NAME, async move {
+        trace_actor_rpc(caller, crate::actors::GROUP, Adopt::NAME, async move {
             if action.id != self.id {
                 bail!("adopt for group {} sent to group {}", action.id, self.id);
             }
@@ -963,7 +989,7 @@ impl Handler<Adopt> for Group {
 impl Handler<AdoptChild> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: AdoptChild) -> Result<()> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", AdoptChild::NAME, async move {
+        trace_actor_rpc(caller, crate::actors::GROUP, AdoptChild::NAME, async move {
             let (parent, own) = self.identity(&ctx).await?;
             if parent.is_some() {
                 bail!("only the root group adopts migrated groups");
@@ -1064,95 +1090,101 @@ impl Handler<DeleteChild> for Group {
         action: DeleteChild,
     ) -> Result<DeleteChildReply> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", DeleteChild::NAME, async move {
-            let (parent, own) = self.identity(&ctx).await?;
-            let Some(row) = self.child(&ctx, &own, &action.slug).await? else {
-                return Ok(DeleteChildReply::NotFound);
-            };
-            let (info, ready) = (row.info, row.ready);
-            let client = ctx.client()?;
-            // What the child holds goes first, so a failure leaves it listed and a retry resumes.
-            // Use `get_typed` rather than `get_or_create_typed` so deleting a stale or already
-            // destroyed child never resurrects its actor.
-            match info.kind {
-                NodeKind::Group => {
-                    let closed = crate::clients::existing_group_handle(&client, &info.id)?
-                        .send(CloseGroup {})
-                        .await?;
-                    if !closed {
-                        return Ok(DeleteChildReply::NotEmpty);
+        trace_actor_rpc(
+            caller,
+            crate::actors::GROUP,
+            DeleteChild::NAME,
+            async move {
+                let (parent, own) = self.identity(&ctx).await?;
+                let Some(row) = self.child(&ctx, &own, &action.slug).await? else {
+                    return Ok(DeleteChildReply::NotFound);
+                };
+                let (info, ready) = (row.info, row.ready);
+                let client = ctx.client()?;
+                // What the child holds goes first, so a failure leaves it listed and a retry resumes.
+                // Use `get_typed` rather than `get_or_create_typed` so deleting a stale or already
+                // destroyed child never resurrects its actor.
+                match info.kind {
+                    NodeKind::Group => {
+                        let closed = crate::clients::existing_group_handle(&client, &info.id)?
+                            .send(CloseGroup {})
+                            .await?;
+                        if !closed {
+                            return Ok(DeleteChildReply::NotEmpty);
+                        }
                     }
-                }
-                NodeKind::Repo => {
-                    crate::clients::existing_repo_handle(&client, &info.id)?
-                        .send(DeleteRepo {
-                            git_location: info.git_location.clone(),
-                        })
-                        .await?;
-                    if let Some(location) = &info.git_location {
-                        let root_id = self.root_id(&ctx, parent.as_ref()).await?;
-                        if root_id == self.id {
-                            forget_location(&ctx, location).await?;
-                        } else {
-                            group_handle(&client, &root_id, None)?
-                                .send(ForgetLocation {
-                                    location: location.clone(),
-                                })
-                                .await?;
+                    NodeKind::Repo => {
+                        crate::clients::existing_repo_handle(&client, &info.id)?
+                            .send(DeleteRepo {
+                                git_location: info.git_location.clone(),
+                            })
+                            .await?;
+                        if let Some(location) = &info.git_location {
+                            let root_id = self.root_id(&ctx, parent.as_ref()).await?;
+                            if root_id == self.id {
+                                forget_location(&ctx, location).await?;
+                            } else {
+                                group_handle(&client, &root_id, None)?
+                                    .send(ForgetLocation {
+                                        location: location.clone(),
+                                    })
+                                    .await?;
+                            }
                         }
                     }
                 }
-            }
 
-            let source = self.source();
-            let event = info.clone();
-            let changed = crate::sql::run_tx(ctx.sql(), "delete_child", move |tx| async move {
-                let slug = event
-                    .slug()
-                    .ok_or_else(|| anyhow::anyhow!("child path {} has no slug", event.path))?;
-                let removed = tx
-                    .execute(
-                        "DELETE FROM children WHERE slug = ? AND id = ?",
-                        Some(vec![
-                            param_text(slug.as_str()),
-                            param_text(event.id.as_str()),
-                        ]),
+                let source = self.source();
+                let event = info.clone();
+                let changed = crate::sql::run_tx(ctx.sql(), "delete_child", move |tx| async move {
+                    let slug = event
+                        .slug()
+                        .ok_or_else(|| anyhow::anyhow!("child path {} has no slug", event.path))?;
+                    let removed = tx
+                        .execute(
+                            "DELETE FROM children WHERE slug = ? AND id = ?",
+                            Some(vec![
+                                param_text(slug.as_str()),
+                                param_text(event.id.as_str()),
+                            ]),
+                        )
+                        .await?;
+                    if removed.changes == 1 && ready {
+                        let (kind, data) = deleted_event(&event);
+                        append(&tx, &source, kind, data).await?;
+                    }
+                    // The child no longer counts, and a late report from it cannot count again.
+                    rollup::record_in(
+                        &tx,
+                        &[ChildCount {
+                            child: event.id.clone(),
+                            count: 0,
+                            version: rollup::FINAL_VERSION,
+                        }],
                     )
-                    .await?;
-                if removed.changes == 1 && ready {
-                    let (kind, data) = deleted_event(&event);
-                    append(&tx, &source, kind, data).await?;
+                    .await
+                })
+                .await?;
+                self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+                if changed {
+                    self.push_open_issues_later(&ctx);
                 }
-                // The child no longer counts, and a late report from it cannot count again.
-                rollup::record_in(
-                    &tx,
-                    &[ChildCount {
-                        child: event.id.clone(),
-                        count: 0,
-                        version: rollup::FINAL_VERSION,
-                    }],
-                )
-                .await
-            })
-            .await?;
-            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
-            if changed {
-                self.push_open_issues_later(&ctx);
-            }
-            let options = rivetkit::client::GetOptions::default();
-            let id = [info.id.as_str()];
-            match info.kind {
-                NodeKind::Group => {
-                    let handle = client.get_typed::<Group>(crate::actors::GROUP, id, options);
-                    destroy_quietly(handle, "group", &info.id).await;
+                let options = rivetkit::client::GetOptions::default();
+                let id = [info.id.as_str()];
+                match info.kind {
+                    NodeKind::Group => {
+                        let handle = client.get_typed::<Group>(crate::actors::GROUP, id, options);
+                        destroy_quietly(handle, "group", &info.id).await;
+                    }
+                    NodeKind::Repo => {
+                        let handle =
+                            client.get_typed::<crate::Repo>(crate::actors::REPO, id, options);
+                        destroy_quietly(handle, "repository", &info.id).await;
+                    }
                 }
-                NodeKind::Repo => {
-                    let handle = client.get_typed::<crate::Repo>(crate::actors::REPO, id, options);
-                    destroy_quietly(handle, "repository", &info.id).await;
-                }
-            }
-            Ok(DeleteChildReply::Deleted(info))
-        })
+                Ok(DeleteChildReply::Deleted(info))
+            },
+        )
         .await
     }
 }
@@ -1160,7 +1192,7 @@ impl Handler<DeleteChild> for Group {
 impl Handler<CloseGroup> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: CloseGroup) -> Result<bool> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", CloseGroup::NAME, async move {
+        trace_actor_rpc(caller, crate::actors::GROUP, CloseGroup::NAME, async move {
             ctx.sql()
                 .execute(
                     "INSERT OR IGNORE INTO closed (id)
@@ -1177,9 +1209,12 @@ impl Handler<CloseGroup> for Group {
 impl Handler<ForgetLocation> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ForgetLocation) -> Result<()> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", ForgetLocation::NAME, async move {
-            forget_location(&ctx, &action.location).await
-        })
+        trace_actor_rpc(
+            caller,
+            crate::actors::GROUP,
+            ForgetLocation::NAME,
+            async move { forget_location(&ctx, &action.location).await },
+        )
         .await
     }
 }
@@ -1187,14 +1222,17 @@ impl Handler<ForgetLocation> for Group {
 impl Handler<Destroy> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Destroy) -> Result<()> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", Destroy::NAME, async move { ctx.destroy() }).await
+        trace_actor_rpc(caller, crate::actors::GROUP, Destroy::NAME, async move {
+            ctx.destroy()
+        })
+        .await
     }
 }
 
 impl Handler<ReadEvents> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReadEvents) -> Result<Vec<Envelope>> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", ReadEvents::NAME, async move {
+        trace_actor_rpc(caller, crate::actors::GROUP, ReadEvents::NAME, async move {
             read(ctx.sql(), &self.source(), action.after, action.limit).await
         })
         .await
@@ -1204,7 +1242,7 @@ impl Handler<ReadEvents> for Group {
 impl Handler<Flush> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", Flush::NAME, async move {
+        trace_actor_rpc(caller, crate::actors::GROUP, Flush::NAME, async move {
             self.outbox.flush(&ctx, SubscriberSource::Forge).await
         })
         .await
@@ -1214,21 +1252,26 @@ impl Handler<Flush> for Group {
 impl Handler<ReportOpenIssues> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReportOpenIssues) -> Result<()> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", ReportOpenIssues::NAME, async move {
-            let changed = rollup::record(
-                ctx.sql(),
-                vec![ChildCount {
-                    child: action.child,
-                    count: action.count,
-                    version: action.version,
-                }],
-            )
-            .await?;
-            if changed {
-                self.push_open_issues_later(&ctx);
-            }
-            Ok(())
-        })
+        trace_actor_rpc(
+            caller,
+            crate::actors::GROUP,
+            ReportOpenIssues::NAME,
+            async move {
+                let changed = rollup::record(
+                    ctx.sql(),
+                    vec![ChildCount {
+                        child: action.child,
+                        count: action.count,
+                        version: action.version,
+                    }],
+                )
+                .await?;
+                if changed {
+                    self.push_open_issues_later(&ctx);
+                }
+                Ok(())
+            },
+        )
         .await
     }
 }
@@ -1236,10 +1279,15 @@ impl Handler<ReportOpenIssues> for Group {
 impl Handler<PushOpenIssues> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: PushOpenIssues) -> Result<()> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "group", PushOpenIssues::NAME, async move {
-            self.push_open_issues_later(&ctx);
-            Ok(())
-        })
+        trace_actor_rpc(
+            caller,
+            crate::actors::GROUP,
+            PushOpenIssues::NAME,
+            async move {
+                self.push_open_issues_later(&ctx);
+                Ok(())
+            },
+        )
         .await
     }
 }

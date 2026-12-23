@@ -403,6 +403,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
             .with_ssh(fake_ssh),
         ),
         ci_self_issuer: None,
+        refused_crawlers: std::sync::Arc::default(),
     };
     common::serve(listener, imports::github(router(state), &base));
     let minted = common::admin_token(&client, &identity.owner, common::all_scopes()).await;

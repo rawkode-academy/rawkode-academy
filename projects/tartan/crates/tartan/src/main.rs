@@ -297,6 +297,7 @@ async fn main() -> Result<()> {
             .with_shutdown(shutdown.clone()),
         ),
         ci_self_issuer: ci_runtime.self_issuer_public.clone(),
+        refused_crawlers: deployment.refused_crawlers.clone().into(),
     };
     let orphan_sweeper = if ci_runtime.enabled {
         Some(tartan::ci_sweeper::spawn_orphan_sweeper(

@@ -117,6 +117,8 @@ pub struct GatewayState {
     pub mirrors: Arc<crate::mirror::Mirrors>,
     /// Optional public-only OIDC discovery and JWKS metadata for CI `self_issuer`.
     pub ci_self_issuer: Option<Arc<crate::ci_oidc::CiSelfIssuerPublic>>,
+    /// Crawlers that ignore `robots.txt`, by a part of their user agent.
+    pub refused_crawlers: Arc<[String]>,
 }
 
 /// The gateway's routes.
@@ -174,6 +176,10 @@ pub fn router(state: GatewayState) -> Router {
         .layer(
             tower_http::trace::TraceLayer::new_for_http()
                 .make_span_with(|request: &Request<_>| {
+                    // A page loads dozens of these files; `http.server.request.duration` has them.
+                    if request.uri().path().starts_with("/_astro/") {
+                        return tracing::Span::none();
+                    }
                     let route = crate::http_metrics::route(request);
                     let span = tracing::info_span!(
                         "http.request",
@@ -204,6 +210,11 @@ pub fn router(state: GatewayState) -> Router {
                 ),
         )
         .layer(tower_http::catch_panic::CatchPanicLayer::new())
+        // Outside the trace layer, so that a refused crawler costs no span, only its metrics.
+        .layer(middleware::from_fn_with_state(
+            state.refused_crawlers.clone(),
+            crate::crawlers::refuse,
+        ))
         .layer(middleware::from_fn(crate::http_metrics::record))
         .with_state(state)
 }

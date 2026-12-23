@@ -68,7 +68,7 @@ topk(10, sum by (http_route, tartan_client_kind) (
 ))
 ```
 
-The user agent itself is on each request's span, as `user_agent.original`.
+The user agent itself is on each request's span, as `user_agent.original`. The web interface's own files (`/_astro/`) and requests refused under [`refused_crawlers`](/deploying/#crawlers) are counted in the metrics but have no span.
 
 ## The forge's metrics
 

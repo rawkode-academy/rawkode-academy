@@ -1269,6 +1269,7 @@ impl Forge {
             imports: Default::default(),
             mirrors: Default::default(),
             ci_self_issuer: None,
+            refused_crawlers: std::sync::Arc::default(),
         };
         serve(listener, router(state));
         let token = admin_token(&client, &identity.owner, all_scopes()).await;
@@ -1350,6 +1351,7 @@ impl Forge {
             imports: Default::default(),
             mirrors: Default::default(),
             ci_self_issuer: None,
+            refused_crawlers: std::sync::Arc::default(),
         };
         serve(listener, router(state));
         base

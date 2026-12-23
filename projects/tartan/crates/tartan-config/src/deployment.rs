@@ -44,7 +44,7 @@
 //! repository's configuration, the deployment's is never resolved through a registry, so that
 //! module changes nothing `cue export` of the file gives. A configuration that does not evaluate,
 //! has a key other than `modules`, `sources`, `auth`, `owners`, `readers`, `participants`,
-//! `mirrors`, `secrets`, `telemetry` and `ci`, lists a module that
+//! `mirrors`, `secrets`, `telemetry`, `refused_crawlers` and `ci`, lists a module that
 //! is not fully qualified or names no source for it, lists no owner, or lists an invalid or
 //! repeated identity reference, or one naming a provider it does not configure, is refused, and
 //! the forge does not start.
@@ -95,6 +95,9 @@ pub struct Deployment {
     pub secrets: Option<CloudSecretBackend>,
     /// How the forge signs in to its OpenTelemetry collector (`telemetry:`), if it has to.
     pub telemetry: Option<TelemetryAuthConfig>,
+    /// Crawlers that ignore `robots.txt` (`refused_crawlers:`), by a part of their user agent:
+    /// they get a 403 for the pages it disallows.
+    pub refused_crawlers: Vec<String>,
 }
 
 /// An OpenID Connect provider people sign in with (`auth: oidc: <id>: {…}`).
@@ -208,6 +211,9 @@ static MODULE_PATH: LazyLock<Regex> = LazyLock::new(|| {
 static MODULE_VERSION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$")
         .expect("valid regex")
+});
+static CRAWLER_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[a-z0-9_-]*(bot|crawl|spider|agent)[a-z0-9_-]*$").expect("valid regex")
 });
 static PATH_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[a-z0-9]+([.-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*$").expect("valid regex")
@@ -531,16 +537,40 @@ pub fn parse(value: Value) -> Result<Deployment, DeploymentError> {
         .remove("telemetry")
         .map(crate::telemetry::parse_telemetry)
         .transpose()?;
+    if let Some(crawlers) = root.remove("refused_crawlers") {
+        deployment.refused_crawlers = parse_refused_crawlers(crawlers)?;
+    }
     deployment.ci = match root.remove("ci") {
         None => None,
         Some(ci) => Some(crate::ci_deployment::parse_ci(ci)?),
     };
     if let Some(key) = root.keys().next() {
         return invalid(format!(
-            "{key:?} is not a setting: the package {PACKAGE} has modules, sources, auth, owners, readers, participants, mirrors, secrets, telemetry and ci"
+            "{key:?} is not a setting: the package {PACKAGE} has modules, sources, auth, owners, readers, participants, mirrors, secrets, telemetry, refused_crawlers and ci"
         ));
     }
     Ok(deployment)
+}
+
+/// The product names `refused_crawlers` lists. A name is matched anywhere in a user agent, so one
+/// that browsers or Git send too would lock people out.
+fn parse_refused_crawlers(value: Value) -> Result<Vec<String>, DeploymentError> {
+    let invalid = |message: String| Err(DeploymentError::Invalid(message));
+    let Value::Array(names) = value else {
+        return invalid(format!("refused_crawlers is {value}, not a list"));
+    };
+    let mut crawlers = Vec::with_capacity(names.len());
+    for name in names {
+        match name {
+            Value::String(name) if CRAWLER_NAME.is_match(&name) => crawlers.push(name),
+            other => {
+                return invalid(format!(
+                    "refused_crawlers: {other} is not a crawler's product name such as \"ExampleBot\": letters, digits, - and _, with \"bot\", \"crawl\", \"spider\" or \"agent\" in it"
+                ));
+            }
+        }
+    }
+    Ok(crawlers)
 }
 
 /// Whether `line` is a `known_hosts` line: hosts, a key type and a base64 key, on one line.
@@ -966,13 +996,40 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
     }
 
     #[test]
+    fn refused_crawlers_are_product_names() {
+        let parsed = |crawlers: Value| {
+            parse(json!({"owners": [OWNER], "refused_crawlers": crawlers}))
+                .map(|deployment| deployment.refused_crawlers)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            parsed(json!(["ExaSearchBot", "meta-externalagent"])),
+            Ok(vec!["ExaSearchBot".into(), "meta-externalagent".into()])
+        );
+        assert_eq!(parsed(json!([])), Ok(Vec::new()));
+        for bad in [json!([""]), json!(["Mozilla"]), json!(["git"]), json!([1])] {
+            assert!(
+                parsed(bad.clone())
+                    .expect_err("refused")
+                    .contains("is not a crawler's product name"),
+                "{bad}"
+            );
+        }
+        assert!(
+            parsed(json!("ExaSearchBot"))
+                .expect_err("refused")
+                .contains("not a list")
+        );
+    }
+
+    #[test]
     fn refuses_invalid_configurations() {
         let refused = |value: Value| parse(value).expect_err("refused").to_string();
         let unknown = refused(json!({"owners": [OWNER], "registry": "ghcr.io"}));
         assert!(
             unknown.contains("\"registry\" is not a setting")
                 && unknown.contains(
-                    "modules, sources, auth, owners, readers, participants, mirrors, secrets, telemetry and ci"
+                    "modules, sources, auth, owners, readers, participants, mirrors, secrets, telemetry, refused_crawlers and ci"
                 ),
             "{unknown}"
         );

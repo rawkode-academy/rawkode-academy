@@ -278,6 +278,7 @@ async fn forge_end_to_end() {
         imports: Default::default(),
         mirrors: Default::default(),
         ci_self_issuer: None,
+        refused_crawlers: std::sync::Arc::default(),
     };
     common::serve(listener, router(state));
     let minted = common::admin_token(actors.client(), &identity.owner, common::all_scopes()).await;

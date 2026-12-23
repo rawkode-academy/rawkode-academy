@@ -29,6 +29,7 @@ pub mod ci_sweeper;
 pub mod cli_auth;
 pub mod client_ip;
 mod code_routes;
+mod crawlers;
 pub mod engine_pool;
 mod extension_routes;
 mod gateway;

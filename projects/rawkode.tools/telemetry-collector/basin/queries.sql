@@ -27,17 +27,28 @@ FROM telemetry.logs
 WHERE project = 'star-catcher' AND level IN ('warn', 'error', 'fatal')
 ORDER BY logged_at DESC LIMIT 50;
 
--- Tartan's slowest requests in the last day, by route
+-- Tartan's slowest requests in the last day, by route (without that LIKE, actor
+-- actions such as org/createChild are listed too)
 SELECT name, COUNT(*) AS requests,
        SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errors,
        ROUND(approx_percentile_cont(duration_ms, 0.5), 1) AS p50_ms,
        ROUND(approx_percentile_cont(duration_ms, 0.95), 1) AS p95_ms,
        ROUND(SUM(duration_ms) / 1000, 1) AS total_s
 FROM telemetry.spans
-WHERE project = 'tartan' AND kind = 'server'
+WHERE project = 'tartan' AND kind = 'server' AND name LIKE '% /%'
   AND started_at >= CURRENT_TIMESTAMP - INTERVAL '1' DAY
 GROUP BY name
 ORDER BY total_s DESC LIMIT 20;
+
+-- Who sends Tartan's requests, by user agent (a crawler that ignores robots.txt
+-- goes in refused_crawlers in projects/tartan/gitops/forge.cue)
+SELECT json_get_str(attributes, 'user_agent.original') AS user_agent,
+       COUNT(*) AS requests, ROUND(SUM(duration_ms) / 1000, 1) AS total_s
+FROM telemetry.spans
+WHERE project = 'tartan' AND kind = 'server' AND name LIKE 'GET %'
+  AND started_at >= CURRENT_TIMESTAMP - INTERVAL '1' DAY
+GROUP BY 1
+ORDER BY requests DESC LIMIT 20;
 
 -- Where registering an extension spends its time, by step, in the last week
 SELECT json_get_str(attributes, 'operation') AS operation,

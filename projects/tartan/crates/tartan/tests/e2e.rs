@@ -336,6 +336,7 @@ async fn sign_in_sign_push_and_protect_main() {
         imports: Default::default(),
         mirrors: Default::default(),
         ci_self_issuer: None,
+        refused_crawlers: std::sync::Arc::default(),
     };
     common::serve(listener, router(state));
 

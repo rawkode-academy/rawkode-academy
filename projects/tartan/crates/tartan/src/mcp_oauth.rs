@@ -1510,6 +1510,7 @@ mod tests {
                 std::env::temp_dir(),
             )),
             ci_self_issuer: None,
+            refused_crawlers: std::sync::Arc::default(),
         }
     }
 
