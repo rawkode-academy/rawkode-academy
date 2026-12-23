@@ -115,6 +115,8 @@ pub struct GatewayState {
     pub imports: Arc<crate::import::Imports>,
     /// Optional public-only OIDC discovery and JWKS metadata for CI `self_issuer`.
     pub ci_self_issuer: Option<Arc<crate::ci_oidc::CiSelfIssuerPublic>>,
+    /// Signs the identity tokens CI jobs ask for. `None` when the forge issues none.
+    pub ci_job_signer: Option<Arc<crate::ci_oidc::JobSigner>>,
     /// Crawlers that ignore `robots.txt`, by a part of their user agent.
     pub refused_crawlers: Arc<[String]>,
 }
@@ -161,6 +163,12 @@ pub fn router(state: GatewayState) -> Router {
             "/-/ci/attempts/{attempt_id}/events",
             post(crate::ci_routes::runner_events).layer(axum::extract::DefaultBodyLimit::max(
                 crate::ci_routes::MAX_RUNNER_EVENTS_BODY_BYTES + 1,
+            )),
+        )
+        .route(
+            "/-/ci/attempts/{attempt_id}/identity",
+            post(crate::ci_routes::job_identity).layer(axum::extract::DefaultBodyLimit::max(
+                crate::ci_routes::MAX_IDENTITY_BODY_BYTES,
             )),
         )
         .route("/healthz", get(|| async { "ok" }))

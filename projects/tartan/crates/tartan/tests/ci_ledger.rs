@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use object_store::ObjectStoreExt as _;
 use rivetkit::Registry;
 use serde_json::{Value, json};
@@ -289,6 +291,7 @@ async fn m1_ci_ledger_end_to_end() {
         web_dir: None,
         imports: Default::default(),
         ci_self_issuer: None,
+        ci_job_signer: Some(job_signer(&base, clock.clone())),
         refused_crawlers: std::sync::Arc::default(),
     };
     common::serve(listener, router(state));
@@ -342,6 +345,7 @@ async fn m1_ci_ledger_end_to_end() {
     test_stop_and_drain_admissions_switch(&env).await;
     test_stale_success_fencing_out_of_order_completion(&env).await;
     test_image_lane_quarantine_and_promotion(&env).await;
+    test_jobs_get_a_signed_identity(&env).await;
     test_security_and_failover_hardening(&env).await;
 
     // Final invariant: zero leaked/unreaped runner instances across all scenarios!
@@ -1415,7 +1419,6 @@ fn sha256_digest(bytes: &[u8]) -> String {
 }
 
 fn basic(secret: &str) -> String {
-    use base64::Engine as _;
     format!(
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(format!("tartan:{secret}"))
@@ -1626,6 +1629,169 @@ async fn test_image_lane_quarantine_and_promotion(env: &CiTestEnv) {
             && e.data["promoted_from"] == format!("{repo}/ci/{attempt}/tartan")),
         "the promotion is an event"
     );
+}
+
+/// Signs job identities as the deployment's `self_issuer` does.
+fn job_signer(base: &str, clock: Arc<common::TestClock>) -> Arc<tartan::ci_oidc::JobSigner> {
+    let secret = p256::SecretKey::from_slice(&[9_u8; 32]).expect("scalar");
+    let point = p256::EncodedPoint::from(secret.public_key());
+    let jwk = json!({
+        "kty": "EC", "crv": "P-256", "alg": "ES256", "kid": "job-key",
+        "x": URL_SAFE_NO_PAD.encode(point.x().expect("x")),
+        "y": URL_SAFE_NO_PAD.encode(point.y().expect("y")),
+        "d": URL_SAFE_NO_PAD.encode(secret.to_bytes()),
+    });
+    let source = tartan_forge::oidc_source::SelfIssuerOidcSource::from_jwks_str(
+        base.to_owned(),
+        "tartan-ci".to_owned(),
+        &jwk.to_string(),
+        300,
+        clock,
+    )
+    .expect("issuer");
+    Arc::new(tartan::ci_oidc::JobSigner::new(
+        Arc::new(source),
+        "federation.namespaceapis.com".to_owned(),
+    ))
+}
+
+async fn ask_identity(
+    env: &CiTestEnv,
+    attempt: &str,
+    secret: &str,
+    audience: &str,
+) -> (u16, serde_json::Value) {
+    let reply = env
+        .http
+        .post(format!("{}/-/ci/attempts/{attempt}/identity", env.base))
+        .bearer_auth(secret)
+        .json(&json!({ "audience": audience }))
+        .send()
+        .await
+        .expect("ask for an identity");
+    let status = reply.status().as_u16();
+    (status, reply.json().await.unwrap_or_default())
+}
+
+async fn test_jobs_get_a_signed_identity(env: &CiTestEnv) {
+    let ledger = ci_ledger_handle(&env.client, &env.repo_id, None).expect("ledger");
+    let audience = "https://secrets.example";
+    let sha = "7777777777777777777777777777777777777777";
+    let identity_secret = |attempt: &str| {
+        let request = env
+            .fake
+            .create_calls()
+            .into_iter()
+            .find(|r| r.attempt_id == attempt)
+            .expect("the attempt was dispatched");
+        tartan_forge::ci::registry::identity_secret(attempt, &request.lease_token)
+    };
+
+    env.fake.script_for_head(sha, FakeScript::Hanging);
+    let run = ledger
+        .send(IngestRefUpdate {
+            host_seq: 310,
+            ref_name: "refs/heads/identity".into(),
+            old_sha: ZERO_SHA.into(),
+            new_sha: sha.into(),
+            project_name: "web".into(),
+            project_root: "projects/web".into(),
+            pipeline_name: "ci".into(),
+        })
+        .await
+        .expect("run")
+        .expect("detail");
+    let attempt = run.attempts[0].attempt_id.clone();
+    env.reconcile(&env.repo_id, false).await;
+    let secret = identity_secret(&attempt);
+
+    let (status, body) = ask_identity(env, &attempt, &secret, audience).await;
+    assert_eq!(status, 200, "{body}");
+    let token = body["token"].as_str().expect("token");
+    let claims: serde_json::Value = serde_json::from_slice(
+        &URL_SAFE_NO_PAD
+            .decode(token.split('.').nth(1).expect("claims"))
+            .expect("b64"),
+    )
+    .expect("json");
+    assert_eq!(claims["iss"], env.base);
+    assert_eq!(claims["aud"], audience);
+    assert_eq!(
+        claims["sub"],
+        format!(
+            "repo:{}:ref:refs/heads/identity:project:web:pipeline:ci",
+            env.repo_path
+        )
+    );
+    for (claim, value) in [
+        ("repository", env.repo_path.as_str()),
+        ("repository_id", env.repo_id.as_str()),
+        ("ref", "refs/heads/identity"),
+        ("sha", sha),
+        ("event", "push"),
+        ("project_root", "projects/web"),
+        ("run_id", run.run.run_id.as_str()),
+        ("attempt_id", attempt.as_str()),
+    ] {
+        assert_eq!(claims[claim], value, "{claim}");
+    }
+
+    // The runner's result secret is not good here, and the forge's own login is not for jobs.
+    let request = env
+        .fake
+        .create_calls()
+        .into_iter()
+        .find(|r| r.attempt_id == attempt)
+        .expect("dispatched");
+    let result_secret = tartan_forge::ci::registry::result_secret(&attempt, &request.lease_token);
+    let (status, _) = ask_identity(env, &attempt, &result_secret, audience).await;
+    assert_eq!(status, 401);
+    let (status, _) = ask_identity(env, &attempt, &secret, "federation.namespaceapis.com").await;
+    assert_eq!(status, 403);
+
+    // It ends with the attempt.
+    assert!(
+        env.fake
+            .complete_attempt(&attempt, FakeScript::Pass { tasks: vec![] })
+    );
+    env.reconcile(&env.repo_id, false).await;
+    let (status, _) = ask_identity(env, &attempt, &secret, audience).await;
+    assert_eq!(status, 401);
+
+    // Somebody who may start trusted runs can name main and any commit, so the run says nothing
+    // about main.
+    env.fake.push_script(FakeScript::Hanging);
+    let DispatchCiReply::Created(manual) = ledger
+        .send(ManualDispatchCi {
+            project: "web".into(),
+            project_root: None,
+            pipeline: "ci".into(),
+            ref_name: "refs/heads/main".into(),
+            head_sha: "8888888888888888888888888888888888888888".into(),
+            base_sha: None,
+            no_base_reason: Some("manual".into()),
+            idempotency_key: None,
+            deadline_secs: None,
+            policy_revision: None,
+            trust_tier: Some("standard".into()),
+            requested_by: "alice".into(),
+            schedule_reconcile: false,
+        })
+        .await
+        .expect("dispatch")
+    else {
+        panic!("expected Created");
+    };
+    env.reconcile(&env.repo_id, false).await;
+    let attempt = manual.attempts[0].attempt_id.clone();
+    let (status, body) = ask_identity(env, &attempt, &identity_secret(&attempt), audience).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body["error"].as_str().is_some_and(|e| e.contains("push")));
+    assert!(
+        env.fake
+            .complete_attempt(&attempt, FakeScript::Pass { tasks: vec![] })
+    );
+    env.reconcile(&env.repo_id, false).await;
 }
 
 async fn test_security_and_failover_hardening(env: &CiTestEnv) {

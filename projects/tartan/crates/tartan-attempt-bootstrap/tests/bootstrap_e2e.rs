@@ -11,8 +11,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tartan_attempt_bootstrap::{
-    BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, MAX_REPORT_BYTES,
-    REGISTRY_GRANT_ENV_VAR, RegistryLogin, UnresolvableBasePolicy,
+    BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, IDENTITY_SECRET_ENV_VAR,
+    MAX_REPORT_BYTES, REGISTRY_GRANT_ENV_VAR, RegistryLogin, UnresolvableBasePolicy,
 };
 use tempfile::TempDir;
 
@@ -969,6 +969,19 @@ printf '{{"ok":true}}' >&"$RFD"
         ),
     );
 
+    // A forge that refuses the result, which this test ignores.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let forge = format!("http://{}", listener.local_addr().expect("addr"));
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+        }
+    });
+
     let grant_secret = format!("tartan_ci_att_reg_{}", "a".repeat(64));
     // Omit grant from --spec-b64; pass it ONLY via TARTAN_BOOTSTRAP_REGISTRY_GRANT env var.
     let spec = BootstrapLaunchSpec {
@@ -1010,8 +1023,11 @@ printf '{{"ok":true}}' >&"$RFD"
             fake_cuenv.to_str().expect("utf8"),
             "--no-drop-privs",
             "--allow-local-clone-url",
+            "--result-url",
+            &format!("{forge}/-/ci/attempts/att_reg/result"),
         ])
         .env(REGISTRY_GRANT_ENV_VAR, &grant_secret)
+        .env(IDENTITY_SECRET_ENV_VAR, "identity-secret")
         .output()
         .expect("run bootstrap");
     assert!(
@@ -1031,6 +1047,11 @@ printf '{{"ok":true}}' >&"$RFD"
 
     let dumped = fs::read_to_string(&env_dump).expect("env dump");
     assert!(!dumped.contains(REGISTRY_GRANT_ENV_VAR));
+    assert!(!dumped.contains(IDENTITY_SECRET_ENV_VAR));
+    assert!(dumped.contains(&format!(
+        "TARTAN_ID_TOKEN_URL={forge}/-/ci/attempts/att_reg/identity"
+    )));
+    assert!(dumped.contains("TARTAN_ID_TOKEN_SECRET=identity-secret"));
     assert!(!dumped.contains(&grant_secret));
 }
 

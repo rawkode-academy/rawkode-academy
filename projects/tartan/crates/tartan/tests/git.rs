@@ -395,6 +395,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         web_dir: None,
         imports: Arc::new(tartan::import::Imports::with_github_api(base.clone())),
         ci_self_issuer: None,
+        ci_job_signer: None,
         refused_crawlers: std::sync::Arc::default(),
     };
     common::serve(listener, imports::github(router(state), &base));

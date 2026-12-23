@@ -288,6 +288,7 @@ async fn main() -> Result<()> {
         web_dir: settings.web_dir.as_deref().map(Arc::from),
         imports: Arc::new(tartan::import::Imports::default().with_shutdown(shutdown.clone())),
         ci_self_issuer: ci_runtime.self_issuer_public.clone(),
+        ci_job_signer: ci_runtime.job_signer.clone(),
         refused_crawlers: deployment.refused_crawlers.clone().into(),
     };
     let orphan_sweeper = if ci_runtime.enabled {

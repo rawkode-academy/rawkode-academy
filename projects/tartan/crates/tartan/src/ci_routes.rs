@@ -10,6 +10,8 @@
 //! - `GET  /-/api/ci/admissions` (owner-only: inspect global admissions state)
 //! - `POST /-/ci/attempts/<attempt_id>/result` (runner: push its result with the attempt's
 //!   result secret; outside `/-/api` authentication)
+//! - `POST /-/ci/attempts/<attempt_id>/identity` (job: get a signed identity token with the
+//!   attempt's identity secret; outside `/-/api` authentication)
 
 use axum::body::Bytes;
 use axum::extract::{Extension, State};
@@ -22,8 +24,9 @@ use serde_json::json;
 use tartan_config::access::BUILDS_TRUSTED;
 use tartan_forge::{
     CancelCiRun, CiAdmissionsStatus, CiCheckView, CiRunDetail, CiRunMutationReply, CiRunSummary,
-    DispatchCiReply, GetCiAdmissions, GetCiRun, ListCiChecks, ListCiRuns, ManualDispatchCi,
-    NodeInfo, RerunCiRun, SetCiAdmissions, UNTRUSTED_TIER, ci_control_handle, ci_ledger_handle,
+    DispatchCiReply, GetCiAdmissions, GetCiRun, IdentifyAttempt, IdentifyAttemptReply,
+    ListCiChecks, ListCiRuns, ManualDispatchCi, NodeInfo, RerunCiRun, SetCiAdmissions,
+    UNTRUSTED_TIER, ci_control_handle, ci_ledger_handle,
 };
 
 use crate::ApiError;
@@ -130,6 +133,82 @@ pub(crate) async fn runner_events(
     match recorded {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => StatusCode::UNAUTHORIZED.into_response(),
+        Err(error) => runner_unavailable(&attempt_id, &error),
+    }
+}
+
+/// Largest identity request accepted: it holds one audience.
+pub(crate) const MAX_IDENTITY_BODY_BYTES: usize = 4 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct IdentityBody {
+    /// Whom the token is for, such as the address of the service the job signs in to.
+    audience: String,
+}
+
+/// `POST /-/ci/attempts/<attempt_id>/identity`: a job asks for a signed token that says which job
+/// it is, authenticated by the attempt's identity secret. 200 with `{token, expires_at_ms}`; 401
+/// when the secret is wrong or the attempt has ended; 403 with the reason when the run gets no
+/// identity or the audience is the forge's own; 404 when the forge signs no tokens; 503 when it
+/// can't answer now.
+pub(crate) async fn job_identity(
+    State(state): State<GatewayState>,
+    axum::extract::Path(attempt_id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(secret) = crate::git_proxy::presented_secret(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(signer) = &state.ci_job_signer else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(request) = serde_json::from_slice::<IdentityBody>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let ledger = match attempt_ledger(&state, &attempt_id).await {
+        Ok(Some(ledger)) => ledger,
+        Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(error) => return runner_unavailable(&attempt_id, &error),
+    };
+    let reply = ledger
+        .send(IdentifyAttempt {
+            attempt_id: attempt_id.clone(),
+            secret,
+        })
+        .await;
+    let refused = |reason: String| {
+        tracing::info!(%attempt_id, audience = %request.audience, %reason, "refused a CI job an identity");
+        (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))).into_response()
+    };
+    let job = match reply {
+        Ok(IdentifyAttemptReply::Job(job)) => job,
+        Ok(IdentifyAttemptReply::Unauthorized) => return StatusCode::UNAUTHORIZED.into_response(),
+        Ok(IdentifyAttemptReply::Refused(reason)) => return refused(reason),
+        Err(error) => return runner_unavailable(&attempt_id, &error),
+    };
+    if !signer.allows(&request.audience) {
+        return refused(format!("no job gets a token for {:?}", request.audience));
+    }
+    match signer.sign(&job, &request.audience) {
+        Ok(signed) => {
+            tracing::info!(
+                %attempt_id,
+                audience = %request.audience,
+                ref_name = %job.ref_name,
+                project = %job.project,
+                pipeline = %job.pipeline,
+                "signed a CI job's identity"
+            );
+            (
+                [(axum::http::header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "token": signed.token,
+                    "expires_at_ms": signed.expires_at_ms,
+                })),
+            )
+                .into_response()
+        }
         Err(error) => runner_unavailable(&attempt_id, &error),
     }
 }

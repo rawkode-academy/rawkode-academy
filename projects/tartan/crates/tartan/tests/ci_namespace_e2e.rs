@@ -964,6 +964,7 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
         web_dir: None,
         imports: Default::default(),
         ci_self_issuer: ci_runtime.self_issuer_public.clone(),
+        ci_job_signer: ci_runtime.job_signer.clone(),
         refused_crawlers: std::sync::Arc::default(),
     };
     common::serve(listener, router(state));

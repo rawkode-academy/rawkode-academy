@@ -12,9 +12,9 @@ use clap::Parser;
 use serde::{Deserialize, Serialize};
 use tartan_attempt_bootstrap::{
     BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, BootstrapOptions,
-    DEFAULT_EXECUTION_TIMEOUT_SECS, DEFAULT_GIT_TIMEOUT_SECS, PushOutcome, REGISTRY_GRANT_ENV_VAR,
-    RESULT_PUSH_WINDOW, RESULT_TOKEN_ENV_VAR, UnresolvableBasePolicy, push_result, pushable_result,
-    run_attempt,
+    DEFAULT_EXECUTION_TIMEOUT_SECS, DEFAULT_GIT_TIMEOUT_SECS, IDENTITY_SECRET_ENV_VAR,
+    IdentitySource, PushOutcome, REGISTRY_GRANT_ENV_VAR, RESULT_PUSH_WINDOW, RESULT_TOKEN_ENV_VAR,
+    UnresolvableBasePolicy, push_result, pushable_result, run_attempt,
 };
 
 #[derive(Debug, Parser)]
@@ -233,6 +233,12 @@ impl Cli {
                     std::env::var(RESULT_TOKEN_ENV_VAR).unwrap_or_default(),
                 )
             }),
+            identity: self.result_url.as_deref().and_then(|url| {
+                IdentitySource::beside_result(
+                    url,
+                    std::env::var(IDENTITY_SECRET_ENV_VAR).unwrap_or_default(),
+                )
+            }),
         }
     }
 }
@@ -360,10 +366,15 @@ fn detach() -> ExitCode {
         .filter(|arg| arg != "--detach")
         .collect();
     args.push("--detached-child".to_owned());
-    let env: Vec<(String, String)> = [RESULT_TOKEN_ENV_VAR, REGISTRY_GRANT_ENV_VAR, "RUST_LOG"]
-        .into_iter()
-        .filter_map(|name| Some((name.to_owned(), std::env::var(name).ok()?)))
-        .collect();
+    let env: Vec<(String, String)> = [
+        RESULT_TOKEN_ENV_VAR,
+        REGISTRY_GRANT_ENV_VAR,
+        IDENTITY_SECRET_ENV_VAR,
+        "RUST_LOG",
+    ]
+    .into_iter()
+    .filter_map(|name| Some((name.to_owned(), std::env::var(name).ok()?)))
+    .collect();
     let handoff = Handoff { args, env };
     // The container's PID 1 (`--standby`) starts the attempt, so it outlives this command:
     // the command service may end every process the command started once it returns.

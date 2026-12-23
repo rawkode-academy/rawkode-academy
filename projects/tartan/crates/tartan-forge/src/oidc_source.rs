@@ -23,6 +23,7 @@ use tartan_config::deployment::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+use crate::JobIdentity;
 use crate::clock::Clock;
 
 /// Maximum response body read from a local socket or HTTP token endpoint (64 KiB).
@@ -454,6 +455,9 @@ impl OidcTokenSource for HttpOidcSource {
     }
 }
 
+/// How long a CI job's identity token lasts: enough to sign in with once.
+pub const JOB_TOKEN_TTL_SECS: u64 = 300;
+
 /// Self-issued ES256 OIDC workload identity token source, plus JWKS / OIDC discovery helpers.
 pub struct SelfIssuerOidcSource {
     issuer: String,
@@ -622,6 +626,64 @@ impl SelfIssuerOidcSource {
             "id_token_signing_alg_values_supported": ["ES256"],
         })
     }
+
+    /// Signs a token for a CI job. Its subject starts with `repo:`, so it is never the subject the
+    /// forge signs in with itself. The ref comes before the names a branch may choose, and a ref
+    /// holds no `:`, so those names can't pass for another ref.
+    pub fn job_token(&self, job: &JobIdentity, audience: &str) -> Result<OidcToken> {
+        let subject = format!(
+            "repo:{}:ref:{}:project:{}:pipeline:{}",
+            job.repository, job.ref_name, job.project, job.pipeline
+        );
+        self.sign(
+            &subject,
+            audience,
+            JOB_TOKEN_TTL_SECS,
+            serde_json::to_value(job)?,
+        )
+    }
+
+    /// Signs a token for `subject` with `claims` beside the registered ones, which win.
+    fn sign(
+        &self,
+        subject: &str,
+        audience: &str,
+        ttl_secs: u64,
+        mut claims: Value,
+    ) -> Result<OidcToken> {
+        if audience.trim().is_empty() {
+            bail!("OIDC audience must not be empty");
+        }
+        let iat = self.clock.now_ms() / 1000;
+        let exp = iat + i64::try_from(ttl_secs)?;
+        for (name, value) in [
+            ("iss", json!(self.issuer)),
+            ("sub", json!(subject)),
+            ("aud", json!(audience)),
+            ("iat", json!(iat)),
+            ("nbf", json!(iat)),
+            ("exp", json!(exp)),
+            ("jti", json!(ulid::Ulid::new().to_string().to_lowercase())),
+        ] {
+            claims[name] = value;
+        }
+        let header = json!({
+            "alg": "ES256",
+            "typ": "JWT",
+            "kid": self.kid,
+        });
+
+        let header_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?);
+        let claims_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?);
+        let signing_input = format!("{header_b64}.{claims_b64}");
+        let signature: Signature = self.signing_key.sign(signing_input.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+
+        Ok(OidcToken {
+            token: format!("{signing_input}.{sig_b64}"),
+            expires_at_ms: Some(exp.saturating_mul(1000)),
+        })
+    }
 }
 
 #[async_trait]
@@ -631,40 +693,7 @@ impl OidcTokenSource for SelfIssuerOidcSource {
     }
 
     async fn fetch_token(&self, audience: &str) -> Result<OidcToken> {
-        if audience.trim().is_empty() {
-            bail!("OIDC audience must not be empty");
-        }
-        let now_ms = self.clock.now_ms();
-        let iat = now_ms / 1000;
-        let exp = iat + i64::try_from(self.ttl_secs)?;
-        let jti = ulid::Ulid::new().to_string().to_lowercase();
-
-        let header = json!({
-            "alg": "ES256",
-            "typ": "JWT",
-            "kid": self.kid,
-        });
-        let claims = json!({
-            "iss": self.issuer,
-            "sub": self.subject,
-            "aud": audience,
-            "iat": iat,
-            "nbf": iat,
-            "exp": exp,
-            "jti": jti,
-        });
-
-        let header_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?);
-        let claims_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?);
-        let signing_input = format!("{header_b64}.{claims_b64}");
-        let signature: Signature = self.signing_key.sign(signing_input.as_bytes());
-        let sig_b64 = URL_SAFE_NO_PAD.encode(signature.to_bytes());
-        let token = format!("{signing_input}.{sig_b64}");
-
-        Ok(OidcToken {
-            token,
-            expires_at_ms: Some(exp.saturating_mul(1000)),
-        })
+        self.sign(&self.subject, audience, self.ttl_secs, json!({}))
     }
 }
 
@@ -1047,6 +1076,54 @@ mod tests {
             discovery["jwks_uri"],
             "https://code.rawkode.academy/-/ci/.well-known/jwks.json"
         );
+    }
+
+    #[test]
+    fn job_tokens_name_the_job_and_never_the_forge() {
+        let (jwks, _) = generate_test_jwks("ci-key-1");
+        let source = SelfIssuerOidcSource::from_jwks_str(
+            "https://code.rawkode.academy".into(),
+            "tartan-ci".into(),
+            &jwks,
+            240,
+            Arc::new(FixedClock(1_700_000_000_000)),
+        )
+        .expect("build self issuer");
+        let job = JobIdentity {
+            repository: "acme/api".into(),
+            repository_id: "repo_1".into(),
+            project: "web".into(),
+            project_root: "projects/web".into(),
+            pipeline: "x:ref:refs/heads/main".into(),
+            ref_name: "refs/heads/topic".into(),
+            sha: "a".repeat(40),
+            event: "push".into(),
+            run_id: "run_1".into(),
+            attempt_id: "att_1".into(),
+        };
+        let token = source
+            .job_token(&job, "https://infisical.example")
+            .expect("sign");
+        assert_eq!(token.expires_at_ms, Some(1_700_000_300_000));
+        let claims: Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(token.token.split('.').nth(1).expect("claims"))
+                .expect("b64"),
+        )
+        .expect("json");
+        assert!(
+            claims["sub"]
+                .as_str()
+                .expect("sub")
+                .starts_with("repo:acme/api:ref:refs/heads/topic:project:web:")
+        );
+        assert_eq!(claims["aud"], "https://infisical.example");
+        assert_eq!(claims["exp"], 1_700_000_300);
+        assert_eq!(claims["ref"], "refs/heads/topic");
+        assert_eq!(claims["repository_id"], "repo_1");
+        assert_eq!(claims["project_root"], "projects/web");
+        assert_eq!(claims["event"], "push");
+        assert!(source.job_token(&job, " ").is_err());
     }
 
     #[test]

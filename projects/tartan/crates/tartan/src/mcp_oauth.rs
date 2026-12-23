@@ -1504,6 +1504,7 @@ mod tests {
             web_dir: None,
             imports: Arc::default(),
             ci_self_issuer: None,
+            ci_job_signer: None,
             refused_crawlers: std::sync::Arc::default(),
         }
     }

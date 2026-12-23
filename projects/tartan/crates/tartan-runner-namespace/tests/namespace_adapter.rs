@@ -21,7 +21,9 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature, VerifyingKey};
 use serde_json::{Value, json};
-use tartan_attempt_bootstrap::{BootstrapEnvelope, REGISTRY_GRANT_ENV_VAR, RESULT_TOKEN_ENV_VAR};
+use tartan_attempt_bootstrap::{
+    BootstrapEnvelope, IDENTITY_SECRET_ENV_VAR, REGISTRY_GRANT_ENV_VAR, RESULT_TOKEN_ENV_VAR,
+};
 use tartan_config::deployment::{
     NamespaceAuthConfig, NamespaceBackendConfig, OidcHttpMethod, OidcTokenProviderConfig,
     RunnerPlacement,
@@ -825,6 +827,12 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
                 "att_1", "lease_1"
             ))),
         "the result token must never appear in argv"
+    );
+    let identity = tartan_forge::ci::registry::identity_secret("att_1", "lease_1");
+    assert_eq!(env_var(IDENTITY_SECRET_ENV_VAR), json!(identity));
+    assert!(
+        !cmd_args.iter().any(|a| a.contains(&identity)) && !spec_raw.contains(&identity),
+        "the identity secret must never appear in argv"
     );
 
     // Calling observe() a second time BEFORE ack_result()/reap() MUST still return the same

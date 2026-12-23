@@ -55,6 +55,18 @@ pub fn result_secret(attempt_id: &str, lease_token: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// The bearer secret an attempt's workload presents to `POST /-/ci/attempts/<attempt>/identity`
+/// for a signed identity token. `cuenv ci` holds this one, so it is good for nothing else.
+#[must_use]
+pub fn identity_secret(attempt_id: &str, lease_token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"tartan-ci-job-identity\0");
+    hasher.update(attempt_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(lease_token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 /// Splits a presented grant into its attempt id and secret, or `None` when it is not one.
 #[must_use]
 pub fn parse_grant(secret: &str) -> Option<(&str, &str)> {

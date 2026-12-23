@@ -45,8 +45,9 @@ pub use crate::actors::Destroy;
 pub use crate::actors::ci::{
     AcquireCiSlot, CancelCiRun, CheckRegistryGrant, CiAdmissionsStatus, CiAttemptView, CiCheckView,
     CiControl, CiLeaseSlot, CiLedger, CiRunDetail, CiRunMutationReply, CiRunSummary,
-    DispatchCiReply, GetCiAdmissions, GetCiRun, IngestRefUpdate, ListCiChecks, ListCiRuns,
-    ListCiSlots, MAX_RUNNER_EVENTS_BATCH_BYTES, ManualDispatchCi, ReconcileCi, ReconcileSummary,
+    DispatchCiReply, GetCiAdmissions, GetCiRun, IdentifyAttempt, IdentifyAttemptReply,
+    IngestRefUpdate, JobIdentity, ListCiChecks, ListCiRuns, ListCiSlots,
+    MAX_RUNNER_EVENTS_BATCH_BYTES, ManualDispatchCi, ReconcileCi, ReconcileSummary,
     RecordRunnerEvents, RecordRunnerResult, ReleaseCiSlot, RenewCiSlot, RerunCiRun,
     SetCiAdmissions, SlotAcquireResult, UNTRUSTED_TIER, WakeFromRepo,
 };

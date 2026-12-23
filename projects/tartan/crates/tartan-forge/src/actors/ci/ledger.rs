@@ -655,6 +655,58 @@ impl Action for CheckRegistryGrant {
     const NAME: &'static str = "checkRegistryGrant";
 }
 
+/// Asks which job a live attempt is, for the identity token its workload wants signed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IdentifyAttempt {
+    /// The attempt whose workload asks.
+    pub attempt_id: String,
+    /// The attempt's [`crate::ci::registry::identity_secret`].
+    pub secret: String,
+}
+
+impl Action for IdentifyAttempt {
+    type Output = IdentifyAttemptReply;
+
+    const NAME: &'static str = "identifyAttempt";
+}
+
+/// Reply to [`IdentifyAttempt`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdentifyAttemptReply {
+    /// The secret is wrong, or the attempt has ended or passed its deadline.
+    Unauthorized,
+    /// The attempt is live, but its run gets no identity; the text says why.
+    Refused(String),
+    /// The job the attempt runs.
+    Job(Box<JobIdentity>),
+}
+
+/// The job a live attempt runs, as the forge recorded it: nothing here comes from the workload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobIdentity {
+    /// The repository's current path.
+    pub repository: String,
+    /// The repository's immutable id, which a rename keeps and a new repository never gets.
+    pub repository_id: String,
+    /// cuenv project name.
+    pub project: String,
+    /// The project's directory in the repository.
+    pub project_root: String,
+    /// Pipeline name.
+    pub pipeline: String,
+    /// The ref whose push started the run.
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    /// The commit the job runs.
+    pub sha: String,
+    /// What started the run.
+    pub event: String,
+    /// CI run id.
+    pub run_id: String,
+    /// CI attempt id.
+    pub attempt_id: String,
+}
+
 /// Records the result a runner pushed for one of its attempts (`POST /-/ci/attempts/<id>/result`)
 /// and schedules a reconcile, which decodes it through the attempt's backend like any other
 /// exit. Returns `false` when the secret is wrong, the attempt is no longer live, or a result is
@@ -787,6 +839,7 @@ type CiLedgerActions = (
     GetCiRun,
     ListCiChecks,
     CheckRegistryGrant,
+    IdentifyAttempt,
     RecordRunnerResult,
     RecordRunnerEvents,
     WakeFromRepo,
@@ -3851,6 +3904,73 @@ impl Handler<CheckRegistryGrant> for CiLedger {
                 && now_ms() < started_at_ms.saturating_add(deadline_ms);
             let expected = crate::ci::registry::grant_secret(&action.attempt_id, &lease_token);
             Ok(live && crate::ci::registry::secrets_match(&action.secret, &expected))
+        })
+        .await
+    }
+}
+
+impl Handler<IdentifyAttempt> for CiLedger {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: IdentifyAttempt,
+    ) -> Result<IdentifyAttemptReply> {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_ledger", IdentifyAttempt::NAME, async move {
+            let rows = ctx
+                .sql()
+                .query(
+                    "SELECT a.lease_token, a.state, COALESCE(a.dispatched_at_ms, a.created_at_ms),
+                            r.deadline_secs, r.trust_tier, r.trigger_kind, r.project_name,
+                            r.project_root, r.pipeline_name, r.ref_name, r.head_sha, r.run_id
+                     FROM ci_attempts a JOIN ci_runs r ON r.run_id = a.run_id
+                     WHERE a.attempt_id = ? AND a.repo_id = ?",
+                    Some(vec![
+                        param_text(action.attempt_id.as_str()),
+                        param_text(self.repo_id.as_str()),
+                    ]),
+                )
+                .await?;
+            let Some(row) = rows.rows.first() else {
+                return Ok(IdentifyAttemptReply::Unauthorized);
+            };
+            let lease_token = text(row, 0)?;
+            let state = text(row, 1)?;
+            let deadline_ms = integer(row, 3)?.saturating_mul(1000);
+            let live = matches!(state.as_str(), "dispatching" | "running")
+                && now_ms() < integer(row, 2)?.saturating_add(deadline_ms);
+            let expected = crate::ci::registry::identity_secret(&action.attempt_id, &lease_token);
+            if !live || !crate::ci::registry::secrets_match(&action.secret, &expected) {
+                return Ok(IdentifyAttemptReply::Unauthorized);
+            }
+            if text(row, 4)? == UNTRUSTED_TIER {
+                return Ok(IdentifyAttemptReply::Refused(
+                    "a run of untrusted work gets no identity".into(),
+                ));
+            }
+            // A manual dispatch names its own ref, commit and project directory, so they say
+            // nothing about what the ref holds.
+            let event = text(row, 5)?;
+            if event != "push" {
+                return Ok(IdentifyAttemptReply::Refused(
+                    "only a run that a push started gets an identity".into(),
+                ));
+            }
+            let status = repo_handle(&ctx.client()?, &self.repo_id, self.pool(&ctx))?
+                .send(RepoStatusQuery {})
+                .await?;
+            Ok(IdentifyAttemptReply::Job(Box::new(JobIdentity {
+                repository: status.path.to_string(),
+                repository_id: self.repo_id.clone(),
+                project: text(row, 6)?,
+                project_root: text(row, 7)?,
+                pipeline: text(row, 8)?,
+                ref_name: text(row, 9)?,
+                sha: text(row, 10)?,
+                event,
+                run_id: text(row, 11)?,
+                attempt_id: action.attempt_id,
+            })))
         })
         .await
     }

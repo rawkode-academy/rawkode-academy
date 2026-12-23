@@ -1273,6 +1273,7 @@ impl Forge {
             web_dir: None,
             imports: Default::default(),
             ci_self_issuer: None,
+            ci_job_signer: None,
             refused_crawlers: std::sync::Arc::default(),
         };
         serve(listener, router(state));
@@ -1354,6 +1355,7 @@ impl Forge {
             web_dir: None,
             imports: Default::default(),
             ci_self_issuer: None,
+            ci_job_signer: None,
             refused_crawlers: std::sync::Arc::default(),
         };
         serve(listener, router(state));

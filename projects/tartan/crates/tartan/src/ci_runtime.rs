@@ -14,7 +14,7 @@ use tartan_forge::ci::{DisabledRunnerBackend, RunnerBackend};
 use tartan_forge::oidc_source::{SelfIssuerOidcSource, WorkloadAuth};
 use tartan_runner_namespace::{NamespaceAuth, NamespaceBackendOptions, NamespaceRunnerBackend};
 
-use crate::ci_oidc::CiSelfIssuerPublic;
+use crate::ci_oidc::{CiSelfIssuerPublic, JobSigner};
 
 /// Wired CI runtime components constructed from `deployment.ci`.
 pub struct CiRuntime {
@@ -22,6 +22,8 @@ pub struct CiRuntime {
     pub runner: Arc<dyn RunnerBackend>,
     /// Public-only OIDC discovery + JWKS metadata when `self_issuer` is enabled.
     pub self_issuer_public: Option<Arc<CiSelfIssuerPublic>>,
+    /// Signs the identity tokens CI jobs ask for, when `self_issuer` is enabled.
+    pub job_signer: Option<Arc<JobSigner>>,
     /// Default attempt deadline in seconds (passed to the orphan sweeper).
     pub default_deadline_secs: u64,
     /// Whether an active external runner backend is enabled (drives orphan sweeper startup).
@@ -45,7 +47,7 @@ pub fn build_ci_runtime(
     match &cfg.backend {
         CiBackendConfig::Disabled => Ok(disabled_runtime(cfg.default_deadline_secs)),
         CiBackendConfig::Namespace(ns_cfg) => {
-            let (workload_auth, self_issuer_public) = match &ns_cfg.auth {
+            let (workload_auth, self_issuer_public, job_signer) = match &ns_cfg.auth {
                 NamespaceAuthConfig::Oidc {
                     audience,
                     provider:
@@ -73,16 +75,19 @@ pub fn build_ci_runtime(
                         clock.clone(),
                     )?);
                     let public = Arc::new(CiSelfIssuerPublic::from_source(&source));
+                    let signer = Arc::new(JobSigner::new(source.clone(), audience.clone()));
                     (
                         WorkloadAuth::Oidc {
                             audience: audience.clone(),
                             source,
                         },
                         Some(public),
+                        Some(signer),
                     )
                 }
                 other => (
                     WorkloadAuth::from_config(other, env_lookup, clock.clone())?,
+                    None,
                     None,
                 ),
             };
@@ -107,6 +112,7 @@ pub fn build_ci_runtime(
             Ok(CiRuntime {
                 runner: Arc::new(backend),
                 self_issuer_public,
+                job_signer,
                 default_deadline_secs: cfg.default_deadline_secs,
                 enabled: true,
             })
@@ -118,6 +124,7 @@ fn disabled_runtime(default_deadline_secs: u64) -> CiRuntime {
     CiRuntime {
         runner: Arc::new(DisabledRunnerBackend),
         self_issuer_public: None,
+        job_signer: None,
         default_deadline_secs,
         enabled: false,
     }

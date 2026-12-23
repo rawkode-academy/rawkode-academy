@@ -32,6 +32,13 @@ pub const REGISTRY_GRANT_ENV_VAR: &str = "TARTAN_BOOTSTRAP_REGISTRY_GRANT";
 /// Environment variable carrying the secret the bootstrap presents when it pushes its result
 /// to `--result-url` (never in CLI argv, never passed to `cuenv`).
 pub const RESULT_TOKEN_ENV_VAR: &str = "TARTAN_BOOTSTRAP_RESULT_TOKEN";
+/// Environment variable carrying the secret the job presents for a signed identity token
+/// (never in CLI argv). `cuenv ci` gets it as [`ID_TOKEN_SECRET_ENV_VAR`].
+pub const IDENTITY_SECRET_ENV_VAR: &str = "TARTAN_BOOTSTRAP_IDENTITY_SECRET";
+/// Where `cuenv ci` asks the forge for a signed identity token: `POST {"audience": …}`.
+pub const ID_TOKEN_URL_ENV_VAR: &str = "TARTAN_ID_TOKEN_URL";
+/// The bearer secret `cuenv ci` presents to [`ID_TOKEN_URL_ENV_VAR`].
+pub const ID_TOKEN_SECRET_ENV_VAR: &str = "TARTAN_ID_TOKEN_SECRET";
 /// Largest envelope pushed to the forge; a larger one is pushed without its report.
 pub const MAX_PUSHED_RESULT_BYTES: usize = 960 * 1024;
 /// How long the bootstrap keeps retrying a result push the forge has not yet accepted.
@@ -397,6 +404,40 @@ pub struct BootstrapOptions {
     /// Where to stream `cuenv ci`'s events while the attempt runs, when the forge takes them
     /// and the pinned cuenv can write them (`--events-fd`).
     pub events: Option<events::EventsSink>,
+    /// Where `cuenv ci` gets a signed identity token, when the forge gave the attempt a secret
+    /// for one.
+    pub identity: Option<IdentitySource>,
+}
+
+/// Where a job gets a signed token that says which job it is, and the secret it presents.
+#[derive(Clone)]
+pub struct IdentitySource {
+    /// `POST` target: the forge's `/-/ci/attempts/<id>/identity`.
+    pub url: String,
+    /// The attempt's identity secret.
+    pub secret: String,
+}
+
+impl std::fmt::Debug for IdentitySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdentitySource")
+            .field("url", &self.url)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+impl IdentitySource {
+    /// The identity endpoint of the attempt whose result goes to `result_url`
+    /// (`…/-/ci/attempts/<id>/result`). `None` without a secret.
+    #[must_use]
+    pub fn beside_result(result_url: &str, secret: String) -> Option<Self> {
+        let base = result_url.strip_suffix("/result")?;
+        (!secret.trim().is_empty()).then(|| Self {
+            url: format!("{base}/identity"),
+            secret,
+        })
+    }
 }
 
 impl Default for BootstrapOptions {
@@ -417,6 +458,7 @@ impl Default for BootstrapOptions {
             execution_timeout: Duration::from_secs(DEFAULT_EXECUTION_TIMEOUT_SECS),
             allow_local_clone_url: false,
             events: None,
+            identity: None,
         }
     }
 }
@@ -738,6 +780,10 @@ fn run_attempt_inner(
     }
     if let Some(registry) = &spec.registry {
         child_env.extend(registry_env(registry, &spec.head_sha, &docker_config_dir));
+    }
+    if let Some(identity) = &opts.identity {
+        child_env.insert(ID_TOKEN_URL_ENV_VAR.to_owned(), identity.url.clone());
+        child_env.insert(ID_TOKEN_SECRET_ENV_VAR.to_owned(), identity.secret.clone());
     }
 
     // 6. Create zero-unsafe inherited report pipe (FD >= 3, FD_CLOEXEC cleared via POSIX F_DUPFD).

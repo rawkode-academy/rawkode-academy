@@ -10,7 +10,8 @@ pub use control::{
 };
 pub use ledger::{
     CancelCiRun, CheckRegistryGrant, CiAttemptView, CiCheckView, CiLedger, CiRunDetail,
-    CiRunMutationReply, CiRunSummary, DispatchCiReply, GetCiRun, IngestRefUpdate, ListCiChecks,
-    ListCiRuns, MAX_RUNNER_EVENTS_BATCH_BYTES, ManualDispatchCi, ReconcileCi, ReconcileSummary,
+    CiRunMutationReply, CiRunSummary, DispatchCiReply, GetCiRun, IdentifyAttempt,
+    IdentifyAttemptReply, IngestRefUpdate, JobIdentity, ListCiChecks, ListCiRuns,
+    MAX_RUNNER_EVENTS_BATCH_BYTES, ManualDispatchCi, ReconcileCi, ReconcileSummary,
     RecordRunnerEvents, RecordRunnerResult, RerunCiRun, UNTRUSTED_TIER, WakeFromRepo,
 };

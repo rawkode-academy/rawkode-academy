@@ -12,8 +12,9 @@ use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tartan_attempt_bootstrap::{
-    BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, MAX_REPORT_BYTES,
-    REGISTRY_GRANT_ENV_VAR, RESULT_TOKEN_ENV_VAR, RegistryLogin, UnresolvableBasePolicy,
+    BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, IDENTITY_SECRET_ENV_VAR,
+    MAX_REPORT_BYTES, REGISTRY_GRANT_ENV_VAR, RESULT_TOKEN_ENV_VAR, RegistryLogin,
+    UnresolvableBasePolicy,
 };
 use tartan_config::deployment::{MAX_CI_DEADLINE_SECS, NamespaceBackendConfig, RunnerPlacement};
 use tartan_forge::Clock;
@@ -126,6 +127,9 @@ struct LaunchPlan {
     result_url: String,
     /// The secret it presents there ([`tartan_forge::ci::registry::result_secret`]).
     result_secret: String,
+    /// The secret the job presents for a signed identity token
+    /// ([`tartan_forge::ci::registry::identity_secret`]).
+    identity_secret: String,
     /// The runner image the attempt runs from (in a container) or is prepared from (on a VM).
     runner_image: String,
 }
@@ -296,6 +300,10 @@ impl NamespaceRunnerBackend {
                 &req.attempt_id,
                 &req.lease_token,
             ),
+            identity_secret: tartan_forge::ci::registry::identity_secret(
+                &req.attempt_id,
+                &req.lease_token,
+            ),
             runner_image: req.runner_image.clone(),
         })
     }
@@ -312,6 +320,10 @@ impl NamespaceRunnerBackend {
         let mut cli_spec = plan.spec.clone();
         let mut env = BTreeMap::new();
         env.insert(RESULT_TOKEN_ENV_VAR.to_owned(), plan.result_secret.clone());
+        env.insert(
+            IDENTITY_SECRET_ENV_VAR.to_owned(),
+            plan.identity_secret.clone(),
+        );
         if let Some(registry) = cli_spec.registry.as_mut()
             && !registry.grant.is_empty()
         {

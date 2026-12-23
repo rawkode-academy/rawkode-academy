@@ -8,13 +8,16 @@
 //! `kid`, `x`, `y`) are stored here; the private ES256 signing key stays strictly in memory inside
 //! [`SelfIssuerOidcSource`] and is never exposed or logged.
 
+use std::sync::Arc;
+
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::Value;
-use tartan_forge::oidc_source::SelfIssuerOidcSource;
+use tartan_forge::JobIdentity;
+use tartan_forge::oidc_source::{OidcToken, SelfIssuerOidcSource};
 
 use crate::gateway::GatewayState;
 
@@ -48,6 +51,41 @@ impl CiSelfIssuerPublic {
     /// Returns the public JWKS document (`{"keys": [...]}` — never contains private `d`).
     pub fn public_jwks(&self) -> &Value {
         &self.public_jwks
+    }
+}
+
+/// Signs identity tokens for CI jobs with the forge's CI key.
+#[derive(Debug)]
+pub struct JobSigner {
+    source: Arc<SelfIssuerOidcSource>,
+    /// The audience the forge itself signs in to its runner provider with. No job gets it.
+    runner_audience: String,
+}
+
+impl JobSigner {
+    /// A signer for jobs that never signs for `runner_audience`.
+    #[must_use]
+    pub fn new(source: Arc<SelfIssuerOidcSource>, runner_audience: String) -> Self {
+        Self {
+            source,
+            runner_audience,
+        }
+    }
+
+    /// Whether a job may ask for a token for `audience`.
+    #[must_use]
+    pub fn allows(&self, audience: &str) -> bool {
+        let audience = audience.trim();
+        !audience.is_empty() && audience != self.runner_audience
+    }
+
+    /// Signs a token that says which job `job` is, for `audience`.
+    pub fn sign(&self, job: &JobIdentity, audience: &str) -> anyhow::Result<OidcToken> {
+        anyhow::ensure!(
+            self.allows(audience),
+            "no job gets a token for {audience:?}"
+        );
+        self.source.job_token(job, audience.trim())
     }
 }
 
