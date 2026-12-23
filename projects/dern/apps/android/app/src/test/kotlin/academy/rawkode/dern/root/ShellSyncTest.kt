@@ -5,8 +5,14 @@ import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.ui.navigation.DernRoute
 import academy.rawkode.dern.ui.navigation.DernTab
 import android.os.Looper
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.lifecycle.ViewModelProvider
@@ -20,6 +26,7 @@ import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -171,6 +178,20 @@ class ShellSyncTest {
         assertEquals(listOf("flushOutbox", "verifyVaults"), source.calls)
         compose.onNodeWithText(ShellSyncTexts.syncLabel(2)).assertDoesNotExist()
         compose.onNodeWithContentDescription(ShellSyncTexts.REFRESH).assertExists()
+    }
+
+    @Test
+    fun aNoticeStandsUnderTheScreenAndNeverOverItsBottomBar() {
+        val session = SessionHolder(0, "did:plc:first")
+        compose.setContent {
+            UnlockedShell(session = session, onLock = {}, routeContent = { _, _ -> Box(Modifier.fillMaxSize().testTag("screen")) })
+        }
+
+        compose.runOnIdle { session.notice = "Saved" }
+        compose.waitForIdle()
+
+        val screen = compose.onNodeWithTag("screen").getBoundsInRoot()
+        assertTrue(screen.bottom <= compose.onNodeWithText("Saved").getBoundsInRoot().top)
     }
 
     private fun kotlinx.coroutines.CoroutineScope.launchCollecting(model: ShellSyncViewModel, into: MutableList<String>) =
