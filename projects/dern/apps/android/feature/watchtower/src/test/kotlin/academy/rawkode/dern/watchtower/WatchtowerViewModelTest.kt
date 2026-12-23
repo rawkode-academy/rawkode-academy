@@ -94,13 +94,13 @@ class WatchtowerViewModelTest {
 
     @Test
     fun theFindingsAreGroupedByRemedyAndTheUrgentOnesComeFirst() {
-        val shared = finding("a", "high").copy(category = "reusedPassword", reuseGroup = "one")
+        val shared = finding("a", "high").copy(category = "reusedPassword", reuseGroup = 1u)
         val audits = FakeWatchtowerAudits(
             listOf(
                 finding("later", "low").copy(category = "passkeyAvailable"),
                 shared,
                 shared.copy(dismissalId = "b"),
-                shared.copy(dismissalId = "c", reuseGroup = "two"),
+                shared.copy(dismissalId = "c", reuseGroup = 2u),
             ),
         )
         val viewModel = viewModel(audits)

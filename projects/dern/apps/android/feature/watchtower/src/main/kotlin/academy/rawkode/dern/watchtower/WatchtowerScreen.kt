@@ -150,63 +150,65 @@ fun WatchtowerScreen(
     val opened = remember { mutableStateMapOf<String, Boolean>() }
     val current by rememberUpdatedState(state)
     val lock by rememberUpdatedState(LocalShellCommands.current?.lock)
-    ScreenBar(WatchtowerTexts.TITLE) {
-        if (current.report != null) {
-            IconButton(onClick = { onEvent(WatchtowerEvent.Run) }, enabled = !current.running) {
-                Icon(DernIcons.Refresh, contentDescription = WatchtowerTexts.RUN_AGAIN)
-            }
-        }
-        WatchtowerMenu(current, onEvent, onChooseChecks = { choosing = true }, onLock = lock)
-    }
-    LazyColumn(
-        modifier = modifier.fillMaxSize().testTag(WatchtowerTags.SCREEN),
-        contentPadding = PaddingValues(bottom = 24.dp),
-    ) {
-        item {
-            Box(Modifier.fillMaxWidth().height(4.dp)) {
-                if (state.running) LinearProgressIndicator(Modifier.fillMaxWidth())
-            }
-        }
-        state.error?.let { error ->
-            item { Callout(error, Modifier.padding(horizontal = 12.dp, vertical = 8.dp), tone = CalloutTone.Danger) }
-        }
-        if (report == null) {
-            item { BeforeTheFirstCheck(state, onEvent) }
-            item { Checks(state, onEvent, Modifier.padding(horizontal = 12.dp)) }
-            return@LazyColumn
-        }
-        if (state.showDismissed) {
-            item {
-                SectionHeader(WatchtowerTexts.DISMISSED, Modifier.padding(start = 12.dp, end = 4.dp)) {
-                    TextButton(onClick = { onEvent(WatchtowerEvent.ShowDismissed(false)) }) {
-                        Text(WatchtowerTexts.BACK_TO_FINDINGS)
-                    }
+    Column(modifier.fillMaxSize()) {
+        ScreenBar(WatchtowerTexts.TITLE) {
+            if (current.report != null) {
+                IconButton(onClick = { onEvent(WatchtowerEvent.Run) }, enabled = !current.running) {
+                    Icon(DernIcons.Refresh, contentDescription = WatchtowerTexts.RUN_AGAIN)
                 }
             }
-        } else {
-            item { Summary(report, breachCheckEnabled = state.breachCheckEnabled == true) }
+            WatchtowerMenu(current, onEvent, onChooseChecks = { choosing = true }, onLock = lock)
         }
-        val groups = state.shownGroups
-        if (groups.isEmpty()) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().testTag(WatchtowerTags.SCREEN),
+            contentPadding = PaddingValues(bottom = 24.dp),
+        ) {
             item {
-                EmptyState(
-                    icon = DernIcons.Check,
-                    title = if (state.showDismissed) WatchtowerTexts.NOTHING_DISMISSED else WatchtowerTexts.HEALTHY,
-                )
+                Box(Modifier.fillMaxWidth().height(4.dp)) {
+                    if (state.running) LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
             }
-        }
-        val (now, later) = groups.partition { it.urgent || state.showDismissed }
-        now.forEach { group ->
-            item(key = group.key) { GroupHeading(group.title, group.why) }
-            findings(group, state, onEvent, onOpenItem)
-        }
-        if (later.isNotEmpty()) {
-            item(key = "later") { SectionHeader(WatchtowerTexts.LATER, Modifier.padding(horizontal = 12.dp)) }
-        }
-        later.forEach { group ->
-            val open = opened[group.key] == true
-            item(key = group.key) { LaterRow(group, open, onToggle = { opened[group.key] = !open }) }
-            if (open) findings(group, state, onEvent, onOpenItem)
+            state.error?.let { error ->
+                item { Callout(error, Modifier.padding(horizontal = 12.dp, vertical = 8.dp), tone = CalloutTone.Danger) }
+            }
+            if (report == null) {
+                item { BeforeTheFirstCheck(state, onEvent) }
+                item { Checks(state, onEvent, Modifier.padding(horizontal = 12.dp)) }
+                return@LazyColumn
+            }
+            if (state.showDismissed) {
+                item {
+                    SectionHeader(WatchtowerTexts.DISMISSED, Modifier.padding(start = 12.dp, end = 4.dp)) {
+                        TextButton(onClick = { onEvent(WatchtowerEvent.ShowDismissed(false)) }) {
+                            Text(WatchtowerTexts.BACK_TO_FINDINGS)
+                        }
+                    }
+                }
+            } else {
+                item { Summary(report, breachCheckEnabled = state.breachCheckEnabled == true) }
+            }
+            val groups = state.shownGroups
+            if (groups.isEmpty()) {
+                item {
+                    EmptyState(
+                        icon = DernIcons.Check,
+                        title = if (state.showDismissed) WatchtowerTexts.NOTHING_DISMISSED else WatchtowerTexts.HEALTHY,
+                    )
+                }
+            }
+            val (now, later) = groups.partition { it.urgent || state.showDismissed }
+            now.forEach { group ->
+                item(key = group.key) { GroupHeading(group.title, group.why) }
+                findings(group, state, onEvent, onOpenItem)
+            }
+            if (later.isNotEmpty()) {
+                item(key = "later") { SectionHeader(WatchtowerTexts.LATER, Modifier.padding(horizontal = 12.dp)) }
+            }
+            later.forEach { group ->
+                val open = opened[group.key] == true
+                item(key = group.key) { LaterRow(group, open, onToggle = { opened[group.key] = !open }) }
+                if (open) findings(group, state, onEvent, onOpenItem)
+            }
         }
     }
     if (choosing) ChecksSheet(state, onEvent, onDismiss = { choosing = false })
