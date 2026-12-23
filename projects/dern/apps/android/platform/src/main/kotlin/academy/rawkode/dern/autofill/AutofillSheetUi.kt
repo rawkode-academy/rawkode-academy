@@ -776,9 +776,72 @@ internal fun buildListRowView(
     return row
 }
 
+/** What "Always allow" means, said before the user chooses it for [packageName]. */
+internal fun alwaysAllowNote(packageName: String): String =
+    "Always allow lets $packageName have this login from now on, on every device and for anyone " +
+        "you share it with. Another app that copies the name is still refused. " +
+        "To undo it, edit the login and remove the app."
+
+/** Why a browser gets no "Always allow". */
+internal const val BROWSER_NOT_ALLOWED_NOTE =
+    "This app is a browser and can show any website, so it cannot be always allowed."
+
+/**
+ * The buttons that settle a login that does not fit the app: [onOnce] fills
+ * it this time, and [onAlways] also adds the app to the login's accepted
+ * apps, when it is not null. That runs once at a time: it is handed a
+ * function to call when it failed, which lets the user choose again.
+ * [backFirst] makes going back the prominent choice.
+ */
+internal fun addAllowButtons(
+    container: LinearLayout,
+    colors: SheetColors,
+    backLabel: String,
+    onceLabel: String,
+    onOnce: () -> Unit,
+    onAlways: ((failed: () -> Unit) -> Unit)?,
+    onBack: () -> Unit,
+    backFirst: Boolean = false,
+) {
+    val context = container.context
+    var busy = false
+    val buttons = mutableListOf<Button>()
+    fun add(label: String, onClick: () -> Unit): Button {
+        val guarded = { if (!busy) onClick() }
+        val button = if (buttons.isEmpty()) {
+            primaryButton(context, colors, label, onClick = guarded)
+        } else {
+            outlinedButton(context, colors, label, onClick = guarded)
+        }
+        buttons += button
+        container.addView(button)
+        return button
+    }
+
+    if (backFirst) add(backLabel, onBack)
+    add(if (onAlways == null) onceLabel else ALLOW_ONCE, onOnce)
+    if (onAlways != null) {
+        lateinit var always: Button
+        fun setBusy(saving: Boolean) {
+            busy = saving
+            buttons.forEach { it.isEnabled = !saving }
+            always.text = if (saving) "Saving…" else ALWAYS_ALLOW
+        }
+        always = add(ALWAYS_ALLOW) {
+            setBusy(true)
+            onAlways { setBusy(false) }
+        }
+    }
+    if (!backFirst) add(backLabel, onBack)
+}
+
+internal const val ALLOW_ONCE = "Allow once"
+internal const val ALWAYS_ALLOW = "Always allow this app"
+
 /**
  * Asks before a secret field of [itemName] goes to [target], a site or app the
  * item is not saved for. Mirrors the login chooser's mismatch confirmation.
+ * [onAlways] is there when [target] is an app the login can always allow.
  */
 internal fun renderSecretMismatchConfirm(
     scaffold: SheetScaffold,
@@ -788,6 +851,8 @@ internal fun renderSecretMismatchConfirm(
     onFill: () -> Unit,
     onBack: () -> Unit,
     confirmLabel: String = "Fill anyway",
+    note: String? = null,
+    onAlways: ((failed: () -> Unit) -> Unit)? = null,
 ) {
     val activity = scaffold.activity
     val colors = scaffold.colors
@@ -798,14 +863,23 @@ internal fun renderSecretMismatchConfirm(
         box.addView(
             sheetText(activity).apply {
                 text = "\"$itemName\" is not saved for $target.\n\n" +
-                    "Giving its $fieldLabel to the wrong site or app can expose it."
+                    "Giving its $fieldLabel to the wrong site or app can expose it." +
+                    note?.let { "\n\n$it" }.orEmpty()
                 setTextColor(colors.onErrorContainer)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             },
         )
         container.addView(box)
-        container.addView(primaryButton(activity, colors, "Back") { onBack() })
-        container.addView(outlinedButton(activity, colors, confirmLabel) { onFill() })
+        addAllowButtons(
+            container = container,
+            colors = colors,
+            backLabel = "Back",
+            onceLabel = confirmLabel,
+            onOnce = onFill,
+            onAlways = onAlways,
+            onBack = onBack,
+            backFirst = true,
+        )
     }
 }
 

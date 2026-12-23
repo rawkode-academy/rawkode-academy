@@ -1405,15 +1405,22 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func autofillUpdateLogin(vault: String, item: String, username: String?, password: String, url: String?) async throws 
     
     /**
-     * Pins the login `item` in `vault` to the app `package` signed by
-     * `cert_sha256`, after the user confirmed filling it there: adds an
-     * `androidapp://<package>?sha256=<cert>` binding, so the login then
-     * fits that app and no other that reuses the package name. Only a
-     * login that names the app through an unpinned binding can be pinned;
-     * one already pinned to it is left as it is. The write is queued like
-     * any offline edit.
+     * Always allows the app `target` to receive the login `item` in
+     * `vault`, after the user chose that for the app in front of them:
+     * adds an `androidapp://<package>?sha256=<cert>` binding to the login,
+     * so it then fits that app and no other that reuses the package name.
+     * The binding is part of the item: it syncs to the account's devices
+     * and to the vault's members, and removing it from the item's
+     * addresses takes the permission back. A login already pinned to the
+     * app is left as it is.
+     *
+     * Refused for a page, for an app whose certificate is unknown, for a
+     * card or an identity (they name no target), and for a browser, which
+     * would pass the login to any site: one on the trusted-browser table,
+     * or one the platform reports with `opens_any_website`. The write is
+     * queued like any offline edit.
      */
-    func pinAppBinding(vault: String, item: String, package: String, certSha256: String) async throws 
+    func pinAppBinding(vault: String, item: String, target: AutofillTarget, opensAnyWebsite: Bool) async throws 
     
     /**
      * The current one-time code of the item `item` in `vault`, from its
@@ -3337,20 +3344,27 @@ open func autofillUpdateLogin(vault: String, item: String, username: String?, pa
 }
     
     /**
-     * Pins the login `item` in `vault` to the app `package` signed by
-     * `cert_sha256`, after the user confirmed filling it there: adds an
-     * `androidapp://<package>?sha256=<cert>` binding, so the login then
-     * fits that app and no other that reuses the package name. Only a
-     * login that names the app through an unpinned binding can be pinned;
-     * one already pinned to it is left as it is. The write is queued like
-     * any offline edit.
+     * Always allows the app `target` to receive the login `item` in
+     * `vault`, after the user chose that for the app in front of them:
+     * adds an `androidapp://<package>?sha256=<cert>` binding to the login,
+     * so it then fits that app and no other that reuses the package name.
+     * The binding is part of the item: it syncs to the account's devices
+     * and to the vault's members, and removing it from the item's
+     * addresses takes the permission back. A login already pinned to the
+     * app is left as it is.
+     *
+     * Refused for a page, for an app whose certificate is unknown, for a
+     * card or an identity (they name no target), and for a browser, which
+     * would pass the login to any site: one on the trusted-browser table,
+     * or one the platform reports with `opens_any_website`. The write is
+     * queued like any offline edit.
      */
-open func pinAppBinding(vault: String, item: String, package: String, certSha256: String)async throws   {
+open func pinAppBinding(vault: String, item: String, target: AutofillTarget, opensAnyWebsite: Bool)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_pin_app_binding(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterString.lower(package),FfiConverterString.lower(certSha256)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterString.lower(item),FfiConverterTypeAutofillTarget_lower(target),FfiConverterBool.lower(opensAnyWebsite)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_void,
@@ -20600,7 +20614,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_autofill_update_login() != 40126) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_pin_app_binding() != 31191) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_pin_app_binding() != 40788) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_totp_code() != 46837) {

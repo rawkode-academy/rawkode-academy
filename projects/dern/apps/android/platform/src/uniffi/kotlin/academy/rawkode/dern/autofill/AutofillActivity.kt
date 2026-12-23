@@ -13,7 +13,6 @@ import android.view.View
 import android.view.autofill.AutofillId
 import android.view.autofill.AutofillManager
 import android.view.inputmethod.InlineSuggestionsRequest
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
@@ -805,14 +804,28 @@ class AutofillActivity : FragmentActivity() {
                             when {
                                 !choice.sensitive || matchesTarget -> deliverManualField(item, choice, null)
                                 createdForTarget -> deliverManualField(item, choice, OverrideConfirmation.MANUAL_FILL)
-                                else -> renderSecretMismatchConfirm(
-                                    scaffold = scaffold,
-                                    itemName = item.name,
-                                    fieldLabel = choice.label,
-                                    target = targetDisplay.ifEmpty { form.packageName ?: "this screen" },
-                                    onFill = { deliverManualField(item, choice, OverrideConfirmation.MANUAL_FILL) },
-                                    onBack = { lifecycleScope.launch { reopenManualFieldPicker(item, createdForTarget) } },
-                                )
+                                else -> {
+                                    // Only a login names the apps it is for.
+                                    val alwaysAllow =
+                                        if (item.kind == "#Login") alwaysAllow() else AlwaysAllow.UNAVAILABLE
+                                    val fill = { deliverManualField(item, choice, OverrideConfirmation.MANUAL_FILL) }
+                                    renderSecretMismatchConfirm(
+                                        scaffold = scaffold,
+                                        itemName = item.name,
+                                        fieldLabel = choice.label,
+                                        target = targetDisplay.ifEmpty { form.packageName ?: "this screen" },
+                                        onFill = fill,
+                                        onBack = {
+                                            lifecycleScope.launch { reopenManualFieldPicker(item, createdForTarget) }
+                                        },
+                                        note = alwaysAllow.note(),
+                                        onAlways = if (alwaysAllow == AlwaysAllow.OFFERED) {
+                                            { failed -> allowApp(item.vault, item.name, failed, fill) }
+                                        } else {
+                                            null
+                                        },
+                                    )
+                                }
                             }
                         },
                     )
@@ -1096,15 +1109,59 @@ class AutofillActivity : FragmentActivity() {
         }
     }
 
+    /** Whether the user may always allow the app in front of them, and what to say about it. */
+    private enum class AlwaysAllow { OFFERED, BROWSER, UNAVAILABLE }
+
+    /**
+     * Only an app with a signing certificate Dern can see: a package name
+     * alone would vouch for any app that reuses it. A browser never, since
+     * that would allow every site it shows. Rust refuses the same.
+     */
+    private fun alwaysAllow(): AlwaysAllow = when {
+        form.packageName.isNullOrBlank() || form.webDomain != null -> AlwaysAllow.UNAVAILABLE
+        form.trustedBrowser || TrustedBrowsers.opensAnyWebsite(this, form.packageName) -> AlwaysAllow.BROWSER
+        certs.isEmpty() -> AlwaysAllow.UNAVAILABLE
+        else -> AlwaysAllow.OFFERED
+    }
+
+    private fun AlwaysAllow.note(): String? = when (this) {
+        AlwaysAllow.OFFERED -> alwaysAllowNote(form.packageName.orEmpty())
+        AlwaysAllow.BROWSER -> BROWSER_NOT_ALLOWED_NOTE
+        AlwaysAllow.UNAVAILABLE -> null
+    }
+
+    /**
+     * Adds the app in front of the user to the accepted apps of the login
+     * [name], as the user just chose, then runs [onAllowed]. When that
+     * fails, says so and runs [failed]: nothing is filled.
+     */
+    private fun allowApp(vault: String, name: String, failed: () -> Unit, onAllowed: () -> Unit) {
+        scaffold.setError(null)
+        lifecycleScope.launch {
+            try {
+                client.pinAppBinding(
+                    vault,
+                    name,
+                    fillTarget,
+                    TrustedBrowsers.opensAnyWebsite(this@AutofillActivity, form.packageName),
+                )
+                app.runtime.scheduleSync()
+                LoginIndex.clear()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                scaffold.setError("Could not save this app: ${messageOf(e)}. \"$ALLOW_ONCE\" fills without saving.")
+                failed()
+                return@launch
+            }
+            onAllowed()
+        }
+    }
+
     private fun showConfirmMismatch(entry: LoginEntry, unverifiedApp: Boolean = false, onBack: () -> Unit) {
         val colors = scaffold.colors
         val picked = PickedTarget(entry.vault, entry.name, KIND_LOGIN)
-        // Rust pins a login only to the app its unpinned binding names, and
-        // only with the app's signing certificate: an unpinned binding would
-        // vouch for any app that reuses the package name.
-        val canRememberApp = unverifiedApp && !form.trustedBrowser && form.webDomain == null &&
-            !form.packageName.isNullOrBlank() && certs.isNotEmpty()
-        var busy = false
+        val alwaysAllow = alwaysAllow()
         scaffold.setError(null)
         scaffold.showContent { container ->
             container.addView(
@@ -1118,75 +1175,35 @@ class AutofillActivity : FragmentActivity() {
             val box = infoCard(this, colors, isError = true)
             box.addView(
                 sheetText(this).apply {
-                    text = if (unverifiedApp) {
+                    val warning = if (unverifiedApp) {
                         "\"${entry.name}\" is saved for the app name ${form.packageName} without the app's " +
                             "signing certificate, so Dern cannot tell this app from another one that uses the same name.\n\n" +
-                            "Fill only if this is the app you saved the login for. Remembering it pins the login to this app."
+                            "Fill only if this is the app you saved the login for."
                     } else {
                         "\"${entry.name}\" is saved for ${entry.url ?: "no site or app"}.\n\n" +
                             "The screen asking for credentials is ${targetDisplay.ifEmpty { form.packageName ?: "unknown" }}. " +
                             "Filling a credential on the wrong site or app can expose your password."
                     }
+                    text = listOfNotNull(warning, alwaysAllow.note()).joinToString("\n\n")
                     setTextColor(colors.onErrorContainer)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 },
             )
             container.addView(box)
-            if (canRememberApp) {
-                lateinit var rememberBtn: Button
-                lateinit var fillAnywayBtn: Button
-                lateinit var backBtn: Button
-                fun setButtonsBusy(saving: Boolean) {
-                    busy = saving
-                    rememberBtn.isEnabled = !saving
-                    fillAnywayBtn.isEnabled = !saving
-                    backBtn.isEnabled = !saving
-                    rememberBtn.text = if (saving) "Saving…" else "Fill & remember for this app"
-                }
-                rememberBtn = primaryButton(this, colors, "Fill & remember for this app") {
-                    if (busy) return@primaryButton
-                    val pkg = form.packageName ?: return@primaryButton
-                    val certSha256 = certs.firstOrNull() ?: return@primaryButton
-                    scaffold.setError(null)
-                    setButtonsBusy(true)
-                    lifecycleScope.launch {
-                        try {
-                            client.pinAppBinding(entry.vault, entry.name, pkg, certSha256)
-                            app.runtime.scheduleSync()
-                            LoginIndex.clear()
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            scaffold.setError(
-                                "Could not save app link: ${messageOf(e)}. Tap 'Fill anyway' to fill without saving.",
-                            )
-                            setButtonsBusy(false)
-                            return@launch
-                        }
-                        openPicked(picked, OverrideConfirmation.MANUAL_FILL)
-                    }
-                }
-                fillAnywayBtn = outlinedButton(this, colors, "Fill anyway") {
-                    if (!busy) openPicked(picked, OverrideConfirmation.MANUAL_FILL)
-                }
-                backBtn = outlinedButton(this, colors, "Back to list") {
-                    if (!busy) onBack()
-                }
-                container.addView(rememberBtn)
-                container.addView(fillAnywayBtn)
-                container.addView(backBtn)
-            } else {
-                container.addView(
-                    primaryButton(this, colors, "Fill anyway") {
-                        openPicked(picked, OverrideConfirmation.MANUAL_FILL)
-                    },
-                )
-                container.addView(
-                    outlinedButton(this, colors, "Back to list") {
-                        onBack()
-                    },
-                )
-            }
+            val fill = { openPicked(picked, OverrideConfirmation.MANUAL_FILL) }
+            addAllowButtons(
+                container = container,
+                colors = colors,
+                backLabel = "Back to list",
+                onceLabel = "Fill anyway",
+                onOnce = fill,
+                onAlways = if (alwaysAllow == AlwaysAllow.OFFERED) {
+                    { failed -> allowApp(entry.vault, entry.name, failed, fill) }
+                } else {
+                    null
+                },
+                onBack = onBack,
+            )
         }
     }
 
