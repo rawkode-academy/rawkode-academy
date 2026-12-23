@@ -79,34 +79,6 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
-        - name: import
-          # After restore: it leaves an instance that has a disk alone.
-          image: ghcr.io/rawkode-academy/tartan:448cbe4ce6eae24334a271861b1481f49e807213
-          command: ["bash", "/etc/tartan/disks/import.sh"]
-          envFrom:
-            - configMapRef:
-                name: tartan-engine-env
-          env:
-            - name: TARTAN_S3_ACCESS_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: tartan
-                  key: TARTAN_S3_ACCESS_KEY
-            - name: TARTAN_S3_SECRET_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: tartan
-                  key: TARTAN_S3_SECRET_KEY
-          volumeMounts:
-            - name: data
-              mountPath: /var/lib/tartan
-            - name: disks
-              mountPath: /etc/tartan/disks
-              readOnly: true
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
       containers:
         - name: engine
           # Fixed, so releasing the forge doesn't restart the engine. Change it when the image's

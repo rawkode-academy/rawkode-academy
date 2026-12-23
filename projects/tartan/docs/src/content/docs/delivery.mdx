@@ -59,14 +59,14 @@ For a trusted CI job, grant only the [report tool](/tokens/#granting-one-tool) i
 
 ```sh
 tt token grant rawkode-academy delivery.tartan.rawkode.academy/report \
-  --project tartan --name ci-evidence --forge https://code.rawkode.academy
+  --project tartan --name ci-evidence --forge https://code.rawkode.dev
 ```
 
 Save the one-day token as a masked secret. Keep it out of workflows running untrusted changes. It can report all stages for any issue in this project, including production. Here is a report for issue 7 in the Tartan project. The job supplies `SHA` and `RUN_URL`.
 
 ```sh
 set -eu
-base=https://code.rawkode.academy/-/api/tree/rawkode-academy/-/projects/tartan
+base=https://code.rawkode.dev/-/api/tree/rawkode-academy/-/projects/tartan
 tools="$base/extensions/delivery.tartan.rawkode.academy/tools"
 call() {
   curl --fail-with-body --silent --show-error \

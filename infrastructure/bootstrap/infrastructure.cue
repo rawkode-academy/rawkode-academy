@@ -72,9 +72,9 @@ _projectSecretPaths: {
 	youtubeSync: "/projects/rawkode-academy/platform/youtube-sync"
 	// The partner portal's S3 credentials for its private drafts bucket.
 	collab: "/projects/collab-rawkode-academy"
-	// Tartan's S3 credentials for its R2 bucket, which the cluster and the Fly.io deploy read.
+	// Tartan's S3 credentials for its R2 bucket, which the cluster reads.
 	tartan: "/projects/tartan"
-	// The Fly.io API token the code.rawkode.academy deploy uses (made by hand).
+	// Tartan's old Fly.io deploy. Nothing reads it any more.
 	codeRawkodeAcademy: "/projects/code-rawkode-academy"
 	// Sough's Android upload keystore and Play publisher service account (set by hand).
 	sough: "/projects/sough"

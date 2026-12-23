@@ -68,7 +68,6 @@ configMapGenerator:
     files:
       - engine-backup.sh
       - engine-restore.sh
-      - import.sh
   - name: tartan-collector
     files:
       - collector.yaml=collector-config.yaml

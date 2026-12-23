@@ -5,7 +5,7 @@ sidebar:
   order: 6.8
 ---
 
-Tartan serves the Model Context Protocol (MCP) at `/mcp` on the forge's own origin, for example `https://code.rawkode.academy/mcp`. It uses Streamable HTTP and OAuth. One connection covers every repository you can read, and each tool call names its repository.
+Tartan serves the Model Context Protocol (MCP) at `/mcp` on the forge's own origin, for example `https://code.rawkode.dev/mcp`. It uses Streamable HTTP and OAuth. One connection covers every repository you can read, and each tool call names its repository.
 
 ## Connect a client
 
@@ -14,7 +14,7 @@ Open a repository or a project and choose **Connect agent** to copy the URL. Add
 ```json
 {
   "mcpServers": {
-    "tartan": { "type": "http", "url": "https://code.rawkode.academy/mcp" }
+    "tartan": { "type": "http", "url": "https://code.rawkode.dev/mcp" }
   }
 }
 ```
@@ -71,13 +71,13 @@ The first poll with no cursor starts from now. Each response returns an opaque c
 Outside MCP, `tt` reads the same feeds. Read a recent window of repository events.
 
 ```sh
-tt events rawkode-academy --forge https://code.rawkode.academy --latest --limit 20
+tt events rawkode-academy --forge https://code.rawkode.dev --latest --limit 20
 ```
 
 For an installation, supply its full extension ID. Use `--project` only for a project installation.
 
 ```sh
-tt events rawkode-academy --forge https://code.rawkode.academy \
+tt events rawkode-academy --forge https://code.rawkode.dev \
   --project tartan --extension delivery.tartan.rawkode.academy
 ```
 
