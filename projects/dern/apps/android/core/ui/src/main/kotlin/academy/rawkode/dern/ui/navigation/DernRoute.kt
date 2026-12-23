@@ -27,8 +27,8 @@ sealed interface DernRoute {
     /** One item's detail. */
     data class Item(val vault: String, val itemId: String) : DernRoute
 
-    /** The editor for a new item in [vault]. */
-    data class NewItem(val vault: String) : DernRoute
+    /** The editor for a new item in [vault], or in the first vault that takes one. */
+    data class NewItem(val vault: String?) : DernRoute
 
     /** The editor for an existing item. */
     data class EditItem(val vault: String, val itemId: String) : DernRoute

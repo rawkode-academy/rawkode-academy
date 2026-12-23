@@ -4,6 +4,7 @@ import academy.rawkode.dern.core.GeneratedSecretInfo
 import academy.rawkode.dern.core.GeneratorHistoryInfo
 import academy.rawkode.dern.core.GeneratorStrengthInfo
 import academy.rawkode.dern.core.SecretCopyKind
+import academy.rawkode.dern.data.CopiedClip
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.security.SecretInput
 import androidx.lifecycle.ViewModel
@@ -72,7 +73,7 @@ data class GeneratorUiState(
     val history: List<HistoryEntry> = emptyList(),
     /** Rust's measure of what is typed into the strength checker; `null` while it is empty. */
     val checkedStrength: GeneratorStrengthInfo? = null,
-    /** True while "Regenerate & record" runs. */
+    /** True while "Make another" runs. */
     val recording: Boolean = false,
 )
 
@@ -116,8 +117,8 @@ sealed interface GeneratorEffect {
 
 /**
  * The generator. Every value comes from Rust ([GeneratorSource]); an option
- * change generates a new value without recording it, and only "Regenerate &
- * record" adds to the history. Copies go through [academy.rawkode.dern.data.SensitiveClipboard].
+ * change generates a new value without recording it, and only "Make
+ * another" adds to the history. Copies go through [academy.rawkode.dern.data.SensitiveClipboard].
  *
  * Generated values and the history are secrets held only here: they are
  * dropped when the lock epoch moves and when the session clears this
@@ -153,10 +154,10 @@ class GeneratorViewModel(private val dependencies: GeneratorDependencies) : View
             is GeneratorEvent.SelectKind -> changeSettings { it.selecting(event.kind) }
             is GeneratorEvent.ChangeSettings -> changeSettings(event.change)
             GeneratorEvent.RegenerateAndRecord -> regenerateAndRecord()
-            GeneratorEvent.CopyOutput -> state.value.output?.let { copySecret(it.value) }
+            GeneratorEvent.CopyOutput -> state.value.output?.let { copySecret(it.kind.valueLabel, it.value) }
             GeneratorEvent.CopyPublicKey -> state.value.output?.publicKey?.let(::copyPublic)
             is GeneratorEvent.CopyHistoryEntry ->
-                state.value.history.firstOrNull { it.id == event.id }?.let { copySecret(it.value) }
+                state.value.history.firstOrNull { it.id == event.id }?.let { copySecret(it.label, it.value) }
             GeneratorEvent.ClearHistory -> clearHistory()
             GeneratorEvent.SaveDefaults -> saveDefaults()
             GeneratorEvent.ResetDefaults -> resetDefaults()
@@ -266,9 +267,13 @@ class GeneratorViewModel(private val dependencies: GeneratorDependencies) : View
         }
     }
 
-    private fun copySecret(value: String) {
+    /** Copies [value]; the shell's countdown calls it [label]. */
+    private fun copySecret(label: String, value: String) {
         viewModelScope.launch {
-            attempt { dependencies.clipboard.copySecret(SecretCopyKind.GENERATED_SECRET, value) }
+            attempt {
+                dependencies.clipboard.copySecret(SecretCopyKind.GENERATED_SECRET, value)
+                dependencies.clipboard.describe(CopiedClip(label))
+            }
         }
     }
 

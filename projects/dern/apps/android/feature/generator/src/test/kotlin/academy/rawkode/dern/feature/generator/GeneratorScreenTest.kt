@@ -8,10 +8,13 @@ import academy.rawkode.dern.ui.text.DernSecretEditText
 import academy.rawkode.dern.ui.text.SECRET_MASK
 import academy.rawkode.dern.ui.text.SecretFieldMode
 import academy.rawkode.dern.ui.theme.DernTheme
+import android.Manifest
+import android.app.Application
 import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.view.inspector.WindowInspector
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
@@ -27,6 +30,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -40,6 +44,7 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 /**
@@ -55,10 +60,14 @@ class GeneratorScreenTest {
     val compose = createAndroidComposeRule<ComponentActivity>()
 
     private val fakes = GeneratorFakes()
+    private val used = mutableListOf<String>()
     private lateinit var viewModel: GeneratorViewModel
 
     @Before
     fun setUp() {
+        // The Dern sheets hide other apps' overlays; Robolectric grants nothing.
+        shadowOf(ApplicationProvider.getApplicationContext<Application>())
+            .grantPermissions(Manifest.permission.HIDE_OVERLAY_WINDOWS)
         Dispatchers.setMain(UnconfinedTestDispatcher())
         viewModel = GeneratorViewModel(fakes.dependencies)
         compose.setContent {
@@ -68,7 +77,7 @@ class GeneratorScreenTest {
                     LocalSessionActivity provides SessionActivity.None,
                 ) {
                     val state by viewModel.state.collectAsState()
-                    GeneratorScreen(state = state, onEvent = viewModel::onEvent)
+                    GeneratorScreen(state = state, onEvent = viewModel::onEvent, onUseInLogin = { used += it.value })
                 }
             }
         }
@@ -86,8 +95,15 @@ class GeneratorScreenTest {
             if (view is DernSecretEditText) found += view
             if (view is ViewGroup) for (index in 0 until view.childCount) walk(view.getChildAt(index))
         }
-        walk(compose.activity.window.decorView)
+        // The checker is in a sheet, which has a window of its own.
+        compose.runOnIdle { WindowInspector.getGlobalWindowViews().forEach(::walk) }
         return found
+    }
+
+    private fun openChecker() {
+        compose.onNodeWithContentDescription(GeneratorTexts.ACTIONS).performClick()
+        compose.onNodeWithText(GeneratorTexts.CHECK).performClick()
+        compose.waitForIdle()
     }
 
     /** No node offers the system Copy action that selectable text would. */
@@ -105,6 +121,7 @@ class GeneratorScreenTest {
 
     @Test
     fun anSshPrivateKeyIsMaskedAndThePublicKeyIsShown() {
+        compose.onNodeWithText(GeneratorTexts.SSH_KEY).performScrollTo().performClick()
         compose.onNodeWithText(GeneratorKind.SshMldsa44Ed25519.label).performScrollTo().performClick()
         compose.waitForIdle()
         val output = viewModel.state.value.output!!
@@ -117,11 +134,11 @@ class GeneratorScreenTest {
 
     @Test
     fun theHistoryIsMaskedAndCopiedThroughTheSensitiveClipboard() {
-        compose.onNodeWithText("Regenerate & record").performScrollTo().performClick()
+        compose.onNodeWithContentDescription(GeneratorTexts.MAKE_ANOTHER).performScrollTo().performClick()
         compose.waitForIdle()
         val entry = viewModel.state.value.history.single()
 
-        compose.onNodeWithText("Regenerate & record").performScrollTo().performClick()
+        compose.onNodeWithContentDescription(GeneratorTexts.MAKE_ANOTHER).performScrollTo().performClick()
         compose.waitForIdle()
         // The first recorded value is now only in the history: never on screen.
         compose.onAllNodes(hasText(entry.value)).assertCountEquals(0)
@@ -133,12 +150,12 @@ class GeneratorScreenTest {
 
     @Test
     fun theCheckerIsASecretFieldThatKeepsTheKeyboardFromLearning() {
-        compose.onNodeWithText("Strength checker").performScrollTo()
+        openChecker()
         val field = secretEditTexts().single()
 
         for (mode in listOf(SecretFieldMode.Masked, SecretFieldMode.Revealed)) {
             if (field.mode != mode) {
-                compose.onNodeWithContentDescription("Show").performScrollTo().performClick()
+                compose.onNodeWithContentDescription("Show").performClick()
                 compose.waitForIdle()
             }
             assertEquals(mode, field.mode)
@@ -152,7 +169,7 @@ class GeneratorScreenTest {
 
     @Test
     fun whatIsTypedIntoTheCheckerIsMeasuredInRustAndNeverSaved() {
-        compose.onNodeWithText("Strength checker").performScrollTo()
+        openChecker()
         val field = secretEditTexts().single()
 
         compose.runOnUiThread { field.onCreateInputConnection(EditorInfo())!!.commitText("hunter2", 1) }
@@ -165,5 +182,29 @@ class GeneratorScreenTest {
 
         assertTrue("the field never saves its text", !field.isSaveEnabled && !field.freezesText)
         assertEquals(View.BaseSavedState.EMPTY_STATE, field.onSaveInstanceState())
+    }
+
+    @Test
+    fun onlyTheLatestValuesShowUntilAllAreAskedFor() {
+        repeat(5) {
+            compose.onNodeWithContentDescription(GeneratorTexts.MAKE_ANOTHER).performScrollTo().performClick()
+            compose.waitForIdle()
+        }
+        compose.onAllNodesWithText(SECRET_MASK).assertCountEquals(3)
+
+        compose.onNodeWithText(GeneratorTexts.SEE_ALL).performScrollTo().performClick()
+        compose.waitForIdle()
+
+        compose.onAllNodesWithText(SECRET_MASK).assertCountEquals(5)
+    }
+
+    @Test
+    fun aPasswordCanStartANewLoginAndAPinCannot() {
+        compose.onNodeWithText(GeneratorTexts.USE_IN_LOGIN).performScrollTo().performClick()
+        assertEquals(listOf(viewModel.state.value.output!!.value), used)
+
+        compose.onNodeWithText(GeneratorKind.Pin.label).performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText(GeneratorTexts.USE_IN_LOGIN).assertDoesNotExist()
     }
 }

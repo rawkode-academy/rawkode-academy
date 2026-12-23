@@ -1,5 +1,6 @@
 package academy.rawkode.dern.root
 
+import academy.rawkode.dern.feature.vaults.PasswordForLogin
 import academy.rawkode.dern.ui.navigation.DernRoute
 import academy.rawkode.dern.ui.navigation.LeaveGuards
 import androidx.compose.runtime.getValue
@@ -58,6 +59,24 @@ class SessionHolder(val epoch: Long, val did: String) : ViewModelStoreOwner {
     val leaveGuards: LeaveGuards = LeaveGuards()
 
     /**
+     * A generated password on its way to the new login opened for it. The
+     * route holds no secret, so it waits here; [takePassword] hands it over
+     * once and [end] wipes it.
+     */
+    private var passwordForLogin: PasswordForLogin? = null
+
+    /** Opens a new login that starts with [password]. */
+    fun openLoginWith(password: PasswordForLogin) {
+        if (!isActive) return password.value.wipe()
+        passwordForLogin?.value?.wipe()
+        passwordForLogin = password
+        open(DernRoute.NewItem(vault = null))
+    }
+
+    /** The password the new login being opened starts with, once. */
+    fun takePassword(): PasswordForLogin? = passwordForLogin.also { passwordForLogin = null }
+
+    /**
      * Ends the session: clears every session ViewModel (each drops its
      * decrypted state in `onCleared`) and empties the back stack. Main
      * thread; idempotent.
@@ -65,6 +84,7 @@ class SessionHolder(val epoch: Long, val did: String) : ViewModelStoreOwner {
     fun end() {
         if (!isActive) return
         isActive = false
+        takePassword()?.value?.wipe()
         backStack.clear()
         viewModelStore.clear()
     }

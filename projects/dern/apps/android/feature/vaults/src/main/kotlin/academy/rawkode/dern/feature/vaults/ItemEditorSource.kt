@@ -9,6 +9,7 @@ import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.data.DernRepository
 import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.data.FieldSecrecy
+import academy.rawkode.dern.security.SecretInput
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -60,6 +61,11 @@ class RepositoryItemEditorSource(private val repository: DernRepository) : ItemE
     override suspend fun save(vault: String, edited: EditedItem?, input: RichItemInput) {
         repository.saveItem(vault, edited, input)
     }
+}
+
+/** A password made elsewhere in the app for a new login, and how strong Rust calls it. */
+class PasswordForLogin(val value: SecretInput, val strength: String) {
+    override fun toString(): String = "PasswordForLogin"
 }
 
 /** A kind the editor's "Generate" options offer for one field. Holds no secret. */

@@ -141,20 +141,23 @@ object ItemEditorTexts {
 
 /**
  * The item editor, as a screen of the session graph: a new item in
- * [vault] when [itemId] is `null`, else that item. Leaving with unsaved
+ * [vault], or in the first vault that takes one, when [itemId] is `null`,
+ * else that item. A new login starts with the password [takePassword] hands
+ * over, if any. Leaving with unsaved
  * changes, by the back gesture, the app bar's Close or a tab, asks first; a lock never asks and wipes everything typed.
  */
 @Composable
 fun ItemEditorRoute(
-    vault: String,
+    vault: String?,
     itemId: String?,
     dependencies: ItemEditorDependencies,
     navigator: ItemEditorNavigator,
     modifier: Modifier = Modifier,
+    takePassword: () -> PasswordForLogin? = { null },
 ) {
     val viewModel: ItemEditorViewModel = viewModel(
-        key = "editor:$vault\u0000${itemId.orEmpty()}",
-        factory = ItemEditorViewModel.factory(dependencies, vault, itemId),
+        key = "editor:${vault.orEmpty()}\u0000${itemId.orEmpty()}",
+        factory = ItemEditorViewModel.factory(dependencies, vault, itemId, takePassword),
     )
     val state by viewModel.state.collectAsState()
     LaunchedEffect(viewModel) { viewModel.load() }

@@ -14,6 +14,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
 /**
@@ -22,12 +23,12 @@ import androidx.compose.ui.unit.dp
  */
 @Composable
 fun StrengthBar(level: String, modifier: Modifier = Modifier) {
-    val colors = LocalDernSemanticColors.current
-    val (steps, color) = when (level) {
-        "weak" -> 1 to colors.danger
-        "fair" -> 2 to colors.warning
-        "good" -> 3 to colors.info
-        else -> STRENGTH_STEPS to colors.success
+    val color = strengthColor(level)
+    val steps = when (level) {
+        "weak" -> 1
+        "fair" -> 2
+        "good" -> 3
+        else -> STRENGTH_STEPS
     }
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -45,7 +46,22 @@ fun StrengthBar(level: String, modifier: Modifier = Modifier) {
                 )
             }
         }
-        Text(level.replaceFirstChar { it.uppercase() }, style = MaterialTheme.typography.labelLarge, color = color)
+        Text(strengthLabel(level), style = MaterialTheme.typography.labelLarge, color = color)
+    }
+}
+
+/** The word for a strength [level]. */
+fun strengthLabel(level: String): String = level.replaceFirstChar { it.uppercase() }
+
+/** The colour of a strength [level]. */
+@Composable
+fun strengthColor(level: String): Color {
+    val colors = LocalDernSemanticColors.current
+    return when (level) {
+        "weak" -> colors.danger
+        "fair" -> colors.warning
+        "good" -> colors.info
+        else -> colors.success
     }
 }
 
