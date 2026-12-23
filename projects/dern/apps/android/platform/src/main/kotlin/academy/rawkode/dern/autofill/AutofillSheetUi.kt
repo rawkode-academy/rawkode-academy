@@ -500,6 +500,8 @@ internal fun textButton(
     setBackgroundColor(Color.TRANSPARENT)
     minimumHeight = dp(context, 40)
     minWidth = dp(context, 64)
+    // The platform's own least width would centre a short word in a wider button.
+    minimumWidth = dp(context, 64)
     setPadding(dp(context, 12), dp(context, 6), dp(context, 12), dp(context, 6))
     setOnClickListener { onClick() }
 }
