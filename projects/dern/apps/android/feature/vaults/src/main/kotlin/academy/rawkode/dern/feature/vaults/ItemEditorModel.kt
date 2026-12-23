@@ -4,6 +4,7 @@ import academy.rawkode.dern.core.FieldTier
 import academy.rawkode.dern.core.ItemTypeInfo
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.core.UrlBindingEntry
+import academy.rawkode.dern.core.VaultSummary
 
 /**
  * A field the editor shows: one the item's type declares, or one the item
@@ -100,6 +101,12 @@ sealed interface GeneratorTarget {
  * @property open the type takes any field: the `#Env` variables editor.
  * @property changed the user changed something other than a secret's text
  *   (those count through their states).
+ * @property vault the vault a save writes to; a new item can still go to
+ *   another of [vaults], the ones this account can write to.
+ * @property notesShown the notes are on screen: the item has some, or the
+ *   user asked for them. [tagsShown] is the same for the tags.
+ * @property generated the field Dern filled last and how strong Rust calls
+ *   that value. It holds while the field is as Dern left it.
  * @property generatorOptions the field whose "Generate" options sheet is open.
  * @property sshFingerprint the fingerprint of the keypair just generated.
  */
@@ -107,6 +114,8 @@ data class ItemEditorUiState(
     val isNew: Boolean,
     val loading: Boolean = true,
     val unavailable: Boolean = false,
+    val vaults: List<VaultSummary> = emptyList(),
+    val vault: String = "",
     val types: List<ItemTypeInfo> = emptyList(),
     val kind: String = "",
     val open: Boolean = false,
@@ -114,13 +123,14 @@ data class ItemEditorUiState(
     val fields: List<EditorField> = emptyList(),
     val envVariables: List<EnvVariable> = emptyList(),
     val tags: String = "",
-    val favorite: Boolean = false,
-    val archived: Boolean = false,
+    val notesShown: Boolean = false,
+    val tagsShown: Boolean = false,
     val urls: List<UrlBindingEntry> = emptyList(),
     val sections: List<EditorSection> = emptyList(),
     val sshAlgorithm: SshKeyAlgorithm = SshKeyAlgorithm.ED25519,
     val sshComment: String = "",
     val sshFingerprint: String? = null,
+    val generated: GeneratedValue? = null,
     val secondaryExpanded: Boolean = false,
     val tertiaryExpanded: Boolean = false,
     val changed: Boolean = false,
@@ -136,7 +146,19 @@ data class ItemEditorUiState(
     /** The item is an SSH key: the one-step keypair card is shown. */
     val isSshKey: Boolean
         get() = kind == SSH_KEY_KIND
+
+    /** The site a login is for, asked before its name; `null` when it is not among the first fields. */
+    val website: EditorField?
+        get() = fields.firstOrNull { it.key == WEBSITE_FIELD && it.tier == FieldTier.PRIMARY }
+            ?.takeIf { kind == DEFAULT_KIND }
+
+    /** The login can hold a one-time code and has none yet. */
+    val canAddTotp: Boolean
+        get() = fields.any { it.key == TOTP_FIELD && it.tier != FieldTier.PRIMARY }
 }
+
+/** What Dern put in [target] itself, and the [strength] Rust measured. Not the value. */
+data class GeneratedValue(val target: GeneratorTarget, val strength: String)
 
 /** The URL match modes Rust's autofill knows, in the order the dialog offers them. */
 val URL_MATCH_MODES = listOf("domain", "host", "exact", "startsWith", "never")
@@ -157,6 +179,9 @@ const val PUBLIC_KEY_FIELD = "publicKey"
 
 /** The type a new item starts as, when the vault defines it. */
 const val DEFAULT_KIND = "#Login"
+
+/** The field that holds a login's address, the one autofill matches first. */
+const val WEBSITE_FIELD = "url"
 
 /** The SSH key comment when the generator saved none. */
 const val DEFAULT_SSH_COMMENT = "user@dern"
@@ -193,12 +218,15 @@ fun fieldGeneration(kind: String, key: String, secret: Boolean): FieldGeneration
  * then any other field the item holds ([extraKeys]). A field is secret
  * when the type marks it or Rust's rules say so ([secretKeys]). An
  * optional field that already holds a value is shown with the primary ones.
+ * A login gets a one-time code only when the user adds one, and a new one
+ * ([isNew]) starts from its site.
  */
 fun editorFields(
     kind: String,
     type: ItemTypeInfo?,
     extraKeys: List<String>,
     secretKeys: Set<String>,
+    isNew: Boolean,
     hasValue: (String) -> Boolean,
 ): List<EditorField> {
     val declared = type?.fields.orEmpty().map { spec ->
@@ -209,7 +237,12 @@ fun editorFields(
             secret = secret,
             multiline = spec.multiline,
             hint = spec.hint,
-            tier = if (spec.required || hasValue(spec.key)) FieldTier.PRIMARY else spec.tier,
+            tier = when {
+                spec.required || hasValue(spec.key) -> FieldTier.PRIMARY
+                isNew && kind == DEFAULT_KIND && spec.key == WEBSITE_FIELD -> FieldTier.PRIMARY
+                kind == DEFAULT_KIND && spec.key == TOTP_FIELD -> FieldTier.SECONDARY
+                else -> spec.tier
+            },
             generation = fieldGeneration(kind, spec.key, secret),
         )
     }
@@ -249,3 +282,29 @@ internal fun inputFor(key: String): EditorInput = when (key.lowercase()) {
 
 /** Tags typed as "prod, infra, 2fa". */
 fun parseTags(text: String): List<String> = text.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+
+/**
+ * [address] as autofill can match it: "example.com" gets its `https://`.
+ * Anything that names a scheme, or is no host name, stays as typed.
+ */
+internal fun webAddress(address: String): String {
+    val trimmed = address.trim()
+    val host = trimmed.takeWhile { it != '/' && it != '?' && it != '#' }
+    return if ("://" in trimmed || '.' !in host || host.any { it.isWhitespace() }) trimmed else "https://$trimmed"
+}
+
+/**
+ * A name for a login to [address]: "Example" for `https://www.example.com`.
+ * Only a suggestion, which the user can type over. `null` while [address]
+ * names no site.
+ */
+internal fun suggestedName(address: String): String? {
+    val host = siteName(listOf(webAddress(address)))?.substringBefore(':') ?: return null
+    val labels = host.split('.')
+    if (labels.size < 2 || labels.any { it.isEmpty() }) return null
+    // An address of numbers has no name in it.
+    if (labels.all { label -> label.all(Char::isDigit) }) return host
+    // "example.co.uk": a short label before a country is part of the ending.
+    val ending = if (labels.size > 2 && labels.last().length == 2 && labels[labels.size - 2].length <= 3) 2 else 1
+    return labels[labels.size - ending - 1].replaceFirstChar { it.uppercase() }
+}

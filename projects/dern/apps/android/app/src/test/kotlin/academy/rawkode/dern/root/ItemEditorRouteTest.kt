@@ -7,6 +7,7 @@ import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemTypeInfo
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SshKeyAlgorithm
+import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.feature.vaults.FieldGeneration
@@ -52,6 +53,8 @@ class ItemEditorRouteTest {
     private class OneTypeSource : ItemEditorSource {
         val saves = mutableListOf<RichItemInput>()
 
+        override suspend fun writableVaults(): List<VaultSummary> = emptyList()
+
         override suspend fun itemTypes(vault: String) = listOf(
             ItemTypeInfo(
                 "#Login",
@@ -79,7 +82,8 @@ class ItemEditorRouteTest {
 
         override fun describe(generator: FieldGenerator) = ""
 
-        override suspend fun generate(generation: FieldGeneration, domain: String?): GeneratedSecretInfo = error("unused")
+        override suspend fun generate(generation: FieldGeneration, domain: String?, record: Boolean) =
+            throw DernFailure.Failed("no generator")
 
         override suspend fun generateSshKey(algorithm: SshKeyAlgorithm, comment: String): GeneratedSecretInfo = error("unused")
     }

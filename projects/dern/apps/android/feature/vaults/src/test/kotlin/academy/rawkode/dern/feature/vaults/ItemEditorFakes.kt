@@ -9,12 +9,14 @@ import academy.rawkode.dern.core.ItemField
 import academy.rawkode.dern.core.ItemTypeInfo
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SshKeyAlgorithm
+import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.EditedItem
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 
 const val GENERATED_PASSWORD = "generated-Password-1"
+const val OFFERED_PASSWORD = "offered-Password-1"
 const val GENERATED_PIN = "482913"
 const val PRIVATE_KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----"
 const val MLDSA_PUBLIC_KEY = "ssh-mldsa44-ed25519 AAAAmldsa alice@phone"
@@ -32,6 +34,7 @@ val EDITOR_TYPES = listOf(
         fields = listOf(
             spec("username", secret = false),
             spec("password", secret = true),
+            spec("url", secret = false, tier = FieldTier.SECONDARY),
             spec("totp", secret = true, tier = FieldTier.SECONDARY),
             spec("recoveryEmail", secret = false, tier = FieldTier.TERTIARY),
         ),
@@ -69,9 +72,14 @@ class FakeItemEditorSource(
     var saveFailure: DernFailure? = null
     var saveGate: CompletableDeferred<Unit>? = null
 
+    /** The types of a vault other than [VAULT], when it has its own. */
+    val typesOf = mutableMapOf<String, List<ItemTypeInfo>>()
+
+    override suspend fun writableVaults(): List<VaultSummary> = listOf(vault("personal"), vault("work"))
+
     override suspend fun itemTypes(vault: String): List<ItemTypeInfo> {
         calls += "itemTypes"
-        return types
+        return typesOf[vault] ?: types
     }
 
     override suspend fun item(vault: String, itemId: String): ItemDetail {
@@ -94,7 +102,11 @@ class FakeItemEditorSource(
 
 /** An [ItemSecretGenerator] that answers with fixed values and records what it was asked. */
 class FakeItemSecretGenerator : ItemSecretGenerator {
+    /** What the user asked for. */
     val generations = mutableListOf<Pair<FieldGeneration, String?>>()
+
+    /** What the editor made on its own, outside the history. */
+    val offers = mutableListOf<FieldGeneration>()
     val keypairs = mutableListOf<Pair<SshKeyAlgorithm, String>>()
     var defaults = SshKeyDefaults(SshKeyAlgorithm.MLDSA44_ED25519, "alice@phone")
 
@@ -102,9 +114,13 @@ class FakeItemSecretGenerator : ItemSecretGenerator {
 
     override fun describe(generator: FieldGenerator): String = "saved ${generator.label}"
 
-    override suspend fun generate(generation: FieldGeneration, domain: String?): GeneratedSecretInfo {
-        generations += generation to domain
-        val value = if (generation == FieldGeneration.Of(FieldGenerator.Pin)) GENERATED_PIN else GENERATED_PASSWORD
+    override suspend fun generate(generation: FieldGeneration, domain: String?, record: Boolean): GeneratedSecretInfo {
+        if (record) generations += generation to domain else offers += generation
+        val value = when {
+            !record -> OFFERED_PASSWORD
+            generation == FieldGeneration.Of(FieldGenerator.Pin) -> GENERATED_PIN
+            else -> GENERATED_PASSWORD
+        }
         return GeneratedSecretInfo("password", value, null, null, strength)
     }
 

@@ -8,15 +8,18 @@ import academy.rawkode.dern.ui.components.DernRow
 import academy.rawkode.dern.ui.components.EmptyState
 import academy.rawkode.dern.ui.components.ScreenBar
 import academy.rawkode.dern.ui.components.SectionHeader
-import academy.rawkode.dern.ui.components.SwitchRow
+import academy.rawkode.dern.ui.components.StrengthBar
 import academy.rawkode.dern.ui.components.groupShape
 import academy.rawkode.dern.ui.icons.DernIcons
+import academy.rawkode.dern.ui.icons.ItemIcon
 import academy.rawkode.dern.ui.icons.ItemKindTile
+import academy.rawkode.dern.ui.icons.itemKindIcon
 import academy.rawkode.dern.ui.icons.itemKindLabel
 import academy.rawkode.dern.ui.navigation.LeaveGuard
 import academy.rawkode.dern.ui.text.DernTextField
 import academy.rawkode.dern.ui.text.SecretTextField
 import academy.rawkode.dern.ui.text.TechnicalTextField
+import academy.rawkode.dern.ui.theme.DernRadius
 import academy.rawkode.dern.ui.window.ConfirmDialog
 import academy.rawkode.dern.ui.window.DernAlertDialog
 import academy.rawkode.dern.ui.window.DernBottomSheet
@@ -34,11 +37,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -50,6 +55,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -63,8 +69,10 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.flow.Flow
@@ -77,7 +85,9 @@ object ItemEditorTexts {
     const val SAVE = "Save"
     const val CANCEL = "Cancel"
     const val ITEM_TYPE = "Item type"
-    const val NAME = "Item name *"
+    const val NAME = "Name"
+    const val VAULT = "Vault"
+    const val PASSWORD_MADE = "Password, made for you"
     const val SSH_TITLE = "Key pair"
     const val SSH_EXPLANATION =
         "Generates a matching private and public key in one step."
@@ -93,31 +103,29 @@ object ItemEditorTexts {
     const val ENV_VALUE = "Secret value"
     const val ADD_VARIABLE = "Add variable"
     const val REMOVE_VARIABLE = "Remove variable"
-    const val DETAILS = "Details"
     const val MORE_FIELDS = "Show more fields"
     const val LESS_COMMON_FIELDS = "Show rarely used fields"
     const val GENERATE = "Generate"
     const val GENERATOR_OPTIONS = "Generator options"
-    const val ORGANISE = "Notes and tags"
+    const val ADD_MORE = "Add to this item"
+    const val ADD_TOTP = "One-time code"
+    const val ADD_TAGS = "Tags"
     const val TAGS = "Tags, separated by commas"
     const val NOTES = "Notes"
-    const val FAVOURITE = "Pin as favourite"
-    const val ARCHIVE = "Archive item"
     const val URLS = "Websites and apps"
-    const val NO_URLS = "Dern fills this item in on the websites and apps you add here."
-    const val ADD_URL = "Add website or app"
+    const val ADD_URL = "Website or app"
     const val REMOVE_URL = "Remove"
     const val URL_FIELD = "URL or androidapp:// URI"
     const val MATCH_MODE = "Fill in on"
     const val ADD = "Add"
     const val SECTIONS = "Extra details"
-    const val NO_SECTIONS = "Keep recovery codes and anything else in sections of their own."
     const val ADD_SECTION = "Add section"
     const val REMOVE_SECTION = "Remove section"
     const val SECTION_TITLE = "Section title"
     const val FIELD_LABEL = "Label"
     const val FIELD_VALUE = "Value"
-    const val ADD_FIELD = "Add field"
+    const val ADD_FIELD = "Field"
+    const val ADD_SECTION_FIELD = "Add field"
     const val REMOVE_FIELD = "Remove field"
     const val DISCARD_TITLE = "Discard changes?"
     const val DISCARD_MESSAGE = "Your changes to this item have not been saved and will be lost."
@@ -134,8 +142,7 @@ object ItemEditorTexts {
 /**
  * The item editor, as a screen of the session graph: a new item in
  * [vault] when [itemId] is `null`, else that item. Leaving with unsaved
- * changes, by the back gesture, the app bar's Back, a tab or Cancel, asks
- * first; a lock never asks and wipes everything typed.
+ * changes, by the back gesture, the app bar's Close or a tab, asks first; a lock never asks and wipes everything typed.
  */
 @Composable
 fun ItemEditorRoute(
@@ -174,7 +181,7 @@ fun ItemEditorScreen(
     LeaveGuard(enabled = unsaved && !state.saving) { leave -> pendingLeave = leave }
 
     Column(modifier.fillMaxSize().testTag(ItemEditorTexts.EDITOR_TAG)) {
-        EditorHeader(state, actions, onCancel = { if (unsaved) pendingLeave = { currentClose() } else currentClose() })
+        EditorHeader(state, actions)
         Box(Modifier.fillMaxWidth().height(4.dp)) {
             if (state.loading || state.saving || state.generating) LinearProgressIndicator(Modifier.fillMaxWidth())
         }
@@ -184,15 +191,18 @@ fun ItemEditorScreen(
         }
         if (state.loading) return@Column
         Column(
-            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            TypeAndName(state, actions)
+            TypeAndVault(state, actions)
+            state.website?.let { EditorFieldRow(it, state, actions) }
+            NameField(state, actions)
             if (state.isSshKey) SshKeypairCard(state, actions)
             if (state.open) EnvVariables(state, actions) else SpecFields(state, actions)
-            Organise(state, actions)
             UrlBindings(state, actions)
             CustomSections(state, actions)
+            NotesAndTags(state, actions)
+            AddMore(state, actions)
         }
     }
 
@@ -216,11 +226,9 @@ fun ItemEditorScreen(
 }
 
 @Composable
-private fun EditorHeader(state: ItemEditorUiState, actions: ItemEditorActions, onCancel: () -> Unit) {
+private fun EditorHeader(state: ItemEditorUiState, actions: ItemEditorActions) {
     val current by rememberUpdatedState(state)
-    val currentCancel by rememberUpdatedState(onCancel)
     ScreenBar(if (state.isNew) ItemEditorTexts.NEW_ITEM else ItemEditorTexts.EDIT_ITEM, task = true) {
-        TextButton(onClick = { currentCancel() }) { Text(ItemEditorTexts.CANCEL) }
         Button(
             onClick = actions::save,
             enabled = current.canSave && !current.generating,
@@ -229,40 +237,95 @@ private fun EditorHeader(state: ItemEditorUiState, actions: ItemEditorActions, o
     }
 }
 
+/** What a new item is and where it goes, as two chips. An item keeps both, so it shows neither. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun TypeAndName(state: ItemEditorUiState, actions: ItemEditorActions) {
-    var choosing by remember { mutableStateOf(false) }
-    if (state.kind.isNotEmpty()) {
-        DernGroup {
-            DernRow(
-                title = itemKindLabel(state.kind),
-                subtitle = ItemEditorTexts.ITEM_TYPE,
-                onClick = if (state.isNew && state.types.size > 1) ({ choosing = true }) else null,
-                leading = { ItemKindTile(state.kind) },
-                trailing = {
-                    if (state.isNew && state.types.size > 1) {
-                        Icon(DernIcons.ExpandMore, contentDescription = null)
+private fun TypeAndVault(state: ItemEditorUiState, actions: ItemEditorActions) {
+    if (!state.isNew || state.kind.isEmpty()) return
+    var choosingKind by remember { mutableStateOf(false) }
+    var choosingVault by remember { mutableStateOf(false) }
+    FlowRow(
+        modifier = Modifier.padding(horizontal = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        ChoiceChip(
+            label = itemKindLabel(state.kind),
+            icon = itemKindIcon(state.kind),
+            choice = ItemEditorTexts.ITEM_TYPE,
+            selected = true,
+            onClick = if (state.types.size > 1) ({ choosingKind = true }) else null,
+        )
+        state.vaults.firstOrNull { it.reference == state.vault }?.let { vault ->
+            Box {
+                ChoiceChip(
+                    label = vault.name,
+                    icon = DernIcons.Folder,
+                    choice = ItemEditorTexts.VAULT,
+                    selected = false,
+                    onClick = if (state.vaults.size > 1) ({ choosingVault = true }) else null,
+                )
+                DernDropdownMenu(expanded = choosingVault, onDismissRequest = { choosingVault = false }) {
+                    state.vaults.forEach { option ->
+                        DropdownMenuItem(
+                            text = { Text(option.name) },
+                            trailingIcon = {
+                                if (option.reference == state.vault) Icon(DernIcons.Check, contentDescription = null)
+                            },
+                            onClick = {
+                                choosingVault = false
+                                actions.selectVault(option.reference)
+                            },
+                        )
                     }
-                },
-            )
+                }
+            }
         }
     }
+    if (choosingKind) {
+        KindSheet(
+            state,
+            onChoose = { kind ->
+                choosingKind = false
+                actions.selectKind(kind)
+            },
+            onDismiss = { choosingKind = false },
+        )
+    }
+}
+
+/** A chip that shows a [choice] made and, with [onClick], opens the others. */
+@Composable
+private fun ChoiceChip(label: String, icon: ImageVector, choice: String, selected: Boolean, onClick: (() -> Unit)?) {
+    FilterChip(
+        selected = selected,
+        onClick = { onClick?.invoke() },
+        enabled = true,
+        label = { Text(label) },
+        leadingIcon = { Icon(icon, contentDescription = choice, modifier = Modifier.size(18.dp)) },
+        trailingIcon = if (onClick == null) {
+            null
+        } else {
+            { Icon(DernIcons.ExpandMore, contentDescription = null, modifier = Modifier.size(18.dp)) }
+        },
+    )
+}
+
+@Composable
+private fun NameField(state: ItemEditorUiState, actions: ItemEditorActions) {
     DernTextField(
         value = state.name,
         onValueChange = actions::setName,
         label = ItemEditorTexts.NAME,
+        trailing = {
+            val modifier = Modifier.padding(end = 6.dp)
+            if (state.name.isBlank()) {
+                ItemKindTile(state.kind, modifier, size = 36.dp)
+            } else {
+                ItemIcon(title = state.name, kind = state.kind, size = 36.dp, modifier = modifier)
+            }
+        },
         modifier = Modifier.fillMaxWidth(),
     )
-    if (choosing) {
-        KindSheet(
-            state,
-            onChoose = { kind ->
-                choosing = false
-                actions.selectKind(kind)
-            },
-            onDismiss = { choosing = false },
-        )
-    }
 }
 
 /** The types the vault defines, to choose a new item's from. */
@@ -335,16 +398,16 @@ private fun EnvVariables(state: ItemEditorUiState, actions: ItemEditorActions) {
                     noLearning = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                SecretTextField(
-                    state = actions.secret(SecretSlot.EnvValue(variable.id)),
+                GeneratedSecretField(
+                    target = GeneratorTarget.EnvValue(variable.id),
+                    slot = SecretSlot.EnvValue(variable.id),
                     label = ItemEditorTexts.ENV_VALUE,
-                    modifier = Modifier.fillMaxWidth(),
+                    generation = FieldGeneration.PasswordOrPassphrase,
+                    state = state,
+                    actions = actions,
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    GenerateButtons(GeneratorTarget.EnvValue(variable.id), state, actions)
-                    if (state.envVariables.size > 1) {
-                        TextButton(onClick = { actions.removeEnvVariable(variable.id) }) { Text(ItemEditorTexts.REMOVE_VARIABLE) }
-                    }
+                if (state.envVariables.size > 1) {
+                    TextButton(onClick = { actions.removeEnvVariable(variable.id) }) { Text(ItemEditorTexts.REMOVE_VARIABLE) }
                 }
             }
         }
@@ -354,13 +417,12 @@ private fun EnvVariables(state: ItemEditorUiState, actions: ItemEditorActions) {
 
 @Composable
 private fun SpecFields(state: ItemEditorUiState, actions: ItemEditorActions) {
-    val primary = state.fields.filter { it.tier == FieldTier.PRIMARY }
-    val secondary = state.fields.filter { it.tier == FieldTier.SECONDARY }
-    val tertiary = state.fields.filter { it.tier == FieldTier.TERTIARY }
-    if (primary.isNotEmpty()) {
-        SectionTitle(ItemEditorTexts.DETAILS)
-        primary.forEach { field -> key(field.key) { EditorFieldRow(field, state, actions) } }
-    }
+    // The site stands above the name, and a one-time code is added below.
+    val fields = state.fields.filterNot { it.key == state.website?.key || (state.canAddTotp && it.key == TOTP_FIELD) }
+    val primary = fields.filter { it.tier == FieldTier.PRIMARY }
+    val secondary = fields.filter { it.tier == FieldTier.SECONDARY }
+    val tertiary = fields.filter { it.tier == FieldTier.TERTIARY }
+    primary.forEach { field -> key(field.key) { EditorFieldRow(field, state, actions) } }
     if (secondary.isNotEmpty()) {
         TextButton(onClick = actions::toggleSecondary) { Text("${ItemEditorTexts.MORE_FIELDS} (${secondary.size})") }
         if (state.secondaryExpanded) secondary.forEach { field -> key(field.key) { EditorFieldRow(field, state, actions) } }
@@ -373,113 +435,173 @@ private fun SpecFields(state: ItemEditorUiState, actions: ItemEditorActions) {
 
 @Composable
 private fun EditorFieldRow(field: EditorField, state: ItemEditorUiState, actions: ItemEditorActions) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        val modifier = Modifier.fillMaxWidth()
-        when {
-            field.secret -> SecretTextField(
-                state = actions.secret(SecretSlot.Field(field.key)),
-                label = field.label,
-                multiline = field.multiline,
-                supportingText = field.hint,
-                modifier = modifier,
-            )
-            field.input == EditorInput.Text -> DernTextField(
-                value = field.value,
-                onValueChange = { actions.setFieldValue(field.key, it) },
-                label = field.label,
-                singleLine = !field.multiline,
-                supportingText = field.hint,
-                modifier = modifier,
-            )
-            else -> TechnicalTextField(
-                value = field.value,
-                onValueChange = { actions.setFieldValue(field.key, it) },
-                label = field.label,
-                keyboardType = when (field.input) {
-                    EditorInput.Url -> KeyboardType.Uri
-                    EditorInput.Email -> KeyboardType.Email
-                    EditorInput.Phone -> KeyboardType.Phone
-                    EditorInput.Number -> KeyboardType.Number
-                    else -> KeyboardType.Ascii
-                },
-                supportingText = field.hint,
-                modifier = modifier,
-            )
-        }
-        if (field.generation != null) GenerateButtons(GeneratorTarget.Field(field.key), state, actions)
+    val modifier = Modifier.fillMaxWidth()
+    when {
+        field.secret -> GeneratedSecretField(
+            target = GeneratorTarget.Field(field.key),
+            slot = SecretSlot.Field(field.key),
+            label = field.label,
+            generation = field.generation,
+            state = state,
+            actions = actions,
+            multiline = field.multiline,
+            supportingText = field.hint,
+        )
+        field.input == EditorInput.Text -> DernTextField(
+            value = field.value,
+            onValueChange = { actions.setFieldValue(field.key, it) },
+            label = field.label,
+            singleLine = !field.multiline,
+            supportingText = field.hint,
+            modifier = modifier,
+        )
+        else -> TechnicalTextField(
+            value = field.value,
+            onValueChange = { actions.setFieldValue(field.key, it) },
+            label = field.label,
+            keyboardType = when (field.input) {
+                EditorInput.Url -> KeyboardType.Uri
+                EditorInput.Email -> KeyboardType.Email
+                EditorInput.Phone -> KeyboardType.Phone
+                EditorInput.Number -> KeyboardType.Number
+                else -> KeyboardType.Ascii
+            },
+            // The site needs no hint: its scheme is added for the user.
+            supportingText = field.hint.takeIf { field.key != state.website?.key },
+            modifier = modifier,
+        )
     }
 }
 
+/**
+ * A secret's field, with "Generate" and its options inside it when
+ * [generation] says what it makes. While it holds what Dern made, it shows
+ * how strong that is, and typing replaces it.
+ */
 @Composable
-private fun GenerateButtons(target: GeneratorTarget, state: ItemEditorUiState, actions: ItemEditorActions) {
+private fun GeneratedSecretField(
+    target: GeneratorTarget,
+    slot: SecretSlot,
+    label: String,
+    generation: FieldGeneration?,
+    state: ItemEditorUiState,
+    actions: ItemEditorActions,
+    multiline: Boolean = false,
+    supportingText: String? = null,
+) {
+    val secret = actions.secret(slot)
+    val made = state.generated?.takeIf { it.target == target && secret.isAsReplaced }
     val idle = !state.generating && !state.saving
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = { actions.generate(target) }, enabled = idle) {
-            Icon(DernIcons.Autorenew, contentDescription = null, modifier = Modifier.size(18.dp))
-            Text(ItemEditorTexts.GENERATE, modifier = Modifier.padding(start = 6.dp))
-        }
-        // An SSH keypair has one kind: the card above picks its algorithm.
-        val keypair = target is GeneratorTarget.Field &&
-            state.fields.firstOrNull { it.key == target.key }?.generation == FieldGeneration.SshKeypair
-        if (!keypair) {
-            IconButton(onClick = { actions.openGeneratorOptions(target) }, enabled = idle) {
-                Icon(DernIcons.Tune, contentDescription = ItemEditorTexts.GENERATOR_OPTIONS)
+    SecretTextField(
+        state = secret,
+        label = if (made != null && target == GeneratorTarget.Field(PASSWORD_FIELD)) ItemEditorTexts.PASSWORD_MADE else label,
+        multiline = multiline,
+        supportingText = supportingText,
+        selectOnFocus = made != null,
+        actions = generation?.let {
+            {
+                // An SSH keypair has one kind: the card above picks its algorithm.
+                if (it != FieldGeneration.SshKeypair) {
+                    IconButton(onClick = { actions.openGeneratorOptions(target) }, enabled = idle) {
+                        Icon(DernIcons.Tune, contentDescription = ItemEditorTexts.GENERATOR_OPTIONS)
+                    }
+                }
+                IconButton(onClick = { actions.generate(target) }, enabled = idle) {
+                    Icon(
+                        DernIcons.Autorenew,
+                        contentDescription = ItemEditorTexts.GENERATE,
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
+        },
+        below = made?.let { { StrengthBar(it.strength, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) } },
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+@Composable
+private fun NotesAndTags(state: ItemEditorUiState, actions: ItemEditorActions) {
+    if (state.notesShown) {
+        SecretTextField(
+            state = actions.secret(SecretSlot.Notes),
+            label = ItemEditorTexts.NOTES,
+            multiline = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+    if (state.tagsShown) {
+        DernTextField(
+            value = state.tags,
+            onValueChange = actions::setTags,
+            label = ItemEditorTexts.TAGS,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+/** What an item can hold besides, each part shown once it is added. */
+@Composable
+private fun AddMore(state: ItemEditorUiState, actions: ItemEditorActions) {
+    val parts = buildList<Triple<ImageVector, String, () -> Unit>> {
+        if (state.canAddTotp) add(Triple(DernIcons.QrCode, ItemEditorTexts.ADD_TOTP) { actions.showField(TOTP_FIELD) })
+        add(Triple(DernIcons.Web, ItemEditorTexts.ADD_URL, actions::openAddUrl))
+        add(Triple(DernIcons.Text, ItemEditorTexts.ADD_FIELD, actions::addField))
+        if (!state.notesShown) add(Triple(DernIcons.Note, ItemEditorTexts.NOTES, actions::showNotes))
+        if (!state.tagsShown) add(Triple(DernIcons.Label, ItemEditorTexts.ADD_TAGS, actions::showTags))
+    }
+    SectionTitle(ItemEditorTexts.ADD_MORE)
+    parts.chunked(TILES_IN_A_ROW).forEach { row ->
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            row.forEach { (icon, label, add) -> AddTile(icon, label, add, Modifier.weight(1f)) }
+            repeat(TILES_IN_A_ROW - row.size) { Spacer(Modifier.weight(1f)) }
         }
     }
 }
 
+private const val TILES_IN_A_ROW = 3
+
 @Composable
-private fun Organise(state: ItemEditorUiState, actions: ItemEditorActions) {
-    SectionTitle(ItemEditorTexts.ORGANISE)
-    DernTextField(
-        value = state.tags,
-        onValueChange = actions::setTags,
-        label = ItemEditorTexts.TAGS,
-        modifier = Modifier.fillMaxWidth(),
-    )
-    SecretTextField(
-        state = actions.secret(SecretSlot.Notes),
-        label = ItemEditorTexts.NOTES,
-        multiline = true,
-        modifier = Modifier.fillMaxWidth(),
-    )
-    DernGroup {
-        SwitchRow(ItemEditorTexts.FAVOURITE, state.favorite, actions::setFavorite, icon = DernIcons.Star)
-        SwitchRow(ItemEditorTexts.ARCHIVE, state.archived, actions::setArchived, icon = DernIcons.Archive)
+private fun AddTile(icon: ImageVector, label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    OutlinedCard(onClick = onClick, shape = RoundedCornerShape(DernRadius.Field), modifier = modifier) {
+        Column(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 6.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+        ) {
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+            Text(label, style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.Center)
+        }
     }
 }
 
 @Composable
 private fun UrlBindings(state: ItemEditorUiState, actions: ItemEditorActions) {
+    if (state.urls.isEmpty()) return
     SectionTitle(ItemEditorTexts.URLS)
-    if (state.urls.isEmpty()) Explanation(ItemEditorTexts.NO_URLS)
-    if (state.urls.isNotEmpty()) {
-        DernGroup {
-            state.urls.forEachIndexed { index, binding ->
-                DernRow(
-                    title = binding.url,
-                    subtitle = matchModeLabel(binding.mode),
-                    action = {
-                        IconButton(onClick = { actions.removeUrl(index) }) {
-                            Icon(DernIcons.Close, contentDescription = ItemEditorTexts.REMOVE_URL)
-                        }
-                    },
-                )
-            }
+    DernGroup {
+        state.urls.forEachIndexed { index, binding ->
+            DernRow(
+                title = binding.url,
+                subtitle = matchModeLabel(binding.mode),
+                action = {
+                    IconButton(onClick = { actions.removeUrl(index) }) {
+                        Icon(DernIcons.Close, contentDescription = ItemEditorTexts.REMOVE_URL)
+                    }
+                },
+            )
         }
     }
-    AddButton(ItemEditorTexts.ADD_URL, actions::openAddUrl)
 }
 
 @Composable
 private fun CustomSections(state: ItemEditorUiState, actions: ItemEditorActions) {
-    SectionTitle(ItemEditorTexts.SECTIONS)
     val sections = state.sections.filterNot { isInternalSection(it.title) }
-    if (sections.isEmpty()) Explanation(ItemEditorTexts.NO_SECTIONS)
+    if (sections.isEmpty()) return
+    SectionTitle(ItemEditorTexts.SECTIONS)
     sections.forEach { section ->
         key(section.id) {
-            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     DernTextField(
                         value = section.title,
@@ -492,9 +614,12 @@ private fun CustomSections(state: ItemEditorUiState, actions: ItemEditorActions)
                     }
                 }
                 section.fields.forEach { field -> key(field.id) { CustomFieldRow(section, field, actions) } }
-                TextButton(onClick = { actions.addSectionField(section.id) }) {
-                    Icon(DernIcons.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Text(ItemEditorTexts.ADD_FIELD, modifier = Modifier.padding(start = 8.dp))
+                // One section's field is the "Field" tile below.
+                if (sections.size > 1) {
+                    TextButton(onClick = { actions.addSectionField(section.id) }) {
+                        Icon(DernIcons.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text(ItemEditorTexts.ADD_SECTION_FIELD, modifier = Modifier.padding(start = 8.dp))
+                    }
                 }
             }
         }

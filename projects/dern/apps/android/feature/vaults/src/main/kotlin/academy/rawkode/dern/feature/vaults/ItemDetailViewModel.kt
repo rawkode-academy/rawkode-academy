@@ -189,7 +189,7 @@ const val TOTP_KIND = "totp"
 const val TOTP_FIELD = "totp"
 
 /** The stored field that holds a login's password. */
-private const val PASSWORD_FIELD = "password"
+internal const val PASSWORD_FIELD = "password"
 
 /** What a secret's change shows in the history: never the value. */
 const val CONCEALED_CHANGE = "[concealed value changed]"
