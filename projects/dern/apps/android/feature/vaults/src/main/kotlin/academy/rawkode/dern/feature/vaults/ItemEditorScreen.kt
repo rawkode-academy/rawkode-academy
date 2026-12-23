@@ -179,9 +179,10 @@ fun ItemEditorScreen(
 ) {
     val unsaved = state.changed || actions.hasUnsavedChanges
     var pendingLeave by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val currentSaving by rememberUpdatedState(state.saving)
     val currentClose by rememberUpdatedState(onClose)
     BackHandler(enabled = unsaved && !state.saving) { pendingLeave = { currentClose() } }
-    LeaveGuard(enabled = unsaved && !state.saving) { leave -> pendingLeave = leave }
+    LeaveGuard(enabled = { actions.hasUnsavedChanges && !currentSaving }) { leave -> pendingLeave = leave }
 
     Column(modifier.fillMaxSize().testTag(ItemEditorTexts.EDITOR_TAG)) {
         EditorHeader(state, actions)

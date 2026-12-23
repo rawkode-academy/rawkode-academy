@@ -221,7 +221,7 @@ fun SecretTextField(
                             contentDescription = if (revealed) HIDE_LABEL else SHOW_LABEL,
                         )
                     }
-                    actions?.invoke()
+                    if (actions != null) actions()
                 }
             },
         ) {

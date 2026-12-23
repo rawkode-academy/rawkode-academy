@@ -35,7 +35,7 @@ class LeaveGuardsTest {
         var held: (() -> Unit)? = null
         compose.setContent {
             CompositionLocalProvider(LocalLeaveGuards provides guards) {
-                if (shown) LeaveGuard(enabled = enabled) { leave -> held = leave }
+                if (shown) LeaveGuard(enabled = { enabled }) { leave -> held = leave }
             }
         }
         var left = 0
@@ -43,8 +43,8 @@ class LeaveGuardsTest {
         guards.leave { left++ }
         assertEquals("a disabled guard lets it go", 1, left)
 
+        // Asked when leaving, before the screen draws again.
         enabled = true
-        compose.waitForIdle()
         assertTrue(guards.holding)
         guards.leave { left++ }
         assertEquals("held, not run", 1, left)

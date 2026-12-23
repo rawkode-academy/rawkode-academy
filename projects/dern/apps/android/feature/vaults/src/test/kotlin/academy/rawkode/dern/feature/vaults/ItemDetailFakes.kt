@@ -88,7 +88,7 @@ fun loginDetail(
     ),
     attachments = listOf(AttachmentSummary("blob-1", "keys.txt", "text/plain", 2_048uL)),
     createdAt = 0uL,
-    updatedAt = 0uL,
+    updatedAt = 1_700_000_000uL,
     deletedAt = null,
 )
 
