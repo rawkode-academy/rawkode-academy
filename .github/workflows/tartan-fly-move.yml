@@ -296,7 +296,7 @@ jobs:
           curl -fsS -m 20 -o /dev/null https://code.rawkode.dev/-/health
           target="$(curl -sS -m 20 -o /dev/null -w '%{http_code} %{redirect_url}' https://code.rawkode.academy/-/health)"
           case "$target" in
-            "308 https://code.rawkode.dev/"*) ;;
+            "308 https://code.rawkode.dev/"* | "308 https://code.rawkode.dev:443/"*) ;;
             *) echo "::error::code.rawkode.academy doesn't redirect to code.rawkode.dev ($target)" >&2; exit 1 ;;
           esac
           flyctl apps list --json >"$RUNNER_TEMP/apps"
