@@ -23,6 +23,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.annotation.RequiresApi
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -62,25 +63,106 @@ internal fun View.markAccessibilityDataSensitive() {
     }
 }
 
+/** The colours of one appearance of the sheets, as Material names them. */
+private class SheetPalette(
+    val surface: Int,
+    val surfaceContainerLow: Int,
+    val inputBg: Int,
+    val primary: Int,
+    val onPrimary: Int,
+    val primaryContainer: Int,
+    val onPrimaryContainer: Int,
+    val secondaryContainer: Int,
+    val onSecondaryContainer: Int,
+    val tertiaryContainer: Int,
+    val onTertiaryContainer: Int,
+    val onSurface: Int,
+    val onSurfaceVariant: Int,
+    val outline: Int,
+)
+
+/** The user's own colours, from their wallpaper (Material You). */
+@RequiresApi(Build.VERSION_CODES.S)
+private fun systemPalette(context: Context, night: Boolean): SheetPalette {
+    fun pick(light: Int, dark: Int): Int = context.getColor(if (night) dark else light)
+    return SheetPalette(
+        surface = pick(android.R.color.system_neutral1_50, android.R.color.system_neutral1_900),
+        surfaceContainerLow = pick(android.R.color.system_neutral1_100, android.R.color.system_neutral1_800),
+        inputBg = pick(android.R.color.system_neutral1_0, android.R.color.system_neutral1_1000),
+        primary = pick(android.R.color.system_accent1_600, android.R.color.system_accent1_200),
+        onPrimary = pick(android.R.color.system_accent1_0, android.R.color.system_accent1_800),
+        primaryContainer = pick(android.R.color.system_accent1_100, android.R.color.system_accent1_700),
+        onPrimaryContainer = pick(android.R.color.system_accent1_900, android.R.color.system_accent1_100),
+        secondaryContainer = pick(android.R.color.system_accent2_100, android.R.color.system_accent2_700),
+        onSecondaryContainer = pick(android.R.color.system_accent2_900, android.R.color.system_accent2_100),
+        tertiaryContainer = pick(android.R.color.system_accent3_100, android.R.color.system_accent3_700),
+        onTertiaryContainer = pick(android.R.color.system_accent3_900, android.R.color.system_accent3_100),
+        onSurface = pick(android.R.color.system_neutral1_900, android.R.color.system_neutral1_100),
+        onSurfaceVariant = pick(android.R.color.system_neutral2_700, android.R.color.system_neutral2_200),
+        outline = pick(android.R.color.system_neutral2_200, android.R.color.system_neutral2_700),
+    )
+}
+
+/** Dern's emerald and slate, where the system has no colours of its own (before Android 12). */
+private fun dernPalette(night: Boolean): SheetPalette = if (night) {
+    SheetPalette(
+        surface = 0xFF181D20.toInt(),
+        surfaceContainerLow = 0xFF20262A.toInt(),
+        inputBg = 0xFF0B0F12.toInt(),
+        primary = 0xFF7DD3B8.toInt(),
+        onPrimary = 0xFF00382C.toInt(),
+        primaryContainer = 0xFF005141.toInt(),
+        onPrimaryContainer = 0xFFA0F2D6.toInt(),
+        secondaryContainer = 0xFF334B44.toInt(),
+        onSecondaryContainer = 0xFFCDE8DD.toInt(),
+        tertiaryContainer = 0xFF284A5E.toInt(),
+        onTertiaryContainer = 0xFFC5E7FF.toInt(),
+        onSurface = 0xFFDEE4E1.toInt(),
+        onSurfaceVariant = 0xFFBFC9C4.toInt(),
+        outline = 0xFF3F4945.toInt(),
+    )
+} else {
+    SheetPalette(
+        surface = 0xFFF6FAF8.toInt(),
+        surfaceContainerLow = 0xFFEAEFEC.toInt(),
+        inputBg = 0xFFFFFFFF.toInt(),
+        primary = 0xFF006B56.toInt(),
+        onPrimary = 0xFFFFFFFF.toInt(),
+        primaryContainer = 0xFFA0F2D6.toInt(),
+        onPrimaryContainer = 0xFF002019.toInt(),
+        secondaryContainer = 0xFFCDE8DD.toInt(),
+        onSecondaryContainer = 0xFF072019.toInt(),
+        tertiaryContainer = 0xFFC5E7FF.toInt(),
+        onTertiaryContainer = 0xFF001E2D.toInt(),
+        onSurface = 0xFF171D1B.toInt(),
+        onSurfaceVariant = 0xFF3F4945.toInt(),
+        outline = 0xFFBFC9C4.toInt(),
+    )
+}
+
 internal class SheetColors(context: Context) {
     private val night = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
         Configuration.UI_MODE_NIGHT_YES
+    private val palette =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) systemPalette(context, night) else dernPalette(night)
 
     val scrim: Int = 0x52000000
-    val surface: Int = if (night) 0xFF181D20.toInt() else 0xFFF6FAF8.toInt()
-    val surfaceContainerLow: Int = if (night) 0xFF20262A.toInt() else 0xFFEAEFEC.toInt()
-    val inputBg: Int = if (night) 0xFF0B0F12.toInt() else 0xFFFFFFFF.toInt()
-    val primary: Int = if (night) 0xFF7DD3B8.toInt() else 0xFF006B56.toInt()
-    val onPrimary: Int = if (night) 0xFF00382C.toInt() else 0xFFFFFFFF.toInt()
-    val primaryContainer: Int = if (night) 0xFF005141.toInt() else 0xFFA0F2D6.toInt()
-    val onPrimaryContainer: Int = if (night) 0xFFA0F2D6.toInt() else 0xFF002019.toInt()
-    val secondaryContainer: Int = if (night) 0xFF334B44.toInt() else 0xFFCDE8DD.toInt()
-    val onSecondaryContainer: Int = if (night) 0xFFCDE8DD.toInt() else 0xFF072019.toInt()
-    val tertiaryContainer: Int = if (night) 0xFF284A5E.toInt() else 0xFFC5E7FF.toInt()
-    val onTertiaryContainer: Int = if (night) 0xFFC5E7FF.toInt() else 0xFF001E2D.toInt()
-    val onSurface: Int = if (night) 0xFFDEE4E1.toInt() else 0xFF171D1B.toInt()
-    val onSurfaceVariant: Int = if (night) 0xFFBFC9C4.toInt() else 0xFF3F4945.toInt()
-    val outline: Int = if (night) 0xFF3F4945.toInt() else 0xFFBFC9C4.toInt()
+    val surface: Int = palette.surface
+    val surfaceContainerLow: Int = palette.surfaceContainerLow
+    val inputBg: Int = palette.inputBg
+    val primary: Int = palette.primary
+    val onPrimary: Int = palette.onPrimary
+    val primaryContainer: Int = palette.primaryContainer
+    val onPrimaryContainer: Int = palette.onPrimaryContainer
+    val secondaryContainer: Int = palette.secondaryContainer
+    val onSecondaryContainer: Int = palette.onSecondaryContainer
+    val tertiaryContainer: Int = palette.tertiaryContainer
+    val onTertiaryContainer: Int = palette.onTertiaryContainer
+    val onSurface: Int = palette.onSurface
+    val onSurfaceVariant: Int = palette.onSurfaceVariant
+    val outline: Int = palette.outline
+
+    // An error looks like one whatever the wallpaper is.
     val error: Int = if (night) 0xFFFFB4AB.toInt() else 0xFFBA1A1A.toInt()
     val errorContainer: Int = if (night) 0xFF93000A.toInt() else 0xFFFFDAD6.toInt()
     val onErrorContainer: Int = if (night) 0xFFFFDAD6.toInt() else 0xFF410002.toInt()
@@ -138,12 +220,12 @@ internal class SheetScaffold(
         orientation = LinearLayout.VERTICAL
         isClickable = true
         isFocusable = true
-        val radius = dp(activity, 24).toFloat()
+        val radius = dp(activity, 28).toFloat()
         background = GradientDrawable().apply {
             setColor(this@SheetScaffold.colors.surface)
             cornerRadii = floatArrayOf(radius, radius, radius, radius, 0f, 0f, 0f, 0f)
         }
-        setPadding(dp(activity, 24), dp(activity, 12), dp(activity, 24), dp(activity, 16))
+        setPadding(dp(activity, 20), dp(activity, 10), dp(activity, 20), dp(activity, 16))
     }
 
     init {
@@ -306,6 +388,9 @@ internal fun infoCard(context: Context, colors: SheetColors, isError: Boolean = 
         }
     }
 
+/** How round an avatar is, as in the app: a share of its size. */
+private const val AVATAR_CORNER = 0.3f
+
 internal fun itemAvatar(context: Context, colors: SheetColors, name: String, sizeDp: Int = 40): TextView {
     val (bg, fg) = colors.avatarPalette[Math.floorMod(name.lowercase().hashCode(), colors.avatarPalette.size)]
     val letter = name.trim().firstOrNull()?.uppercase() ?: "?"
@@ -317,7 +402,7 @@ internal fun itemAvatar(context: Context, colors: SheetColors, name: String, siz
         setTypeface(typeface, Typeface.BOLD)
         gravity = Gravity.CENTER
         background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
+            cornerRadius = sizePx * AVATAR_CORNER
             setColor(bg)
         }
         layoutParams = LinearLayout.LayoutParams(sizePx, sizePx)
@@ -338,7 +423,7 @@ internal fun primaryButton(
     setTypeface(typeface, Typeface.BOLD)
     background = GradientDrawable().apply {
         setColor(colors.primary)
-        cornerRadius = dp(context, 12).toFloat()
+        cornerRadius = dp(context, 24).toFloat()
     }
     minimumHeight = dp(context, 48)
     setPadding(dp(context, 16), dp(context, 10), dp(context, 16), dp(context, 10))
@@ -368,7 +453,7 @@ internal fun outlinedButton(
     background = GradientDrawable().apply {
         setColor(Color.TRANSPARENT)
         setStroke(dp(context, 1), colors.outline)
-        cornerRadius = dp(context, 12).toFloat()
+        cornerRadius = dp(context, 24).toFloat()
     }
     minimumHeight = dp(context, 48)
     setPadding(dp(context, 16), dp(context, 10), dp(context, 16), dp(context, 10))
@@ -416,7 +501,7 @@ internal fun chipButton(
     background = GradientDrawable().apply {
         setColor(if (selected) colors.primaryContainer else Color.TRANSPARENT)
         if (!selected) setStroke(dp(context, 1), colors.outline)
-        cornerRadius = dp(context, 16).toFloat()
+        cornerRadius = dp(context, 12).toFloat()
     }
     minimumHeight = dp(context, 36)
     minHeight = dp(context, 36)
@@ -584,6 +669,10 @@ internal fun labeledInput(
     return InputFieldHandle(wrap, edit, err)
 }
 
+/**
+ * One item of a list. The [suggested] one stands on the accent colour and
+ * says what a tap does; the others lie on the sheet itself.
+ */
 internal fun buildListRowView(
     context: Context,
     colors: SheetColors,
@@ -591,21 +680,23 @@ internal fun buildListRowView(
     subtitle: String?,
     leading: View?,
     badgeText: String? = null,
+    suggested: Boolean = false,
     onClick: () -> Unit,
 ): View {
     val row = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         background = GradientDrawable().apply {
-            setColor(colors.surfaceContainerLow)
-            cornerRadius = dp(context, 12).toFloat()
+            setColor(if (suggested) colors.primaryContainer else Color.TRANSPARENT)
+            cornerRadius = dp(context, 22).toFloat()
         }
-        setPadding(dp(context, 12), dp(context, 10), dp(context, 12), dp(context, 10))
+        minimumHeight = dp(context, if (suggested) 68 else 58)
+        setPadding(dp(context, 12), dp(context, 8), dp(context, 16), dp(context, 8))
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply {
-            bottomMargin = dp(context, 8)
+            bottomMargin = dp(context, if (suggested) 6 else 0)
         }
         setOnClickListener { onClick() }
     }
@@ -621,8 +712,8 @@ internal fun buildListRowView(
     textCol.addView(
         TextView(context).apply {
             text = title
-            setTextColor(colors.onSurface)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(if (suggested) colors.onPrimaryContainer else colors.onSurface)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
         },
@@ -631,13 +722,24 @@ internal fun buildListRowView(
         textCol.addView(
             TextView(context).apply {
                 text = subtitle
-                setTextColor(colors.onSurfaceVariant)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(if (suggested) colors.onPrimaryContainer else colors.onSurfaceVariant)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 maxLines = 1
             },
         )
     }
     row.addView(textCol)
+    if (suggested) {
+        row.addView(
+            TextView(context).apply {
+                text = "Fill"
+                setTextColor(colors.onPrimaryContainer)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(context, 8), 0, 0, 0)
+            },
+        )
+    }
     if (!badgeText.isNullOrBlank()) {
         row.addView(
             TextView(context).apply {
