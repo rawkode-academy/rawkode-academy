@@ -4,7 +4,7 @@ A Talos Kubernetes cluster on Scaleway Elastic Metal, declared in [infrastructur
 
 | What | How people reach it | Who checks the sign-in |
 |---|---|---|
-| `kubectl` | `https://kubernetes.scaleway.rawkode.cloud:6443` | Kubernetes, using Academy |
+| `kubectl` | `https://kubernetes.rawkode.cloud:6443` | Kubernetes, using Academy |
 | Talos API | NetBird | Talos certificates |
 | Websites, such as Tartan | Ports 80 and 443 of every node | Each website |
 | Private apps and databases | Warpgate in the cluster (not built yet) | Warpgate, using Academy |
@@ -105,6 +105,6 @@ Flux applies [gitops/](gitops) from an OCI bundle pinned by digest in [manifests
 gh workflow run rawkode-cloud.yml --ref main -f publish=true -f reviewed_sha="$REVIEWED_SHA"
 ```
 
-The job summary shows the new digest. Put it in `manifests/flux-sync.yaml`, then run `kubectl apply -f manifests/flux-sync.yaml` as an admin. Run `cuenv -e scaleway i apply` too, so that new nodes get the same digest: on its own it does not update a running cluster.
+The job summary shows the new digest. Put it in `manifests/flux-sync.yaml`, then run `kubectl apply -f manifests/flux-sync.yaml` as an admin. Run `cuenv -e production i apply` too, so that new nodes get the same digest: on its own it does not update a running cluster.
 
 Tartan is the exception. [gitops/config/tartan.yaml](gitops/config/tartan.yaml) follows the latest release that `projects/tartan` publishes.

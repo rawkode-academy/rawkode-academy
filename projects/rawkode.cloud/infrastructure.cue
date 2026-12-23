@@ -76,7 +76,10 @@ _infisical: {
 // The cluster, on Scaleway Elastic Metal.
 _scaleway: {
 	clusterName: "scaleway"
-	apiHost:     "kubernetes.scaleway.rawkode.cloud"
+	apiHost:     "kubernetes.rawkode.cloud"
+	// The address before 2026-12-23. The API still answers there and accepts service account
+	// tokens issued under it. Remove it once nothing uses it.
+	oldApiHost: "kubernetes.scaleway.rawkode.cloud"
 
 	// Fixed when the cluster was created: changing it regenerates the nodes' configuration.
 	bootTalosVersion: "v1.13.14"
@@ -244,8 +247,14 @@ infrastructure: environments: production: {
 								}
 								proxy: disabled: true
 								apiServer: {
-									certSANs:  [_scaleway.apiHost, node.publicIP, node.ip]
-									extraArgs: _oidcArgs
+									certSANs: [_scaleway.apiHost, _scaleway.oldApiHost, node.publicIP, node.ip]
+									extraArgs: {
+										_oidcArgs
+
+										// Talos sets both to the cluster's address. New tokens use the first.
+										"service-account-issuer": ["https://\(_scaleway.apiHost):6443", "https://\(_scaleway.oldApiHost):6443"]
+										"api-audiences":          "https://\(_scaleway.apiHost):6443,https://\(_scaleway.oldApiHost):6443"
+									}
 								}
 								etcd: advertisedSubnets: ["\(node.ip)/32"]
 								extraManifests: _extraManifests
@@ -328,10 +337,20 @@ infrastructure: environments: production: {
 		for k, node in _scaleway.controlPlanes {
 			// Not proxied: Cloudflare would end the TLS connection that client
 			// certificates need. One record per node.
-			"api_dns_\(k)": cloudflare_dns_record.#Resource & {
+			"kubernetes_dns_\(k)": cloudflare_dns_record.#Resource & {
 				configuration: {
 					zone_id: _zoneID
 					name:    _scaleway.apiHost
+					type:    "A"
+					content: node.publicIP
+					ttl:     300
+					proxied: false
+				}
+			}
+			"api_dns_\(k)": cloudflare_dns_record.#Resource & {
+				configuration: {
+					zone_id: _zoneID
+					name:    _scaleway.oldApiHost
 					type:    "A"
 					content: node.publicIP
 					ttl:     300
@@ -350,7 +369,7 @@ infrastructure: environments: production: {
 			}
 
 			"talos_\(k)": talos_machine.#Resource & {
-				dependsOn: ["api_dns_\(k)", "netbird_policy", if node.after != _|_ {"talos_\(node.after)"}]
+				dependsOn: ["kubernetes_dns_\(k)", "api_dns_\(k)", "netbird_policy", if node.after != _|_ {"talos_\(node.after)"}]
 				configuration: {
 					node:                            _scaleway.controlPlanes[k].publicIP
 					endpoint:                        _scaleway.endpoints[k]
@@ -411,6 +430,7 @@ infrastructure: environments: production: {
 		// Infisical asks the cluster's API who a token belongs to, and lets in only the service
 		// account External Secrets uses for this.
 		cluster_login: infisical_identity_kubernetes_auth.#Resource & {
+			dependsOn: [for k, _ in _scaleway.controlPlanes {"talos_\(k)"}]
 			configuration: {
 				identity_id:                   _scw.resources.cluster_identity.outputs.id
 				kubernetes_host:               "https://\(_scaleway.apiHost):6443"
