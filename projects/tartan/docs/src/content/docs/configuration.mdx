@@ -104,13 +104,15 @@ When `refs/heads/main` moves, the forge loads the configuration at the new commi
 
 Every entry is checked first: its version's package is in a module the deployment lists, and the extensions its manifest `requires` are installed by the same configuration (Kanban requires Issues, for example). If any check fails, nothing changes and `config.refused` records the problems.
 
-Then each extension is installed, upgraded or reconfigured in turn, the extensions it requires first. If one of them fails (a migration error, say), the extensions already handled stay as they are and the forge tries the same configuration again, with a growing delay, for about two minutes; nothing is recorded until it is applied. A failure that may pass, such as the Git host or the forge's registry not answering, is retried the same way rather than refused. A configuration still not applied after that is tried again when the forge restarts or `main` moves, or when an agent calls [`refresh_repository`](/agents/#refresh-a-repository). In a repository with [projects](/projects/), one that fails does not hold up the others, and the next attempt goes on with those still to do. When the forge starts, repositories apply their configurations once it has copied the modules its deployment lists into its registry.
+Then the whole configuration is stored at once, for the repository and all of its projects, so either all of it applies or none of it. No extension runs for this, however many projects there are. An installation takes up its new version and settings the next time it is used: when someone calls it, an event arrives for it or one of its timers is due. If that fails (a migration error, say), the installation's data stays as it was and its calls fail until a configuration names a version that works; other extensions are not affected.
+
+A failure that may pass, such as the Git host or the forge's registry not answering, is tried again with a growing delay, for about two minutes, rather than refused. A configuration still not applied after that is tried again when the forge restarts or `main` moves, or when an agent calls [`refresh_repository`](/agents/#refresh-a-repository). When the forge starts, repositories apply their configurations once it has copied the modules its deployment lists into its registry.
 
 | Change | What happens |
 | --- | --- |
-| A new entry | the extension is installed: its migrations run, then `init` |
-| A new `version` | the extension is upgraded: the new migrations run, then `init` again |
-| New `settings` | the installation's configuration changes; its data is untouched |
+| A new entry | the extension is installed: on first use its migrations run, then `init` |
+| A new `version` | the extension is upgraded: on next use the new migrations run, then `init` again |
+| New `settings` | the next call gets them; the installation's data is untouched |
 | A removed entry | the extension is disabled: calls answer 404, its data is kept |
 | The entry again | the same installation comes back, with its data |
 
