@@ -21,6 +21,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -286,7 +288,8 @@ class ItemEditorScreenTest {
             secretEditTexts().map { it.hint.toString() },
         )
         secretEditTexts().forEach(::assertNoLearningAndNoSuggestions)
-        compose.onNodeWithText(ItemEditorTexts.ADD_TOTP).assertDoesNotExist()
+        // The field is called what its tile was: only the tile can be tapped.
+        compose.onNode(hasText(ItemEditorTexts.ADD_TOTP) and hasClickAction()).assertDoesNotExist()
     }
 
     @Test
