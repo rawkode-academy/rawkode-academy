@@ -3,6 +3,7 @@ package academy.rawkode.dern.ui.text
 import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.secure.LocalSessionActivity
 import academy.rawkode.dern.ui.theme.DernRadius
+import academy.rawkode.dern.ui.theme.LocalDernMetrics
 import android.view.View
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.layout.Row
@@ -45,6 +46,7 @@ fun DernTextField(
     supportingText: String? = null,
     imeAction: ImeAction = ImeAction.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default,
+    trailing: (@Composable () -> Unit)? = null,
 ) {
     val activity = LocalSessionActivity.current
     TextField(
@@ -54,8 +56,9 @@ fun DernTextField(
             onValueChange(it)
         },
         label = { Text(label) },
-        modifier = modifier,
-        shape = RoundedCornerShape(DernRadius.Medium),
+        trailingIcon = trailing,
+        modifier = modifier.heightIn(min = LocalDernMetrics.current.field),
+        shape = RoundedCornerShape(DernRadius.Field),
         colors = dernTextFieldColors(),
         enabled = enabled,
         singleLine = singleLine,
@@ -101,8 +104,8 @@ fun TechnicalTextField(
             onValueChange(it)
         },
         label = { Text(label) },
-        modifier = modifier,
-        shape = RoundedCornerShape(DernRadius.Medium),
+        modifier = modifier.heightIn(min = LocalDernMetrics.current.field),
+        shape = RoundedCornerShape(DernRadius.Field),
         colors = dernTextFieldColors(),
         enabled = enabled,
         singleLine = true,

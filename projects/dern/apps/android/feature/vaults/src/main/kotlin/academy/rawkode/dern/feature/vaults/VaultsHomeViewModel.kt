@@ -102,7 +102,8 @@ data class VaultsHomeUiState(
         }
 }
 
-private const val READER_ROLE = "reader"
+/** The role of an account that can only read a vault. */
+internal const val READER_ROLE = "reader"
 
 /**
  * The vaults home: local-first vaults, the in-memory search, favourites,

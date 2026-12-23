@@ -5,6 +5,7 @@ import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemTypeInfo
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SshKeyAlgorithm
+import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.data.DernRepository
 import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.data.FieldSecrecy
@@ -16,6 +17,9 @@ import kotlinx.coroutines.flow.StateFlow
  * [academy.rawkode.dern.data.DernFailure] with user-safe text.
  */
 interface ItemEditorSource {
+    /** The vaults a new item can go to: the ones this account can write to. */
+    suspend fun writableVaults(): List<VaultSummary>
+
     /** The item types the vault's CUE defines, with their fields. */
     suspend fun itemTypes(vault: String): List<ItemTypeInfo>
 
@@ -42,6 +46,9 @@ interface ItemEditorSource {
 /** [ItemEditorSource] over the app's [DernRepository]. */
 class RepositoryItemEditorSource(private val repository: DernRepository) : ItemEditorSource {
     private val secrecy = FieldSecrecy(repository)
+
+    override suspend fun writableVaults(): List<VaultSummary> =
+        repository.cachedVaults().filter { it.role != READER_ROLE }
 
     override suspend fun itemTypes(vault: String): List<ItemTypeInfo> = repository.itemTypes(vault)
 
@@ -95,10 +102,11 @@ interface ItemSecretGenerator {
 
     /**
      * Generates a secret as [generation] asks (never [FieldGeneration.SshKeypair])
-     * and records it in the generator history, with [domain] (the item's
-     * first URL) as its label.
+     * with [domain] (the item's first URL) as its label. With [record] it
+     * goes in the generator history; a value the user did not ask for, and
+     * may never use, does not.
      */
-    suspend fun generate(generation: FieldGeneration, domain: String?): GeneratedSecretInfo
+    suspend fun generate(generation: FieldGeneration, domain: String?, record: Boolean): GeneratedSecretInfo
 
     /** Generates an OpenSSH keypair in one step: the private key, the public key and its fingerprint. */
     suspend fun generateSshKey(algorithm: SshKeyAlgorithm, comment: String): GeneratedSecretInfo

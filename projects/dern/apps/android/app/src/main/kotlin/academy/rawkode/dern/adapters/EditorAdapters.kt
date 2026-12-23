@@ -18,17 +18,17 @@ import academy.rawkode.dern.feature.vaults.SshKeyDefaults
  * (the `generatorPrefsJson` document), all of it made in Rust: `generate`
  * is `generate_secret` and `generateSshKey` is WP-C7's `generate_ssh_key`,
  * which makes the post-quantum `ssh-mldsa44-ed25519` keypair too. What the
- * editor generates is recorded in the generator history, as in Flutter.
+ * user asks the editor for is recorded in the generator history.
  */
 class SavedSettingsItemSecretGenerator(
     private val defaults: GeneratorDefaultsStore,
-    private val generateSecret: suspend (params: GeneratorParams, domain: String?) -> GeneratedSecretInfo,
+    private val generateSecret: suspend (params: GeneratorParams, domain: String?, record: Boolean) -> GeneratedSecretInfo,
     private val generateKeypair: suspend (algorithm: SshKeyAlgorithm, comment: String) -> GeneratedSecretInfo,
 ) : ItemSecretGenerator {
     /** Over the repository's Rust calls. */
     constructor(repository: DernRepository, defaults: GeneratorDefaultsStore) : this(
         defaults = defaults,
-        generateSecret = { params, domain -> repository.generateSecret(params, domain, recordInHistory = true) },
+        generateSecret = { params, domain, record -> repository.generateSecret(params, domain, record) },
         generateKeypair = { algorithm, comment ->
             repository.generateSshKey(algorithm, comment, domain = null, recordInHistory = true)
         },
@@ -57,7 +57,7 @@ class SavedSettingsItemSecretGenerator(
         }
     }
 
-    override suspend fun generate(generation: FieldGeneration, domain: String?): GeneratedSecretInfo {
+    override suspend fun generate(generation: FieldGeneration, domain: String?, record: Boolean): GeneratedSecretInfo {
         val settings = settings()
         val kind = when (generation) {
             FieldGeneration.SavedDefault -> settings.kind.takeUnless { it.isSshKey } ?: GeneratorKind.Password
@@ -73,7 +73,7 @@ class SavedSettingsItemSecretGenerator(
         }
         val request = settings.copy(kind = kind).request()
         check(request is GeneratorRequest.Secret) { "a field secret is never an SSH key" }
-        return generateSecret(request.params, domain)
+        return generateSecret(request.params, domain, record)
     }
 
     override suspend fun generateSshKey(algorithm: SshKeyAlgorithm, comment: String): GeneratedSecretInfo =

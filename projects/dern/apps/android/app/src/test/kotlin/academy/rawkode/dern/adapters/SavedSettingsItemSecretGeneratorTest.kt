@@ -24,6 +24,7 @@ import org.robolectric.RobolectricTestRunner
 @RunWith(RobolectricTestRunner::class)
 class SavedSettingsItemSecretGeneratorTest {
     private val secrets = mutableListOf<Pair<GeneratorParams, String?>>()
+    private val recorded = mutableListOf<Boolean>()
     private val keypairs = mutableListOf<Pair<SshKeyAlgorithm, String>>()
     private var saved: String? = null
 
@@ -35,8 +36,9 @@ class SavedSettingsItemSecretGeneratorTest {
 
             override fun save(json: String?) = Unit
         },
-        generateSecret = { params, domain ->
+        generateSecret = { params, domain, record ->
             secrets += params to domain
+            recorded += record
             GeneratedSecretInfo("password", "from-rust", null, null, strength)
         },
         generateKeypair = { algorithm, comment ->
@@ -47,7 +49,7 @@ class SavedSettingsItemSecretGeneratorTest {
 
     @Test
     fun withoutSavedOptionsAFieldGetsTheDefaultPassword() {
-        val generated = runBlocking { generator.generate(FieldGeneration.PasswordOrPassphrase, "https://forge.example") }
+        val generated = runBlocking { generator.generate(FieldGeneration.PasswordOrPassphrase, "https://forge.example", record = true) }
 
         assertEquals("from-rust", generated.value)
         val (params, domain) = secrets.single()
@@ -61,11 +63,12 @@ class SavedSettingsItemSecretGeneratorTest {
         saved = GeneratorSettings(kind = GeneratorKind.Passphrase, passphraseWords = 7, pinLength = 8).toJson()
 
         runBlocking {
-            generator.generate(FieldGeneration.PasswordOrPassphrase, null)
-            generator.generate(FieldGeneration.Of(FieldGenerator.Pin), null)
-            generator.generate(FieldGeneration.SavedDefault, null)
+            generator.generate(FieldGeneration.PasswordOrPassphrase, null, record = false)
+            generator.generate(FieldGeneration.Of(FieldGenerator.Pin), null, record = true)
+            generator.generate(FieldGeneration.SavedDefault, null, record = true)
         }
 
+        assertEquals("only what was asked for is recorded", listOf(false, true, true), recorded)
         val kinds = secrets.map { it.first }
         assertEquals(7u, (kinds[0] as GeneratorParams.Passphrase).words)
         assertEquals(8u, (kinds[1] as GeneratorParams.Pin).length)
@@ -89,7 +92,7 @@ class SavedSettingsItemSecretGeneratorTest {
     fun aSavedSshDefaultKindStillGivesAFieldAPassword() {
         saved = GeneratorSettings(kind = GeneratorKind.SshEd25519).toJson()
 
-        runBlocking { generator.generate(FieldGeneration.SavedDefault, null) }
+        runBlocking { generator.generate(FieldGeneration.SavedDefault, null, record = true) }
 
         assertTrue(secrets.single().first is GeneratorParams.Password)
         assertEquals(SshKeyAlgorithm.ED25519, generator.sshDefaults().algorithm)
