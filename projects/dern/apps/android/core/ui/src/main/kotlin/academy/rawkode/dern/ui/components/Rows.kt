@@ -3,6 +3,7 @@ package academy.rawkode.dern.ui.components
 import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.theme.DernRadius
 import academy.rawkode.dern.ui.theme.DernSpacing
+import academy.rawkode.dern.ui.theme.LocalDernMetrics
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
@@ -30,29 +32,25 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
-/** The gap between the rows of one group. */
-val GroupGap = 2.dp
-
 /**
- * The shape of row [index] of [count] in a group: the group's outer corners
- * are round and the ones between rows are nearly square. For lazy lists,
- * which cannot wrap their rows in a [DernGroup].
+ * The shape of row [index] of [count] in a group, whose outer corners are
+ * round. For lazy lists, which cannot wrap their rows in a [DernGroup].
  */
 fun groupShape(index: Int, count: Int): Shape {
-    val top = if (index == 0) DernRadius.Large else InnerRadius
-    val bottom = if (index == count - 1) DernRadius.Large else InnerRadius
+    val top = if (index == 0) DernRadius.Panel else 0.dp
+    val bottom = if (index == count - 1) DernRadius.Panel else 0.dp
     return RoundedCornerShape(topStart = top, topEnd = top, bottomStart = bottom, bottomEnd = bottom)
 }
-
-private val InnerRadius = 4.dp
 
 /** The heading above a group of rows, with an optional [action] at its end. */
 @Composable
@@ -60,7 +58,7 @@ fun SectionHeader(text: String, modifier: Modifier = Modifier, action: (@Composa
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 32.dp)
+            .heightIn(min = 28.dp)
             .padding(horizontal = DernSpacing.ExtraExtraSmall)
             .padding(bottom = DernSpacing.ExtraExtraSmall),
         verticalAlignment = Alignment.CenterVertically,
@@ -75,24 +73,35 @@ fun SectionHeader(text: String, modifier: Modifier = Modifier, action: (@Composa
     }
 }
 
-/** Related rows drawn as one block, under an optional [title]. */
+/** Related rows drawn as one panel, under an optional [title]. */
 @Composable
 fun DernGroup(modifier: Modifier = Modifier, title: String? = null, content: @Composable ColumnScope.() -> Unit) {
     Column(modifier.fillMaxWidth()) {
         if (title != null) SectionHeader(title)
         Column(
-            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(DernRadius.Large)),
-            verticalArrangement = Arrangement.spacedBy(GroupGap),
+            modifier = Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(DernRadius.Panel))
+                .background(MaterialTheme.colorScheme.surfaceContainer)
+                .padding(vertical = DernSpacing.ExtraExtraSmall),
             content = content,
         )
     }
+}
+
+/** The line between two fields of a [DernGroup]. */
+@Composable
+fun GroupDivider() {
+    HorizontalDivider(
+        modifier = Modifier.padding(horizontal = DernSpacing.Medium),
+        color = MaterialTheme.colorScheme.outlineVariant,
+    )
 }
 
 /** A block of a [DernGroup] that is not a plain row, such as a field with its value. */
 @Composable
 fun GroupPanel(
     modifier: Modifier = Modifier,
-    shape: Shape = RoundedCornerShape(InnerRadius),
+    shape: Shape = RectangleShape,
     contentPadding: PaddingValues = PaddingValues(horizontal = DernSpacing.Medium, vertical = DernSpacing.Small),
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -111,14 +120,15 @@ fun GroupPanel(
  * a [title], what explains it, and something at its end: [trailing] for what
  * is only looked at, [action] for buttons, whose own margins line up with it.
  * [onClick] makes the whole row the target; [destructive] colours it as a
- * dangerous action.
+ * dangerous action. A [plain] row lies on the screen itself, not on a panel.
  */
 @Composable
 fun DernRow(
     title: String,
     modifier: Modifier = Modifier,
     subtitle: String? = null,
-    shape: Shape = RoundedCornerShape(InnerRadius),
+    shape: Shape = RectangleShape,
+    plain: Boolean = false,
     enabled: Boolean = true,
     destructive: Boolean = false,
     selected: Boolean = false,
@@ -131,7 +141,7 @@ fun DernRow(
     below: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     val click = if (onClick == null) Modifier else Modifier.clickable(enabled = enabled, onClick = onClick)
-    RowFrame(modifier.rowSurface(shape, selected).then(click), enabled, endsWithButton = action != null) {
+    RowFrame(modifier.rowSurface(shape, selected, plain).then(click), enabled, endsWithButton = action != null) {
         RowBody(
             title,
             subtitle,
@@ -158,7 +168,7 @@ fun SwitchRow(
     icon: ImageVector? = null,
 ) {
     RowFrame(
-        modifier.rowSurface(RoundedCornerShape(InnerRadius), selected = false)
+        modifier.rowSurface(RectangleShape, selected = false)
             .toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange),
         enabled,
     ) {
@@ -187,7 +197,7 @@ fun ChoiceRow(
     trailing: (@Composable () -> Unit)? = null,
 ) {
     RowFrame(
-        modifier.rowSurface(RoundedCornerShape(InnerRadius), selected = false)
+        modifier.rowSurface(RectangleShape, selected = false)
             .selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = onSelect),
         enabled,
     ) {
@@ -227,20 +237,11 @@ fun LabelledValue(
     }
 }
 
-/** The icon at the start of a row, on a tinted tile. */
+/** The icon at the start of a row. */
 @Composable
-fun RowIcon(
-    icon: ImageVector,
-    container: Color = MaterialTheme.colorScheme.secondaryContainer,
-    content: Color = MaterialTheme.colorScheme.onSecondaryContainer,
-) {
-    Box(
-        modifier = Modifier.size(40.dp).clip(RoundedCornerShape(percent = 28)).background(container),
-        contentAlignment = Alignment.Center,
-    ) {
-        // Decorative: the row's title says what it is.
-        Icon(icon, contentDescription = null, tint = content, modifier = Modifier.size(22.dp))
-    }
+fun RowIcon(icon: ImageVector, tint: Color = MaterialTheme.colorScheme.onSurfaceVariant) {
+    // Decorative: the row's title says what it is.
+    Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
 }
 
 /** The arrow at the end of a row that opens another screen. */
@@ -250,9 +251,14 @@ fun RowChevron() {
 }
 
 @Composable
-private fun Modifier.rowSurface(shape: Shape, selected: Boolean): Modifier {
+private fun Modifier.rowSurface(shape: Shape, selected: Boolean, plain: Boolean = false): Modifier {
     val scheme = MaterialTheme.colorScheme
-    return clip(shape).background(if (selected) scheme.primaryContainer else scheme.surfaceContainer)
+    val color = when {
+        selected -> scheme.primaryContainer
+        plain -> Color.Transparent
+        else -> scheme.surfaceContainer
+    }
+    return clip(shape).background(color)
 }
 
 @Composable
@@ -262,11 +268,15 @@ private fun RowFrame(
     endsWithButton: Boolean = false,
     content: @Composable () -> Unit,
 ) {
+    val metrics = LocalDernMetrics.current
+    // A button is as tall as its touch target: it needs no room of its own.
+    val vertical = if (endsWithButton) 0.dp else metrics.rowPadding
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 64.dp)
-            .padding(start = DernSpacing.Medium, end = if (endsWithButton) ButtonEnd else DernSpacing.Medium, top = 10.dp, bottom = 10.dp)
+            .heightIn(min = if (endsWithButton) metrics.tile + metrics.rowPadding * 2 else metrics.row)
+            .padding(start = DernSpacing.Medium, end = if (endsWithButton) ButtonEnd else DernSpacing.Medium)
+            .padding(vertical = vertical)
             .alpha(if (enabled) 1f else DISABLED_ALPHA),
         contentAlignment = Alignment.CenterStart,
     ) { content() }
@@ -293,13 +303,13 @@ private fun RowBody(
     Row(
         // Beside a tall row the icon belongs to the title.
         verticalAlignment = if (below == null) Alignment.CenterVertically else Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(DernSpacing.Medium),
+        horizontalArrangement = Arrangement.spacedBy(LocalDernMetrics.current.rowGap),
     ) {
         leading?.invoke()
         Column(Modifier.weight(1f)) {
             Text(
                 title,
-                style = MaterialTheme.typography.bodyLarge,
+                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
                 color = when {
                     destructive -> scheme.error
                     selected -> scheme.onPrimaryContainer

@@ -32,9 +32,9 @@ internal fun siteName(urls: List<String>): String? = urls.firstNotNullOfOrNull {
         .ifEmpty { null }
 }
 
-/** The line under an item's name: its site or its kind, then [details]. */
-internal fun itemSubtitle(kind: String, site: String?, vararg details: String?): String =
-    (listOf(site ?: itemKindLabel(kind)) + details.filterNotNull()).joinToString(" · ")
+/** The line under an item's name: who it signs in as, else its site or its kind, then [details]. */
+internal fun itemSubtitle(kind: String, username: String?, site: String?, vararg details: String?): String =
+    (listOf(username ?: site ?: itemKindLabel(kind)) + details.filterNotNull()).joinToString(" · ")
 
 /** An item in a list: its icon, its name and what tells it apart from the others. */
 @Composable

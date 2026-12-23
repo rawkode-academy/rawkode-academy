@@ -1,6 +1,7 @@
 package academy.rawkode.dern.settings
 
 import academy.rawkode.dern.ui.navigation.DernRoute
+import academy.rawkode.dern.ui.theme.DernSize
 import academy.rawkode.dern.ui.theme.DernThemeMode
 import academy.rawkode.dern.ui.theme.DernThemePresets
 import academy.rawkode.dern.ui.theme.ThemePresetId
@@ -9,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.material3.Text
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -75,6 +77,23 @@ class AppearanceAndHubTest {
         val other = ThemePresetId.entries.first { it != preset }
         viewModel.setPreset(other)
         assertNull("a new preset drops the old flavour", dependencies.appearance.appearance.value.darkFlavorId)
+    }
+
+    @Test
+    @Config(qualifiers = "w411dp-h891dp")
+    fun aSizeAndColoursAreChosenOnTheScreen() {
+        compose.setContent { AppearanceScreen(dependencies) }
+        compose.waitForIdle()
+
+        compose.onNodeWithText("Compact").performClick()
+        compose.onNodeWithText("Nord").performScrollTo().performClick()
+        compose.waitForIdle()
+
+        val stored = dependencies.appearance.appearance.value
+        assertEquals(DernSize.Compact, stored.size)
+        assertEquals(ThemePresetId.Nord, stored.preset)
+        compose.onNodeWithText("Compact").assertIsSelected()
+        compose.onNodeWithText("Nord").assertIsSelected()
     }
 
     @Test

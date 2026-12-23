@@ -41,7 +41,7 @@ interface VaultsSource {
 
     /**
      * Every item of every vault, for the in-memory search: names, types,
-     * tags and URLs, never a field value.
+     * tags, URLs and user name, never a secret value.
      */
     suspend fun searchIndex(): List<SearchItemSummary>
 

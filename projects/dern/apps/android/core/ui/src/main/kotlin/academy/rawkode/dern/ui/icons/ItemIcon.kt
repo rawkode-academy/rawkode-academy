@@ -1,5 +1,6 @@
 package academy.rawkode.dern.ui.icons
 
+import academy.rawkode.dern.ui.theme.LocalDernMetrics
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -16,15 +17,10 @@ import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.compositeOver
-import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 
 /** The test tag of an item icon that shows a monogram. */
@@ -49,7 +45,7 @@ const val ITEM_ICON_IMAGE_TAG = "item-icon-image"
 fun ItemIcon(
     title: String,
     modifier: Modifier = Modifier,
-    size: Dp = 40.dp,
+    size: Dp = LocalDernMetrics.current.tile,
     kind: String? = null,
     iconKey: Any? = null,
     loadIcon: (suspend () -> ImageBitmap?)? = null,
@@ -105,37 +101,23 @@ fun ItemIcon(
     }
 }
 
-/**
- * A tile's container and content colours for [text], an item's kind or
- * title: the same every time, so a list is easier to scan. The hues are
- * spread out from the theme's primary colour.
- */
+/** The tile of an item type itself, always with its glyph: for choosing a type. */
 @Composable
-fun iconColors(text: String): Pair<Color, Color> {
-    val scheme = MaterialTheme.colorScheme
-    val dark = scheme.surface.luminance() < 0.5f
-    // The golden angle keeps each kind's hue well apart from its neighbours'.
-    val known = ITEM_KINDS.indexOf(text)
-    val step = if (known >= 0) known * 137.5f else text.lowercase().hashCode().mod(TINTS) * (360f / TINTS)
-    val hue = hueOf(scheme.primary) + step
-    val content = Color.hsl(hue % 360f, saturation = if (dark) 0.6f else 0.5f, lightness = if (dark) 0.88f else 0.25f)
-    val base = if (dark) scheme.surfaceContainerHigh else scheme.surface
-    return content.copy(alpha = if (dark) 0.22f else 0.2f).compositeOver(base) to content
+fun ItemKindTile(kind: String, modifier: Modifier = Modifier, size: Dp = LocalDernMetrics.current.tile) {
+    val (container, content) = iconColors(kind)
+    Box(
+        modifier = modifier.size(size).clip(RoundedCornerShape(percent = CORNER_PERCENT)).background(container),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(itemKindIcon(kind), contentDescription = null, tint = content, modifier = Modifier.size(size * GLYPH_FRACTION))
+    }
 }
-
-private fun hueOf(color: Color): Float {
-    val hsv = FloatArray(3)
-    android.graphics.Color.colorToHSV(color.toArgb(), hsv)
-    return hsv[0]
-}
-
-private const val TINTS = 8
 
 private val MonogramKinds = setOf("#Login", "#SsoLogin")
 
-private const val CORNER_PERCENT = 28
-private const val GLYPH_FRACTION = 0.55f
-private const val MONOGRAM_FRACTION = 0.42f
+private const val CORNER_PERCENT = 30
+private const val GLYPH_FRACTION = 0.5f
+private const val MONOGRAM_FRACTION = 0.43f
 private const val ICON_INSET_FRACTION = 6
 
 /** The first letter or digit of [title], upper-cased, or `?` when it has none. */

@@ -30,10 +30,11 @@ enum class ItemFilter(val label: String) {
 
 /**
  * One row of an item list: identifiers and what the row shows, never a
- * field value.
+ * secret value.
  *
  * @property vaultName the vault's name, shown when the list spans vaults.
  * @property site the host of its first web address, when it has one.
+ * @property username who it signs in as, when its type says so.
  * @property deletedAt when the item went to Trash, in Unix seconds.
  */
 data class ItemRow(
@@ -47,6 +48,7 @@ data class ItemRow(
     val needsRotation: Boolean,
     val deletedAt: Long?,
     val site: String? = null,
+    val username: String? = null,
 )
 
 /**
@@ -257,6 +259,7 @@ private fun ItemSummary.row(vault: String, vaultName: String?) = ItemRow(
     trashed = trashed,
     needsRotation = needsRotation,
     deletedAt = deletedAt?.toLong(),
+    username = username,
 )
 
 private fun VaultItemSummary.row() = item.row(vault, vaultName)
@@ -272,4 +275,5 @@ private fun SearchItemSummary.row(names: Map<String, String>) = ItemRow(
     needsRotation = false,
     deletedAt = null,
     site = siteName(urls),
+    username = username,
 )

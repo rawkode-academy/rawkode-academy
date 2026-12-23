@@ -13,8 +13,8 @@ import androidx.compose.ui.platform.LocalContext
 
 /**
  * Dern's Material 3 theme: the chosen preset and dark flavour, or the
- * wallpaper's Material You colours on Android 12 and later. Every screen and
- * every Dern dialog, sheet and menu is drawn inside it.
+ * wallpaper's Material You colours on Android 12 and later, at the chosen
+ * size. Every screen and every Dern dialog, sheet and menu is drawn inside it.
  */
 @Composable
 fun DernTheme(
@@ -28,8 +28,13 @@ fun DernTheme(
     }
     val context = LocalContext.current
     val palette = remember(appearance, dark, context) { resolvePalette(context, appearance, dark) }
-    CompositionLocalProvider(LocalDernSemanticColors provides palette.semantic) {
-        MaterialTheme(colorScheme = palette.scheme, typography = DernTypography, content = content)
+    val metrics = DernMetrics.of(appearance.size)
+    val typography = remember(metrics) { dernTypography(metrics) }
+    CompositionLocalProvider(
+        LocalDernSemanticColors provides palette.semantic,
+        LocalDernMetrics provides metrics,
+    ) {
+        MaterialTheme(colorScheme = palette.scheme, typography = typography, content = content)
     }
 }
 

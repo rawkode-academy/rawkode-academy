@@ -8,7 +8,8 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * The appearance the user chose, as stored: the wire names the Flutter app
- * wrote, read unchanged. `null` where nothing was chosen.
+ * wrote, read unchanged, and the size, which only this app has. `null`
+ * where nothing was chosen.
  */
 data class StoredAppearance(
     /** The theme preset (`materialYou`, `dern`, `catppuccin`, ...). */
@@ -17,6 +18,8 @@ data class StoredAppearance(
     val darkFlavor: String? = null,
     /** `system`, `light` or `dark`. */
     val themeMode: String? = null,
+    /** `default` or `compact`. */
+    val size: String? = null,
 )
 
 /**
@@ -54,6 +57,7 @@ class PreferencesStore(private val preferences: SharedPreferences) {
             .putOrRemove(THEME_PRESET, appearance.themePreset)
             .putOrRemove(DARK_FLAVOR, appearance.darkFlavor)
             .putOrRemove(THEME_MODE, appearance.themeMode)
+            .putOrRemove(SIZE, appearance.size)
             .apply()
         appearanceState.value = appearance
     }
@@ -78,6 +82,7 @@ class PreferencesStore(private val preferences: SharedPreferences) {
         themePreset = string(THEME_PRESET),
         darkFlavor = string(DARK_FLAVOR),
         themeMode = string(THEME_MODE),
+        size = string(SIZE),
     )
 
     /** A stored string, or `null` when it is missing or not a string. */
@@ -98,6 +103,7 @@ class PreferencesStore(private val preferences: SharedPreferences) {
         const val THEME_PRESET = "themePreset"
         const val DARK_FLAVOR = "darkFlavor"
         const val THEME_MODE = "themeMode"
+        const val SIZE = "size"
         const val SHOW_WEBSITE_ICONS_OPT_IN = "showWebsiteIconsOptIn"
         const val GENERATOR_PREFERENCES_JSON = "generatorPrefsJson"
         const val CONTACT_CARD_PREFERENCES_JSON = "contactCardPrefsJson"

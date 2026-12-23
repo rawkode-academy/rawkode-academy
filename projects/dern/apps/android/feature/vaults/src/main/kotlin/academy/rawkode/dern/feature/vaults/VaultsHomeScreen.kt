@@ -3,7 +3,6 @@ package academy.rawkode.dern.feature.vaults
 import academy.rawkode.dern.core.SearchItemSummary
 import academy.rawkode.dern.ui.components.DernRow
 import academy.rawkode.dern.ui.components.EmptyState
-import academy.rawkode.dern.ui.components.GroupGap
 import academy.rawkode.dern.ui.components.LocalShellBars
 import academy.rawkode.dern.ui.components.RowChevron
 import academy.rawkode.dern.ui.components.RowIcon
@@ -14,7 +13,6 @@ import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.reauthentication.ReauthenticationDialog
 import academy.rawkode.dern.ui.text.DernSearchField
 import academy.rawkode.dern.ui.window.DernDropdownMenu
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -260,7 +258,6 @@ private fun HomeList(
             LazyColumn(
                 modifier = Modifier.fillMaxSize().testTag(VaultsHomeTexts.HOME_LIST_TAG),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(GroupGap),
             ) {
                 homeSections(state, actions, websiteIcon)
             }
@@ -273,7 +270,6 @@ private fun SearchResults(state: VaultsHomeUiState, actions: VaultsHomeActions, 
     LazyColumn(
         modifier = Modifier.fillMaxSize().testTag(VaultsHomeTexts.SEARCH_RESULTS_TAG),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(GroupGap),
     ) {
         if (state.hits.isEmpty()) {
             item { EmptyState(icon = DernIcons.Search, title = VaultsHomeTexts.NO_HITS) }
@@ -415,7 +411,7 @@ private fun SearchItemRow(
         itemId = item.itemId,
         name = item.name,
         kind = item.kind,
-        subtitle = itemSubtitle(item.kind, siteName(item.urls), "Archived".takeIf { item.archived }),
+        subtitle = itemSubtitle(item.kind, item.username, siteName(item.urls), "Archived".takeIf { item.archived }),
         websiteIcon = websiteIcon,
         shape = shape,
         onClick = { onOpenItem(item.vault, item.itemId) },

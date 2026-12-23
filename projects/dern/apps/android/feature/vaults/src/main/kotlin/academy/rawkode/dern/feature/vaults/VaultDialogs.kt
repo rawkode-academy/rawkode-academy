@@ -4,6 +4,7 @@ import academy.rawkode.dern.core.AccountCheck
 import academy.rawkode.dern.data.PendingApproval
 import academy.rawkode.dern.ui.text.DernTextField
 import academy.rawkode.dern.ui.text.TechnicalTextField
+import academy.rawkode.dern.ui.theme.mono
 import academy.rawkode.dern.ui.window.DernAlertDialog
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -23,7 +24,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 
@@ -135,7 +135,7 @@ internal fun JoinVaultDialog(
                     Text("Root key fingerprint", style = MaterialTheme.typography.labelMedium)
                     Text(
                         owner.fingerprint,
-                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodyLarge.mono(),
                         modifier = Modifier.testTag(VaultDialogTexts.FINGERPRINT_TAG),
                     )
                     Text(
@@ -192,8 +192,7 @@ internal fun OwnerCodeDialog(
                     Text(VaultDialogTexts.CODE_COMPARE_TEXT)
                     Text(
                         text = approval.prompt.code,
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.headlineMedium.mono(),
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth().testTag(VaultDialogTexts.CODE_TAG),
                     )

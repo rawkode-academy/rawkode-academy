@@ -108,7 +108,7 @@ class VaultsHomeViewModel(
     private val mutableState = MutableStateFlow(VaultsHomeUiState())
     private val effects = Channel<VaultsEffect>(Channel.BUFFERED)
 
-    /** Every item's name, type, tags and URLs, read once per change; never field values. */
+    /** Every item's name, type, tags, URLs and user name, read once per change; never a secret value. */
     private var index: List<SearchItemSummary> = emptyList()
     private var locked = false
     private var shown = false

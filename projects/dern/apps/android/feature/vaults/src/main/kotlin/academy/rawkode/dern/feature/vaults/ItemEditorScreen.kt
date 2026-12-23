@@ -6,15 +6,12 @@ import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.ui.components.DernGroup
 import academy.rawkode.dern.ui.components.DernRow
 import academy.rawkode.dern.ui.components.EmptyState
-import academy.rawkode.dern.ui.components.GroupGap
-import academy.rawkode.dern.ui.components.RowIcon
 import academy.rawkode.dern.ui.components.ScreenBar
 import academy.rawkode.dern.ui.components.SectionHeader
 import academy.rawkode.dern.ui.components.SwitchRow
 import academy.rawkode.dern.ui.components.groupShape
 import academy.rawkode.dern.ui.icons.DernIcons
-import academy.rawkode.dern.ui.icons.iconColors
-import academy.rawkode.dern.ui.icons.itemKindIcon
+import academy.rawkode.dern.ui.icons.ItemKindTile
 import academy.rawkode.dern.ui.icons.itemKindLabel
 import academy.rawkode.dern.ui.navigation.LeaveGuard
 import academy.rawkode.dern.ui.text.DernTextField
@@ -241,7 +238,7 @@ private fun TypeAndName(state: ItemEditorUiState, actions: ItemEditorActions) {
                 title = itemKindLabel(state.kind),
                 subtitle = ItemEditorTexts.ITEM_TYPE,
                 onClick = if (state.isNew && state.types.size > 1) ({ choosing = true }) else null,
-                leading = { KindIcon(state.kind) },
+                leading = { ItemKindTile(state.kind) },
                 trailing = {
                     if (state.isNew && state.types.size > 1) {
                         Icon(DernIcons.ExpandMore, contentDescription = null)
@@ -268,12 +265,6 @@ private fun TypeAndName(state: ItemEditorUiState, actions: ItemEditorActions) {
     }
 }
 
-@Composable
-private fun KindIcon(kind: String) {
-    val (container, content) = iconColors(kind)
-    RowIcon(itemKindIcon(kind), container, content)
-}
-
 /** The types the vault defines, to choose a new item's from. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -281,7 +272,6 @@ private fun KindSheet(state: ItemEditorUiState, onChoose: (String) -> Unit, onDi
     DernBottomSheet(onDismissRequest = onDismiss) {
         LazyColumn(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(GroupGap),
         ) {
             item { SectionHeader(ItemEditorTexts.ITEM_TYPE) }
             itemsIndexed(state.types, key = { _, it -> it.kind }) { index, type ->
@@ -291,7 +281,7 @@ private fun KindSheet(state: ItemEditorUiState, onChoose: (String) -> Unit, onDi
                     shape = groupShape(index, state.types.size),
                     selected = type.kind == state.kind,
                     onClick = { onChoose(type.kind) },
-                    leading = { KindIcon(type.kind) },
+                    leading = { ItemKindTile(type.kind) },
                 )
             }
         }

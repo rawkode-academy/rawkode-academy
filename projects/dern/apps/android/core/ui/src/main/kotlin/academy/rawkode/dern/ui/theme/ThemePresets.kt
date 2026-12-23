@@ -77,4 +77,5 @@ data class DernAppearance(
     val preset: ThemePresetId = ThemePresetId.Default,
     val mode: DernThemeMode = DernThemeMode.System,
     val darkFlavorId: String? = null,
+    val size: DernSize = DernSize.Default,
 )

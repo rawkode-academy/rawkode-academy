@@ -43,6 +43,13 @@ class FieldLabelsTest {
         assertNull(siteName(emptyList()))
     }
 
+    @Test
+    fun aRowSaysWhoSignsInElseWhereElseWhatItIs() {
+        assertEquals("sam@example.com", itemSubtitle("#Login", "sam@example.com", "example.com"))
+        assertEquals("example.com · Work", itemSubtitle("#Login", null, "example.com", "Work", null))
+        assertEquals("Payment card", itemSubtitle("#CreditCard", null, null))
+    }
+
     private fun field(key: String) =
         DetailField(key = key, value = "value", secret = false, tier = FieldTier.PRIMARY, totp = false)
 }
