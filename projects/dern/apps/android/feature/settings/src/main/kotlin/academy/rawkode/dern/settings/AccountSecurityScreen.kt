@@ -41,7 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
 
-/** Text and tags of the Account & Security screen that tests and other screens refer to. */
+/** Text and tags of the account and security screens that tests and other screens refer to. */
 object AccountSecurityLabels {
     const val SCREENSHOTS = "Allow screenshots"
     const val SCREENSHOTS_SUBTITLE = "Also allows screen recording, in Dern's own window only, until Dern locks."
@@ -87,12 +87,21 @@ object AccountSecurityLabels {
         if (seconds % 60uL == 0uL) "${seconds / 60uL} min" else describeSeconds(seconds)
 }
 
+/** The three screens over one [AccountSecurityViewModel], each with one subject. */
+enum class AccountSecurityPage {
+    /** When Dern locks, how it unlocks, and what others may see of it. */
+    Locking,
+
+    /** Filling in other apps: the state of Android's and Chrome's settings, and the way to them. */
+    Autofill,
+
+    /** The account and its profiles, signing in again, the trust anchor and the Danger Zone entry. */
+    Account,
+}
+
 /**
- * Account & Security: the account and its profiles, signing in again, how
- * the keyring unlocks, auto-lock and privacy (screenshots, the idle
- * timeout, the clipboard expiry, Lock now), the trust anchor, the Danger
- * Zone entry, and the Autofill & Passkeys card, which refreshes on every
- * resume.
+ * One [page] of the account and security settings. The autofill status is
+ * read again on every resume.
  *
  * [onSwitchAccount] and [onSignInAgain] go to the unlocked shell, which
  * ends the session before an account switch and signs in again without
@@ -101,6 +110,7 @@ object AccountSecurityLabels {
 @Composable
 fun AccountSecurityScreen(
     dependencies: SettingsDependencies,
+    page: AccountSecurityPage,
     onSwitchAccount: (did: String) -> Unit,
     onSignInAgain: () -> Unit,
     onOpenPurge: () -> Unit,
@@ -122,14 +132,21 @@ fun AccountSecurityScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+            .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        AccountSection(state, viewModel, onSwitchAccount, onSignInAgain)
-        AutoLockSection(state, viewModel)
-        AutofillPasskeysCard(state.autofill, viewModel)
-        TrustAnchorSection(state, viewModel)
-        DangerZone(onOpenPurge)
+        when (page) {
+            AccountSecurityPage.Locking -> {
+                AutoLockSection(state, viewModel)
+                PrivacySection(state, viewModel)
+            }
+            AccountSecurityPage.Autofill -> AutofillPasskeysCard(state.autofill, viewModel)
+            AccountSecurityPage.Account -> {
+                AccountSection(state, viewModel, onSwitchAccount, onSignInAgain)
+                TrustAnchorSection(state, viewModel)
+                DangerZone(onOpenPurge)
+            }
+        }
     }
 
     Dialogs(state, viewModel)
@@ -144,7 +161,7 @@ private fun AccountSection(
 ) {
     val account = state.account
     val active = state.profiles.firstOrNull { it.active }
-    DernGroup(title = "Account") {
+    DernGroup {
         DernRow(
             title = active?.handle ?: account?.did ?: "—",
             subtitle = account?.did?.takeIf { active?.handle != null },
@@ -164,13 +181,6 @@ private fun AccountSection(
             subtitle = "If syncing stopped working",
             onClick = onSignInAgain,
             leading = { RowIcon(DernIcons.Login) },
-        )
-        DernRow(
-            title = AccountSecurityLabels.CHANGE_PROTECTION,
-            subtitle = "Passphrase or this device's screen lock",
-            enabled = state.reauthenticationMethod != null,
-            onClick = viewModel::onChangeProtection,
-            leading = { RowIcon(DernIcons.Fingerprint) },
         )
     }
     if (state.profiles.size > 1) {
@@ -203,7 +213,7 @@ private fun AccountSection(
 private fun AutoLockSection(state: AccountSecurityUiState, viewModel: AccountSecurityViewModel) {
     val grace = state.backgroundGraceSeconds
     val keeping = grace != null && grace > 0uL
-    DernGroup(title = "Locking") {
+    DernGroup {
         GroupPanel {
             Text("Lock after inactivity", style = MaterialTheme.typography.bodyLarge)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -240,11 +250,26 @@ private fun AutoLockSection(state: AccountSecurityUiState, viewModel: AccountSec
             icon = DernIcons.Schedule,
         )
         DernRow(
+            title = AccountSecurityLabels.CHANGE_PROTECTION,
+            subtitle = when (state.reauthenticationMethod) {
+                null -> null
+                ReauthenticationMethod.Passphrase -> "Now with a passphrase"
+                ReauthenticationMethod.DeviceKey -> "Now with this device's biometrics or screen lock"
+            },
+            enabled = state.reauthenticationMethod != null,
+            onClick = viewModel::onChangeProtection,
+            leading = { RowIcon(DernIcons.Fingerprint) },
+        )
+        DernRow(
             title = AccountSecurityLabels.LOCK_NOW,
             onClick = viewModel::lockNow,
             leading = { RowIcon(DernIcons.Lock) },
         )
     }
+}
+
+@Composable
+private fun PrivacySection(state: AccountSecurityUiState, viewModel: AccountSecurityViewModel) {
     DernGroup(title = "Privacy") {
         SwitchRow(
             title = AccountSecurityLabels.SCREENSHOTS,
@@ -325,7 +350,7 @@ private fun AutofillPasskeysCard(card: AutofillCardState?, viewModel: AccountSec
     }
     val channels = card?.chromeChannels.orEmpty()
     val needingSetup = channels.filter { it.mode != ChromeThirdPartyMode.ENABLED }
-    DernGroup(title = "Autofill", modifier = Modifier.testTag(AccountSecurityLabels.AUTOFILL_CARD_TAG)) {
+    DernGroup(modifier = Modifier.testTag(AccountSecurityLabels.AUTOFILL_CARD_TAG)) {
         GroupPanel {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 RowIcon(DernIcons.Password)

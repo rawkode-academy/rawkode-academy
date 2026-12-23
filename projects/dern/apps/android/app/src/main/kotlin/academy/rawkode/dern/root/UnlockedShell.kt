@@ -1,6 +1,7 @@
 package academy.rawkode.dern.root
 
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.settings.AccountSecurityPage
 import academy.rawkode.dern.settings.AccountSecurityScreen
 import academy.rawkode.dern.settings.AppearanceScreen
 import academy.rawkode.dern.settings.SettingsDependencies
@@ -357,8 +358,13 @@ internal fun SessionRouteScreen(
     val pane: @Composable (DernRoute) -> Unit = { paneRoute ->
         when (paneRoute) {
             DernRoute.Appearance -> AppearanceScreen(settings)
-            DernRoute.AccountSecurity -> AccountSecurityScreen(
+            DernRoute.Locking, DernRoute.Autofill, DernRoute.Account -> AccountSecurityScreen(
                 dependencies = settings,
+                page = when (paneRoute) {
+                    DernRoute.Locking -> AccountSecurityPage.Locking
+                    DernRoute.Autofill -> AccountSecurityPage.Autofill
+                    else -> AccountSecurityPage.Account
+                },
                 onSwitchAccount = actions.onSwitchAccount,
                 onSignInAgain = { actions.onSignInAgain?.invoke() },
                 onOpenPurge = { session.open(DernRoute.PdsPurge) },
@@ -368,7 +374,7 @@ internal fun SessionRouteScreen(
     }
     when (route) {
         DernRoute.Settings -> SettingsHubScreen(settings, onOpen = session::open, paneContent = pane)
-        DernRoute.Appearance, DernRoute.AccountSecurity -> pane(route)
+        DernRoute.Appearance, DernRoute.Locking, DernRoute.Autofill, DernRoute.Account -> pane(route)
         else -> routeContent(route, session)
     }
 }

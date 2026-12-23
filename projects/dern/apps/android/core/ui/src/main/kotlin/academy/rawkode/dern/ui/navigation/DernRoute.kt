@@ -39,8 +39,14 @@ sealed interface DernRoute {
     /** Settings: colour mode, theme presets and website icons. */
     data object Appearance : DernRoute
 
-    /** Settings: the account, the keyring's protection, auto-lock and privacy, autofill. */
-    data object AccountSecurity : DernRoute
+    /** Settings: when Dern locks, how it unlocks, and what others may see of it. */
+    data object Locking : DernRoute
+
+    /** Settings: filling in other apps and in browsers. */
+    data object Autofill : DernRoute
+
+    /** Settings: the account, its trust anchor, and deleting its Dern data. */
+    data object Account : DernRoute
 
     /** Settings: the passkeys Dern holds. */
     data object Passkeys : DernRoute
