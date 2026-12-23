@@ -17,7 +17,10 @@ impl Handler<GateRefs> for Extension {
                 return Ok(GateReply::Allow);
             }
             let mut context = slot_context(&spec, &action.viewer);
-            grant(&mut context, &action.rights);
+            grant(
+                &mut context,
+                &Held::new(&action.rights, &loaded.package.manifest),
+            );
             let mut env =
                 self.environment(&spec, &loaded, CallEntry::Gate, self.read_only_sql(&ctx));
             env.git = self.git(&ctx, &spec, &loaded, None);

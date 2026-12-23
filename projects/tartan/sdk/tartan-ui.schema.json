@@ -1639,6 +1639,17 @@
 			},
 			"description": "A page's content beside a narrower aside (details, properties); the aside moves under the content on narrow screens. On an entity's page the host adds the entity's panels to the aside."
 		},
+		"accessChanges": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["t", "ref", "base"],
+			"description": "Who gets or loses which permission in the repository when the commits `ref` adds to `base` land, worked out by the forge from tartan.cue. Shows nothing when nobody does.",
+			"properties": {
+				"t": { "const": "accessChanges" },
+				"ref": { "type": "string" },
+				"base": { "type": "string" }
+			}
+		},
 		"decisionLog": {
 			"type": "object",
 			"additionalProperties": false,
@@ -1871,6 +1882,9 @@
 				},
 				{
 					"$ref": "#/$defs/decisionLog"
+				},
+				{
+					"$ref": "#/$defs/accessChanges"
 				}
 			],
 			"description": "A tartan-ui@2 node, by its t."

@@ -125,6 +125,13 @@ export interface InstalledTool {
 	output: unknown;
 }
 
+/** What one commit changes about who may do what in a repository, compared with another. */
+export interface AccessDifference {
+	/** Whether the later commit's configuration is valid; while it is not, nothing changes. */
+	valid: boolean;
+	changes: { name: string; identity: string; gains: string[]; loses: string[] }[];
+}
+
 /** Direct path ownership using the currently applied project map, with up to ten examples. */
 export interface ProjectImpact {
 	sha: string;

@@ -76,14 +76,16 @@ auth: oidc: corp: {
 	name:      "Example Corp"
 }
 owners: ["corp:sub:248289761001", "did:plc:abcdefghijklmnopqrstuvwx"]
-readers: "owners"                       // the default: only owners read
-// readers: "signed_in"                 // anyone who can sign in reads everything
+readers: "owners"                       // the default: nobody else
+// readers: "signed_in"                 // anyone who can sign in
 // readers: ["corp:email:bob@example.com"]  // owners and these people read
 ```
 
-- With the default `"owners"`, only owners and participants can browse private repositories.
-- `"signed_in"` lets anyone who can sign in with a listed provider read every group, repository, issue and proof bundle. Membership of groups and repositories does not exist yet, so this is all or nothing.
+- With the default `"owners"`, the forge admits nobody else.
+- `"signed_in"` admits anyone who can sign in with a listed provider.
 - A list admits the people named.
+
+These lists are for the whole forge. Who may do more in one repository, and who sees it while it is private, is set in that repository: see [Repository access](/access/).
 
 Prefer `sub` references: an email can be reassigned at a provider. Owners and readers change only when the forge restarts with a new configuration. At startup the forge logs the read mode in force and each owner reference.
 
@@ -92,6 +94,7 @@ Prefer `sub` references: an email can be reassigned at a provider. Owners and re
 | Caller | May |
 | --- | --- |
 | Anonymous | Browse groups and public repositories, including code and read-only extension views. |
+| Somebody a repository's `access` names | What their [permissions](/access/#permissions) allow, in that repository. |
 | An owner | Read, write (extension tools and actions) and administer (groups, repositories, placements, subscribers). |
 | A participant | Read, and call the extension tools and actions declared `participate`, such as opening issues and commenting, within a rate limit ([Deploying](/deploying/#owners-readers-and-participants)). The web UI shows them the controls they may use and says so. |
 | A reader | Read only. The web UI hides its write controls and says so. |

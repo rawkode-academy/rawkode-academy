@@ -1,0 +1,94 @@
+---
+title: Repository access
+description: Let other people push branches, open pull requests or run a repository, with roles, groups and permissions in tartan.cue.
+sidebar:
+  order: 6.45
+---
+
+A repository says in its own `tartan.cue` who else may do what in it. You name the roles, choose what each may do and give them to people or groups. Nobody gets anything until the file names them, and there is no other place to set it.
+
+```cue
+package tartan
+
+access: {
+	roles: {
+		contributor: permissions: ["branches.push", "pulls.open", "builds.read"]
+		moderator: permissions: ["issues.manage", "pulls.manage"]
+		admin: permissions: ["*"]
+	}
+	groups: {
+		friends: {members: ["alice", "bob"], roles: ["contributor"]}
+		triage: {members: ["bob"], roles: ["moderator"], permissions: ["builds.run"]}
+	}
+	users: {
+		alice: identity: "corp:sub:248289761001"
+		bob: identity:   "corp:sub:248289761002"
+		carol: {identity: "corp:sub:248289761003", roles: ["admin"]}
+	}
+}
+```
+
+- `users` gives each person a name for this file and their [identity reference](/identity/#owners-and-readers).
+- `groups` lists `members` by those names.
+- `roles` are named sets of permissions. Tartan has none of its own, so `contributor` is only a name.
+- Groups and users take `roles`, `permissions` or both. A person has everything that any of them gives. Nothing takes a permission away.
+
+It is ordinary CUE, so several repositories can import the same people and roles from a module.
+
+Only `main` counts, and only once the forge has [applied it](/configuration/#when-it-applies). A role, member or permission that doesn't exist, or one identity under two names, makes the configuration invalid, and the last valid one stays in force. A project's `tartan.cue` can't set `access`.
+
+## Invite somebody
+
+1. Ask them to sign in to the forge once and open **Settings**. Under **Join a repository** they copy a line such as `alice: identity: "corp:sub:248289761001"`.
+2. Add the line below `access: users:` and give them a role, or add their name to a group.
+3. Land the change on `main`.
+
+They can use the repository as soon as the configuration applies. To remove somebody, delete their line. Their next push is refused at once, and everything else stops within 30 seconds.
+
+## Permissions
+
+| Permission | Lets them |
+| --- | --- |
+| `repository.read` | see a private repository. Every other permission includes it |
+| `branches.push` | create, move and delete branches, but never `main` |
+| `tags.push` | create, move and delete tags |
+| `images.push` | push [container images](/images/) |
+| `builds.read` | see [builds](/cuenv-build/) and their logs |
+| `builds.run` | start, rerun and cancel builds, and approve one for a commit from another repository |
+| `builds.trusted` | have CI trust what they push ([below](#what-ci-does-with-their-branches)), and push branches that are mirrored |
+| `access.change` | land a change to `access` |
+| `pulls.open` | open pull requests for branches here |
+| `pulls.manage` | edit, close and reopen anybody's pull request |
+| `pulls.land` | land pull requests |
+| `issues.manage` | change, close and move anybody's issue |
+| `releases.publish` | write and publish releases |
+| `mirrors.manage` | see mirrors and make their deploy keys |
+| `*` | do everything in the repository |
+
+`pulls.*` stands for every permission of one extension. An extension that declares none has `<extension>.write`, such as `kanban.write`, for everything that changes it. [Extensions](/extensions/#permissions) says how to declare them.
+
+Nobody needs a permission to open an issue or comment on a public repository, where the forge lets [participants](/deploying/#owners-readers-and-participants) do that.
+
+## What stays with the forge's owners
+
+The owners in the [deployment configuration](/identity/#owners-and-readers) can do everything in every repository, whatever `access` says. Only they create repositories, push straight to `main` and pause CI.
+
+Everybody else's work reaches `main` through a [pull request](/pulls/), whatever their permissions. A push that includes one ref they may not move is refused as a whole, and `git push` shows why.
+
+## Changes to access
+
+A pull request that changes `access` says at its top who gets or loses which permission. The forge compares the evaluated configurations, so this also shows what a new version of an imported module changes. Landing it needs `access.change` as well as `pulls.land`.
+
+A token or an agent never has `access.change`, even one that acts for an owner. So once a repository has an `access`, tokens can't push to its `main` either. Push from a `tt` session, or open a pull request and land it in the browser.
+
+## What CI does with their branches
+
+CI runs a branch pushed with `branches.push` without waiting for approval. Unless its author also has `builds.trusted`, the run gets no deployment login and no secrets, and the images it builds are never published. This holds for the branch until it is deleted, even if somebody else pushes to it later.
+
+A branch that is [mirrored](/mirrors/) can start CI on the other Git host, with that host's secrets. So pushing one needs `builds.trusted`. Choose the branches to copy in the Mirrors settings before you invite anybody.
+
+## Private repositories
+
+A `private: true` repository is visible to the forge's owners and the people its `access` names. Everybody else, the forge's `readers` and `participants` included, gets the same answer as for a repository that doesn't exist.
+
+If the forge's `readers` don't include somebody, they can use the repository in the browser and with `tt`, and find it by its address. They can't make access tokens or connect an agent, and listings don't show it to them.

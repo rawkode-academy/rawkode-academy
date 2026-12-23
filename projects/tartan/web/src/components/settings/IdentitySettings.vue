@@ -12,10 +12,12 @@ import { css } from "styled-system/css";
 import { field } from "styled-system/recipes";
 import { Alert, Avatar, Badge, Button, Field } from "../ds";
 import { client, loadAccount } from "../../lib/client.ts";
+import { accessLine } from "../../lib/access.ts";
 import { signedIn } from "../../lib/account.ts";
 import { type OutcomeDetails, problemText } from "../../lib/signin.ts";
 import { notify } from "../../lib/toast.ts";
 import type { AccountIdentity, AuthProviders } from "../../lib/types.ts";
+import CopyButton from "../ui/CopyButton.vue";
 import Icon from "../ui/Icon.vue";
 import Id from "../ui/Id.vue";
 import { panel } from "./panel.ts";
@@ -103,6 +105,14 @@ const styles = {
 	}),
 	link: css({ display: "flex", gap: "2", alignItems: "flex-start", flexWrap: { base: "wrap", sm: "nowrap" } }),
 	grow: css({ flex: "1 1 14rem", minW: 0 }),
+	line: css({
+		display: "flex",
+		alignItems: "center",
+		justifyContent: "space-between",
+		gap: "3",
+		mt: "3",
+		"& code": { fontFamily: "mono", fontSize: "xs", overflowWrap: "anywhere", minW: 0 },
+	}),
 	code: css({ "& code": { fontSize: "xs" } }),
 };
 </script>
@@ -149,6 +159,21 @@ const styles = {
 					<p :class="panel.help">An access token or operator path made this account.</p>
 				</li>
 			</ul>
+
+			<template v-if="oidc[0]">
+				<div :class="panel.divider" />
+				<div :class="styles.heading">Join a repository</div>
+				<div :class="panel.body" data-access-line>
+					<p :class="[panel.text, styles.code]">
+						Send this line to an owner of the repository. They add it to <code>access: users:</code> in its
+						<code>tartan.cue</code> and give you a role there.
+					</p>
+					<div :class="styles.line">
+						<code>{{ accessLine(signedIn, oidc[0]) }}</code>
+						<CopyButton :text="accessLine(signedIn, oidc[0])" label="Copy the line" />
+					</div>
+				</div>
+			</template>
 
 			<div :class="panel.divider" />
 			<div :class="styles.heading">ATProto account</div>

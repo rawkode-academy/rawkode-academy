@@ -16,7 +16,7 @@ echo "$TARTAN_TOKEN" | docker login forge.example.com -u tartan --password-stdin
 docker push forge.example.com/acme/api:v1
 ```
 
-Pushing needs the rights a Git push needs, and pulling the rights a Git fetch needs, with the same tokens: a token limited to some repositories reaches only their images. Anyone may pull a public repository's images without logging in.
+Pushing needs the [`images.push`](/access/#permissions) permission, and pulling the rights a Git fetch needs, with the same tokens: a token limited to some repositories reaches only their images. Anyone may pull a public repository's images without logging in.
 
 `GET /v2/` with no credential answers 401 with a Basic challenge, so clients send the credential they were given at login. Pulls of CUE modules and public images need none.
 

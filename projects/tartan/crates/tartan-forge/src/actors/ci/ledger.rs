@@ -116,13 +116,51 @@ fn runs_ci(ref_name: &str) -> bool {
         || is_approved_proposal(ref_name)
 }
 
-/// How far a run for `ref_name` is trusted.
-fn push_trust_tier(ref_name: &str) -> &'static str {
-    if ref_name.starts_with(PROPOSALS) {
+/// How far a run for `ref_name` is trusted, which is not at all once somebody whose work CI must
+/// not trust has pushed there (`marked`). What reaches the default branch was let in by somebody
+/// who may land it.
+fn push_trust_tier(ref_name: &str, marked: bool) -> &'static str {
+    if ref_name.starts_with(PROPOSALS) || marked && ref_name != CONFIG_BRANCH {
         UNTRUSTED_TIER
     } else {
         DEFAULT_TRUST_TIER
     }
+}
+
+/// What a `ref.updated` does to the mark of a ref that CI must not trust. It stays from the
+/// first push by somebody without `builds.trusted` until the ref is deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefMark {
+    Set,
+    Clear,
+    Keep,
+}
+
+impl RefMark {
+    fn of(update: &serde_json::Value) -> Self {
+        if update["new"].as_str().is_some_and(is_zero_sha) {
+            Self::Clear
+        } else if update["trusted"] == false {
+            Self::Set
+        } else {
+            Self::Keep
+        }
+    }
+
+    fn then(self, next: Self) -> Self {
+        if next == Self::Keep { self } else { next }
+    }
+}
+
+/// Whether somebody whose work CI must not trust pushed to `ref_name` since it was created.
+async fn is_marked(tx: &SqliteTransaction, ref_name: &str) -> Result<bool> {
+    let found = tx
+        .execute(
+            "SELECT 1 FROM ci_untrusted_refs WHERE ref_name = ?",
+            Some(vec![param_text(ref_name)]),
+        )
+        .await?;
+    Ok(!found.rows.is_empty())
 }
 
 /// The runs a push or a deletion leaves behind.
@@ -140,8 +178,9 @@ const FALLBACK_PIPELINES: &[&str] = &[DEFAULT_PIPELINE_NAME];
 const DEFAULT_POLICY_REVISION: &str = "v1";
 /// Default trust tier stored on runs.
 const DEFAULT_TRUST_TIER: &str = "standard";
-/// Trust tier of runs for commits from other repositories. What they build is not published.
-const UNTRUSTED_TIER: &str = "untrusted";
+/// Trust tier of runs for commits from other repositories, and from people without
+/// `builds.trusted`. What they build is not published.
+pub const UNTRUSTED_TIER: &str = "untrusted";
 
 /// Per-repository CI ledger actor (keyed by immutable `repo_id`).
 #[derive(Debug)]
@@ -155,6 +194,9 @@ pub struct CiLedger {
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS ci_run_snapshots_backfilled (
         id INTEGER PRIMARY KEY CHECK (id = 1)
+    );
+    CREATE TABLE IF NOT EXISTS ci_untrusted_refs (
+        ref_name TEXT PRIMARY KEY
     );
     CREATE TABLE IF NOT EXISTS ci_ingest_cursor (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1193,6 +1235,8 @@ impl CiLedger {
                         }
                     });
 
+                    let marked = is_marked(&tx, &input.ref_name).await?;
+                    let trust_tier = push_trust_tier(&input.ref_name, marked);
                     let now = now_ms();
                     // Check existing ci_checks head_seq for out-of-order protection.
                     let check_row = tx
@@ -1239,7 +1283,7 @@ impl CiLedger {
                                 param_text(DEFAULT_POLICY_REVISION),
                                 param_text(runner_image.as_str()),
                                 param_text(cuenv_pin.as_str()),
-                                param_text(push_trust_tier(&input.ref_name)),
+                                param_text(trust_tier),
                                 param_integer(i64::try_from(deadline_secs)?),
                                 param_integer(now),
                                 param_integer(now),
@@ -1337,7 +1381,7 @@ impl CiLedger {
                             param_text(DEFAULT_POLICY_REVISION),
                             param_text(runner_image.as_str()),
                             param_text(cuenv_pin.as_str()),
-                            param_text(push_trust_tier(&input.ref_name)),
+                            param_text(trust_tier),
                             param_integer(i64::try_from(deadline_secs)?),
                             param_integer(now),
                             param_integer(now),
@@ -1609,6 +1653,48 @@ impl CiLedger {
         Ok(())
     }
 
+    /// Keeps, in the order of the repository's log, which refs CI must not trust.
+    async fn mark_ref(&self, ctx: &Ctx<Self>, ref_name: &str, mark: RefMark) -> Result<()> {
+        let statement = match mark {
+            RefMark::Clear => "DELETE FROM ci_untrusted_refs WHERE ref_name = ?",
+            RefMark::Set => "INSERT OR IGNORE INTO ci_untrusted_refs (ref_name) VALUES (?)",
+            RefMark::Keep => return Ok(()),
+        };
+        ctx.sql()
+            .execute(statement, Some(vec![param_text(ref_name)]))
+            .await?;
+        Ok(())
+    }
+
+    /// What pushes to `ref_name` that the ledger has yet to read make of its mark.
+    async fn unread_mark(&self, ctx: &Ctx<Self>, ref_name: &str) -> Result<RefMark> {
+        let read = ctx
+            .sql()
+            .query(
+                "SELECT last_repo_event_seq FROM ci_ingest_cursor WHERE id = 1",
+                None,
+            )
+            .await?;
+        let mut after = match read.rows.first() {
+            Some(row) => u64::try_from(integer(row, 0)?)?,
+            None => 0,
+        };
+        let repo = repo_handle(&ctx.client()?, &self.repo_id, self.pool(ctx))?;
+        let mut mark = RefMark::Keep;
+        loop {
+            let events = repo.send(ReadEvents { after, limit: 500 }).await?;
+            let Some(last) = events.last() else {
+                return Ok(mark);
+            };
+            after = last.seq;
+            for event in &events {
+                if event.kind == "ref.updated" && event.data["ref_name"] == ref_name {
+                    mark = mark.then(RefMark::of(&event.data));
+                }
+            }
+        }
+    }
+
     async fn reconcile_repo_events(&self, ctx: &Ctx<Self>) -> Result<(u32, u32)> {
         let Ok(client) = ctx.client() else {
             return Ok((0, 0));
@@ -1663,18 +1749,20 @@ impl CiLedger {
             for envelope in &events {
                 scanned += 1;
                 cursor = cursor.max(envelope.seq);
-                if !allowed || envelope.kind != "ref.updated" {
+                if envelope.kind != "ref.updated" {
                     continue;
                 }
                 let Some(ref_name) = envelope.data.get("ref_name").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                if !runs_ci(ref_name) {
-                    continue;
-                }
                 let Some(new_sha) = envelope.data.get("new").and_then(|v| v.as_str()) else {
                     continue;
                 };
+                self.mark_ref(ctx, ref_name, RefMark::of(&envelope.data))
+                    .await?;
+                if !allowed || !runs_ci(ref_name) {
+                    continue;
+                }
                 let deleted = is_zero_sha(new_sha);
                 let old_sha = envelope
                     .data
@@ -3247,14 +3335,13 @@ impl Handler<ManualDispatchCi> for CiLedger {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(DEFAULT_POLICY_REVISION)
                 .to_owned();
-            let trust_tier = action
+            let unread = self.unread_mark(&ctx, &ref_name).await?;
+            let asked_tier = action
                 .trust_tier
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .filter(|_| !ref_name.starts_with(PROPOSALS))
-                .unwrap_or_else(|| push_trust_tier(&ref_name))
-                .to_owned();
+                .map(str::to_owned);
             let runner_image = Self::configured_runner_image();
             let cuenv_pin = Self::configured_cuenv_pin();
             let repo_id = self.repo_id.clone();
@@ -3277,6 +3364,15 @@ impl Handler<ManualDispatchCi> for CiLedger {
                         return Ok((DispatchCiReply::Existing(detail), false));
                     }
 
+                    let marked = match unread {
+                        RefMark::Set => true,
+                        RefMark::Clear => false,
+                        RefMark::Keep => is_marked(&tx, &ref_name).await?,
+                    };
+                    let own_tier = push_trust_tier(&ref_name, marked);
+                    let trust_tier = asked_tier
+                        .filter(|_| own_tier != UNTRUSTED_TIER)
+                        .unwrap_or_else(|| own_tier.to_owned());
                     let now = now_ms();
                     let run_id = format!("run_{}", ulid::Ulid::new().to_string().to_lowercase());
                     let attempt_id =
@@ -4228,8 +4324,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        CiAttemptView, MAX_RUNNER_EVENTS_BYTES, Pipelines, generate_lease_token, is_task_output,
-        keep_within, push_trust_tier, runs_ci,
+        CiAttemptView, MAX_RUNNER_EVENTS_BYTES, Pipelines, RefMark, generate_lease_token,
+        is_task_output, keep_within, push_trust_tier, runs_ci,
     };
 
     #[test]
@@ -4244,11 +4340,34 @@ mod tests {
             ("refs/notes/commits", false, "standard"),
         ] {
             assert_eq!(
-                (runs_ci(name), push_trust_tier(name)),
+                (runs_ci(name), push_trust_tier(name, false)),
                 (runs, tier),
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_ref_stays_untrusted_until_it_is_deleted() {
+        let update = |new: &str, trusted: Option<bool>| {
+            let mut data = serde_json::json!({"new": new});
+            if let Some(trusted) = trusted {
+                data["trusted"] = trusted.into();
+            }
+            RefMark::of(&data)
+        };
+        let (sha, zero) = ("a".repeat(40), "0".repeat(40));
+        let after = |updates: &[RefMark]| updates.iter().fold(RefMark::Keep, |m, u| m.then(*u));
+        let (theirs, ours) = (update(&sha, Some(false)), update(&sha, None));
+        let gone = update(&zero, Some(false));
+        assert_eq!(after(&[ours]), RefMark::Keep);
+        assert_eq!(after(&[theirs, ours]), RefMark::Set);
+        assert_eq!(after(&[theirs, gone, ours]), RefMark::Clear);
+        assert_eq!(after(&[theirs, gone, theirs]), RefMark::Set);
+
+        assert_eq!(push_trust_tier("refs/heads/fix", true), "untrusted");
+        assert_eq!(push_trust_tier("refs/tags/v1", true), "untrusted");
+        assert_eq!(push_trust_tier("refs/heads/main", true), "standard");
     }
 
     fn output(line: &str) -> serde_json::Value {

@@ -453,7 +453,11 @@ async fn contributions_need_no_web_change(forge: &Forge) {
     assert_eq!(context["contribution"], "home");
     assert_eq!(context["route"], r#"{"tab":"overview"}"#);
     assert_eq!(context["path"], Value::Null, "repo.tab provides no path");
-    assert_eq!(context["rights"], "read,participate,write,admin");
+    assert_eq!(
+        context["rights"],
+        "read,participate,write,admin,branches.push,builds.read,builds.run,builds.trusted,images.push,\
+         repository.read,tags.push"
+    );
     assert_eq!(context["props"], r#"{"x":1}"#);
     let (status, _) = forge
         .post(&format!("{base}/render/home"), json!({"route": "a/b"}))

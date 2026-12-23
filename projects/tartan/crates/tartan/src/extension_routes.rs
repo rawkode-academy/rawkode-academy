@@ -10,7 +10,7 @@ use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tartan_extensions::contributions::{Right, SlotKind, SlotScope};
-use tartan_extensions::{Contributes, SLOT_CATALOGUE};
+use tartan_extensions::{Contributes, Held, SLOT_CATALOGUE};
 use tartan_forge::{
     Act, Badges, CallReply, CallTool, InstallationInfo, InstallationQuery, ListInstallations,
     ListPackages, NodeInfo, PackageInfo, PackageQuery, ProjectInfo, Render, ViewContext,
@@ -103,6 +103,15 @@ async fn installed_manifest(
     Ok(Some(manifest))
 }
 
+/// What somebody with `rights` ([`Principal::told`]) may do in the extension of `manifest`.
+fn held(rights: &[String], installation: &InstallationInfo, manifest: &Value) -> Held {
+    let declared = manifest["access"]
+        .as_object()
+        .into_iter()
+        .flat_map(|all| all.keys());
+    Held::of(rights, &installation.extension_id, declared)
+}
+
 fn pin_of(installation: &InstallationInfo) -> String {
     format!("{}.{}", installation.installation_id, installation.digest)
 }
@@ -188,7 +197,7 @@ pub(crate) async fn tools(
     project: Option<ProjectInfo>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let Json(installations) = list_on_repo(state, repo, project).await?;
-    let level = Right::level(&principal.rights.names());
+    let rights = principal.told();
     let mut result = Vec::new();
     for installation in installations {
         let Some(manifest) = installed_manifest(state, &installation).await? else {
@@ -197,13 +206,14 @@ pub(crate) async fn tools(
         let Some(tools) = manifest["contributes"]["tools"].as_array() else {
             continue;
         };
+        let held = held(&rights, &installation, &manifest);
         for tool in tools {
             let access = Right::tool_access(tool);
             let granted = tool["name"]
                 .as_str()
                 .and_then(|name| grant_for(principal, repo, &installation, name))
                 .is_some_and(|grant| grant.pin == pin_of(&installation));
-            if access <= level || granted {
+            if held.allows(access, &Contributes::tool_allow(tool)) || granted {
                 result.push(json!({
                     "extension": installation.extension_id,
                     "version": installation.version,
@@ -345,15 +355,11 @@ pub(crate) async fn call_extension(
         ));
     }
     // The extension actor runs a tool only when its declared access is within the caller's
-    // rights: someone who may only read calls `read` tools, run read-only, and a participant
-    // also `participate` tools (design D4, *Rights*).
+    // rights, or they have one of the permissions it allows: someone who may only read calls
+    // `read` tools, run read-only, and a participant also `participate` tools (design D4,
+    // *Rights*).
     let viewer = principal.caller();
-    let rights: Vec<String> = principal
-        .rights
-        .names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let rights = principal.told();
     let installation = repo_handle(&state.client, &repo.id, repo.pool.clone())?
         .send(InstallationQuery {
             project: project.to_owned(),
@@ -487,8 +493,8 @@ pub(crate) async fn call_extension(
 pub(crate) struct ContributionsView {
     /// The slot catalogue the slots are from.
     catalogue: &'static str,
-    /// The caller's rights.
-    rights: Vec<&'static str>,
+    /// The caller's rights and permissions in the repository.
+    rights: Vec<String>,
     /// Pages and slot contributions.
     contributions: Vec<ContributionView>,
     /// Actions the caller may run.
@@ -557,12 +563,7 @@ pub(crate) async fn contributions_on_repo(
     project: Option<ProjectInfo>,
 ) -> Result<Json<ContributionsView>, ApiError> {
     let Json(installations) = list_on_repo(state, repo, project).await?;
-    let rights: Vec<String> = principal
-        .rights
-        .names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let rights = principal.told();
     // Each installation has its own actor. Bound the number of concurrent badge
     // calls while retaining the installation order used for tabs and aliases.
     let read = async |installation: InstallationInfo| -> Result<_, ApiError> {
@@ -578,7 +579,7 @@ pub(crate) async fn contributions_on_repo(
                 return Ok(None);
             }
         };
-        let badges = if contributes.has_badges() && Right::set(&rights).contains(&Right::Read) {
+        let badges = if contributes.has_badges() && principal.rights.read {
             let reply = extension_handle(
                 &state.client,
                 &installation.installation_id,
@@ -610,26 +611,36 @@ pub(crate) async fn contributions_on_repo(
             .as_str()
             .unwrap_or(&installation.extension_id)
             .to_owned();
-        Ok(Some((installation, name, contributes, badges)))
+        Ok(Some(Installed {
+            held: held(&rights, &installation, &manifest),
+            installation,
+            name,
+            contributes,
+            badges,
+        }))
     };
     let mut results = stream::iter(installations).map(read).buffered(4);
     let mut installed = Vec::new();
     while let Some(result) = results.next().await {
         installed.extend(result?);
     }
-    Ok(Json(merge_contributions(
-        principal.rights.names(),
-        &installed,
-    )))
+    Ok(Json(merge_contributions(principal.told(), &installed)))
 }
 
-/// Merges installations' contributions, keeping what `rights` allow; each entry is an
-/// installation, the extension's name, its contributions and its badge values.
-pub(crate) fn merge_contributions(
-    rights: Vec<&'static str>,
-    installed: &[(InstallationInfo, String, Contributes, Value)],
-) -> ContributionsView {
-    let held = Right::set(&rights);
+/// An installation, with what the caller may do in it.
+struct Installed {
+    installation: InstallationInfo,
+    /// The extension's name.
+    name: String,
+    held: Held,
+    contributes: Contributes,
+    /// The values of its badges, by name.
+    badges: Value,
+}
+
+/// Merges installations' contributions, keeping what the caller may use; `rights` is what the
+/// view says they have.
+fn merge_contributions(rights: Vec<String>, installed: &[Installed]) -> ContributionsView {
     let mut view = ContributionsView {
         catalogue: SLOT_CATALOGUE,
         rights,
@@ -637,13 +648,20 @@ pub(crate) fn merge_contributions(
         actions: Vec::new(),
         commands: Vec::new(),
     };
-    for (installation, name, contributes, badges) in installed {
+    for Installed {
+        installation,
+        name,
+        held,
+        contributes,
+        badges,
+    } in installed
+    {
         let extension = &installation.extension_id;
         for slot in &contributes.slots {
             let Ok(parsed) = tartan_extensions::contributions::Slot::parse(&slot.slot) else {
                 continue;
             };
-            if parsed.spec.scope != SlotScope::Repo || !held.contains(&slot.right) {
+            if parsed.spec.scope != SlotScope::Repo || !held.allows(slot.right, &slot.allow) {
                 continue;
             }
             let page = slot
@@ -672,7 +690,7 @@ pub(crate) fn merge_contributions(
             });
         }
         for action in &contributes.actions {
-            if !held.contains(&action.right) {
+            if !held.allows(action.right, &action.allow) {
                 continue;
             }
             view.actions.push(ActionView {
@@ -686,7 +704,7 @@ pub(crate) fn merge_contributions(
         }
         for command in &contributes.commands {
             let right = contributes.command_right(command);
-            if !held.contains(&right) {
+            if !held.allows(right, contributes.command_allow(command)) {
                 continue;
             }
             view.commands.push(CommandView {
@@ -708,13 +726,11 @@ mod tests {
 
     use super::*;
 
-    fn installed(
-        id: &str,
-        contributes: Value,
-        badges: Value,
-    ) -> (InstallationInfo, String, Contributes, Value) {
-        (
-            InstallationInfo {
+    fn installed(rights: &[&str], id: &str, contributes: Value, badges: Value) -> Installed {
+        let declared = ["arrange".to_owned()];
+        Installed {
+            held: Held::of(rights, id, declared.iter()),
+            installation: InstallationInfo {
                 installation_id: format!("{id}-inst"),
                 extension_id: id.to_owned(),
                 version: "1.0.0".to_owned(),
@@ -722,15 +738,16 @@ mod tests {
                 revision: 1,
                 project: String::new(),
             },
-            id.to_uppercase(),
-            Contributes::parse(Some(&contributes)).expect("valid"),
+            name: id.to_uppercase(),
+            contributes: Contributes::parse(Some(&contributes)).expect("valid"),
             badges,
-        )
+        }
     }
 
-    fn fixture() -> Vec<(InstallationInfo, String, Contributes, Value)> {
-        vec![
+    fn seen(rights: &[&str]) -> ContributionsView {
+        let installed = [
             installed(
+                rights,
                 "kanban.example",
                 json!({
                     "pages": [{"id": "board", "route": "boards/:board?", "title": "Boards"}],
@@ -739,25 +756,28 @@ mod tests {
                         {"slot": "settings.repo", "id": "settings", "right": "admin"},
                         {"slot": "org.dashboard.widget", "id": "org-widget"},
                     ],
-                    "actions": [{"id": "move", "invalidates": ["board"]},
+                    "actions": [{"id": "move", "invalidates": ["board"], "allow": ["arrange"]},
                                 {"id": "reset", "right": "admin"}],
                     "commands": [{"id": "new", "title": "New", "action": "move"}],
                 }),
                 json!({"open": 3}),
             ),
             installed(
+                rights,
                 "issues.example",
                 json!({
                     "slots": [{"slot": "entity.panel:issue", "id": "panel", "render": "panel"}],
                 }),
                 Value::Null,
             ),
-        ]
+        ];
+        let rights = rights.iter().map(|right| (*right).to_owned()).collect();
+        merge_contributions(rights, &installed)
     }
 
     #[test]
     fn a_reader_sees_read_contributions_only() {
-        let view = merge_contributions(vec!["read"], &fixture());
+        let view = seen(&["read"]);
         let ids: Vec<&str> = view.contributions.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -779,14 +799,17 @@ mod tests {
 
     #[test]
     fn a_writer_gets_actions_and_commands_and_an_owner_everything() {
-        let writer = merge_contributions(vec!["read", "write"], &fixture());
+        let writer = seen(&["read", "write"]);
         let actions: Vec<&str> = writer.actions.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(actions, vec!["move"]);
         assert_eq!(writer.commands.len(), 1);
-        let owner = merge_contributions(vec!["read", "write", "admin"], &fixture());
+        let arranges = seen(&["read", "kanban.arrange"]);
+        assert_eq!((arranges.actions.len(), arranges.commands.len()), (1, 1));
+        assert_eq!(seen(&["read", "issues.arrange"]).actions.len(), 0);
+        let owner = seen(&["read", "write", "admin"]);
         assert_eq!(owner.contributions.len(), 3);
         assert_eq!(owner.actions.len(), 2);
-        let none = merge_contributions(vec![], &fixture());
+        let none = seen(&[]);
         assert!(none.contributions.is_empty() && none.actions.is_empty());
         assert_eq!(none.catalogue, SLOT_CATALOGUE);
     }

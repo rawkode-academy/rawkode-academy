@@ -8,7 +8,7 @@ package releases
 // An installation of Releases on a repository or a project.
 #Extension: {
 	id:       "releases.tartan.rawkode.academy"
-	version:  "0.1.1"
+	version:  "0.2.0"
 	settings: #Settings
 }
 

@@ -252,6 +252,11 @@ export interface ComposeNode {
 }
 
 export interface DecisionStatusDef { value: string; label: string; tone?: Tone }
+export interface AccessChangesNode {
+	t: "accessChanges";
+	ref: string;
+	base: string;
+}
 export interface DecisionLogNode {
 	t: "decisionLog";
 	title: string;
@@ -301,7 +306,8 @@ export type UiNode =
 	| NavNode
 	| SplitNode
 	| ComposeNode
-	| DecisionLogNode;
+	| DecisionLogNode
+	| AccessChangesNode;
 
 export type NodeType = UiNode["t"];
 export type NodeOf<T extends NodeType> = Extract<UiNode, { t: T }>;
@@ -349,6 +355,7 @@ const NODE_TYPE_SET = {
 	split: 1,
 	compose: 1,
 	decisionLog: 1,
+	accessChanges: 1,
 } satisfies Record<NodeType, 1>;
 export const NODE_TYPES = Object.keys(NODE_TYPE_SET) as NodeType[];
 

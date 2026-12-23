@@ -358,13 +358,18 @@ pub async fn account(base: &str, devnet: &Devnet, who: &str) -> String {
 /// A CLI session for the account `who` names (see [`account`]), through the `tt login`
 /// hand-off's identity actions.
 pub async fn cli_session(forge: &Forge, who: &str) -> String {
+    cli_session_at(&forge.base, &forge.identity.devnet, &forge.client, who).await
+}
+
+/// [`cli_session`] through the gateway at `base`.
+pub async fn cli_session_at(base: &str, devnet: &Devnet, client: &Client, who: &str) -> String {
     use base64::Engine as _;
     use sha2::Digest as _;
-    let account = account(&forge.base, &forge.identity.devnet, who).await;
+    let account = account(base, devnet, who).await;
     let verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7_u8; 32]);
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(Sha256::digest(verifier.as_bytes()));
-    let identity = identity_handle(&forge.client).expect("identity");
+    let identity = identity_handle(client).expect("identity");
     let code = identity
         .send(tartan_identity_api::IssueCliCode {
             account,

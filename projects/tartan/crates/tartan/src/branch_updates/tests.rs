@@ -83,17 +83,26 @@ impl Host {
             message: Some("Add letters (#1)\n\nBoth of them.".into()),
             delete_source: false,
             principal: "acct_1".into(),
+            rights: Vec::new(),
             at_ms: 1_800_000_000_500,
         }
     }
 
     async fn run(&self, update: &BranchUpdate) -> BranchOutcome {
+        self.run_with(update, None).await
+    }
+
+    async fn run_with(
+        &self,
+        update: &BranchUpdate,
+        rule: Option<&dyn LandingRule>,
+    ) -> BranchOutcome {
         let copy = Copy {
             dir: self.dir.path().join("copy.git"),
             url: path(&self.dir.path().join("host.git")),
             headers: Vec::new(),
         };
-        copy.run(update).await.expect("the update runs")
+        copy.run(update, rule).await.expect("the update runs")
     }
 }
 
@@ -170,6 +179,57 @@ async fn a_squash_is_one_commit_with_the_given_message() {
         host.git(&["ls-tree", "--name-only", "main"], "host.git"),
         "a.txt\nb.txt\nbase.txt\nc.txt"
     );
+}
+
+/// Refuses what changes `guarded/list.txt`, as the rule about `access` reads files.
+struct Guarded;
+
+#[async_trait]
+impl LandingRule for Guarded {
+    async fn refusal(
+        &self,
+        before: &dyn ConfigSource,
+        after: &dyn ConfigSource,
+    ) -> Result<Option<String>> {
+        assert_eq!(after.list("missing").await?, None);
+        assert_eq!(after.read("guarded").await?, None, "a directory is no file");
+        let names = after.list("").await?.expect("the root").into_iter();
+        let guarded = names.filter(|entry| entry.is_dir).map(|entry| entry.name);
+        assert_eq!(guarded.collect::<Vec<_>>(), ["guarded"]);
+        let (old, new) = (
+            before.read("guarded/list.txt").await?,
+            after.read("guarded/list.txt").await?,
+        );
+        Ok((old != new).then(|| "guarded".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn a_rule_sees_what_would_land_and_may_refuse_it() {
+    let host = Host::new();
+    std::fs::create_dir(host.dir.path().join("work/guarded")).expect("directory");
+    host.advance_main("guarded/list.txt", "ada\n");
+    // The branch is behind and does not have the file; what lands on the target does.
+    for strategy in [BranchStrategy::Squash, BranchStrategy::Rebase] {
+        let main = host.tip("main");
+        let outcome = host.run_with(&host.update(strategy), Some(&Guarded)).await;
+        assert_eq!(code(&outcome), None, "{outcome:?}");
+        host.git(&["update-ref", "refs/heads/main", &main], "host.git");
+    }
+    host.work(&["checkout", "--quiet", "topic"]);
+    host.work(&["rebase", "--quiet", "main"]);
+    host.commit("guarded/list.txt", "ada\neve\n", "add eve");
+    host.push("topic");
+    let main = host.tip("main");
+    for strategy in [
+        BranchStrategy::Squash,
+        BranchStrategy::Rebase,
+        BranchStrategy::FastForward,
+    ] {
+        let outcome = host.run_with(&host.update(strategy), Some(&Guarded)).await;
+        assert!(code(&outcome).is_some(), "{outcome:?}");
+        assert_eq!(host.tip("main"), main);
+    }
 }
 
 #[tokio::test]
@@ -269,6 +329,7 @@ async fn a_tag_is_created_once_and_never_moved() {
         commit: host.tip("main"),
         message: Some("web 1.0.0".into()),
         principal: "acct_1".into(),
+        rights: Vec::new(),
         at_ms: 1_800_000_000_500,
     };
     let created = copy.tag(&tag).await.expect("runs");

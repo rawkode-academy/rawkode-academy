@@ -8,12 +8,13 @@
 //! a long push is not cut off. Cookies are dropped and credentials are never logged.
 //!
 //! A client that presents a Tartan access token or CLI session (as the Basic password, the way
-//! Git sends credentials, or as a bearer) is a person: the gateway checks their rights on the
-//! repository (write to push, read to fetch) and the token's repository limits, then forwards
+//! Git sends credentials, or as a bearer) is a person: the gateway checks what they may do in the
+//! repository (push branches or tags, or read it) and the token's repository limits, then forwards
 //! with the forge's own Git host credential and names the account in `X-Walgit-Principal`, so
 //! the Git host records who pushed. The Git host must list the forge's credential among its
-//! `trusted_forwarders`. A person's push is put to the extensions that gate ref updates before
-//! any of it is forwarded (see [`crate::push_gate`]). The Git host's configured token is forwarded unchanged.
+//! `trusted_forwarders`. A person's push is put to the forge's rules, and to the extensions that
+//! gate ref updates, before any of it is forwarded (see [`crate::push_gate`]). The name says when
+//! CI must not trust what they push. The Git host's configured token is forwarded unchanged.
 
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -23,7 +24,8 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use tartan_forge::{NodePath, git_host_forwarding_token, git_host_url};
+use tartan_config::access::{BRANCHES_PUSH, BUILDS_TRUSTED, TAGS_PUSH};
+use tartan_forge::{NodeInfo, NodePath, forwarded_pusher, git_host_forwarding_token, git_host_url};
 use tartan_identity_api::{CLI_SESSION_PREFIX, TOKEN_PREFIX};
 
 use crate::access::{Principal, PrincipalKind};
@@ -129,19 +131,24 @@ pub(crate) enum Refusal {
     Challenge(&'static str),
     /// A valid credential without the rights the request needs.
     Forbidden(&'static str),
+    /// A valid credential of somebody who may not know that the repository exists.
+    Unknown,
     /// The check itself failed.
     Failed(Box<Response>),
 }
 
-/// Who a request for the repository at `path` is from, when it presents a Tartan credential
-/// (an access token, a CLI session or an MCP Git token): the principal, once their rights admit
-/// the request (`write` to push, else read). `Ok(None)` when it presents no Tartan credential.
+/// What pushing to a repository's Git takes, any of them; [`push_gate`] then looks at each ref.
+pub(crate) const PUSH: [&str; 2] = [BRANCHES_PUSH, TAGS_PUSH];
+
+/// Who a request for `repo` is from, when it presents a Tartan credential (an access token, a
+/// CLI session or an MCP Git token): the principal as it is there, once it may read, or change
+/// things with any of the permissions `write` names. `Ok(None)` when it presents no Tartan
+/// credential.
 pub(crate) async fn tartan_person(
     state: &GatewayState,
     headers: &HeaderMap,
-    path: &NodePath,
-    repo_id: &str,
-    write: bool,
+    repo: &NodeInfo,
+    write: Option<&[&str]>,
 ) -> Result<Option<Principal>, Refusal> {
     if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
         return Err(Refusal::Challenge("ambiguous credentials"));
@@ -150,10 +157,11 @@ pub(crate) async fn tartan_person(
         return Ok(None);
     };
     if secret.starts_with("tartan_oauth_") {
-        return crate::mcp_oauth::git(state, &secret, path, repo_id, write)
-            .await
-            .map(Some)
-            .map_err(|error| Refusal::Failed(Box::new(error.into_response())));
+        let principal =
+            crate::mcp_oauth::git(state, &secret, &repo.path, &repo.id, write.is_some())
+                .await
+                .map_err(|error| Refusal::Failed(Box::new(error.into_response())))?;
+        return admitted(state, &principal, repo, write).await.map(Some);
     }
     if !secret.starts_with(TOKEN_PREFIX) && !secret.starts_with(CLI_SESSION_PREFIX) {
         return Ok(None);
@@ -167,38 +175,46 @@ pub(crate) async fn tartan_person(
         repos: Some(repos), ..
     } = &principal.kind
     {
-        let segments: Vec<&str> = path.segments().iter().map(|s| s.as_str()).collect();
+        let segments: Vec<&str> = repo.path.segments().iter().map(|s| s.as_str()).collect();
         if !repos_cover(repos, &segments) {
             return Err(Refusal::Forbidden(
                 "this token is limited to other repositories",
             ));
         }
     }
-    let allowed = if write {
-        principal.rights.write
-    } else {
-        principal.rights.read
+    admitted(state, &principal, repo, write).await.map(Some)
+}
+
+/// `principal` as it is in `repo`, once it may do what [`tartan_person`] was asked for.
+async fn admitted(
+    state: &GatewayState,
+    principal: &Principal,
+    repo: &NodeInfo,
+    write: Option<&[&str]>,
+) -> Result<Principal, Refusal> {
+    let here = match crate::repo_rights::in_repo(state, principal, repo).await {
+        Ok(Some(here)) => here,
+        Ok(None) => return Err(Refusal::Unknown),
+        Err(error) => return Err(Refusal::Failed(Box::new(error.into_response()))),
     };
-    if !allowed {
-        return Err(Refusal::Forbidden(if write {
-            "you may not push to this repository"
-        } else {
-            "you may not read this repository"
-        }));
+    match write {
+        Some(permissions) if !here.may(permissions) => {
+            Err(Refusal::Forbidden("you may not push to this repository"))
+        }
+        None if !here.rights.read => Err(Refusal::Forbidden("you may not read this repository")),
+        _ => Ok(here),
     }
-    Ok(Some(principal))
 }
 
 /// Who a Git request is from, when it is a Tartan person, once their rights on
-/// `path` admit the request. `Ok(None)` for any other credential, which is forwarded unchanged.
+/// `repo` admit the request. `Ok(None)` for any other credential, which is forwarded unchanged.
 async fn person(
     state: &GatewayState,
     headers: &HeaderMap,
-    path: &NodePath,
-    repo_id: &str,
+    repo: &NodeInfo,
     push: bool,
 ) -> Result<Option<Principal>, Box<Response>> {
-    tartan_person(state, headers, path, repo_id, push)
+    tartan_person(state, headers, repo, push.then_some(&PUSH))
         .await
         .map_err(|refusal| {
             Box::new(match refusal {
@@ -206,6 +222,7 @@ async fn person(
                 Refusal::Forbidden(message) => {
                     (StatusCode::FORBIDDEN, format!("{message}\n")).into_response()
                 }
+                Refusal::Unknown => not_found(),
                 Refusal::Failed(response) => *response,
             })
         })
@@ -229,7 +246,7 @@ pub(crate) async fn git_smart_http(
         Err(error) => return error.into_response(),
     };
     let push = is_push(suffix, request.uri().query());
-    let pusher = match person(&state, request.headers(), &path, &repo.id, push).await {
+    let pusher = match person(&state, request.headers(), &repo, push).await {
         Ok(person) => person,
         Err(response) => return *response,
     };
@@ -308,9 +325,10 @@ pub(crate) async fn git_smart_http(
             }
             Err(error) => return crate::ApiError::Unavailable(error).into_response(),
         };
+        let trusted = !push || pusher.permissions.allow(BUILDS_TRUSTED);
         let (Ok(authorization), Ok(principal)) = (
             header::HeaderValue::from_str(&format!("Bearer {token}")),
-            header::HeaderValue::from_str(&pusher.account),
+            header::HeaderValue::from_str(&forwarded_pusher(&pusher.account, trusted)),
         ) else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };

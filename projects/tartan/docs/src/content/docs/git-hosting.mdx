@@ -17,7 +17,7 @@ Push with your own access token (Settings, Access tokens; it needs `write`), as 
 git -c http.extraHeader="Authorization: Bearer $TARTAN_TOKEN" push http://127.0.0.1:8080/acme/api.git main
 ```
 
-The gateway checks the token: pushing needs write on the forge, fetching needs read, and a token limited to some repositories reaches only those. It then forwards the request with the forge's own Git host token and names your account in `X-Walgit-Principal`, so walgit records you as the pusher: every `push.accepted` and `ref.updated` event, and the repository's Activity, carry your account. walgit must trust the forge's token to name people, with its principal in `server.auth.trusted_forwarders`:
+The gateway checks the token: pushing needs the [permissions](/access/#permissions) for the branches and tags it moves, fetching a private repository needs to be let into it, and a token limited to some repositories reaches only those. It then forwards the request with the forge's own Git host token and names your account in `X-Walgit-Principal`, so walgit records you as the pusher: every `push.accepted` and `ref.updated` event, and the repository's Activity, carry your account. walgit must trust the forge's token to name people, with its principal in `server.auth.trusted_forwarders`:
 
 ```toml
 [server.auth]

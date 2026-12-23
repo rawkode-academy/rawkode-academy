@@ -3,7 +3,7 @@
 //!
 //! An image's name is a repository's path, optionally followed by sub-names: `acme/api` and
 //! `acme/api/worker` both belong to the repository `acme/api`. Pulling needs the rights a Git
-//! fetch of the repository needs, pushing the rights a Git push needs, checked with the same
+//! fetch of the repository needs, pushing the `images.push` permission, checked with the same
 //! credentials ([`crate::git_proxy::tartan_person`]): a Tartan access token, CLI session or
 //! MCP Git token, sent as the Basic password (`docker login -u <anything> --password-stdin`) or
 //! as a bearer. A public repository's images can be pulled with no credential.
@@ -30,6 +30,7 @@ use futures_util::StreamExt;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, WriteMultipart};
 use sha2::{Digest, Sha256};
+use tartan_config::access::IMAGES_PUSH;
 use tartan_forge::{
     ListOciTags, NodeInfo, NodeKind, NodePath, OciBlobQuery, PutOciManifest, PutOciManifestReply,
     RecordOciBlob, ResolveOciManifest, repo_handle,
@@ -95,7 +96,7 @@ async fn image(state: &GatewayState, full: &str) -> Result<Image, RegistryError>
     Err(RegistryError::name_unknown(full))
 }
 
-/// The account a request acts as on `image`, once its rights admit it (`write` to push).
+/// The account a request acts as on `image`, once its rights admit it (`images.push` to push).
 /// `None` for an anonymous pull of a public repository's image.
 async fn authorize(
     state: &GatewayState,
@@ -127,9 +128,9 @@ async fn authorize(
             RegistryError::denied("only a CI attempt's grant may push to a ci/ image")
         });
     }
+    let images: &[&str] = &[IMAGES_PUSH];
     let person =
-        crate::git_proxy::tartan_person(state, headers, &image.repo.path, &image.repo.id, write)
-            .await;
+        crate::git_proxy::tartan_person(state, headers, &image.repo, write.then_some(images)).await;
     match person {
         Ok(Some(person)) => Ok(Some(person.account)),
         Ok(None) if write => Err(RegistryError::unauthorized(
@@ -146,6 +147,7 @@ async fn authorize(
         }
         Err(Refusal::Challenge(message)) => Err(RegistryError::unauthorized(message)),
         Err(Refusal::Forbidden(message)) => Err(RegistryError::denied(message)),
+        Err(Refusal::Unknown) => Err(RegistryError::name_unknown(&image.full)),
         Err(Refusal::Failed(response)) => {
             let status = response.status();
             if status == StatusCode::FORBIDDEN {

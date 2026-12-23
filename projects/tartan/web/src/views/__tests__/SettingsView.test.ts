@@ -59,12 +59,12 @@ test("an owner may give a token every scope", async () => {
 	expect(scopes).toEqual(["read", "write", "admin"]);
 });
 
-test("a non-owner is offered only the read scope", async () => {
+test("a non-owner is offered the scopes some repository may allow", async () => {
 	as(sampleReader());
 	const { wrapper } = await mountAt("/-/settings");
 	const scopes = wrapper.findAll("[data-scopes] input").map((i) => (i.element as HTMLInputElement).value);
-	expect(scopes).toEqual(["read"]);
-	expect(wrapper.text()).toContain("a token can only read too");
+	expect(scopes).toEqual(["read", "write"]);
+	expect(wrapper.text()).toContain("at most what you can do there");
 });
 
 test("the account card shows the provider identity and the linked ATProto account", async () => {
@@ -74,6 +74,8 @@ test("the account card shows the provider identity and the linked ATProto accoun
 	const card = wrapper.find("[data-identities]");
 	expect(card.text()).toContain("acct_01jdzx3v6q8k9m2n4p5r7sa1ce");
 	expect(card.find("[data-oidc-identity]").text()).toContain("alice@devnet.test");
+	expect(card.find("[data-access-line] code").exists()).toBe(true);
+	expect(card.find("[data-access-line]").text()).toMatch(/alice\S*: identity: "\S+:sub:\S+"/);
 	expect(card.find("[data-atproto-identity]").text()).toContain("@alice.test");
 	await card.find("[data-unlink]").trigger("click");
 	await settle();

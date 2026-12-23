@@ -13,9 +13,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
+use tartan_config::access::BUILDS_TRUSTED;
+use tartan_config::{ConfigSource, DirEntry};
 use tartan_forge::{
-    BranchOutcome, BranchStrategy, BranchUpdate, BranchUpdater, CiApproval, PROPOSALS, RefusalCode,
-    RemoteFetch, TagCreation, git_host_forwarding_token, git_host_url,
+    BranchOutcome, BranchStrategy, BranchUpdate, BranchUpdater, CiApproval, LandingRule, PROPOSALS,
+    RefusalCode, RemoteFetch, TagCreation, forwarded_pusher, git_host_forwarding_token,
+    git_host_url,
 };
 use tokio::io::AsyncWriteExt as _;
 
@@ -107,16 +110,22 @@ impl GitBranchUpdater {
 #[async_trait]
 impl BranchUpdater for GitBranchUpdater {
     #[tracing::instrument(name = "branch_update.run", skip_all, fields(owner, name, target = %update.target))]
-    async fn run(&self, owner: &str, name: &str, update: &BranchUpdate) -> Result<BranchOutcome> {
-        let copy = self.copy(owner, name, &update.principal)?;
+    async fn run(
+        &self,
+        owner: &str,
+        name: &str,
+        update: &BranchUpdate,
+        rule: Option<&dyn LandingRule>,
+    ) -> Result<BranchOutcome> {
+        let copy = self.copy(owner, name, &pusher(&update.principal, &update.rights))?;
         let lock = self.lock(&format!("{owner}/{name}"));
         let _running = lock.lock().await;
-        copy.run(update).await
+        copy.run(update, rule).await
     }
 
     #[tracing::instrument(name = "branch_update.tag", skip_all, fields(owner, name, tag = %tag.name))]
     async fn tag(&self, owner: &str, name: &str, tag: &TagCreation) -> Result<BranchOutcome> {
-        let copy = self.copy(owner, name, &tag.principal)?;
+        let copy = self.copy(owner, name, &pusher(&tag.principal, &tag.rights))?;
         let lock = self.lock(&format!("{owner}/{name}"));
         let _running = lock.lock().await;
         copy.tag(tag).await
@@ -149,6 +158,53 @@ impl BranchUpdater for GitBranchUpdater {
         let lock = self.lock(&format!("{owner}/{name}"));
         let _running = lock.lock().await;
         copy.approve(approval).await
+    }
+}
+
+/// The name to push under: that of `account`, marked unless its `rights` have CI trust it.
+fn pusher(account: &str, rights: &[String]) -> String {
+    let trusted = rights.iter().any(|right| right == BUILDS_TRUSTED);
+    forwarded_pusher(account, trusted)
+}
+
+/// The files of one commit in a [`Copy`].
+struct Files<'a> {
+    copy: &'a Copy,
+    commit: &'a str,
+}
+
+#[async_trait]
+impl ConfigSource for Files<'_> {
+    async fn list(&self, dir: &str) -> Result<Option<Vec<DirEntry>>> {
+        let tree = format!("{}:{dir}", self.commit);
+        let kind = self.copy.git(&["cat-file", "-t", &tree], None).await?;
+        if kind.code != Some(0) || kind.line() != "tree" {
+            return Ok(None);
+        }
+        let listed = self.copy.git(&["ls-tree", "-z", &tree], None).await?;
+        ensure!(listed.code == Some(0), "could not list {dir:?}");
+        let entries = String::from_utf8_lossy(&listed.stdout)
+            .split_terminator('\0')
+            .filter_map(|entry| {
+                let (about, name) = entry.split_once('\t')?;
+                Some(DirEntry {
+                    name: name.to_owned(),
+                    is_dir: about.split(' ').nth(1) == Some("tree"),
+                })
+            })
+            .collect();
+        Ok(Some(entries))
+    }
+
+    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        let blob = format!("{}:{path}", self.commit);
+        let found = self.copy.git(&["cat-file", "-t", &blob], None).await?;
+        if found.code != Some(0) || found.line() != "blob" {
+            return Ok(None);
+        }
+        let read = self.copy.git(&["cat-file", "blob", &blob], None).await?;
+        ensure!(read.code == Some(0), "could not read {path:?}");
+        Ok(Some(read.stdout))
     }
 }
 
@@ -293,6 +349,11 @@ impl Copy {
         Ok(tips)
     }
 
+    /// The files at `commit`, which the copy has.
+    fn at<'a>(&'a self, commit: &'a str) -> Files<'a> {
+        Files { copy: self, commit }
+    }
+
     async fn has_commit(&self, sha: &str) -> Result<bool> {
         let found = self
             .git(&["cat-file", "-e", &format!("{sha}^{{commit}}")], None)
@@ -311,7 +372,11 @@ impl Copy {
         }
     }
 
-    async fn run(&self, update: &BranchUpdate) -> Result<BranchOutcome> {
+    async fn run(
+        &self,
+        update: &BranchUpdate,
+        rule: Option<&dyn LandingRule>,
+    ) -> Result<BranchOutcome> {
         self.open().await?;
         let tips = self.tips(update).await?;
         let target_moved = || {
@@ -361,6 +426,12 @@ impl Copy {
         }
         if tips.source.as_deref() != Some(&update.expected_source) {
             return Ok(source_moved());
+        }
+        if let Some(rule) = rule {
+            let (before, after) = (self.at(&update.expected_target), self.at(&to));
+            if let Some(why) = rule.refusal(&before, &after).await? {
+                return Ok(refused(RefusalCode::Refused, why));
+            }
         }
 
         let target_lease = format!(

@@ -20,8 +20,9 @@ use ipnet::IpNet;
 use rivetkit::client::Client;
 use sha2::{Digest, Sha256};
 use tartan_atproto::resolver::VerifyingResolver;
+use tartan_config::access::{BUILDS_READ, BUILDS_RUN, Permissions};
 use tartan_config::deployment::{IdentityRef, Readers, matches_any};
-use tartan_forge::{Caller, Clock, identity_handle};
+use tartan_forge::{Caller, Clock, NodeKind, identity_handle};
 use tartan_identity_api::{
     Authenticate, Authenticated, CLI_SESSION_PREFIX, Credential, CredentialKind, SessionKind,
     TOKEN_PREFIX, TokenScope, ToolGrant,
@@ -31,6 +32,7 @@ use crate::ApiError;
 use crate::client_ip::{RateLimiter, client_address};
 use crate::gateway::GatewayState;
 use crate::oidc::OidcProviders;
+use crate::repo_rights::{self, Reach};
 use crate::settings::{PublicUrl, WebClient};
 use crate::tree_routes::{self, ParsedTreeTarget, Resource, TreeTarget};
 
@@ -271,10 +273,12 @@ impl Access {
     pub(crate) fn principal(&self, authenticated: Authenticated) -> Principal {
         let account_rights = self.rights_of(&authenticated.references);
         let owner = self.is_owner(&authenticated.references);
-        let (kind, rights) = match authenticated.credential {
-            Credential::Session { id, kind, .. } => {
-                (PrincipalKind::Session { id, kind }, account_rights)
-            }
+        let (kind, rights, reach) = match authenticated.credential {
+            Credential::Session { id, kind, .. } => (
+                PrincipalKind::Session { id, kind },
+                account_rights,
+                Reach::FULL,
+            ),
             Credential::Token {
                 id,
                 scopes,
@@ -292,6 +296,10 @@ impl Access {
                         tool_grant,
                     },
                     account_rights.within(&scopes),
+                    Reach {
+                        read: scopes.contains(&TokenScope::Read),
+                        change: scopes.contains(&TokenScope::Write),
+                    },
                 )
             }
         };
@@ -303,6 +311,8 @@ impl Access {
             kind,
             rights,
             owner,
+            reach,
+            permissions: Permissions::default(),
         }
     }
 
@@ -521,6 +531,10 @@ pub struct Principal {
     pub rights: Rights,
     /// Whether the account is an owner.
     pub owner: bool,
+    /// What the credential may be used for.
+    pub reach: Reach,
+    /// What it may do in the repository of the request; none outside one.
+    pub permissions: Permissions,
 }
 
 impl Principal {
@@ -643,6 +657,8 @@ pub enum RouteClass {
     Read,
     /// Extension `tool` and `act` calls.
     Write,
+    /// What takes this permission of [`tartan_config::access`] in the repository.
+    Permission(&'static str),
     /// Forge administration.
     Admin,
 }
@@ -683,15 +699,16 @@ pub fn tree_class(method: &Method, target: Option<&TreeTarget>, rights: Rights) 
     let limited = rights.read && !rights.write;
     match target.map(|target| &target.resource) {
         Some(Resource::Recheck(_)) => RouteClass::Recheck,
-        // Moving an issue closes it and opens another: a write, as Issues' own tools check.
+        // Issues' own tools check who may move an issue.
+        Some(Resource::MoveIssue(_)) if !is_get && limited => RouteClass::Read,
         Some(Resource::MoveIssue(_)) if !is_get => RouteClass::Write,
-        // Manual CI dispatch, rerun, and cancel require writer rights on the repository.
         Some(Resource::CiDispatch | Resource::CiRerun(_) | Resource::CiCancel(_)) if !is_get => {
-            RouteClass::Write
+            RouteClass::Permission(BUILDS_RUN)
         }
-        // CI runs and their attempts are for the repository's members (writers), as is the
-        // Cuenv Build extension that shows them; advisory checks stay readable.
-        Some(Resource::CiRuns | Resource::CiRun(_)) if is_get => RouteClass::Write,
+        // Advisory checks stay readable to whoever reads the repository.
+        Some(Resource::CiRuns | Resource::CiRun(_)) if is_get => {
+            RouteClass::Permission(BUILDS_READ)
+        }
         Some(Resource::ExtensionCall { call, .. }) if !is_get => {
             let admitted = call == "render"
                 || (call == "tools" && limited)
@@ -763,8 +780,6 @@ pub async fn authenticate(
             None => (None, false),
         },
     };
-    let principal = found;
-
     let path = request
         .extensions()
         .get::<MatchedPath>()
@@ -782,6 +797,34 @@ pub async fn authenticate(
     } else {
         None
     };
+    // From here on the principal is what it is in the repository the request names. One that may
+    // not know of the repository is answered as for a path that names nothing.
+    let mut hidden = false;
+    let mut principal = found;
+    if let Some(caller) = &principal
+        && let Some(target) = &target
+        && !matches!(target.resource, Resource::Recheck(_))
+        && let Some(path) = &target.path
+    {
+        let here = if caller.owner {
+            Some(caller.as_owner())
+        } else {
+            match state.tree.resolve(&state.client, path).await {
+                Ok(Some(node)) if node.kind == NodeKind::Repo => {
+                    match repo_rights::in_repo(&state, caller, &node).await {
+                        Ok(here) => {
+                            hidden = here.is_none();
+                            here
+                        }
+                        Err(error) => return error.into_response(),
+                    }
+                }
+                Ok(_) => None,
+                Err(error) => return error.into_response(),
+            }
+        };
+        principal = here.or(principal);
+    }
     // A reader's or participant's tool call is admitted here; the extension actor runs it only
     // when the manifest declares the tool's access within the caller's rights.
     // A session without forge read access can still browse the public tree.
@@ -811,9 +854,11 @@ pub async fn authenticate(
             _ => None,
         };
         let is_get = method == Method::GET || method == Method::HEAD;
-        let admitted = tree
-            && matches!(class, RouteClass::Read | RouteClass::Write)
-            && (if is_get {
+        let admitted =
+            tree && matches!(
+                class,
+                RouteClass::Read | RouteClass::Write | RouteClass::Permission(_)
+            ) && (if is_get {
                 call.is_none()
             } else {
                 matches!(call, Some("tools" | "render"))
@@ -841,6 +886,8 @@ pub async fn authenticate(
             kind: PrincipalKind::Guest,
             rights,
             owner: false,
+            reach: Reach::READING,
+            permissions: Permissions::default(),
         })
     } else {
         principal
@@ -888,6 +935,7 @@ pub async fn authenticate(
         RouteClass::Recheck => true,
         RouteClass::Read => rights.read,
         RouteClass::Write => rights.write,
+        RouteClass::Permission(permission) => principal.permissions.allow(permission),
         RouteClass::Admin => rights.admin,
     };
     if !allowed {
@@ -895,12 +943,17 @@ pub async fn authenticate(
             RouteClass::Sessions | RouteClass::Tokens if principal.session_id().is_none() => {
                 "only a browser or CLI session may do this, not an access token"
             }
-            RouteClass::Write | RouteClass::Admin if rights.participate => {
-                "participants may open issues and comment; only forge owners can make other changes"
+            RouteClass::Permission(permission) if rights.read => {
+                return forbidden(&format!("this needs the {permission} permission"));
             }
-            RouteClass::Write | RouteClass::Admin if rights.read => {
-                "read-only: only forge owners can make changes until membership exists"
+            RouteClass::Write if rights.participate => {
+                "you may open issues and comment here; other changes need a permission that the \
+                 repository's access gives"
             }
+            RouteClass::Write if rights.read => {
+                "read-only: changes need a permission that the repository's access gives"
+            }
+            RouteClass::Admin if rights.read => "only forge owners can do this",
             _ => "this forge is private; ask an owner for access",
         };
         return forbidden(message);
@@ -929,7 +982,9 @@ pub async fn authenticate(
         }
     }
     if tree {
-        request.extensions_mut().insert(ParsedTreeTarget(target));
+        request
+            .extensions_mut()
+            .insert(ParsedTreeTarget { target, hidden });
     }
     request
         .extensions_mut()
@@ -1088,23 +1143,23 @@ mod tests {
         assert_eq!(class(&get, "/-/api/tree/a/-/unknown"), RouteClass::Read);
         assert_eq!(
             class(&post, "/-/api/tree/acme/app/-/ci/dispatch"),
-            RouteClass::Write
+            RouteClass::Permission(BUILDS_RUN)
         );
         assert_eq!(
             class(&post, "/-/api/tree/acme/app/-/ci/runs/run_1/rerun"),
-            RouteClass::Write
+            RouteClass::Permission(BUILDS_RUN)
         );
         assert_eq!(
             class(&post, "/-/api/tree/acme/app/-/ci/runs/run_1/cancel"),
-            RouteClass::Write
+            RouteClass::Permission(BUILDS_RUN)
         );
         assert_eq!(
             class(&get, "/-/api/tree/acme/app/-/ci/runs"),
-            RouteClass::Write
+            RouteClass::Permission(BUILDS_READ)
         );
         assert_eq!(
             class(&get, "/-/api/tree/acme/app/-/ci/runs/run_1"),
-            RouteClass::Write
+            RouteClass::Permission(BUILDS_READ)
         );
         assert_eq!(
             class(&get, "/-/api/tree/acme/app/-/ci/checks"),

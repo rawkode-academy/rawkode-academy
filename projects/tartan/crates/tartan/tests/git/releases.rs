@@ -15,7 +15,7 @@ const ID: &str = "releases.tartan.rawkode.academy";
 const REPO: &str = "/-/api/tree/acme/shipping/-";
 const WEB: &str = "/-/api/tree/acme/shipping/-/projects/web";
 const CONFIG: &str = r#"package tartan
-extensions: "releases.tartan.rawkode.academy": {version: "0.1.1", settings: {}}
+extensions: "releases.tartan.rawkode.academy": {version: "0.2.0", settings: {}}
 "#;
 
 impl World<'_> {
@@ -82,7 +82,7 @@ pub(super) async fn releases(
     modules.publish(&package, &package.manifest.raw, None).await;
     let report = sync(&modules).await;
     assert!(
-        report.registered.contains(&format!("{ID}@0.1.1")),
+        report.registered.contains(&format!("{ID}@0.2.0")),
         "{report:?}"
     );
 

@@ -34,8 +34,10 @@
 //! an extension id to an entry with a semver `version`, optional object `settings`, and
 //! optionally `id` repeating the key. Any other key in an entry is refused, which keeps typos
 //! from being silently ignored. An optional top-level `signing` is the repository's signing rule
-//! ([`signing`]); it is checked whether or not `extensions` is present.
+//! ([`signing`]); it is checked whether or not `extensions` is present. An optional top-level
+//! `access` says who else may do what in the repository ([`access`]).
 
+pub mod access;
 mod ci_deployment;
 pub mod deployment;
 pub mod did;
@@ -117,6 +119,9 @@ pub struct Config {
     /// The signing rule, when the configuration sets `signing`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing: Option<signing::SigningRule>,
+    /// Who else may do what in the repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<access::Access>,
     /// The `projects` field: what every project of the repository is configured with before
     /// its own package (see [`evaluate_project`]). It is not part of the repository's own
     /// configuration.
@@ -398,6 +403,9 @@ pub fn check(value: Value) -> Result<Config, ConfigError> {
         if defaults.projects.is_some() {
             return invalid("projects.projects: projects do not nest".into());
         }
+        if defaults.access.is_some() {
+            return invalid("projects.access: access is the repository's".into());
+        }
         config.projects = Some(projects);
     }
     if let Some(image) = root.remove("image") {
@@ -415,6 +423,9 @@ pub fn check(value: Value) -> Result<Config, ConfigError> {
     if let Some(signing) = root.remove("signing") {
         config.signing = Some(signing::check(signing)?);
     }
+    if let Some(value) = root.remove("access") {
+        config.access = Some(access::check(value)?);
+    }
     let extensions = match root.remove("extensions") {
         None => None,
         Some(Value::Object(extensions)) => Some(extensions),
@@ -430,7 +441,7 @@ pub fn check(value: Value) -> Result<Config, ConfigError> {
     if let Some(key) = root.keys().next() {
         return invalid(format!(
             "{key:?} is not a setting: the package {PACKAGE} has private, image, extensions, \
-             signing and projects"
+             signing, access and projects"
         ));
     }
     let Some(extensions) = extensions else {

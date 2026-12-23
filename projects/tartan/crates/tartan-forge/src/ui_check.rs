@@ -78,6 +78,7 @@ pub const NODE_TYPES: &[&str] = &[
     "split",
     "compose",
     "decisionLog",
+    "accessChanges",
 ];
 
 /// The tones, frozen.

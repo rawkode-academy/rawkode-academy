@@ -21,6 +21,7 @@
 
 mod bindings;
 pub mod contributions;
+mod held;
 mod host_state;
 mod migrations;
 mod package;
@@ -38,11 +39,12 @@ pub use crate::bindings::types::{
     SlotContext, Verdict,
 };
 pub use crate::contributions::{Contributes, Right, SLOT_CATALOGUE};
+pub use crate::held::{FALLBACK_PERMISSION, Held};
 pub use crate::host_state::{CallKind, Effect};
 pub use crate::migrations::apply_migrations;
 pub use crate::package::{
-    COMPONENT_FILE, Egress, ExtensionPackage, GatePoint, GitPermission, Manifest, ManifestLimits,
-    PackageError, Permissions, Storage, StorageScope, Subscription,
+    AccessPermission, COMPONENT_FILE, Egress, ExtensionPackage, GatePoint, GitPermission, Manifest,
+    ManifestLimits, PackageError, Permissions, Storage, StorageScope, Subscription,
 };
 pub use crate::runtime::{
     CallEntry, CallEnvironment, CallLimits, CallOutcome, ExtensionComponent, ExtensionRuntime,

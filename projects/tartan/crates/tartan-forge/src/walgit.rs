@@ -715,6 +715,27 @@ pub struct RefEvent {
     pub walgit: WalgitMeta,
 }
 
+/// Marks, after an account, a push by somebody whose work CI must not trust. The Git host keeps
+/// the name a push is forwarded under in its log, so the mark arrives with the push, in order.
+const UNTRUSTED_PUSHER: &str = ";untrusted";
+
+/// The name to forward a push of `account` to the Git host under.
+pub fn forwarded_pusher(account: &str, trusted: bool) -> String {
+    if trusted {
+        account.to_owned()
+    } else {
+        format!("{account}{UNTRUSTED_PUSHER}")
+    }
+}
+
+/// The account of a [`RefEvent::pusher`], and whether CI may trust what it pushed.
+pub fn read_pusher(pusher: &str) -> (&str, bool) {
+    match pusher.strip_suffix(UNTRUSTED_PUSHER) {
+        Some(account) => (account, false),
+        None => (pusher, true),
+    }
+}
+
 /// walgit's bookkeeping on a [`RefEvent`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalgitMeta {

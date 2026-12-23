@@ -708,6 +708,12 @@ pub fn diff_range(base: &str, head: &str) -> Node {
 	node("diff", vec![("ref", json!(head)), ("base", json!(base))])
 }
 
+/// Who gets or loses which permission when what `head` adds to `base` lands, as the forge works
+/// it out from the two configurations. Nothing shows when nobody does.
+pub fn access_changes(base: &str, head: &str) -> Node {
+	node("accessChanges", vec![("ref", json!(head)), ("base", json!(base))])
+}
+
 /// A query column: the row field `key`, its title and how it is shown
 /// (`text`, `number`, `date`, `person`, `link`, `badge`, `id`, `icon`,
 /// `chips`). The rest is optional (`..Default::default()`):
@@ -1169,6 +1175,7 @@ mod tests {
 				markdown_editor("body", "Hello", Some("Body"), Some(action("update", Some(json!({ "number": 1 })), None))),
 				diff("main", Some("src/lib.rs"), &[("src/lib.rs", 3, "here")]),
 				diff_range("main", "topic"),
+				access_changes("main", "topic"),
 				query(
 					"list",
 					json!({ "state": "open" }),

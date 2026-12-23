@@ -4,6 +4,7 @@
 //! client's refresh token: it survives restarts and deploys, slides its expiry on use and ends
 //! when its person ends it from their session list. Authorization codes and the access, API and
 //! Git tokens are short-lived and in memory: a restart revokes them, and the client refreshes.
+use crate::repo_rights::known_repo;
 use crate::{
     Access, ApiError, GatewayState, Principal,
     access::PrincipalKind,
@@ -522,8 +523,10 @@ async fn current(
 }
 
 fn narrow_mcp_principal(mut principal: Principal, user: &User) -> Principal {
+    principal.reach.change &= user.write;
     principal.rights.write &= user.write;
-    principal.rights.participate &= user.write;
+    // Only an owner's agent participates everywhere; anybody else's where `access` says so.
+    principal.rights.participate &= principal.rights.write;
     principal.rights.admin = false;
     principal.kind = PrincipalKind::Token {
         id: CLIENT.to_owned(),
@@ -582,19 +585,21 @@ pub(crate) async fn resolve_mcp_repo(
     {
         return Err(forbidden());
     }
+    known_repo(state, &session.principal, &repo).await?;
     Ok(repo)
 }
 
 /// Mints a short-lived Git-only bearer token directly in-process for `repo`.
 #[tracing::instrument(name = "mcp.oauth.issue_git_credentials", skip_all, fields(repository = %repo.path, push))]
-pub(crate) fn issue_git_credentials(
+pub(crate) async fn issue_git_credentials(
     state: &GatewayState,
     user: &User,
     principal: &Principal,
     repo: &NodeInfo,
     push: bool,
 ) -> Result<GitCredentialGrant, ApiError> {
-    if push && !(user.write && principal.rights.write) {
+    let here = known_repo(state, principal, repo).await?;
+    if push && !here.may(&crate::git_proxy::PUSH) {
         return Err(forbidden());
     }
     let at = now(state);
@@ -614,16 +619,15 @@ pub(crate) fn issue_git_credentials(
         .ok_or(ApiError::Unauthorized)
 }
 
-// Session rights are forge-wide in Tartan. A fixed-repository installation
-// additionally pins its grants to the original path and repository identity.
+// A fixed-repository installation pins its grants to the original path and repository identity.
 // Every Git grant has this restriction even in an account-wide installation.
 async fn bound(
     state: &GatewayState,
     user: &User,
     path: &NodePath,
 ) -> Result<(Principal, NodeInfo), ApiError> {
-    let mut principal = current(state, &user.session, user.credential).await?;
-    principal.rights.write &= user.write;
+    let principal =
+        narrow_mcp_principal(current(state, &user.session, user.credential).await?, user);
     if user
         .restriction
         .as_ref()
@@ -639,9 +643,12 @@ async fn bound(
     {
         return Err(forbidden());
     }
+    known_repo(state, &principal, &repo).await?;
     Ok((principal, repo))
 }
 
+/// The principal of an MCP Git token for the repository `repo_id` at `path`, as it is outside
+/// one: the caller checks what it may do there.
 pub(crate) async fn git(
     state: &GatewayState,
     secret: &str,
@@ -653,7 +660,7 @@ pub(crate) async fn git(
     let user = auth.access(secret, Audience::Git, now(state))?;
     let principal = current(state, &user.session, user.credential).await?;
     if !matches!(&user.restriction, Some((allowed,id)) if allowed==path && id==repo_id)
-        || (push && !(user.write && principal.rights.write))
+        || (push && !user.write)
     {
         return Err(forbidden());
     }
@@ -872,11 +879,8 @@ async fn consent(
             Err(ApiError::Unauthorized) => return sign_in(),
             result => result?,
         };
-        if write && !principal.rights.write {
-            return Err(forbidden());
-        }
         let rights = if write {
-            "read, call extension tools, push Git branches and open drafts"
+            "read, call extension tools, push Git branches and open drafts, as far as you may"
         } else {
             "read, clone and call read-only extension tools"
         };
@@ -985,10 +989,7 @@ async fn approve(
                 .session_secret(&headers)
                 .ok_or(ApiError::Unauthorized)?,
         );
-        let principal = current(&state, &session, CredentialKind::BrowserSession).await?;
-        if write && !principal.rights.write {
-            return Err(forbidden());
-        }
+        current(&state, &session, CredentialKind::BrowserSession).await?;
         let restriction = restriction(&state, auth).await?;
         let code = random()?;
         let at = now(&state);
@@ -1304,7 +1305,7 @@ async fn git_credentials(
     Json(request): Json<Credentials>,
 ) -> Result<Response, ApiError> {
     let (user, principal, repo) = api(&state, &headers).await?;
-    let grant = match issue_git_credentials(&state, &user, &principal, &repo, request.push) {
+    let grant = match issue_git_credentials(&state, &user, &principal, &repo, request.push).await {
         Ok(grant) => grant,
         Err(ApiError::Unauthorized) => return Ok(error("invalid_grant")),
         Err(err) => return Err(err),

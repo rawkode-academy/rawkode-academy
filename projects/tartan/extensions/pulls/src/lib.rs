@@ -10,7 +10,8 @@ use serde::Deserialize;
 use tartan_ext::gate::Decision;
 use tartan_ext::serde_json::{Value, json};
 use tartan_ext::{
-    Error, Event, Extension, GateDecision, Json, SlotContext, export, has_right, parse_json, ui,
+    Error, Event, Extension, GateDecision, Json, SlotContext, export, has_right, may, parse_json,
+    ui,
 };
 
 use model::{Pull, State};
@@ -70,8 +71,8 @@ impl Extension for Pulls {
                 let number = decode::<Number>(input)?.number;
                 let pull = store::read(number)?;
                 let mut found = json!({"pull": pull, "history": store::history(number)?});
-                // Builds are for the people who work on the repository, and so is their outcome.
-                if has_right(&ctx, "write") {
+                // Builds are for those who may see them, and so is their outcome.
+                if may(&ctx, "builds.read") {
                     found["checks"] = json!(checks::of(&pull, &store::settings())?);
                 }
                 found

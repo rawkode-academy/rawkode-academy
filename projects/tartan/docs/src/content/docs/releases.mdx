@@ -15,7 +15,7 @@ Add it to the repository's `tartan.cue`. The operator must publish the module an
 package tartan
 
 extensions: "releases.tartan.rawkode.academy": {
-	version: "0.1.1"
+	version: "0.2.0"
 	settings: {}
 }
 ```
@@ -63,7 +63,7 @@ A release can list files, each with a name, an `https://` address and optionally
 
 If nobody should use a release, select **Withdraw** and say why. Its page then opens with a warning, and the one before it becomes the latest. The tag stays, because people may depend on it. **Restore** undoes this.
 
-Anyone who can read the repository can read its releases, drafts included. Everything else needs the `write` right.
+Anyone who can read the repository can read its releases, drafts included. Everything else needs the `releases.publish` permission from the repository's [`access`](/access/).
 
 ## From an agent or a pipeline
 

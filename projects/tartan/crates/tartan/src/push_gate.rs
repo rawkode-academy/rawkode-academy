@@ -1,7 +1,10 @@
-//! Asks a repository's extensions before a push reaches the Git host. When an installation
-//! gates `ref.update`, the gateway reads the ref commands at the start of a `git-receive-pack`
-//! request, asks, and either forwards the whole request or answers it itself, in Git's own
-//! format, so `git push` shows the reason beside each ref.
+//! Checks a push before it reaches the Git host. The gateway reads the ref commands at the start
+//! of a `git-receive-pack` request and either forwards the whole request or answers it itself,
+//! in Git's own format, so `git push` shows the reason beside each ref.
+//!
+//! The forge's own rules come first: only its owners push to `main`, and what else somebody may
+//! push depends on their permissions in the repository's `access`. Then the installations that
+//! gate `ref.update` are asked.
 //!
 //! A push that an extension could not check is refused, except for people who administer the
 //! forge: the configuration that installs a broken extension lives on `main`, so somebody has to
@@ -11,14 +14,22 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt, stream};
-use tartan_forge::{GateRefs, GatedRepo, NodeInfo, RefChange, RefVia, ask_ref_gates, ref_gates};
+use std::collections::BTreeSet;
+
+use tartan_config::access::{BRANCHES_PUSH, BUILDS_TRUSTED, Permissions, TAGS_PUSH};
+use tartan_forge::{
+    GateRefs, GatedRepo, MirroredBranches, NodeInfo, RefChange, RefVia, RepoStatusQuery,
+    ask_ref_gates, is_mirrored, ref_gates, repo_handle,
+};
 
 use crate::ApiError;
-use crate::access::Principal;
+use crate::access::{Principal, PrincipalKind};
 use crate::gateway::GatewayState;
 
 /// The most bytes of ref commands read before asking.
 const COMMANDS_MAX: usize = 4 * 1024 * 1024;
+/// The branch that only the forge's owners push to, whose configuration applies.
+const MAIN: &str = "refs/heads/main";
 const NO_COMMIT: &str = "0000000000000000000000000000000000000000";
 
 /// The ref commands of a push, and what its client understands.
@@ -27,6 +38,69 @@ struct Commands {
     changes: Vec<RefChange>,
     report: bool,
     side_band: bool,
+}
+
+/// Why somebody who is not an owner may not make `changes`, if so: a push lands whole or not at
+/// all. `mirrored` is the branches that are copied to other Git hosts, which may run what
+/// arrives there with their own secrets.
+fn against_permissions(
+    permissions: &Permissions,
+    changes: &[RefChange],
+    mirrored: &BTreeSet<String>,
+) -> Option<String> {
+    changes.iter().find_map(|change| {
+        let name = change.ref_name.as_str();
+        if name == MAIN {
+            return Some(
+                "only the forge's owners push to main; push a branch and open a pull request"
+                    .to_owned(),
+            );
+        }
+        let needed = if let Some(branch) = name.strip_prefix("refs/heads/") {
+            if is_mirrored(branch, mirrored) && !permissions.allow(BUILDS_TRUSTED) {
+                return Some(format!(
+                    "{branch} is copied to another Git host, so pushing it needs the \
+                     {BUILDS_TRUSTED} permission"
+                ));
+            }
+            BRANCHES_PUSH
+        } else if name.starts_with("refs/tags/") {
+            TAGS_PUSH
+        } else {
+            return Some("only branches and tags can be pushed here".to_owned());
+        };
+        (!permissions.allow(needed))
+            .then(|| format!("pushing {name} needs the {needed} permission"))
+    })
+}
+
+/// Why the forge itself refuses `changes`, if it does.
+async fn against_rules(
+    state: &GatewayState,
+    repo: &NodeInfo,
+    pusher: &Principal,
+    changes: &[RefChange],
+) -> anyhow::Result<Option<String>> {
+    let handle = || repo_handle(&state.client, &repo.id, repo.pool.clone());
+    if !pusher.owner {
+        let mirrored = if pusher.permissions.allow(BUILDS_TRUSTED) {
+            BTreeSet::new()
+        } else {
+            handle()?.send(MirroredBranches {}).await?
+        };
+        return Ok(against_permissions(&pusher.permissions, changes, &mirrored));
+    }
+    // An agent never changes who has access. Whether this push would is known only once its
+    // commits have arrived, so it goes through a pull request, where that is checked.
+    let agent = matches!(pusher.kind, PrincipalKind::Token { .. });
+    let refused = agent
+        && changes.iter().any(|change| change.ref_name == MAIN)
+        && !handle()?.send(RepoStatusQuery {}).await?.access.is_empty();
+    Ok(refused.then(|| {
+        "main says who has access to this repository, so a token does not push to it; push a \
+         branch and open a pull request"
+            .to_owned()
+    }))
 }
 
 /// The body to forward, or the answer to a push that may not land.
@@ -38,12 +112,13 @@ pub(crate) async fn ask(
     body: Body,
 ) -> Result<Body, Box<Response>> {
     let failed = |error: anyhow::Error| Box::new(ApiError::Unavailable(error).into_response());
+    let ruled = !pusher.owner || matches!(pusher.kind, PrincipalKind::Token { .. });
     let gates = match ref_gates(&state.client, &repo.id).await {
-        Ok(gates) if gates.is_empty() => return Ok(body),
+        Ok(gates) if gates.is_empty() && !ruled => return Ok(body),
         Ok(gates) => gates,
         Err(error) if pusher.rights.admin => {
-            tracing::warn!(repo = %repo.id, error = %format!("{error:#}"), "an administrator's push was not checked");
-            return Ok(body);
+            tracing::warn!(repo = %repo.id, error = %format!("{error:#}"), "an administrator's push was not checked by extensions");
+            Default::default()
         }
         Err(error) => return Err(failed(error)),
     };
@@ -69,17 +144,22 @@ pub(crate) async fn ask(
     };
     // Git first sends an empty request to see whether its credentials are taken.
     if !commands.changes.is_empty() {
+        let refused = match against_rules(state, repo, pusher, &commands.changes).await {
+            Ok(refused) => refused,
+            Err(error) => return Err(failed(error)),
+        };
+        if let Some(message) = refused {
+            drain(rest).await;
+            return Err(Box::new(refusal(&commands, &message)));
+        }
+    }
+    if !commands.changes.is_empty() && !gates.is_empty() {
         let request = GateRefs {
             plan: None,
             changes: commands.changes.clone(),
             via: RefVia::Push,
             viewer: pusher.caller(),
-            rights: pusher
-                .rights
-                .names()
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            rights: pusher.told(),
         };
         let gated = GatedRepo {
             id: &repo.id,
@@ -243,6 +323,41 @@ mod tests {
             ]
         );
         assert_eq!(parse(b"0000"), Ok(Some(Commands::default())));
+    }
+
+    #[test]
+    fn people_push_what_their_permissions_allow() {
+        let mirrored = BTreeSet::from(["release/*".to_owned()]);
+        let refused = |permissions: &[&str], refs: &[&str]| {
+            let changes: Vec<RefChange> = refs
+                .iter()
+                .map(|name| RefChange {
+                    ref_name: (*name).to_owned(),
+                    old: None,
+                    new: None,
+                })
+                .collect();
+            against_permissions(&Permissions::from_names(permissions), &changes, &mirrored)
+        };
+        let contributor = [BRANCHES_PUSH];
+        assert_eq!(refused(&contributor, &["refs/heads/fix"]), None);
+        for name in [
+            MAIN,
+            "refs/heads/release/1",
+            "refs/tags/v1",
+            "refs/pulls/1/head",
+            "refs/notes/x",
+        ] {
+            assert!(
+                refused(&contributor, &["refs/heads/fix", name]).is_some(),
+                "{name}"
+            );
+        }
+        assert_eq!(refused(&[TAGS_PUSH], &["refs/tags/v1"]), None);
+        assert!(refused(&[TAGS_PUSH], &["refs/heads/fix"]).is_some());
+        let trusted = [BRANCHES_PUSH, BUILDS_TRUSTED];
+        assert_eq!(refused(&trusted, &["refs/heads/release/1"]), None);
+        assert!(refused(&trusted, &[MAIN]).is_some());
     }
 
     #[test]

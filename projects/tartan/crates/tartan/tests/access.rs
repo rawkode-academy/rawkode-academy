@@ -340,7 +340,8 @@ async fn rights_by_read_mode() {
         assert!(listing.to_string().contains("acme/api"));
         assert!(!listing.to_string().contains("acme/web"));
     }
-    assert_eq!(get(&listed, As::Cookie(&bob), web).await, 200);
+    // Reading the forge is not reading a private repository: its `access` names who does.
+    assert_eq!(get(&listed, As::Cookie(&bob), web).await, 404);
     assert_eq!(get(&listed, As::Cookie(&carol), web).await, 404);
     assert_eq!(get(&private, As::Cookie(&alice), web).await, 200);
     apply(None).await;

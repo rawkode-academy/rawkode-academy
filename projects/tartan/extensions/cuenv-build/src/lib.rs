@@ -12,7 +12,7 @@ use tartan_ext::serde_json::{self, Value, json};
 use tartan_ext::sql::{self, params};
 use tartan_ext::ui::{self, QueryColumn, Tone};
 use tartan_ext::{
-    Error, Event, Extension, Json, SlotContext, context, export, parse_json, route_param,
+    Error, Event, Extension, Json, SlotContext, context, export, may, parse_json, route_param,
 };
 
 use run::{Outcome, Run, status};
@@ -29,11 +29,11 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Error> {
     serde_json::from_value(value).map_err(|e| Error::invalid(e.to_string()))
 }
 
-/// Whether the caller is a member of the repository: holds the `write` right. Builds are for
-/// the people who work on the repository, not for every reader, so the manifest gives every
-/// slot the `write` right and the tools and badge check it here too.
+/// Whether the caller may see builds. They are for the people who work on the repository, not for
+/// every reader, so the manifest opens every slot with `builds.read` only, and the tools and
+/// badge check it here too.
 fn is_member(ctx: &SlotContext) -> bool {
-    ctx.rights.iter().any(|right| right == "write")
+    may(ctx, "builds.read")
 }
 
 /// The cuenv project an installation on a project is limited to.

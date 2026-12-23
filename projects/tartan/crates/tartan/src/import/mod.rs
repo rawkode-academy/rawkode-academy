@@ -469,6 +469,7 @@ async fn start(
             "gateway is shutting down"
         )));
     }
+    let principal = principal.as_owner();
     let Selection {
         slug,
         parent_path,

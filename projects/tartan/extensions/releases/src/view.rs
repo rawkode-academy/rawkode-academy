@@ -2,7 +2,7 @@
 
 use tartan_ext::serde_json::{Value, json};
 use tartan_ext::ui::{self, Tone};
-use tartan_ext::{Error, SlotContext, account, context, has_right, route_param};
+use tartan_ext::{Error, SlotContext, account, context, may, route_param};
 
 use crate::model::{Asset, Author, Release, State};
 use crate::store::{self, Entry};
@@ -141,7 +141,7 @@ fn rows() -> Value {
 }
 
 fn index(ctx: &SlotContext) -> Result<Value, Error> {
-    let write = has_right(ctx, "write");
+    let write = may(ctx, "publish");
     let new = || {
         ui::in_dialog(
             ui::link_button("New release", "new", Some("plus"), true),
@@ -492,7 +492,7 @@ fn state_badges(release: &Release, latest: bool) -> Vec<Value> {
 fn detail(ctx: &SlotContext, version: &str) -> Result<Value, Error> {
     let release = store::read(version)?;
     let latest = store::latest()?.is_some_and(|l| l.version == release.version);
-    let write = has_right(ctx, "write");
+    let write = may(ctx, "publish");
     let mut badges = state_badges(&release, latest);
     badges.push(ui::mono(&release.tag));
     let mut main = alerts(&release, write);

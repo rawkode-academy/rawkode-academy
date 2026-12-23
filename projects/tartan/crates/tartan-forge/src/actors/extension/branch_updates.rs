@@ -4,13 +4,15 @@
 //! has been told what came of it.
 
 use super::*;
+use crate::actors::repo_access::AccessRule;
 use crate::branch_updates::{
-    BranchOutcome, BranchStrategy, BranchUpdate, CiApproval, RefRequest, RefusalCode, RemoteFetch,
-    TagCreation,
+    BranchOutcome, BranchStrategy, BranchUpdate, CiApproval, LandingRule, RefRequest, RefusalCode,
+    RemoteFetch, TagCreation,
 };
 use crate::clients::existing_repo_handle;
 use crate::ref_gates::{GateRefs, GatedRepo, RefChange, RefVia, ask_ref_gates, ref_gates};
 use crate::remotes::{KeyOwner, PushMode, RemotePush};
+use tartan_config::access::BUILDS_RUN;
 use tartan_config::remotes::{known_hosts_name, valid_url};
 use tartan_extensions::{
     GitAccess, GitApproval, GitCommit, GitCommitList, GitCommitQuery, GitFetch, GitPermission,
@@ -50,6 +52,14 @@ impl Handler<RunBranchUpdates> for Extension {
 
 /// Whom a call acts for, when it may move branches.
 pub(super) struct GitGrant<'a> {
+    pub(super) viewer: &'a Caller,
+    pub(super) held: &'a Held,
+}
+
+/// The person behind a call, whose effects are being applied, and their rights as the gateway
+/// sent them.
+#[derive(Clone, Copy)]
+pub(super) struct CalledBy<'a> {
     pub(super) viewer: &'a Caller,
     pub(super) rights: &'a [String],
 }
@@ -190,7 +200,7 @@ fn update_refusal(
             "branches belong to the repository: install this on the repository".to_owned(),
         );
     }
-    (!writes(grant)).then(|| "write".to_owned())
+    (!may(grant, GitPermission::Update, Right::Write, manifest)).then(|| "write".to_owned())
 }
 
 /// Why a call may not create tags, if it may not. A project's installation may: a new tag
@@ -199,7 +209,7 @@ fn tag_refusal(manifest: &Manifest, grant: Option<&GitGrant<'_>>) -> Option<Stri
     if !manifest.permissions.git.contains(&GitPermission::Tag) {
         return Some("grant".to_owned());
     }
-    (!writes(grant)).then(|| "write".to_owned())
+    (!may(grant, GitPermission::Tag, Right::Write, manifest)).then(|| "write".to_owned())
 }
 
 /// The reason of a push to a host the configuration does not name.
@@ -231,10 +241,8 @@ fn deploy_key_refusal(manifest: &Manifest, grant: Option<&GitGrant<'_>>) -> Opti
     if !manifest.permissions.git.contains(&GitPermission::Push) {
         return Some("grant".to_owned());
     }
-    let admin = grant.is_some_and(|grant| {
-        grant.viewer.kind != CallerKind::Ext && Right::set(grant.rights).contains(&Right::Admin)
-    });
-    (!admin).then(|| "admin".to_owned())
+    let may = may(grant, GitPermission::Push, Right::Admin, manifest);
+    (!may).then(|| "admin".to_owned())
 }
 
 fn key_owner(spec: &InstallationSpec) -> KeyOwner {
@@ -262,24 +270,34 @@ fn proposal_refusal(
     (!holds(grant, right)).then(|| right.as_str().to_owned())
 }
 
-/// Whether the call acts for a person who may write.
-fn writes(grant: Option<&GitGrant<'_>>) -> bool {
-    holds(grant, Right::Write)
+/// Whether the call acts for a person who has `right`, or a permission of the extension's own
+/// that lets it use `git` for them.
+fn may(
+    grant: Option<&GitGrant<'_>>,
+    git: GitPermission,
+    right: Right,
+    manifest: &Manifest,
+) -> bool {
+    grant.is_some_and(|grant| {
+        grant.viewer.kind != CallerKind::Ext && grant.held.may_git(git, right, manifest)
+    })
 }
 
-/// Whether the call acts for a person who has `right`. Whoever may write may also take part.
+/// Whether the call acts for a person who has `right`, or who may run CI where that takes
+/// `write`.
 fn holds(grant: Option<&GitGrant<'_>>, right: Right) -> bool {
+    let allow = match right {
+        Right::Write => vec![BUILDS_RUN.to_owned()],
+        _ => Vec::new(),
+    };
     grant.is_some_and(|grant| {
-        let held = Right::set(grant.rights);
-        grant.viewer.kind != CallerKind::Ext
-            && (held.contains(&right)
-                || right == Right::Participate && held.contains(&Right::Write))
+        grant.viewer.kind != CallerKind::Ext && grant.held.allows(right, &allow)
     })
 }
 
 /// The stored form of the update a call asked for.
-pub(super) fn requested(update: GitUpdate, viewer: Option<&Caller>) -> Result<BranchUpdate> {
-    let Some(viewer) = viewer else {
+pub(super) fn requested(update: GitUpdate, by: Option<CalledBy<'_>>) -> Result<BranchUpdate> {
+    let Some(by) = by else {
         bail!("a branch update needs a person to act for");
     };
     Ok(BranchUpdate {
@@ -295,14 +313,15 @@ pub(super) fn requested(update: GitUpdate, viewer: Option<&Caller>) -> Result<Br
         },
         message: update.message,
         delete_source: update.delete_source,
-        principal: principal(viewer),
+        principal: principal(by.viewer),
+        rights: by.rights.to_vec(),
         at_ms: crate::sql::now_ms(),
     })
 }
 
 /// The stored form of the tag a call asked for.
-pub(super) fn requested_tag(tag: GitTag, viewer: Option<&Caller>) -> Result<TagCreation> {
-    let Some(viewer) = viewer else {
+pub(super) fn requested_tag(tag: GitTag, by: Option<CalledBy<'_>>) -> Result<TagCreation> {
+    let Some(by) = by else {
         bail!("a tag needs a person to act for");
     };
     Ok(TagCreation {
@@ -310,7 +329,8 @@ pub(super) fn requested_tag(tag: GitTag, viewer: Option<&Caller>) -> Result<TagC
         name: tag.name,
         commit: tag.commit,
         message: tag.message,
-        principal: principal(viewer),
+        principal: principal(by.viewer),
+        rights: by.rights.to_vec(),
         at_ms: crate::sql::now_ms(),
     })
 }
@@ -578,7 +598,11 @@ impl Extension {
                     }
                     let updater = &services()?.branch_updater;
                     match &update {
-                        RefRequest::Update(update) => updater.run(owner, name, update).await,
+                        RefRequest::Update(update) => {
+                            let rule = AccessRule::for_update(ctx.client()?, &spec, update);
+                            let rule = rule.as_ref().map(|rule| rule as &dyn LandingRule);
+                            updater.run(owner, name, update, rule).await
+                        }
                         RefRequest::Tag(tag) => updater.tag(owner, name, tag).await,
                         RefRequest::Push(_) => bail!("a push does not move refs here"),
                         RefRequest::Fetch(fetch) => updater.fetch(owner, name, fetch).await,
@@ -631,7 +655,7 @@ impl Extension {
         if gates.is_empty() {
             return Ok(None);
         }
-        let (changes, principal) = match request {
+        let (changes, principal, rights) = match request {
             RefRequest::Update(update) => {
                 let mut changes = vec![RefChange {
                     ref_name: update.target.clone(),
@@ -645,7 +669,7 @@ impl Extension {
                         new: None,
                     });
                 }
-                (changes, &update.principal)
+                (changes, &update.principal, &update.rights)
             }
             RefRequest::Tag(tag) => {
                 let change = RefChange {
@@ -653,7 +677,7 @@ impl Extension {
                     old: None,
                     new: Some(tag.commit.clone()),
                 };
-                (vec![change], &tag.principal)
+                (vec![change], &tag.principal, &tag.rights)
             }
             // It moves nothing in this repository.
             RefRequest::Push(_) => return Ok(None),
@@ -667,8 +691,7 @@ impl Extension {
                 extension: spec.extension_id.clone(),
             },
             viewer: Caller::user(principal),
-            // An update was only stored for somebody who may write.
-            rights: ["read", "participate", "write"].map(str::to_owned).to_vec(),
+            rights: rights.clone(),
         };
         let repo = GatedRepo {
             id: &spec.repo_id,
@@ -828,11 +851,12 @@ mod tests {
             project: None,
         };
         let person = Caller::user("acct_1");
-        let write = ["read".to_owned(), "write".to_owned()];
-        let read = ["read".to_owned()];
-        let grant = |rights| GitGrant {
+        let holding = |rights: &[&str]| Held::of(rights, "a", std::iter::empty());
+        let write = holding(&["read", "write"]);
+        let read = holding(&["read"]);
+        let grant = |held| GitGrant {
             viewer: &person,
-            rights,
+            held,
         };
         let update = manifest(r#"["read","update"]"#);
         assert_eq!(update_refusal(&spec, &update, Some(&grant(&write))), None);
@@ -860,7 +884,7 @@ mod tests {
             Some("grant")
         );
         // Whoever may take part proposes; only a writer lets CI run.
-        let take_part = ["read".to_owned(), "participate".to_owned()];
+        let take_part = holding(&["read", "participate"]);
         let fetch = manifest(r#"["fetch"]"#);
         let refused = |rights, right| proposal_refusal(&spec, &fetch, Some(&grant(rights)), right);
         assert_eq!(refused(&take_part, Right::Participate), None);
@@ -936,10 +960,10 @@ mod tests {
         .expect("valid");
         let person = Caller::user("acct_1");
         let refusal = |rights: &[&str]| {
-            let rights: Vec<String> = rights.iter().map(|r| (*r).to_owned()).collect();
+            let held = Held::of(rights, "a", std::iter::empty());
             let grant = GitGrant {
                 viewer: &person,
-                rights: &rights,
+                held: &held,
             };
             deploy_key_refusal(&manifest, Some(&grant))
         };
@@ -964,8 +988,14 @@ mod tests {
             delete_source: false,
         };
         let agent = Caller::agent("t1", "acct_1");
-        let stored = requested(update.clone(), Some(&agent)).expect("a person");
+        let rights = ["read".to_owned(), "pulls.land".to_owned()];
+        let by = CalledBy {
+            viewer: &agent,
+            rights: &rights,
+        };
+        let stored = requested(update.clone(), Some(by)).expect("a person");
         assert_eq!(stored.principal, "acct_1");
+        assert_eq!(stored.rights, rights);
         assert!(requested(update, None).is_err());
     }
 }

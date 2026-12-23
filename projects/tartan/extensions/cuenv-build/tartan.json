@@ -3,7 +3,7 @@
 	"id": "cuenv-build.tartan.rawkode.academy",
 	"name": "Cuenv Build",
 	"description": "Every cuenv CI run of the repository, queued, running, failed or passed: each attempt, why it failed, and the task graph cuenv ran with each task's state, cache result, time and output, live.",
-	"version": "0.5.3",
+	"version": "0.6.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
@@ -47,13 +47,19 @@
 				"page": "builds",
 				"icon": "workflow",
 				"badge": "active",
-				"right": "write"
+				"right": "write",
+				"allow": [
+					"builds.read"
+				]
 			},
 			{
 				"slot": "repo.page",
 				"id": "build-page",
 				"page": "build",
-				"right": "write"
+				"right": "write",
+				"allow": [
+					"builds.read"
+				]
 			},
 			{
 				"slot": "change.panel",
@@ -61,13 +67,19 @@
 				"render": "change",
 				"title": "Builds",
 				"icon": "workflow",
-				"right": "write"
+				"right": "write",
+				"allow": [
+					"builds.read"
+				]
 			}
 		],
 		"tools": [
 			{
 				"name": "list",
 				"access": "write",
+				"allow": [
+					"builds.read"
+				],
 				"description": "List CI runs newest first. Filter by outcome (all, active, failed, passed), cuenv project, ref or commit; use before with nextBefore for older runs.",
 				"input": {
 					"type": "object",
@@ -130,6 +142,9 @@
 			{
 				"name": "get",
 				"access": "write",
+				"allow": [
+					"builds.read"
+				],
 				"description": "Get one CI run and its attempts, newest first, with each attempt's state, exit code, summary and failure reason.",
 				"input": {
 					"type": "object",
@@ -159,6 +174,9 @@
 			{
 				"name": "tasks",
 				"access": "write",
+				"allow": [
+					"builds.read"
+				],
 				"description": "Get the task graph cuenv ran in a CI run's newest attempt (each task's state, cache result, time, exit code and error) and the last lines of output of one task, or of every failed task when none is named.",
 				"input": {
 					"type": "object",

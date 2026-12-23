@@ -9,7 +9,7 @@ mod view;
 use serde::Deserialize;
 use tartan_ext::serde_json::{self, Value, json};
 use tartan_ext::ui::{self, Tone};
-use tartan_ext::{Error, Event, Extension, Json, SlotContext, export, git, has_right, parse_json};
+use tartan_ext::{Error, Event, Extension, Json, SlotContext, export, git, may, parse_json};
 
 struct Mirrors;
 
@@ -46,8 +46,8 @@ impl Extension for Mirrors {
             return Err(Error::not_found(format!("tool {name}")));
         }
         // What a mirror prints when it refuses a push is not for every reader.
-        if !has_right(&ctx, "write") {
-            return Err(Error::denied("write access required"));
+        if !may(&ctx, "manage") {
+            return Err(Error::denied("mirrors.manage required"));
         }
         let mirrors = store::list()?
             .iter()

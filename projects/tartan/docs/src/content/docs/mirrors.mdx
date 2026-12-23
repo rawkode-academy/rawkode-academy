@@ -15,7 +15,7 @@ Add it to the repository's `tartan.cue` with the SSH remote of each mirror. The 
 package tartan
 
 extensions: "mirrors.tartan.rawkode.academy": {
-	version: "0.1.3"
+	version: "0.2.0"
 	settings: mirrors: {
 		github: {
 			url:  "git@github.com:acme/web.git"
@@ -74,7 +74,7 @@ After every push to a tag or a branch it copies, when its settings change, and e
 
 ## See how it is doing
 
-The repository's **Settings** show each mirror, for people who administer the forge. The `status` tool declares `write` access and answers the same to agents whose token has the `write` scope.
+The repository's **Settings** show each mirror, for people with the `mirrors.manage` permission. The `status` tool answers the same to agents.
 
 | State | Meaning |
 | --- | --- |

@@ -30,8 +30,8 @@ The interface knows you by the forge's session cookie, set when you [sign in](/i
 - **The account menu** in the header shows your handle, an owner badge, and signs you out.
 - **Approving `tt`.** `tt login` opens `/-/cli-login`, which asks whether to let `tt` on the named device act as you; Approve hands `tt` a one-time code on its loopback address, Cancel tells `tt` you refused.
 - **Public browsing.** Visitors without forge-wide read access see only public repositories. [Private repositories](/configuration/#repository-visibility) are hidden from listings and direct links.
-- **Participants.** A participant (the forge's `participants` setting) sees "You can open issues and comment; only forge owners can make other changes until membership exists." instead of the read-only notice, the New issue button and a new-issue form with a title and a body only, and a comment form under each issue; editing, closing, moving cards and creating groups or repositories stay hidden.
-- **Read only.** Until membership exists only owners make changes. A reader sees the notice "Read-only: only forge owners can make changes until membership exists." under the header, and no New issue button, issue edits, card moves or group and repository creation; a write the interface could not foresee that the forge refuses for lack of the right is explained with the same words, while any other refusal shows the forge's own text.
+- **Participants.** A participant (the forge's `participants` setting) sees "You can open issues and comment. Other changes need a permission from the repository's owners." instead of the read-only notice, the New issue button and a new-issue form with a title and a body only, and a comment form under each issue.
+- **Permissions.** Each repository shows the controls that your [permissions](/access/) there allow. Somebody who can only read sees "You can read here. Changes need a permission from the repository's owners." under the header. A write that the interface could not foresee and the forge refuses for lack of a permission is explained with the same words, while any other refusal shows the forge's own text.
 
 ## Settings
 

@@ -1,10 +1,10 @@
 //! Native CI HTTP routes:
 //!
-//! - `POST /-/api/tree/<repo>/-/ci/dispatch` (writer: manual run dispatch)
-//! - `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/rerun` (writer: create new attempt on same head)
-//! - `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/cancel` (writer: cancel active attempt)
-//! - `GET  /-/api/tree/<repo>/-/ci/runs` (reader: list runs)
-//! - `GET  /-/api/tree/<repo>/-/ci/runs/<run_id>` (reader: get run + attempts)
+//! - `POST /-/api/tree/<repo>/-/ci/dispatch` (`builds.run`: manual run dispatch)
+//! - `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/rerun` (`builds.run`: create new attempt on same head)
+//! - `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/cancel` (`builds.run`: cancel active attempt)
+//! - `GET  /-/api/tree/<repo>/-/ci/runs` (`builds.read`: list runs)
+//! - `GET  /-/api/tree/<repo>/-/ci/runs/<run_id>` (`builds.read`: get run + attempts)
 //! - `GET  /-/api/tree/<repo>/-/ci/checks` (reader: list advisory checks)
 //! - `PUT  /-/api/ci/admissions` (owner-only: global stop/drain switch)
 //! - `GET  /-/api/ci/admissions` (owner-only: inspect global admissions state)
@@ -19,10 +19,11 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
+use tartan_config::access::BUILDS_TRUSTED;
 use tartan_forge::{
     CancelCiRun, CiAdmissionsStatus, CiCheckView, CiRunDetail, CiRunMutationReply, CiRunSummary,
     DispatchCiReply, GetCiAdmissions, GetCiRun, ListCiChecks, ListCiRuns, ManualDispatchCi,
-    NodeInfo, RerunCiRun, SetCiAdmissions, ci_control_handle, ci_ledger_handle,
+    NodeInfo, RerunCiRun, SetCiAdmissions, UNTRUSTED_TIER, ci_control_handle, ci_ledger_handle,
 };
 
 use crate::ApiError;
@@ -258,7 +259,12 @@ pub(crate) async fn dispatch(
             idempotency_key: parsed.idempotency_key,
             deadline_secs: parsed.deadline_secs,
             policy_revision: parsed.policy_revision,
-            trust_tier: parsed.trust_tier,
+            // A dispatch may name any commit, also one that somebody untrusted pushed.
+            trust_tier: if principal.permissions.allow(BUILDS_TRUSTED) {
+                parsed.trust_tier
+            } else {
+                Some(UNTRUSTED_TIER.to_owned())
+            },
             requested_by: principal.account.clone(),
             schedule_reconcile: true,
         })

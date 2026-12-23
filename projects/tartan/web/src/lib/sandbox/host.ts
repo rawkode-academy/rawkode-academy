@@ -272,7 +272,7 @@ const accessOf = (tool: ToolDecl | undefined): Right =>
 const beyond = (extension: string, tool: string, declared: Right, level: Right) =>
 	level === "participate"
 		? `${extension} ${tool} is declared access ${declared}: participants may call only participate tools; only forge owners can make other changes`
-		: `read-only: ${extension} ${tool} changes data; only forge owners can make changes until membership exists`;
+		: `read-only: ${extension} ${tool} changes data`;
 
 /** A slot's least right (design D1): `settings.repo` needs `admin`. */
 const leastRight = (slot: string): Right => (slot === "settings.repo" ? "admin" : "read");

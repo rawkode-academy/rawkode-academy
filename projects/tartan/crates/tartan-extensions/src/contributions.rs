@@ -364,6 +364,9 @@ pub struct SlotContribution {
     /// The right a principal needs to see it and render it.
     #[serde(default = "read")]
     pub right: Right,
+    /// Permissions that each do as well as the right (see [`crate::Held::allows`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
 }
 
 fn read() -> Right {
@@ -383,6 +386,9 @@ pub struct ActionDecl {
     /// The right a principal needs to run it: `participate`, `write` or `admin`.
     #[serde(default = "write")]
     pub right: Right,
+    /// Permissions that each do as well as the right (see [`crate::Held::allows`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
     /// The payload's JSON Schema, or `{"$ref": "#/tools/<tool>/input"}` for a tool's input;
     /// resolved when the manifest is parsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -452,6 +458,8 @@ pub struct RenderTarget {
     pub renderer: String,
     /// The right needed.
     pub right: Right,
+    /// Permissions that each do as well.
+    pub allow: Vec<String>,
     /// The page's route pattern, for pages.
     pub route: Option<String>,
 }
@@ -648,6 +656,14 @@ impl Contributes {
                     }
                 }
             }
+            if let Some(allow) = obj.get("allow") {
+                let names = allow
+                    .as_array()
+                    .is_some_and(|names| !names.is_empty() && names.iter().all(Value::is_string));
+                if !names {
+                    return Err(at("allow is a list of permission names".to_owned()));
+                }
+            }
             if let Some(input) = obj.get("input") {
                 validate_schema(input, 0).map_err(|e| at(format!("input: {e}")))?;
             }
@@ -673,12 +689,43 @@ impl Contributes {
         self.tools.iter().find(|t| t["name"] == name)
     }
 
+    /// What a tool's manifest entry lists in `allow`: permissions that each do as well as its
+    /// `access`.
+    pub fn tool_allow(tool: &Value) -> Vec<String> {
+        let names = tool["allow"].as_array().into_iter().flatten();
+        names
+            .filter_map(|name| name.as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// Every entry's `allow`, with where it is.
+    pub(crate) fn allowed(&self) -> Vec<(String, Vec<String>)> {
+        let slots = self
+            .slots
+            .iter()
+            .map(|s| (format!("slots {}", s.id), s.allow.clone()));
+        let actions = self
+            .actions
+            .iter()
+            .map(|a| (format!("actions {}", a.id), a.allow.clone()));
+        let tools = self
+            .tools
+            .iter()
+            .map(|t| (format!("tools {}", t["name"]), Self::tool_allow(t)));
+        slots.chain(actions).chain(tools).collect()
+    }
+
     /// The right needed to see `command`.
     pub fn command_right(&self, command: &Command) -> Right {
         let action = self
             .action(&command.action)
             .map_or(Right::Write, |a| a.right);
         command.right.map_or(action, |right| right.max(action))
+    }
+
+    /// Permissions that each do as well as [`Self::command_right`]: its action's.
+    pub fn command_allow(&self, command: &Command) -> &[String] {
+        self.action(&command.action).map_or(&[], |a| &a.allow)
     }
 
     /// What `render` of the contribution `id` renders: a page by its id (or a slot
@@ -691,11 +738,13 @@ impl Contributes {
                 .filter(|s| s.page.as_deref() == Some(&page.id))
                 .collect();
             let first = opening.first()?;
+            let least = opening.iter().map(|s| s.right).min().unwrap_or(Right::Read);
             Some(RenderTarget {
                 contribution: page.id.clone(),
                 slot: first.slot.clone(),
                 renderer: page.render.clone().unwrap_or_else(|| page.id.clone()),
-                right: opening.iter().map(|s| s.right).min().unwrap_or(Right::Read),
+                right: least,
+                allow: opening.iter().flat_map(|s| s.allow.clone()).collect(),
                 route: Some(page.route.clone()),
             })
         };
@@ -708,6 +757,7 @@ impl Contributes {
             let mut target = page_target(page)?;
             target.slot = slot.slot.clone();
             target.right = slot.right;
+            target.allow.clone_from(&slot.allow);
             return Some(target);
         }
         Some(RenderTarget {
@@ -715,6 +765,7 @@ impl Contributes {
             slot: slot.slot.clone(),
             renderer: slot.render.clone().unwrap_or_else(|| slot.id.clone()),
             right: slot.right,
+            allow: slot.allow.clone(),
             route: None,
         })
     }

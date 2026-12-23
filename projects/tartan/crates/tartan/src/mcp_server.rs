@@ -23,6 +23,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tartan_config::access::BUILDS_RUN;
 use tartan_forge::{
     InstallationInfo, NodeInfo, NodeKind, NodePath, ProjectInfo, RefreshMain, RefreshOutcome,
     repo_handle,
@@ -30,7 +31,7 @@ use tartan_forge::{
 use tracing::Instrument as _;
 
 use crate::{
-    ApiError, GatewayState, Rights,
+    ApiError, GatewayState, Principal,
     auth::percent_encode,
     code_routes::is_full_sha,
     mcp_oauth::{self, GitCredentialGrant, McpSession},
@@ -89,7 +90,7 @@ pub(crate) trait McpBackend: Send + Sync {
 
     async fn open_draft(&self, repo: &NodeInfo, proposal: Proposal) -> Result<Opened, ApiError>;
 
-    /// Queues a new attempt of a CI run; the caller needs write access to the repository.
+    /// Queues a new attempt of a CI run; the caller needs the `builds.run` permission.
     async fn rerun_ci_run(&self, repo: &NodeInfo, run_id: &str) -> Result<Value, ApiError>;
 
     /// Reads `main` again and applies its configuration; the caller needs write access.
@@ -144,6 +145,13 @@ struct GatewayBackend<'a> {
     repo_restriction: Option<NodePath>,
 }
 
+impl GatewayBackend<'_> {
+    /// The caller as it is in `repo`.
+    async fn caller(&self, repo: &NodeInfo) -> Result<Principal, ApiError> {
+        crate::repo_rights::known_repo(self.state, &self.session.principal, repo).await
+    }
+}
+
 #[async_trait]
 impl McpBackend for GatewayBackend<'_> {
     fn origin(&self) -> &str {
@@ -174,26 +182,27 @@ impl McpBackend for GatewayBackend<'_> {
             repo,
             push,
         )
+        .await
     }
 
     async fn open_draft(&self, repo: &NodeInfo, proposal: Proposal) -> Result<Opened, ApiError> {
-        crate::pull_routes::propose(self.state, repo, &self.session.principal, proposal).await
+        crate::pull_routes::propose(self.state, repo, &self.caller(repo).await?, proposal).await
     }
 
     async fn rerun_ci_run(&self, repo: &NodeInfo, run_id: &str) -> Result<Value, ApiError> {
-        let principal = &self.session.principal;
-        if !principal.rights.read || !principal.rights.write {
-            return Err(ApiError::Forbidden(
-                "rerunning a build requires write".into(),
-            ));
+        let caller = self.caller(repo).await?;
+        if !caller.may(&[BUILDS_RUN]) {
+            return Err(ApiError::Forbidden(format!(
+                "rerunning a build needs the {BUILDS_RUN} permission"
+            )));
         }
-        let detail = crate::ci_routes::rerun(self.state, principal, repo, run_id).await?;
+        let detail = crate::ci_routes::rerun(self.state, &caller, repo, run_id).await?;
         serde_json::to_value(detail.0)
             .map_err(|_| ApiError::Upstream("invalid CI run response".into()))
     }
 
     async fn refresh_main(&self, repo: &NodeInfo) -> Result<RefreshOutcome, ApiError> {
-        let rights = &self.session.principal.rights;
+        let rights = self.caller(repo).await?.rights;
         if !rights.read || !rights.write {
             return Err(ApiError::Forbidden(
                 "refreshing a repository requires write".into(),
@@ -277,7 +286,7 @@ impl McpBackend for GatewayBackend<'_> {
         project: Option<ProjectInfo>,
     ) -> Result<Vec<Value>, ApiError> {
         let Json(tools) =
-            crate::extension_routes::tools(self.state, &self.session.principal, repo, project)
+            crate::extension_routes::tools(self.state, &self.caller(repo).await?, repo, project)
                 .await?;
         Ok(tools)
     }
@@ -287,15 +296,12 @@ impl McpBackend for GatewayBackend<'_> {
         repo: &NodeInfo,
         call: ExtensionToolCall<'_>,
     ) -> Result<Value, ApiError> {
-        let mut caller = self.session.principal.clone();
+        let mut caller = self.caller(repo).await?;
         if call.read_only {
             if !caller.rights.read {
                 return Err(ApiError::Forbidden("read-only tool access required".into()));
             }
-            caller.rights = Rights {
-                read: true,
-                ..Rights::NONE
-            };
+            caller = caller.only_reading();
         }
         let Json(value) = crate::extension_routes::call_extension(
             self.state,

@@ -66,6 +66,7 @@ const samples: Record<NodeType, [UiNode, string]> = {
 	nav: [{ t: "nav", label: "Boards", items: [{ text: "Triage", href: "triage", icon: "project", current: true }, { text: "Gateway", href: "gateway", note: "crates/gateway" }] }, "Gateway"],
 	split: [{ t: "split", main: [text("the content")], aside: [text("the aside")] }, "the aside"],
 	compose: [{ t: "compose", title: { name: "_title", placeholder: "Issue title" }, body: { name: "_body" }, submit: { text: "Create issue", action } }, "Create issue"],
+	accessChanges: [{ t: "accessChanges", ref: "h2", base: "b1" }, ""],
 	decisionLog: [{ t: "decisionLog", title: "Decisions", paths: ["docs/adr"], statuses: [{ value: "accepted", label: "Accepted", tone: "success" }] }, "Decisions"],
 };
 
@@ -75,7 +76,8 @@ describe("each node type renders", () => {
 		const w = renderDoc(node, fakeContext({ tool: (async () => ({ issues: [{ title: "Row" }] })) as never }));
 		await flushPromises();
 		if (t === "diff" || t === "markdownLibrary" || t === "decisionLog") await vi.dynamicImportSettled();
-		expect(w.html().length).toBeGreaterThan(0);
+		// Access changes show nothing to somebody who is not signed in.
+		if (t !== "accessChanges") expect(w.html().length).toBeGreaterThan(0);
 		if (shows) expect(w.text()).toContain(shows);
 	});
 });
@@ -96,6 +98,33 @@ test("a diff with a base shows what the ref adds to it", async () => {
 	await vi.waitFor(() => expect(w.findAll("li").map((li) => li.text())).toEqual([expect.stringContaining("commit h2"), expect.stringContaining("commit h1")]));
 	expect(w.text()).not.toContain("No lines changed");
 	for (const spy of spies) spy.mockRestore();
+});
+
+test("access changes say who gets and who loses what", async () => {
+	const { account } = await import("../../../lib/account.ts");
+	const before = account.me;
+	account.me = { anonymous: false } as never;
+	const commit = (sha: string) => ({ sha, parents: [], subject: sha });
+	const spies = [
+		vi.spyOn(client.code, "commits").mockImplementation((async (_o: string, _r: string, { ref }: { ref: string }) => ({
+			commits: ref === "h2" ? [commit("h2"), commit("m0")] : [commit("b1"), commit("m0")],
+		})) as never),
+		vi.spyOn(client, "accessChanges").mockResolvedValue({
+			valid: true,
+			changes: [
+				{ name: "alice", identity: "x:sub:1", gains: ["branches.push"], loses: [] },
+				{ name: "bob", identity: "x:sub:2", gains: [], loses: ["*"] },
+			],
+		}),
+	];
+	const w = renderDoc({ t: "accessChanges", ref: "h2", base: "b1" });
+	await vi.dynamicImportSettled();
+	await vi.waitFor(() => expect(w.text()).toContain("alice gets branches.push"));
+	expect(w.text()).toContain("bob loses every permission");
+	// Compared with where the branch started, not with what landed since.
+	expect(client.accessChanges).toHaveBeenCalledWith("acme", "api", "m0", "h2", expect.anything());
+	for (const spy of spies) spy.mockRestore();
+	account.me = before;
 });
 
 describe("display", () => {

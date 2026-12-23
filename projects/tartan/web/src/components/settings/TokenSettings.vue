@@ -26,8 +26,8 @@ import Skeleton from "../ui/Skeleton.vue";
 const id = useId();
 const tokens = useResource((signal) => client.tokens(signal), [() => settings.sandbox]);
 
-/** The scopes this person may usefully give a token. */
-const offered = computed<TokenScope[]>(() => (["read", "write", "admin"] as const).filter((r) => hasRight(r)));
+/** The scopes this person may usefully give a token: some repository may let them write. */
+const offered = computed<TokenScope[]>(() => (hasRight("admin") ? ["read", "write", "admin"] : ["read", "write"]));
 
 const draft = reactive({ name: "", scopes: ["read"] as TokenScope[], repos: "", days: 30 });
 const creating = ref(false);
@@ -175,7 +175,7 @@ const styles = {
 							/>
 						</div>
 						<p v-if="!hasRight('write')" :class="panel.help" style="margin-top: 8px">
-							You may only read on this forge, so a token can only read too.
+							In each repository a token can do at most what you can do there.
 						</p>
 					</fieldset>
 					<div :class="styles.full">

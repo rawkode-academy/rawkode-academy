@@ -3,7 +3,7 @@
 	"id": "mirrors.tartan.rawkode.academy",
 	"name": "Mirrors",
 	"description": "Copy a repository's branches and tags to other Git hosts after every push.",
-	"version": "0.1.3",
+	"version": "0.2.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
@@ -31,6 +31,14 @@
 			"mirrors.*.url"
 		]
 	},
+	"access": {
+		"manage": {
+			"description": "See mirrors, create their deploy keys and push to them now",
+			"git": [
+				"push"
+			]
+		}
+	},
 	"contributes": {
 		"slots": [
 			{
@@ -38,13 +46,19 @@
 				"id": "mirrors",
 				"render": "mirrors",
 				"title": "Mirrors",
-				"right": "admin"
+				"right": "admin",
+				"allow": [
+					"manage"
+				]
 			}
 		],
 		"actions": [
 			{
 				"id": "create_key",
 				"right": "admin",
+				"allow": [
+					"manage"
+				],
 				"description": "Make the deploy key of a mirror, for its admins to add there with write access.",
 				"input": {
 					"type": "object",
@@ -67,6 +81,9 @@
 			{
 				"id": "push",
 				"right": "admin",
+				"allow": [
+					"manage"
+				],
 				"description": "Push to a mirror now instead of waiting for the next change.",
 				"input": {
 					"type": "object",
@@ -91,7 +108,10 @@
 			{
 				"name": "status",
 				"access": "write",
-				"description": "Get each mirror's branches, push mode, deploy key and state (`pending`, `synced`, `diverged`, `blocked` or `failed`), when it was last pushed to and last in step (Unix ms), and the branches and tags it refused, with the reason and what the mirror printed. Needs write access.",
+				"allow": [
+					"manage"
+				],
+				"description": "Get each mirror's branches, push mode, deploy key and state (`pending`, `synced`, `diverged`, `blocked` or `failed`), when it was last pushed to and last in step (Unix ms), and the branches and tags it refused, with the reason and what the mirror printed.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,

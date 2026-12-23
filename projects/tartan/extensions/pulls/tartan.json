@@ -3,7 +3,7 @@
 	"id": "pulls.tartan.rawkode.academy",
 	"name": "Pull requests",
 	"description": "Propose a branch, here or in another repository, follow it and land it by rebase, squash or fast-forward.",
-	"version": "0.5.1",
+	"version": "0.5.2",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
@@ -36,6 +36,20 @@
 			"update",
 			"fetch"
 		]
+	},
+	"access": {
+		"open": {
+			"description": "Open pull requests from branches here, and edit and close one's own"
+		},
+		"manage": {
+			"description": "Edit, close and reopen anybody's pull request"
+		},
+		"land": {
+			"description": "Land pull requests",
+			"git": [
+				"update"
+			]
+		}
 	},
 	"contributes": {
 		"pages": [
@@ -294,6 +308,9 @@
 			{
 				"id": "approve",
 				"right": "write",
+				"allow": [
+					"builds.run"
+				],
 				"description": "Let CI run for `expected_head`, the head commit of a pull request from another repository. CI never runs such a commit before this, and each new commit needs it again. Look at the changes first: the commit decides what CI executes.",
 				"input": {
 					"type": "object",
@@ -322,6 +339,9 @@
 			{
 				"id": "merge",
 				"right": "write",
+				"allow": [
+					"land"
+				],
 				"description": "Land a pull request. The forge does it in the background: call `get` until its state is `merged`, or `open` with a `problem` that says why it did not land. `expected_head` refuses if the branch has moved from the commit you looked at. It is refused while a required check has not passed. `message` is a squash commit's message.",
 				"input": {
 					"type": "object",
@@ -694,6 +714,9 @@
 			{
 				"name": "approve",
 				"access": "write",
+				"allow": [
+					"builds.run"
+				],
 				"description": "Let CI run for `expected_head`, the head commit of a pull request from another repository. CI never runs such a commit before this, and each new commit needs it again. Look at the changes first: the commit decides what CI executes.",
 				"input": {
 					"type": "object",
@@ -728,6 +751,9 @@
 			{
 				"name": "merge",
 				"access": "write",
+				"allow": [
+					"land"
+				],
 				"description": "Land a pull request. The forge does it in the background: call `get` until its state is `merged`, or `open` with a `problem` that says why it did not land. `expected_head` refuses if the branch has moved from the commit you looked at. It is refused while a required check has not passed. `message` is a squash commit's message.",
 				"input": {
 					"type": "object",

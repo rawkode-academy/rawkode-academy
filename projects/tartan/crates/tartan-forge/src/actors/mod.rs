@@ -12,6 +12,7 @@ pub(crate) mod legacy;
 pub(crate) mod oci;
 pub(crate) mod projects;
 pub(crate) mod repo;
+pub(crate) mod repo_access;
 pub(crate) mod revisions;
 pub(crate) mod signing;
 pub(crate) mod subscriber;

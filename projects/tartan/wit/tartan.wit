@@ -38,8 +38,10 @@ interface types {
   // contribution's id from the manifest (`board`, `issue-board`); both are none
   // for gates, tools, events and timers. The host fills `git-ref`, `path` and
   // `entity` only where the slot's catalogue entry provides them.
-  // `rights` are the caller's rights (`read`, `participate`, `write`, `admin`); `route` holds
-  // the page route's parameters (`board` → `triage`), in declaration order.
+  // `rights` are the caller's rights (`read`, `participate`, `write`, `admin`) and permissions:
+  // this extension's by their short names (`land`), the forge's in full (`builds.run`). `write`
+  // includes all of the extension's own. `route` holds the page route's parameters (`board` →
+  // `triage`), in declaration order.
   // `extra` carries kernel-derived context without a dedicated field, as a JSON
   // object.
   record slot-context {
@@ -215,8 +217,8 @@ interface git {
   is-ancestor: func(ancestor: string, commit: string) -> result<bool, error>;
 
   // Buffered like an effect: it runs after the call succeeds, as the person the call acts for,
-  // who must have the `write` right (`denied("write")` otherwise, and in events and timers).
-  // The host then sends this installation `git.updated`, at least once per job:
+  // who must have the `write` right or a permission whose `git` in the manifest lists `update`
+  // (`denied("write")` otherwise, and in events and timers). The host then sends this installation `git.updated`, at least once per job:
   // {job, target, source, ok: true, from, to, sourceDeleted} or
   // {job, target, source, ok: false, code, message}, where `code` is `target_moved`,
   // `source_moved`, `conflict`, `not_fast_forward`, `merge_commits`, `empty`, `refused` or
@@ -232,7 +234,8 @@ interface git {
     message: option<string>,
   }
 
-  // Creates a tag, buffered and run like `update` and with the same rights. A tag that exists
+  // Creates a tag, buffered and run like `update`, for the `write` right or a permission whose
+  // `git` lists `tag`. A tag that exists
   // is never moved. The host then sends this installation `git.tagged`, at least once per job:
   // {job, name, commit, ok: true} or {job, name, commit, ok: false, code, message}, where
   // `code` is `tag_exists`, `commit_missing`, `refused` or `failed`.
@@ -267,7 +270,8 @@ interface git {
 
   // Lets CI run for a fetched commit; until then it does not. The runs' `ref_name` is `source`
   // with `checks` in place of `head`, and nothing they build is published. Buffered like
-  // `update` and with the same rights. The host then sends this installation `git.approved`,
+  // `update`, for the `write` right or the permission `builds.run`. The host then sends this
+  // installation `git.approved`,
   // at least once per job: {job, source, commit, ok: true} or {job, source, commit, ok: false,
   // code, message}, where `code` is `source_moved`, `refused` or `failed`.
   approve: func(request: approve-request) -> result<_, error>;
@@ -307,7 +311,8 @@ interface git {
   deploy-key: func(name: string) -> result<option<string>, error>;
 
   // Makes the key unless it exists, and returns its public half. For somebody with the `admin`
-  // right (`denied("admin")` otherwise, and in events and timers).
+  // right or a permission whose `git` lists `push` (`denied("admin")` otherwise, and in events
+  // and timers).
   make-deploy-key: func(name: string) -> result<string, error>;
 
   // `fast-forward` adds refs and moves branches forward; it overwrites and deletes nothing.

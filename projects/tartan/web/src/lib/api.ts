@@ -33,6 +33,7 @@ import type {
 	Installation,
 	IssueMove,
 	ProjectInfo,
+	AccessDifference,
 	ProjectImpact,
 	InstalledTool,
 	Me,
@@ -55,10 +56,10 @@ import type {
 } from "./types.ts";
 
 /** What a write refused for lack of a right says (design D15, *Read-only presentation*). */
-export const READ_ONLY_MESSAGE = "Read-only: only forge owners can make changes until membership exists.";
-/** What a participant is told: they take part, and owners make the other changes. */
+export const READ_ONLY_MESSAGE = "You can read here. Changes need a permission from the repository's owners.";
+/** What a participant is told: they take part everywhere, and change more where a repository's `access` names them. */
 export const PARTICIPANT_MESSAGE =
-	"You can open issues and comment; only forge owners can make other changes until membership exists.";
+	"You can open issues and comment. Other changes need a permission from the repository's owners.";
 
 /** The most DIDs one `GET /-/api/people` asks about. */
 export const PEOPLE_BATCH = 100;
@@ -506,6 +507,9 @@ export const createClient = (options: ClientOptions) => {
 		/** Which project roots contain this commit's changed paths. */
 		impact: (org: string, repo: string, sha: string, signal?: AbortSignal) =>
 			request<ProjectImpact>("GET", `${repoPath(org, repo)}/commits/${segment(sha)}/impact`, undefined, signal),
+		/** Who gets or loses which permission between two commits. */
+		accessChanges: (org: string, repo: string, from: string, to: string, signal?: AbortSignal) =>
+			request<AccessDifference>("GET", `${repoPath(org, repo)}/access/changes${query({ from, to })}`, undefined, signal),
 		commitSignature: (org: string, repo: string, sha: string, signal?: AbortSignal) =>
 			request<CommitSignature>("GET", commitPath(org, repo, sha), undefined, signal),
 		/** Queues an `unverifiable` result again: an owner's or its signer's re-check. */

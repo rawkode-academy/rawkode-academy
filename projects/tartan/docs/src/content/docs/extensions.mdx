@@ -125,9 +125,9 @@ The `git` import reads the refs and commits, moves branches and creates tags of 
 ```
 
 - `read` allows `resolve`, the commit a full ref name points at, `is-ancestor`, and `commits`, the commits one commit has and another lacks. `commits` can be limited to a directory and returns at most 500.
-- `update` allows `update`, which asks the forge to land one branch on another by `rebase`, `squash` or `fast-forward`. Only a write tool or an action may ask, and only for a person who holds the `write` right. An installation on a project may not ask, because a branch belongs to the whole repository.
+- `update` allows `update`, which asks the forge to land one branch on another by `rebase`, `squash` or `fast-forward`. Only a write tool or an action may ask, and only for a person who holds the `write` right or a [permission](#permissions) that lists `update`. An installation on a project may not ask, because a branch belongs to the whole repository.
 - `tag` allows `create-tag`, which asks the forge for a new annotated tag. The same people may ask, and an installation on a project may too. A tag that exists is never moved or deleted.
-- `fetch` allows `fetch`, which asks the forge to copy a branch of another public repository to `refs/pulls/<name>/head`, and `approve`, which lets [CI](/ci/) run for a commit fetched that way. `fetch` needs a person who holds `participate`, `approve` one who holds `write`. An installation on a project may not ask. `update` can then land that ref like a branch.
+- `fetch` allows `fetch`, which asks the forge to copy a branch of another public repository to `refs/pulls/<name>/head`, and `approve`, which lets [CI](/ci/) run for a commit fetched that way. `fetch` needs a person who holds `participate`, `approve` one who holds `builds.run`. An installation on a project may not ask. `update` can then land that ref like a branch.
 
 An update names the commit the extension saw on each branch, and nothing moves if either branch has moved since. It is queued only if the call succeeds and runs afterwards. The outcome reaches `on-event` once as `git.updated`, with the `job` the extension chose and either the new commit or a refusal `code` and `message`. The push is recorded as made by the person who asked.
 
@@ -185,6 +185,30 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 ```
 
 `GET /-/api/tree/<repository path>/-/extensions` lists a repository's installations. Besides `tools/<tool>` there are `render/<contribution>` and `actions/<action>` (see below). Extension errors map to statuses: `denied` 403, `not_found` 404, `invalid` 400, `conflict` 409, `unavailable` 503.
+
+## Permissions
+
+A repository's [`access`](/access/) gives people permissions, not rights. An extension names its own in the manifest, and says which of its tools, actions and slots each one opens:
+
+```json
+{
+  "access": {
+    "open": { "description": "Open pull requests" },
+    "land": { "description": "Land them", "git": ["update"] }
+  },
+  "contributes": {
+    "tools": [{ "name": "merge", "access": "write", "allow": ["land"] }],
+    "actions": [{ "id": "merge", "right": "write", "allow": ["land"] }]
+  }
+}
+```
+
+- A name is lower case letters, digits and `-`. The repository writes it after the first part of the extension's id: `pulls.land`.
+- `allow` lists permissions that do as well as the right beside it. The extension's own go by their short names, and the forge's by their full ones, such as `builds.read`.
+- `git` lists the parts of the `git` import that the permission is enough for. The manifest must also ask for them in `permissions.git`.
+- An extension without `access` has one permission, `write`, which stands for the `write` right.
+
+`ctx.rights` holds the caller's rights, the short names of their permissions in this extension and the forge's by full name. `may(ctx, "land")` in the Rust SDK answers whether they hold one, or the `write` right. Check it wherever a call does more than its `allow` says, such as letting authors edit their own.
 
 ## UI contributions
 
@@ -245,6 +269,6 @@ The extension's `render(renderer, ctx, props)` gets the slot, the contribution, 
 
 ### tartan-ui@2
 
-Documents are `{v: 2, root, refreshOn?}`, defined by the JSON Schema `sdk/tartan-ui.schema.json`. Besides layout and text nodes (a `split` lays a page's content beside a narrower aside, where an entity's page also shows the entity's panels) there are rich nodes bound to declared actions: `board` (columns, lanes, cards, `onMove`), `propertyEditor` (`onChange`; layout `panel` saves the properties together, layout `sidebar` shows one row per property, each picked in a popover and saved as soon as it changes), `markdownEditor` (`onSave`; a `document` edited in place, or a `composer` for something new such as a comment, emptied once posted), a `heading` edited in place (`onSave` with `name`), `compose` (a new entity's title, Markdown body and property pickers, posting the properties changed from their defaults, with an optional "Create more" toggle), `diff` (one change, or with `base` everything `ref` adds to it), `query` (rows from one of the extension's read tools, paged by the web, as a table or a list of two-line rows with typed cells: ids, state icons, people, times and property chips coloured from the property definitions), `form`, `timeline` (events, and comments shown as the actor's words), `filterBar` (selects with counts, search, a refresh button and trailing nodes) and `nav` (links between the extension's views). A `link` with `dialog` opens a page of the same extension in a dialog over the current one, rendered with the prop `dialog: true` (a click with a modifier still opens the page), and `shortcut` names a key that follows it while no field has focus. Board cards carry a reference, badges, property chips and the entity they stand for, which the web links to the page that shows it. Tones are `neutral`, `info`, `success`, `warning`, `danger` and `muted`. The forge refuses a document over 500 nodes, 64 KiB or 16 levels of nodes, any node the schema does not define (there is no HTML), links that are not http(s) URLs or paths (no `javascript:` or `data:`), intents naming undeclared actions, and `query` nodes naming tools that are not the extension's read tools. An action answers `{v: 2, toast?, navigate?, render?, invalidate?: [contribution ids]}`; `navigate` is a forge path or a path relative to the extension's base page.
+Documents are `{v: 2, root, refreshOn?}`, defined by the JSON Schema `sdk/tartan-ui.schema.json`. Besides layout and text nodes (a `split` lays a page's content beside a narrower aside, where an entity's page also shows the entity's panels) there are rich nodes bound to declared actions: `board` (columns, lanes, cards, `onMove`), `propertyEditor` (`onChange`; layout `panel` saves the properties together, layout `sidebar` shows one row per property, each picked in a popover and saved as soon as it changes), `markdownEditor` (`onSave`; a `document` edited in place, or a `composer` for something new such as a comment, emptied once posted), a `heading` edited in place (`onSave` with `name`), `compose` (a new entity's title, Markdown body and property pickers, posting the properties changed from their defaults, with an optional "Create more" toggle), `diff` (one change, or with `base` everything `ref` adds to it), `accessChanges` (who gets or loses which [permission](/access/) when that lands), `query` (rows from one of the extension's read tools, paged by the web, as a table or a list of two-line rows with typed cells: ids, state icons, people, times and property chips coloured from the property definitions), `form`, `timeline` (events, and comments shown as the actor's words), `filterBar` (selects with counts, search, a refresh button and trailing nodes) and `nav` (links between the extension's views). A `link` with `dialog` opens a page of the same extension in a dialog over the current one, rendered with the prop `dialog: true` (a click with a modifier still opens the page), and `shortcut` names a key that follows it while no field has focus. Board cards carry a reference, badges, property chips and the entity they stand for, which the web links to the page that shows it. Tones are `neutral`, `info`, `success`, `warning`, `danger` and `muted`. The forge refuses a document over 500 nodes, 64 KiB or 16 levels of nodes, any node the schema does not define (there is no HTML), links that are not http(s) URLs or paths (no `javascript:` or `data:`), intents naming undeclared actions, and `query` nodes naming tools that are not the extension's read tools. An action answers `{v: 2, toast?, navigate?, render?, invalidate?: [contribution ids]}`; `navigate` is a forge path or a path relative to the extension's base page.
 
 Use `ui::account_input("reviewer", Some("Reviewer"), false)` in a form to ask for a forge account. This creates an `input` with `inputType` set to `account`. The browser resolves a handle or DID to its linked account. A failed lookup keeps the form open. A blank optional field submits an empty string. Validate the account ID in the extension as well, since direct API callers can supply their own values.

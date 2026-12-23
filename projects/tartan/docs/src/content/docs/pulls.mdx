@@ -15,7 +15,7 @@ Add it to the repository's `tartan.cue`. The operator must publish the module an
 package tartan
 
 extensions: "pulls.tartan.rawkode.academy": {
-	version: "0.5.1"
+	version: "0.5.2"
 	settings: {
 		protected: ["main"]
 		checks: [{project: "web", pipeline: "test"}]
@@ -57,7 +57,7 @@ A push to the branch updates the pull request. Deleting the branch closes it. If
 
 ## Propose a branch of another repository
 
-You don't need the right to push here. Fork the repository on GitHub, or any other public Git server, and push your branch there.
+You don't need permission to push here. Fork the repository on GitHub, or any other public Git server, and push your branch there.
 
 1. In **Pull requests**, select **New pull request**.
 2. Under **From another repository**, paste the remote and name the branch. The address your fork offers for SSH works too, since the forge reads it over HTTPS.
@@ -65,17 +65,17 @@ You don't need the right to push here. Fork the repository on GitHub, or any oth
 
 The forge fetches the branch in the background. If it can't, the pull request closes and says why. It doesn't watch the other server, so select **Fetch again** after you push more.
 
-Anyone who takes part in the forge can propose one, up to 10 open at a time. Its author can edit, close and reopen it. Landing it needs the `write` right.
+Anyone who takes part in the forge can propose one, up to 10 open at a time. Its author can edit, close and reopen it. Landing it needs the `pulls.land` permission.
 
 The remote must be a public repository on the usual HTTPS port, share history with the base branch and bring at most 256 MiB of new data. The forge sends it no credentials, follows no redirect and refuses private addresses. Its commits go to `refs/pulls/<number>/head`, which is not a branch, so clones and [mirrors](/mirrors/) don't get them. Nobody can push to `refs/pulls/`.
 
 ### Approve CI
 
-[CI](/ci/) doesn't run a commit from another repository until somebody who holds the `write` right approves it, because the commit decides what CI executes. This holds whoever opened the pull request.
+[CI](/ci/) doesn't run a commit from another repository until somebody with the `builds.run` permission approves it, because the commit decides what CI executes. This holds whoever opened the pull request.
 
 Read the changes, then select **Approve and run CI**. The approval covers that one commit. If the author pushes more and it is fetched again, CI waits for a new approval. A required check stays unmet until then, so the pull request can't land on a protected branch.
 
-An approved run has no more access than any other, and the images it builds are never published.
+An approved run gets no deployment login and no secrets, and the images it builds are never published.
 
 ## Land one
 
@@ -89,11 +89,21 @@ A replayed commit is a new commit, so it loses its signature. Allow only `fast_f
 
 Landing takes a moment. The page updates when it finishes. If either branch moved, the changes conflict or a rebase finds merge commits, nothing moves and the page says why. Pull requests that target the landed branch then target the branch it landed on.
 
-Anyone who can read the repository can read its pull requests. Landing them needs the `write` right, and so does opening or editing one for a branch here.
+Anyone who can read the repository can read its pull requests. The rest takes a permission from the repository's [`access`](/access/):
+
+| Permission | Lets somebody |
+| --- | --- |
+| `pulls.open` | open pull requests for branches here |
+| `pulls.manage` | edit, close and reopen anybody's |
+| `pulls.land` | land them |
+
+Whoever opened a pull request can edit, close and reopen it without `pulls.manage`. The page shows only the controls you can use.
+
+A pull request that changes who may do what in the repository says so at the top, and landing it also needs `access.change`. See [Changes to access](/access/#changes-to-access).
 
 ## From an agent
 
-`open_draft_pull_request` opens a draft here. The extension's own tools are `list`, `get`, `open`, `edit`, `ready`, `draft`, `close`, `reopen`, `update`, `approve` and `merge`. `get` also lists the required `checks`, for those who may write. `merge` answers before the branch has moved: call `get` until the state is `merged`, or `open` with a `problem`. Pass `expected_head`, the commit you reviewed, so that a later push does not land with it.
+`open_draft_pull_request` opens a draft here. The extension's own tools are `list`, `get`, `open`, `edit`, `ready`, `draft`, `close`, `reopen`, `update`, `approve` and `merge`. `get` also lists the required `checks`, for those who may land it or see builds. `merge` answers before the branch has moved: call `get` until the state is `merged`, or `open` with a `problem`. Pass `expected_head`, the commit you reviewed, so that a later push does not land with it.
 
 To propose a branch of another repository, give `open` its `remote`. Call `get` until the pull request has a `head_sha`, or a `problem` that says why it could not be fetched. `update` fetches it again. `approve` lets CI run for `expected_head`; an agent should only call it when a person has asked it to.
 

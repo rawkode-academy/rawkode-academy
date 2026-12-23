@@ -3,7 +3,7 @@
 	"id": "issues.tartan.rawkode.academy",
 	"name": "Issues",
 	"description": "Per-repository issues and comments with typed properties (tartan.rawkode.academy/types), optionally filed against a project; every write emits the issue as x.issues.tartan.rawkode.academy.issue.created or .updated, so other extensions can build on them",
-	"version": "0.11.1",
+	"version": "0.12.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"storage": {
@@ -18,6 +18,11 @@
 		]
 	},
 	"permissions": {},
+	"access": {
+		"manage": {
+			"description": "Edit, close, reopen and move anybody's issue, and set its properties"
+		}
+	},
 	"contributes": {
 		"pages": [
 			{
@@ -93,6 +98,9 @@
 			{
 				"id": "update",
 				"right": "write",
+				"allow": [
+					"manage"
+				],
 				"description": "Change an issue's title, body, properties or state.",
 				"input": {
 					"$ref": "#/tools/update/input"
@@ -108,6 +116,9 @@
 			{
 				"id": "close",
 				"right": "write",
+				"allow": [
+					"manage"
+				],
 				"input": {
 					"$ref": "#/tools/close/input"
 				},
@@ -122,6 +133,9 @@
 			{
 				"id": "reopen",
 				"right": "write",
+				"allow": [
+					"manage"
+				],
 				"input": {
 					"$ref": "#/tools/reopen/input"
 				},
@@ -724,6 +738,9 @@
 				},
 				"export": "issues@1",
 				"access": "write",
+				"allow": [
+					"manage"
+				],
 				"output": {
 					"type": "object",
 					"additionalProperties": false,
@@ -848,6 +865,9 @@
 				},
 				"export": "issues@1",
 				"access": "write",
+				"allow": [
+					"manage"
+				],
 				"output": {
 					"type": "object",
 					"additionalProperties": false,
@@ -1005,6 +1025,9 @@
 					}
 				},
 				"access": "write",
+				"allow": [
+					"manage"
+				],
 				"export": "issues@1",
 				"output": {
 					"type": "object",
@@ -1446,6 +1469,9 @@
 					}
 				},
 				"access": "write",
+				"allow": [
+					"manage"
+				],
 				"output": {
 					"type": "object",
 					"additionalProperties": false,
@@ -1659,6 +1685,9 @@
 					}
 				},
 				"access": "write",
+				"allow": [
+					"manage"
+				],
 				"output": {
 					"type": "object",
 					"additionalProperties": false,

@@ -21,8 +21,9 @@ use tartan_extensions::contributions::{
 };
 use tartan_extensions::{
     Actor as ExtensionActor, ActorKind, CallEntry, CallEnvironment, CallLimits, CallOutcome,
-    Contributes, Effect, EntityRef, ExtensionError, InstallMode, Right, SlotContext, SqlBackend,
-    SqlRows, SqlValue, ToolCaller, apply_migrations, check_statement,
+    Contributes, Effect, EntityRef, ExtensionError, FALLBACK_PERMISSION, Held, InstallMode,
+    Manifest, Right, SlotContext, SqlBackend, SqlRows, SqlValue, ToolCaller, apply_migrations,
+    check_statement,
 };
 use tartan_telemetry::{step, wait};
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -42,7 +43,7 @@ use crate::sql::{param_integer, param_text, text};
 use crate::{PullEvents, Pulled};
 
 pub use branch_updates::RunBranchUpdates;
-use branch_updates::{BRANCH_UPDATES_SCHEMA, GitGrant};
+use branch_updates::{BRANCH_UPDATES_SCHEMA, CalledBy, GitGrant};
 
 /// The operation of installing a version of the extension or giving it a new configuration.
 const INIT: &str = "extension.init";
@@ -307,7 +308,8 @@ pub struct CallTool {
     pub args: Value,
     /// The principal calling it.
     pub viewer: Caller,
-    /// The principal's rights (`read`, `participate`, `write`, `admin`). The call is refused
+    /// The principal's rights (`read`, `participate`, `write`, `admin`) and permissions in the
+    /// repository (`pulls.land`; see [`tartan_config::access`]). The call is refused
     /// unless the tool's declared `access` (`read`, `participate` or `write`; missing or unknown
     /// is `write`) is within them. Someone who may only read runs a `read` tool read-only (no
     /// writes or effects; calls to other installations are read-only too); every nested call
@@ -741,9 +743,10 @@ impl Extension {
     fn prepare_effects(
         &self,
         spec: &InstallationSpec,
-        viewer: Option<&Caller>,
+        by: Option<CalledBy<'_>>,
         effects: Vec<Effect>,
     ) -> Result<PreparedEffects> {
+        let viewer = by.map(|by| by.viewer);
         let now_ms = crate::sql::now_ms();
         let mut emitted = Vec::new();
         let mut timers = BTreeMap::new();
@@ -784,12 +787,10 @@ impl Extension {
                     timers.insert(key, at_ms);
                 }
                 Effect::GitUpdate(update) => {
-                    updates.push(RefRequest::Update(branch_updates::requested(
-                        update, viewer,
-                    )?));
+                    updates.push(RefRequest::Update(branch_updates::requested(update, by)?));
                 }
                 Effect::GitTag(tag) => {
-                    updates.push(RefRequest::Tag(branch_updates::requested_tag(tag, viewer)?));
+                    updates.push(RefRequest::Tag(branch_updates::requested_tag(tag, by)?));
                 }
                 Effect::GitPush(push) => {
                     updates.push(RefRequest::Push(branch_updates::requested_push(push)));
@@ -990,10 +991,9 @@ impl Extension {
             // Acquiring read lock first to inspect declared access, then upgrading only when
             // needed? Upgrading drops the lock between check and run. For write tools, taking
             // write lock with timeout avoids lock upgrade races; for read-only callers
-            // (`Right::level(&action.rights) == Right::Read && !action.granted`), we ALREADY
+            // (`reads_only(&action.rights) && !action.granted`), we ALREADY
             // know the call MUST be read-only (or denied) before even reading the manifest!
-            let definitely_read_only =
-                !action.granted && Right::level(&action.rights) == Right::Read;
+            let definitely_read_only = !action.granted && reads_only(&action.rights);
             if definitely_read_only {
                 let Ok(guard) =
                     tokio::time::timeout(NESTED_LOCK_TIMEOUT, self.read_calls("call-tool")).await
@@ -1018,8 +1018,7 @@ impl Extension {
                 _read_guard = None;
             }
         } else {
-            let definitely_read_only =
-                !action.granted && Right::level(&action.rights) == Right::Read;
+            let definitely_read_only = !action.granted && reads_only(&action.rights);
             if definitely_read_only {
                 _read_guard = Some(self.read_calls("call-tool").await);
                 _write_guard = None;
@@ -1039,7 +1038,8 @@ impl Extension {
             });
         }
         let mut context = slot_context(&spec, &action.viewer);
-        let declared = declared_tool_access(&loaded.package.manifest.raw, &action.tool);
+        let manifest = &loaded.package.manifest;
+        let (declared, allow) = declared_tool_access(manifest, &action.tool);
         // Keep the token's actual rights intact for nested calls. Augment only the
         // pinned outer tool after checking the immutable manifest under this lock.
         let mut local = action.rights.clone();
@@ -1056,22 +1056,23 @@ impl Extension {
         if Right::set(&local).is_empty() {
             return Ok(refusal("denied", "read right required".into()));
         }
-        grant(&mut context, &local);
-        let level = Right::level(&local);
-        if declared > level {
-            let message = match level {
-                Right::Participate => format!(
+        let held = Held::new(&local, manifest);
+        grant(&mut context, &held);
+        if !held.allows(declared, &allow) {
+            let takes = takes(manifest, &allow);
+            let message = if reads_only(&local) {
+                format!(
+                    "read-only: {} {} changes data; it takes {takes}",
+                    spec.extension_id, action.tool
+                )
+            } else {
+                format!(
                     "{} {} is declared access {}: participants may call only participate \
-                     tools; only forge owners can make other changes",
+                     tools; it takes {takes}",
                     spec.extension_id,
                     action.tool,
                     declared.as_str()
-                ),
-                _ => format!(
-                    "read-only: {} {} changes data; only forge owners can make changes \
-                     until membership exists",
-                    spec.extension_id, action.tool
-                ),
+                )
             };
             return Ok(CallReply::Failed {
                 kind: "denied".to_owned(),
@@ -1079,7 +1080,7 @@ impl Extension {
             });
         }
 
-        if level == Right::Read {
+        if reads_only(&local) {
             let mut env =
                 self.environment(&spec, &loaded, CallEntry::Tool, self.read_only_sql(&ctx));
             env.caller = self.caller(
@@ -1116,9 +1117,13 @@ impl Extension {
         );
         let git_grant = GitGrant {
             viewer: &action.viewer,
-            rights: &action.rights,
+            held: &Held::new(&action.rights, manifest),
         };
         env.git = self.git(&ctx, &spec, &loaded, Some(&git_grant));
+        let by = CalledBy {
+            viewer: &action.viewer,
+            rights: &action.rights,
+        };
         let outcome = match loaded
             .component
             .call_tool(env, &action.tool, &action.args.to_string(), &context)
@@ -1135,7 +1140,7 @@ impl Extension {
             let _ = tx.rollback().await;
             return Ok(reply);
         }
-        let prepared = match self.prepare_effects(&spec, Some(&action.viewer), outcome.effects) {
+        let prepared = match self.prepare_effects(&spec, Some(by), outcome.effects) {
             Ok(prepared) => prepared,
             Err(error) => {
                 let _ = tx.rollback().await;
@@ -1599,15 +1604,45 @@ fn refusal(kind: &str, message: String) -> CallReply {
     }
 }
 
-/// `denied` unless `rights` hold `needed`.
-fn lacks(rights: &[String], needed: Right, what: &str) -> Option<CallReply> {
-    if Right::set(rights).contains(&needed) {
+/// `denied` unless `held` has `needed`, or a permission of `allow`.
+fn lacks(held: &Held, needed: Right, allow: &[String], what: &str) -> Option<CallReply> {
+    if held.allows(needed, allow) {
         return None;
     }
     Some(refusal(
         "denied",
         format!("{what} needs the {} right", needed.as_str()),
     ))
+}
+
+/// Whether `rights` let nobody change anything.
+fn reads_only(rights: &[String]) -> bool {
+    use tartan_config::access::{BUILDS_READ, REPOSITORY_READ};
+    rights
+        .iter()
+        .all(|name| [Right::Read.as_str(), REPOSITORY_READ, BUILDS_READ].contains(&name.as_str()))
+}
+
+/// What somebody needs to use what `allow` opens in the extension of `manifest`, for them.
+fn takes(manifest: &Manifest, allow: &[String]) -> String {
+    let area = tartan_config::access::extension_area(&manifest.id);
+    let mut names: Vec<String> = allow
+        .iter()
+        .map(|name| {
+            if name.contains('.') {
+                name.clone()
+            } else {
+                format!("{area}.{name}")
+            }
+        })
+        .collect();
+    if names.is_empty() {
+        names.push(format!("{area}.{FALLBACK_PERMISSION}"));
+    }
+    format!(
+        "a forge owner, or {} in the repository's access",
+        names.join(" or ")
+    )
 }
 
 impl Handler<CallTool> for Extension {
@@ -1648,19 +1683,15 @@ impl Handler<Render> for Extension {
                     ),
                 ));
             };
-            if let Some(denied) = lacks(&action.rights, target.right, &target.contribution) {
+            let held = Held::new(&action.rights, &loaded.package.manifest);
+            if let Some(denied) = lacks(&held, target.right, &target.allow, &target.contribution) {
                 return Ok(denied);
             }
-            let context = match view_context(
-                &spec,
-                Some(&target),
-                &action.context,
-                &action.viewer,
-                &action.rights,
-            ) {
-                Ok(context) => context,
-                Err(reply) => return Ok(reply),
-            };
+            let context =
+                match view_context(&spec, Some(&target), &action.context, &action.viewer, &held) {
+                    Ok(context) => context,
+                    Err(reply) => return Ok(reply),
+                };
             let mut env =
                 self.environment(&spec, &loaded, CallEntry::Render, self.read_only_sql(&ctx));
             env.caller = self.caller(
@@ -1700,9 +1731,11 @@ impl Handler<Act> for Extension {
                     ),
                 ));
             };
+            let held = Held::new(&action.rights, &loaded.package.manifest);
             if let Some(denied) = lacks(
-                &action.rights,
+                &held,
                 declared.right,
+                &declared.allow,
                 &format!("action {}", declared.id),
             ) {
                 return Ok(denied);
@@ -1729,7 +1762,7 @@ impl Handler<Act> for Extension {
                 target.as_ref(),
                 &action.context,
                 &action.viewer,
-                &action.rights,
+                &held,
             ) {
                 Ok(context) => context,
                 Err(reply) => return Ok(reply),
@@ -1752,9 +1785,13 @@ impl Handler<Act> for Extension {
             );
             let git_grant = GitGrant {
                 viewer: &action.viewer,
-                rights: &action.rights,
+                held: &held,
             };
             env.git = self.git(&ctx, &spec, &loaded, Some(&git_grant));
+            let by = CalledBy {
+                viewer: &action.viewer,
+                rights: &action.rights,
+            };
             let outcome = match loaded
                 .component
                 .on_action(env, &action.action, &action.payload.to_string(), &context)
@@ -1771,8 +1808,7 @@ impl Handler<Act> for Extension {
                 let _ = tx.rollback().await;
                 return Ok(reply);
             }
-            let prepared = match self.prepare_effects(&spec, Some(&action.viewer), outcome.effects)
-            {
+            let prepared = match self.prepare_effects(&spec, Some(by), outcome.effects) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     let _ = tx.rollback().await;
@@ -1808,16 +1844,12 @@ impl Handler<Badges> for Extension {
             if !contributes.has_badges() {
                 return Ok(CallReply::Ok(json!({})));
             }
-            let context = match view_context(
-                &spec,
-                None,
-                &ViewContext::default(),
-                &action.viewer,
-                &action.rights,
-            ) {
-                Ok(context) => context,
-                Err(reply) => return Ok(reply),
-            };
+            let held = Held::new(&action.rights, &loaded.package.manifest);
+            let context =
+                match view_context(&spec, None, &ViewContext::default(), &action.viewer, &held) {
+                    Ok(context) => context,
+                    Err(reply) => return Ok(reply),
+                };
             let mut env =
                 self.environment(&spec, &loaded, CallEntry::Badges, self.read_only_sql(&ctx));
             env.caller = self.caller(
@@ -2044,16 +2076,15 @@ fn slot_context(spec: &InstallationSpec, viewer: &Caller) -> SlotContext {
 }
 
 /// Gives `context` the caller's rights and, in `extra`, their role (design D4): `owner` for
-/// those who may write (only owners do), `participant`, or `reader`.
-fn grant(context: &mut SlotContext, rights: &[String]) {
-    context.rights = Right::set(rights)
-        .into_iter()
-        .map(|r| r.as_str().to_owned())
-        .collect();
-    let role = match Right::level(rights) {
-        Right::Write | Right::Admin => "owner",
-        Right::Participate => "participant",
-        Right::Read => "reader",
+/// those who may do everything in the extension, `participant`, or `reader`.
+fn grant(context: &mut SlotContext, held: &Held) {
+    context.rights = held.rights();
+    let role = if held.allows(Right::Write, &[]) {
+        "owner"
+    } else if held.allows(Right::Participate, &[]) {
+        "participant"
+    } else {
+        "reader"
     };
     let mut extra = context
         .extra
@@ -2074,10 +2105,10 @@ fn view_context(
     target: Option<&RenderTarget>,
     view: &ViewContext,
     viewer: &Caller,
-    rights: &[String],
+    held: &Held,
 ) -> Result<SlotContext, CallReply> {
     let mut context = slot_context(spec, viewer);
-    grant(&mut context, rights);
+    grant(&mut context, held);
     let Some(target) = target else {
         return Ok(context);
     };
@@ -2170,12 +2201,13 @@ fn failed(error: ExtensionError) -> CallReply {
 }
 
 /// The access `manifest` declares for `tool` (`contributes.tools`): `read`, `participate` or
-/// `write`, which a tool it does not declare, or one with no or an unknown `access`, has.
-fn declared_tool_access(manifest: &Value, tool: &str) -> Right {
-    manifest["contributes"]["tools"]
-        .as_array()
-        .and_then(|tools| tools.iter().find(|t| t["name"] == tool))
-        .map_or(Right::Write, Right::tool_access)
+/// `write`, which a tool it does not declare, or one with no or an unknown `access`, has. With it,
+/// the permissions that each do as well.
+fn declared_tool_access(manifest: &Manifest, tool: &str) -> (Right, Vec<String>) {
+    match manifest.contributes.tool(tool) {
+        Some(tool) => (Right::tool_access(tool), Contributes::tool_allow(tool)),
+        None => (Right::Write, Vec::new()),
+    }
 }
 
 /// The rights of a read-only call: renders and badges.
@@ -2644,13 +2676,13 @@ mod tests {
 
     fn context_for(id: &str, view: ViewContext) -> Result<SlotContext, CallReply> {
         let target = contributes().render_target(id).expect("a target");
-        let rights = vec!["read".to_owned(), "write".to_owned(), "bogus".to_owned()];
+        let held = Held::of(&["read", "write", "bogus"], "boards.example", [].iter());
         view_context(
             &spec(),
             Some(&target),
             &view,
             &Caller::user("acct_x"),
-            &rights,
+            &held,
         )
     }
 
@@ -2675,7 +2707,7 @@ mod tests {
             context.route,
             vec![("board".to_owned(), "triage".to_owned())]
         );
-        assert_eq!(context.rights, vec!["read".to_owned(), "write".to_owned()]);
+        assert_eq!(context.rights, ["read", "participate", "write"]);
         let extra: Value =
             serde_json::from_str(context.extra.as_deref().expect("extra")).expect("JSON");
         assert_eq!(extra["role"], "owner");
@@ -2743,13 +2775,17 @@ mod tests {
 
     #[test]
     fn rights_are_checked_per_contribution() {
-        let rights = vec!["read".to_owned(), "write".to_owned()];
+        let held =
+            |rights: &[&str]| Held::of(rights, "boards.example", ["manage".to_owned()].iter());
+        let writer = held(&["read", "write"]);
         let target = contributes().render_target("settings").expect("settings");
-        assert!(lacks(&rights, target.right, "settings").is_some());
-        assert!(lacks(&["admin".to_owned()], target.right, "settings").is_none());
+        assert!(lacks(&writer, target.right, &[], "settings").is_some());
+        assert!(lacks(&held(&["admin"]), target.right, &[], "settings").is_none());
+        let manages = held(&["read", "boards.manage"]);
+        assert!(lacks(&manages, target.right, &["manage".to_owned()], "settings").is_none());
         let tab = contributes().render_target("boards").expect("tab");
-        assert!(lacks(&rights, tab.right, "boards").is_none());
-        assert!(lacks(&[], tab.right, "boards").is_some());
+        assert!(lacks(&writer, tab.right, &[], "boards").is_none());
+        assert!(lacks(&held(&[]), tab.right, &[], "boards").is_some());
     }
 
     #[test]

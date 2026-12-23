@@ -68,8 +68,8 @@ pub struct Author {
 	pub on_behalf_of: Option<String>,
 }
 
-/// What the caller may do: `participate` opens issues and comments; `write` also sets
-/// properties, edits, closes and reopens.
+/// What the caller may do: `participate` opens issues and comments; `write`, which the
+/// permission `manage` gives, also sets properties, edits, closes and reopens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Access {
 	pub participate: bool,
@@ -77,9 +77,9 @@ pub struct Access {
 }
 
 impl Access {
-	/// From a call's rights: write implies participate.
+	/// From a call's rights: managing issues implies participating.
 	pub fn of(rights: &[String]) -> Access {
-		let write = rights.iter().any(|r| r == "write");
+		let write = rights.iter().any(|r| r == "write" || r == "manage");
 		Access {
 			write,
 			participate: write || rights.iter().any(|r| r == "participate"),
@@ -1897,6 +1897,7 @@ mod tests {
 			}
 		);
 		assert_eq!(Access::of(&rights(&["read", "write"])), WRITER);
+		assert_eq!(Access::of(&rights(&["read", "manage"])), WRITER);
 
 		assert_eq!(
 			comment_body(&json!({ "body": "  looks good \n" })).unwrap(),

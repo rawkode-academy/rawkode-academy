@@ -26,6 +26,7 @@ use tartan_forge::{
 use crate::ApiError;
 use crate::access::{AuthenticatedPrincipal, Principal, PrincipalKind};
 use crate::gateway::{GatewayState, create_child};
+use crate::tree::{Child, Guard};
 
 /// The prefix every tree request starts with.
 const PREFIX: &str = "/-/api/tree";
@@ -37,7 +38,11 @@ const EXTENSION_CALL_BODY_MAX: usize = 1024 * 1024;
 /// Cached result of [`parse`] stored in request extensions by `access::authenticate` so
 /// [`dispatch`] does not parse the URI a second time.
 #[derive(Clone, Debug)]
-pub(crate) struct ParsedTreeTarget(pub(crate) Option<TreeTarget>);
+pub(crate) struct ParsedTreeTarget {
+    pub(crate) target: Option<TreeTarget>,
+    /// Whether it names a repository that the caller may not know of.
+    pub(crate) hidden: bool,
+}
 
 /// The routes, relative to `/-/api`.
 pub(crate) fn routes() -> Router<GatewayState> {
@@ -70,6 +75,8 @@ pub enum Resource {
     },
     /// `-/commits/<sha>/impact`: direct cuenv project ownership of changed paths.
     Impact(String),
+    /// `-/access/changes?from=<sha>&to=<sha>`: who gets or loses which permission.
+    AccessChanges,
     /// `-/commits/<sha>/signature`.
     Signature(String),
     /// `-/commits/<sha>/signature/recheck`.
@@ -224,6 +231,7 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
             name: (*name).to_owned(),
         },
         ["commits", sha, "impact"] => Resource::Impact((*sha).to_owned()),
+        ["access", "changes"] => Resource::AccessChanges,
         ["commits", sha, "signature"] => Resource::Signature((*sha).to_owned()),
         ["commits", sha, "signature", "recheck"] => Resource::Recheck((*sha).to_owned()),
         ["proofs", sha256] => Resource::Proof((*sha256).to_owned()),
@@ -322,6 +330,9 @@ struct TreeQuery {
     read_only: Option<bool>,
     /// The event page's size.
     n: Option<u32>,
+    /// The two commits whose `access` is compared.
+    from: Option<String>,
+    to: Option<String>,
 }
 
 /// Browser-readable server durations for the operations on the overview and Issues critical
@@ -388,6 +399,7 @@ fn body_limit(method: &Method, resource: &Resource) -> Option<usize> {
         | Resource::Events(_)
         | Resource::Contributions
         | Resource::Impact(_)
+        | Resource::AccessChanges
         | Resource::Signature(_)
         | Resource::Proof(_)
         | Resource::Signatures
@@ -412,11 +424,12 @@ async fn dispatch(
 ) -> Response {
     let method = request.method().clone();
     let headers = request.headers().clone();
-    let parsed = request
-        .extensions_mut()
-        .remove::<ParsedTreeTarget>()
-        .map(|cached| cached.0)
-        .unwrap_or_else(|| parse(uri.path(), uri.query()));
+    let parsed = request.extensions_mut().remove::<ParsedTreeTarget>();
+    let hidden = parsed.as_ref().is_some_and(|parsed| parsed.hidden);
+    let parsed = match parsed {
+        Some(parsed) => parsed.target,
+        None => parse(uri.path(), uri.query()),
+    };
     let Some(target) = parsed else {
         return ApiError::NotFound(uri.path().to_owned()).into_response();
     };
@@ -469,6 +482,7 @@ async fn dispatch(
         &headers,
         uri.query(),
         target,
+        hidden,
         query,
         body,
         &mut timing,
@@ -491,6 +505,7 @@ async fn handle(
     headers: &axum::http::HeaderMap,
     raw_query: Option<&str>,
     target: TreeTarget,
+    hidden: bool,
     query: TreeQuery,
     body: Bytes,
     timing: &mut TreeTiming,
@@ -519,10 +534,11 @@ async fn handle(
         return match *method {
             Method::GET | Method::HEAD if path.segments().is_empty() => {
                 timing
-                    .stage("top_level", list_top_level(state, target.flat, guest))
+                    .stage("top_level", list_top_level(state, target.flat, principal))
                     .await
             }
-            Method::GET | Method::HEAD => read_node(state, &path, guest, timing).await,
+            Method::GET | Method::HEAD if hidden => Err(ApiError::NotFound(format!("{path}"))),
+            Method::GET | Method::HEAD => read_node(state, &path, principal, timing).await,
             Method::POST => create(state, &path, &body).await,
             Method::DELETE => delete(state, &path).await,
             _ => Err(method_not_allowed()),
@@ -532,7 +548,7 @@ async fn handle(
     let repo = timing
         .stage("path", state.tree.repo(&state.client, &path))
         .await?;
-    if guest && is_private(state, &repo).await? {
+    if hidden || (guest && is_private(state, &repo).await?) {
         return Err(ApiError::NotFound(format!("repository {path}")));
     }
     // A project's installation resources answer 404 when the repository has no such project,
@@ -613,10 +629,7 @@ async fn handle(
                         "read-only tool access required".to_owned(),
                     ));
                 }
-                caller.rights = crate::Rights {
-                    read: true,
-                    ..crate::Rights::NONE
-                };
+                caller = caller.only_reading();
             }
             timing
                 .stage(
@@ -641,6 +654,13 @@ async fn handle(
         }
         (Resource::Impact(sha), true) => {
             crate::project_routes::impact(state, &repo, sha, target.project.as_deref())
+                .await
+                .map(IntoResponse::into_response)
+        }
+        // It evaluates two configurations, so not for just anybody.
+        (Resource::AccessChanges, true) if guest => Err(ApiError::Unauthorized),
+        (Resource::AccessChanges, true) => {
+            crate::repo_rights::access_changes(state, &repo, query.from, query.to)
                 .await
                 .map(IntoResponse::into_response)
         }
@@ -746,7 +766,7 @@ fn node_view_for(node: &NodeInfo, guest: bool) -> Value {
     view
 }
 
-fn child_view(node: &NodeInfo, image: Option<&str>, guest: bool) -> Value {
+fn child_view(node: &NodeInfo, image: Option<&str>, rollup: bool) -> Value {
     let mut view = json!({
         "kind": node.kind,
         "slug": node.slug(),
@@ -755,8 +775,7 @@ fn child_view(node: &NodeInfo, image: Option<&str>, guest: bool) -> Value {
     if let Some(image) = image {
         view["image"] = json!(image);
     }
-    // Group rollups can include private descendants.
-    if !guest || node.kind == NodeKind::Repo {
+    if rollup || node.kind == NodeKind::Repo {
         view["open_issues"] = json!(node.open_issues);
     }
     if node.kind == NodeKind::Repo {
@@ -773,13 +792,25 @@ pub(crate) async fn is_private(state: &GatewayState, repo: &NodeInfo) -> Result<
         .private)
 }
 
-/// Whether a group has at least one public repository anywhere below it.
-async fn group_has_public_repo(
+/// Who may know of `repo`.
+async fn guard(state: &GatewayState, repo: &NodeInfo) -> Result<Guard, ApiError> {
+    let status = repo_handle(&state.client, &repo.id, repo.pool.clone())?
+        .send(RepoStatusQuery {})
+        .await?;
+    Ok(Guard {
+        private: status.private,
+        access: status.access,
+    })
+}
+
+/// The guards of every repository below a group.
+async fn guards_below(
     state: &GatewayState,
     group_id: &str,
     pool: Option<String>,
-) -> Result<bool, ApiError> {
+) -> Result<Vec<Guard>, ApiError> {
     let mut pending = vec![(group_id.to_owned(), pool)];
+    let mut guards = Vec::new();
     while let Some((id, pool)) = pending.pop() {
         let listed = group_handle(&state.client, &id, pool)?
             .send(ListChildren {})
@@ -792,77 +823,97 @@ async fn group_has_public_repo(
                 NodeKind::Group => pending.push((child.id, child.pool)),
             }
         }
-        let checks: Vec<bool> = stream::iter(repos)
-            .map(|repo| async move { is_private(state, &repo).await })
+        let found: Vec<Guard> = stream::iter(repos)
+            .map(|repo| async move { guard(state, &repo).await })
             .buffered(8)
             .try_collect()
             .await?;
-        if checks.into_iter().any(|private| !private) {
-            return Ok(true);
-        }
+        guards.extend(found);
     }
-    Ok(false)
+    Ok(guards)
 }
 
-/// The children of a group that the caller may see. What a guest sees can be as old as the
-/// tree's cache; each repository still decides for itself whether a guest may read it.
+async fn guarded_children(
+    state: &GatewayState,
+    group_id: &str,
+    pool: Option<String>,
+) -> Result<Vec<Child>, ApiError> {
+    let nodes = group_handle(&state.client, group_id, pool)?
+        .send(ListChildren {})
+        .await?;
+    for node in &nodes {
+        state.tree.remember(node);
+    }
+    stream::iter(nodes)
+        .map(|node| async move {
+            let guards = match node.kind {
+                NodeKind::Repo => vec![guard(state, &node).await?],
+                NodeKind::Group => guards_below(state, &node.id, node.pool.clone()).await?,
+            };
+            Ok(Child { node, guards })
+        })
+        .buffered(8)
+        .try_collect()
+        .await
+}
+
+/// Whether `principal`, not an owner, may know of the repository behind `guard`.
+fn knows_of(principal: &Principal, guard: &Guard) -> bool {
+    principal.within(guard.private, &guard.access).is_some()
+}
+
+/// Whether `principal`, not an owner, may see `child`. A group shows with a repository in it
+/// that they may know of, and to people who are signed in also with none in it at all.
+fn shows(principal: &Principal, child: &Child) -> bool {
+    let guest = matches!(principal.kind, PrincipalKind::Guest);
+    (child.guards.is_empty() && !guest)
+        || child.guards.iter().any(|guard| knows_of(principal, guard))
+}
+
+/// The children of a group that somebody sees.
+struct Seen {
+    nodes: Vec<NodeInfo>,
+    /// Whether they may know of everything below the group, and so of what counts it all.
+    whole: bool,
+}
+
+/// The children of a group that the caller may see. Except for owners it can be as old as the
+/// tree's cache; each repository still decides for itself who may read it.
 async fn children(
     state: &GatewayState,
     group_id: &str,
     pool: Option<String>,
-    guest: bool,
-) -> Result<Vec<NodeInfo>, ApiError> {
-    if !guest {
-        return list_children(state, group_id, pool, guest).await;
+    principal: &Principal,
+) -> Result<Seen, ApiError> {
+    if principal.owner {
+        let nodes = group_handle(&state.client, group_id, pool)?
+            .send(ListChildren {})
+            .await?;
+        for node in &nodes {
+            state.tree.remember(node);
+        }
+        return Ok(Seen { nodes, whole: true });
     }
-    state
+    let all = state
         .tree
-        .guest_children
+        .children
         .get(
             group_id,
             state.tree.ttl(),
-            list_children(state, group_id, pool, guest),
+            guarded_children(state, group_id, pool),
         )
-        .await
-}
-
-async fn list_children(
-    state: &GatewayState,
-    group_id: &str,
-    pool: Option<String>,
-    guest: bool,
-) -> Result<Vec<NodeInfo>, ApiError> {
-    let children = group_handle(&state.client, group_id, pool)?
-        .send(ListChildren {})
         .await?;
-    for child in &children {
-        state.tree.remember(child);
-    }
-    if !guest {
-        return Ok(children);
-    }
-    let visible: Vec<Option<NodeInfo>> = stream::iter(children)
-        .map(|child| async move {
-            match child.kind {
-                NodeKind::Repo => {
-                    if is_private(state, &child).await? {
-                        return Ok::<_, ApiError>(None);
-                    }
-                    Ok(Some(child))
-                }
-                NodeKind::Group => {
-                    if group_has_public_repo(state, &child.id, child.pool.clone()).await? {
-                        Ok(Some(child))
-                    } else {
-                        Ok(None)
-                    }
-                }
-            }
-        })
-        .buffered(8)
-        .try_collect()
-        .await?;
-    Ok(visible.into_iter().flatten().collect())
+    let whole = !matches!(principal.kind, PrincipalKind::Guest)
+        && all
+            .iter()
+            .flat_map(|child| &child.guards)
+            .all(|guard| knows_of(principal, guard));
+    let nodes = all
+        .into_iter()
+        .filter(|child| shows(principal, child))
+        .map(|child| child.node)
+        .collect();
+    Ok(Seen { nodes, whole })
 }
 
 /// Each of `children`'s image URL: a repository's from its applied `tartan.cue`; groups have
@@ -903,37 +954,30 @@ async fn images(state: &GatewayState, children: &[NodeInfo]) -> Vec<Option<Strin
         .await
 }
 
-/// The views of `children`, the children of `group_id`, with their images.
+/// The views of `seen`, the children of `group_id`, with their images.
 async fn child_views(
     state: &GatewayState,
     group_id: &str,
-    children: &[NodeInfo],
-    guest: bool,
+    seen: &Seen,
+    principal: &Principal,
 ) -> Result<Vec<Value>, ApiError> {
-    if !guest {
-        return list_child_views(state, children, guest).await;
+    if !matches!(principal.kind, PrincipalKind::Guest) {
+        return list_child_views(state, seen).await;
     }
     state
         .tree
         .guest_views
-        .get(
-            group_id,
-            state.tree.ttl(),
-            list_child_views(state, children, guest),
-        )
+        .get(group_id, state.tree.ttl(), list_child_views(state, seen))
         .await
 }
 
-async fn list_child_views(
-    state: &GatewayState,
-    children: &[NodeInfo],
-    guest: bool,
-) -> Result<Vec<Value>, ApiError> {
-    let images = images(state, children).await;
-    Ok(children
+async fn list_child_views(state: &GatewayState, seen: &Seen) -> Result<Vec<Value>, ApiError> {
+    let images = images(state, &seen.nodes).await;
+    Ok(seen
+        .nodes
         .iter()
         .zip(&images)
-        .map(|(node, image)| child_view(node, image.as_deref(), guest))
+        .map(|(node, image)| child_view(node, image.as_deref(), seen.whole))
         .collect())
 }
 
@@ -941,14 +985,14 @@ async fn list_child_views(
 async fn list_top_level(
     state: &GatewayState,
     flat: bool,
-    guest: bool,
+    principal: &Principal,
 ) -> Result<Response, ApiError> {
     let root = state.tree.root_id(&state.client).await?;
-    let top = children(state, &root, None, guest).await?;
+    let top = children(state, &root, None, principal).await?;
     if !flat {
-        let listed = child_views(state, &root, &top, guest).await?;
+        let listed = child_views(state, &root, &top, principal).await?;
         let mut view = json!({ "children": listed });
-        if !guest {
+        if top.whole {
             let status = group_handle(&state.client, &root, None)?
                 .send(GroupStatusQuery {})
                 .await?;
@@ -957,10 +1001,11 @@ async fn list_top_level(
         return Ok(Json(view).into_response());
     }
     let mut all = Vec::new();
-    let mut pending = top;
+    let mut pending = top.nodes;
     while let Some(node) = pending.pop() {
         if node.kind == NodeKind::Group {
-            pending.extend(children(state, &node.id, node.pool.clone(), guest).await?);
+            let below = children(state, &node.id, node.pool.clone(), principal).await?;
+            pending.extend(below.nodes);
         }
         all.push(json!({ "kind": node.kind, "path": node.path }));
     }
@@ -972,9 +1017,10 @@ async fn list_top_level(
 async fn read_node(
     state: &GatewayState,
     path: &NodePath,
-    guest: bool,
+    principal: &Principal,
     timing: &mut TreeTiming,
 ) -> Result<Response, ApiError> {
+    let guest = matches!(principal.kind, PrincipalKind::Guest);
     let node = timing
         .stage("path", state.tree.resolve(&state.client, path))
         .await?
@@ -982,13 +1028,13 @@ async fn read_node(
     let mut view = node_view_for(&node, guest);
     match node.kind {
         NodeKind::Group => {
-            let visible = timing
+            let seen = timing
                 .stage(
                     "children",
-                    children(state, &node.id, node.pool.clone(), guest),
+                    children(state, &node.id, node.pool.clone(), principal),
                 )
                 .await?;
-            if guest && visible.is_empty() {
+            if seen.nodes.is_empty() && (guest || !seen.whole) {
                 return Err(ApiError::NotFound(format!("{path}")));
             }
             if !guest {
@@ -997,11 +1043,13 @@ async fn read_node(
                     .stage("group_status", group.send(GroupStatusQuery {}))
                     .await?;
                 view["hosted_in"] = json!(status.pool);
-                view["open_issues"] = json!(status.open_issues);
+                if seen.whole {
+                    view["open_issues"] = json!(status.open_issues);
+                }
             }
             view["children"] = Value::Array(
                 timing
-                    .stage("images", child_views(state, &node.id, &visible, guest))
+                    .stage("images", child_views(state, &node.id, &seen, principal))
                     .await?,
             );
         }

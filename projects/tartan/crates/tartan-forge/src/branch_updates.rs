@@ -6,8 +6,16 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tartan_config::ConfigSource;
 
 use crate::remotes::{PushOutcome, RemotePush};
+
+/// The rights of a request stored before they were kept with it: only owners could make one.
+fn owner_rights() -> Vec<String> {
+    let levels = ["read", "participate", "write"].map(str::to_owned);
+    let core = tartan_config::access::CORE.map(str::to_owned);
+    levels.into_iter().chain(core).collect()
+}
 
 /// How the source's commits reach the target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +50,9 @@ pub struct BranchUpdate {
     pub delete_source: bool,
     /// The account the push is recorded for.
     pub principal: String,
+    /// Its rights and permissions in the repository when it asked.
+    #[serde(default = "owner_rights")]
+    pub rights: Vec<String>,
     /// When it was asked for. New commits carry this committer date, so running the same update
     /// again makes the same commits and finds that they already landed.
     pub at_ms: i64,
@@ -60,6 +71,9 @@ pub struct TagCreation {
     pub message: Option<String>,
     /// The account the push is recorded for.
     pub principal: String,
+    /// Its rights and permissions in the repository when it asked.
+    #[serde(default = "owner_rights")]
+    pub rights: Vec<String>,
     /// When it was asked for, and the tag's date.
     pub at_ms: i64,
 }
@@ -285,12 +299,31 @@ pub enum RefusalCode {
     Failed,
 }
 
+/// Has a say in what an update makes of its target, once that is known and before it lands.
+#[async_trait]
+pub trait LandingRule: Send + Sync {
+    /// Why the target may not go from the files of `before` to those of `after`, if it may not.
+    /// An error means that it may work later.
+    async fn refusal(
+        &self,
+        before: &dyn ConfigSource,
+        after: &dyn ConfigSource,
+    ) -> Result<Option<String>>;
+}
+
 /// Moves branches and creates tags on the Git host.
 #[async_trait]
 pub trait BranchUpdater: Send + Sync {
-    /// Runs `update` in the Git host location `owner/name`. Running it again after it landed
-    /// answers [`BranchOutcome::Landed`]. An error means that it may work later.
-    async fn run(&self, owner: &str, name: &str, update: &BranchUpdate) -> Result<BranchOutcome>;
+    /// Runs `update` in the Git host location `owner/name`, unless `rule` refuses it. Running it
+    /// again after it landed answers [`BranchOutcome::Landed`]. An error means that it may work
+    /// later.
+    async fn run(
+        &self,
+        owner: &str,
+        name: &str,
+        update: &BranchUpdate,
+        rule: Option<&dyn LandingRule>,
+    ) -> Result<BranchOutcome>;
 
     /// Creates `tag` in the Git host location `owner/name`. Running it again after it was
     /// created answers [`BranchOutcome::Tagged`]. An error means that it may work later.
@@ -315,7 +348,13 @@ pub struct NoBranchUpdates;
 
 #[async_trait]
 impl BranchUpdater for NoBranchUpdates {
-    async fn run(&self, _: &str, _: &str, _: &BranchUpdate) -> Result<BranchOutcome> {
+    async fn run(
+        &self,
+        _: &str,
+        _: &str,
+        _: &BranchUpdate,
+        _: Option<&dyn LandingRule>,
+    ) -> Result<BranchOutcome> {
         bail!("this forge does not move branches")
     }
 
@@ -348,6 +387,7 @@ mod tests {
             message: None,
             delete_source: false,
             principal: "acct_1".into(),
+            rights: Vec::new(),
             at_ms: 0,
         };
         let refused = BranchOutcome::Refused {
@@ -380,6 +420,7 @@ mod tests {
             commit: "a".repeat(40),
             message: None,
             principal: "acct_1".into(),
+            rights: Vec::new(),
             at_ms: 0,
         });
         let stored = serde_json::to_string(&tag).expect("JSON");

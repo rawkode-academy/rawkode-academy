@@ -124,7 +124,7 @@ A configuration may also set `signing`, the repository's signing rule (`types.#S
 
 ## Repository visibility
 
-Anyone can browse a repository by default. To restrict it to the forge's owners, readers and participants, add the following to the repository's root CUE package on `main`. Like other repository settings, this requires a valid `cue.mod/module.cue`.
+Anyone can browse a repository by default. To show it only to the forge's owners and the people its [`access`](/access/) names, add the following to the repository's root CUE package on `main`. Like other repository settings, this requires a valid `cue.mod/module.cue`.
 
 ```cue
 package tartan
@@ -132,7 +132,11 @@ package tartan
 private: true
 ```
 
-The setting takes effect when the forge accepts the configuration. Private repositories disappear from public listings and direct API reads return 404. Git clients need a Tartan credential to fetch them. Removing `private` or setting it to `false` makes the repository public again. A refused configuration leaves the previous visibility in force. See [Deploying](/deploying/#owners-readers-and-participants) for the forge-wide access lists.
+The setting takes effect when the forge accepts the configuration. Private repositories disappear from public listings and direct API reads return 404. Git clients need a Tartan credential to fetch them. Removing `private` or setting it to `false` makes the repository public again. A refused configuration leaves the previous visibility in force.
+
+## Who else may work on it
+
+`access` names the people who may push branches, open and land pull requests or run the repository. See [Repository access](/access/).
 
 ## Repository image
 

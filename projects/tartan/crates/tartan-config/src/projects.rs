@@ -312,6 +312,11 @@ pub async fn evaluate_project(
             "projects: only the repository's root package configures projects".into(),
         ));
     }
+    if config.access.is_some() {
+        return Err(ConfigError::Invalid(
+            "access: who may do what is the repository's to say, not a project's".into(),
+        ));
+    }
     Ok(config)
 }
 
@@ -572,6 +577,13 @@ projects: extensions: "issues.tartan.rawkode.academy": {
             .expect_err("signing")
             .to_string();
         assert!(error.contains("signing"), "{error}");
+
+        let repo = files(&[("apps/web/tartan.cue", "package tartan\naccess: users: {}\n")]);
+        let error = evaluate_project(repo, "apps/web", None)
+            .await
+            .expect_err("access")
+            .to_string();
+        assert!(error.contains("access"), "{error}");
 
         let error = crate::evaluate(files(&[(
             "tartan.cue",

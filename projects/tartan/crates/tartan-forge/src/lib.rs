@@ -48,7 +48,7 @@ pub use crate::actors::ci::{
     DispatchCiReply, GetCiAdmissions, GetCiRun, IngestRefUpdate, ListCiChecks, ListCiRuns,
     ListCiSlots, MAX_RUNNER_EVENTS_BATCH_BYTES, ManualDispatchCi, ReconcileCi, ReconcileSummary,
     RecordRunnerEvents, RecordRunnerResult, ReleaseCiSlot, RenewCiSlot, RerunCiRun,
-    SetCiAdmissions, SlotAcquireResult, WakeFromRepo,
+    SetCiAdmissions, SlotAcquireResult, UNTRUSTED_TIER, WakeFromRepo,
 };
 pub use crate::actors::extension::{
     Act, Apply, Badges, CallReply, CallTool, Caller, CallerKind, Disable, Extension,
@@ -81,6 +81,9 @@ pub use crate::actors::repo::{
     DeleteRepo, RecordRefEvents, RefreshMain, RefreshOutcome, Repo, RepoImage, RepoImageQuery,
     RepoStatus, RepoStatusQuery,
 };
+pub use crate::actors::repo_access::{
+    AccessDifference, MirroredBranches, access_difference, is_mirrored,
+};
 pub use crate::actors::revisions::{ChangeRevisions, Revision, is_change_id};
 pub use crate::actors::signing::{
     BranchSignatures, ConfigStatus, ConfigStatusQuery, ProofReferenced, RecheckOutcome,
@@ -88,8 +91,9 @@ pub use crate::actors::signing::{
 };
 pub use crate::actors::subscriber::{Received, ReceivedEvent, Subscriber};
 pub use crate::branch_updates::{
-    BranchOutcome, BranchStrategy, BranchUpdate, BranchUpdater, CiApproval, NoBranchUpdates,
-    PROPOSALS, RefRequest, RefusalCode, RemoteFetch, TagCreation, is_approved_proposal,
+    BranchOutcome, BranchStrategy, BranchUpdate, BranchUpdater, CiApproval, LandingRule,
+    NoBranchUpdates, PROPOSALS, RefRequest, RefusalCode, RemoteFetch, TagCreation,
+    is_approved_proposal,
 };
 pub use crate::clients::TypedActorHandle;
 pub use crate::clients::{
@@ -125,7 +129,7 @@ pub use crate::services::{
 };
 pub use crate::slug::{NodePath, NodePathError, PATH_MAX, Slug, SlugError};
 pub use crate::ui_check::{check_action_result, check_document, check_person_nodes, safe_link};
-pub use crate::walgit::{RefEvent, WalgitClient, verify_signature};
+pub use crate::walgit::{RefEvent, WalgitClient, forwarded_pusher, verify_signature};
 
 use rivetkit::{ActorConfig, Registry};
 

@@ -202,6 +202,30 @@ impl<'a> Packages<'a> {
         }
     }
 
+    /// The available packages whose permissions are those of `area` (see
+    /// [`tartan_config::access::extension_area`]).
+    pub(crate) async fn of_area<A: Actor>(
+        &mut self,
+        ctx: &Ctx<A>,
+        area: &str,
+    ) -> Result<Vec<PackageInfo>> {
+        let mut found = Vec::new();
+        for name in self.available {
+            let Some((id, version)) = name.split_once('@') else {
+                continue;
+            };
+            if tartan_config::access::extension_area(id) != area {
+                continue;
+            }
+            if !self.known.contains_key(name) {
+                let package = package(ctx, id, version).await?;
+                self.known.insert(name.clone(), package);
+            }
+            found.extend(self.known[name].clone());
+        }
+        Ok(found)
+    }
+
     /// The package of each extension of `wanted`, or every reason to refuse the configuration: a
     /// package that is not available, or one whose `requires` it does not also install.
     pub(crate) async fn resolve<A: Actor>(
@@ -524,6 +548,8 @@ pub(crate) struct Applied {
     pub(crate) private: bool,
     /// The repository's image file.
     pub(crate) image: Option<String>,
+    /// Who else may do what in it, as JSON.
+    pub(crate) access: String,
 }
 
 impl Applied {
@@ -543,6 +569,7 @@ impl Applied {
             ]),
         )
         .await?;
+        crate::actors::repo_access::store(tx, self.access).await?;
         match self.signing {
             Some(rule) => {
                 tx.execute(

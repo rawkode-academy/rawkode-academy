@@ -7,6 +7,8 @@
 //! `PATH`; `scripts/e2e.sh` provides them.
 
 mod common;
+#[path = "git/contributors.rs"]
+mod contributors;
 #[path = "git/imports.rs"]
 mod imports;
 #[path = "git/mirrors.rs"]
@@ -1003,8 +1005,8 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     assert_eq!(
         registered,
         vec![
-            "issues.tartan.rawkode.academy@0.11.1",
-            "kanban.tartan.rawkode.academy@0.4.4"
+            "issues.tartan.rawkode.academy@0.12.0",
+            "kanban.tartan.rawkode.academy@0.4.5"
         ],
         "{report:?}"
     );
@@ -1252,6 +1254,15 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         common::sync(&modules.deployment(), &registry, &client, &extensions).await
     })
     .await;
+    let session = async |user: &str| {
+        common::cli_session_at(&base, &identity.devnet, &client, &common::subject_ref(user)).await
+    };
+    let sessions = contributors::Sessions {
+        alice: session("alice").await,
+        bob: session("bob").await,
+        carol: session("carol").await,
+    };
+    contributors::contributors(&http, &base, dir, token(), &runner, sessions).await;
     releases::releases(&http, &base, dir, async |modules| {
         common::sync(&modules.deployment(), &registry, &client, &extensions).await
     })

@@ -139,7 +139,7 @@ pub(super) async fn mirrors(
     modules.publish(&package, &package.manifest.raw, None).await;
     let report = sync(&modules).await;
     assert!(
-        report.registered.contains(&format!("{ID}@0.1.3")),
+        report.registered.contains(&format!("{ID}@0.2.0")),
         "{report:?}"
     );
 
@@ -177,7 +177,7 @@ pub(super) async fn mirrors(
             "branches": ["main", "feat*"]});
     }
     let config = format!(
-        "package tartan\n\nextensions: {ID:?}: {{\n\tversion: \"0.1.3\"\n\tsettings: mirrors: {remotes}\n}}\n"
+        "package tartan\n\nextensions: {ID:?}: {{\n\tversion: \"0.2.0\"\n\tsettings: mirrors: {remotes}\n}}\n"
     );
 
     let repo = &mirrored.repo;

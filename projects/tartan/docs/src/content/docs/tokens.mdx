@@ -34,7 +34,9 @@ You can hold at most 50 tokens that have not expired or been revoked.
 
 `repos` lists repository paths (`acme/platform/api`, or a top-level `notes`) and group prefixes (`acme/platform/*`, every repository at any depth below `acme/platform`). A token with `repos` works only on routes addressed to a listed repository, and for reads also on the groups above it. It is refused on every other route, including the top-level listing, creating groups and repositories, placements and the forge-wide event stream; `GET /-/api/me` and `GET /-/api/people` are the exceptions.
 
-The forge refuses an unknown scope, a malformed repository entry or an expiry outside 1 to 365 days with 400. Until the forge has group and repository membership, only owners can write, so a token made by someone who is not an owner gains nothing from `write` or `admin`; the web UI offers them only `read`.
+The forge refuses an unknown scope, a malformed repository entry or an expiry outside 1 to 365 days with 400. In each repository a token can do at most what you can do there now, which for somebody who is not an owner is what the repository's [`access`](/access/) gives them. `admin` is only for owners.
+
+A token never has the `access.change` permission, and it can't push to the `main` of a repository that sets `access`. [Changes to access](/access/#changes-to-access) says what to do instead.
 
 ## Granting one tool
 

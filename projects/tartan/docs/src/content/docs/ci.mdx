@@ -17,7 +17,7 @@ Checks are **strictly advisory** (`advisory: true`). Native CI itself never bloc
 - **Immutable repository identity**: every run, attempt, and check is keyed by immutable `repo_id`, never by mutable path.
 - **Explicit base semantics**: every run records full lowercase `head_sha` and **mutually exclusive** `base_sha` or `no_base_reason` (never both, never neither).
 - **Branches are compared with `main`**: a push to a branch uses the tip of `main` as its base, whether the branch is new or not, so a check covers the whole branch and not only its last push. A push to `main` or a tag uses the last commit of that ref that passed the pipeline, and runs everything if none has, so work that failed or was replaced in the queue is never skipped.
-- **Commits from other repositories wait for approval**: a [pull request from a fork](/pulls/#propose-a-branch-of-another-repository) starts nothing until somebody who may write approves its commit. That moves `refs/pulls/<number>/checks`, the only ref under `refs/pulls/` that CI follows. It is compared with `main` like a branch, its runs have the trust tier `untrusted`, and their images are never promoted.
+- **Commits from other repositories wait for approval**: a [pull request from a fork](/pulls/#propose-a-branch-of-another-repository) starts nothing until somebody with `builds.run` approves its commit. That moves `refs/pulls/<number>/checks`, the only ref under `refs/pulls/` that CI follows. It is compared with `main` like a branch, its runs have the trust tier `untrusted`, and their images are never promoted. A branch pushed by somebody without the [`builds.trusted`](/access/#what-ci-does-with-their-branches) permission runs without approval, but in the same tier, until the branch is deleted.
 - **Outdated runs stop**: deleting a branch cancels its queued and running runs. A new push to a branch replaces its queued runs and cancels the running one. A run of `main` that has started always finishes.
 - **Idempotent ingestion and out-of-order safety**: push and manual runs deduplicate on `dedupe_key`. Older push sequence numbers (`host_seq <= ci_checks.head_seq`) never regress `ci_checks` or overwrite newer checks.
 - **Dropped-wake recovery**: `Repo` wakes `CiLedger` fire-and-forget after recording ref events; `CiLedger` also reconciles against `Repo`'s event log from `last_repo_event_seq` so dropped wakes recover automatically.
@@ -45,11 +45,11 @@ Repository routes live under `/-/api/tree/<repo>/-/ci/` and inherit repository t
 
 | Method & path | Access | Purpose |
 | --- | --- | --- |
-| `POST /-/api/tree/<repo>/-/ci/dispatch` | writer | Manually dispatch a run (`project`, `pipeline`, `ref_name`, `head_sha`, mutually exclusive `base_sha` or `no_base_reason`, optional `idempotency_key`) |
-| `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/rerun` | writer | Create a new attempt on the same `run_id` / `head_sha` and cancel any prior active attempt |
-| `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/cancel` | writer | Cancel any active attempt on `<run_id>` |
-| `GET /-/api/tree/<repo>/-/ci/runs` | writer | List runs (optional filters: `ref`, `project`, `pipeline`, `head_sha`, `limit`) |
-| `GET /-/api/tree/<repo>/-/ci/runs/<run_id>` | writer | Read one run and all of its attempts |
+| `POST /-/api/tree/<repo>/-/ci/dispatch` | `builds.run` | Manually dispatch a run (`project`, `pipeline`, `ref_name`, `head_sha`, mutually exclusive `base_sha` or `no_base_reason`, optional `idempotency_key`) |
+| `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/rerun` | `builds.run` | Create a new attempt on the same `run_id` / `head_sha` and cancel any prior active attempt |
+| `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/cancel` | `builds.run` | Cancel any active attempt on `<run_id>` |
+| `GET /-/api/tree/<repo>/-/ci/runs` | `builds.read` | List runs (optional filters: `ref`, `project`, `pipeline`, `head_sha`, `limit`) |
+| `GET /-/api/tree/<repo>/-/ci/runs/<run_id>` | `builds.read` | Read one run and all of its attempts |
 | `GET /-/api/tree/<repo>/-/ci/checks` | reader | List advisory checks (optional filters: `ref`, `project`, `pipeline`) |
 | `GET /-/api/ci/admissions` | owner | Read global admissions state, concurrency cap, and active slot count |
 | `PUT /-/api/ci/admissions` | owner | Toggle global `admissions_enabled`, optional `drain_cancel_inflight`, and optional `max_concurrent` |

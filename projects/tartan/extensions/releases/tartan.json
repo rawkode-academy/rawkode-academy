@@ -3,7 +3,7 @@
 	"id": "releases.tartan.rawkode.academy",
 	"name": "Releases",
 	"description": "Version a repository or one of its projects: notes written from the commits, a Git tag and the files that go with it.",
-	"version": "0.1.1",
+	"version": "0.2.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
@@ -24,6 +24,14 @@
 			"read",
 			"tag"
 		]
+	},
+	"access": {
+		"publish": {
+			"description": "Draft, publish and withdraw releases",
+			"git": [
+				"tag"
+			]
+		}
 	},
 	"contributes": {
 		"pages": [
@@ -76,19 +84,28 @@
 				"slot": "repo.page",
 				"id": "new-page",
 				"page": "new",
-				"right": "write"
+				"right": "write",
+				"allow": [
+					"publish"
+				]
 			},
 			{
 				"slot": "repo.page",
 				"id": "attach-page",
 				"page": "attach",
-				"right": "write"
+				"right": "write",
+				"allow": [
+					"publish"
+				]
 			},
 			{
 				"slot": "repo.page",
 				"id": "withdraw-page",
 				"page": "withdraw",
-				"right": "write"
+				"right": "write",
+				"allow": [
+					"publish"
+				]
 			},
 			{
 				"slot": "repo.overview.widget",
@@ -103,6 +120,9 @@
 			{
 				"id": "draft",
 				"right": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Start a release from a branch or a full commit id in `ref` (the release branch when left out). Without `version` it is the next one the commits call for; without `notes` they are written from the commits. A version whose tag exists already is recorded as published.",
 				"input": {
 					"type": "object",
@@ -131,6 +151,9 @@
 			{
 				"id": "edit",
 				"right": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Change a release's notes, in Markdown. The message of a tag that exists stays as it is.",
 				"input": {
 					"type": "object",
@@ -160,6 +183,9 @@
 			{
 				"id": "write_notes",
 				"right": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Replace a release's notes with ones written from its commits.",
 				"input": {
 					"type": "object",
@@ -184,6 +210,9 @@
 			{
 				"id": "update",
 				"right": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Move a draft to the tip of its branch. Notes nobody has edited are written again.",
 				"input": {
 					"type": "object",
@@ -208,6 +237,9 @@
 			{
 				"id": "publish",
 				"right": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Publish a draft: the forge creates its tag in the background. Call `get` until its state is `published`, or `draft` with a `problem` that says why not. `expected_commit` refuses if the draft has moved from the commit you looked at.",
 				"input": {
 					"type": "object",
@@ -236,6 +268,9 @@
 			{
 				"id": "discard",
 				"right": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Delete a draft. A published release can only be withdrawn.",
 				"input": {
 					"type": "object",
@@ -260,6 +295,9 @@
 			{
 				"id": "withdraw",
 				"right": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Mark a published release as not to be used, and say why. Its tag stays.",
 				"input": {
 					"type": "object",
@@ -290,6 +328,9 @@
 			{
 				"id": "restore",
 				"right": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Undo a withdrawal.",
 				"input": {
 					"type": "object",
@@ -314,6 +355,9 @@
 			{
 				"id": "attach",
 				"right": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Add a file to a release, or replace the one with its name. The file stays where it is: `url` is its https address and `digest` its `sha256:…`.",
 				"input": {
 					"type": "object",
@@ -354,6 +398,9 @@
 			{
 				"id": "detach",
 				"right": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Remove a file from a release.",
 				"input": {
 					"type": "object",
@@ -493,6 +540,9 @@
 			{
 				"name": "unreleased",
 				"access": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "List the commits since the newest full release, with the version they call for next.",
 				"input": {
 					"type": "object",
@@ -536,6 +586,9 @@
 			{
 				"name": "draft",
 				"access": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Start a release from a branch or a full commit id in `ref` (the release branch when left out). Without `version` it is the next one the commits call for; without `notes` they are written from the commits. A version whose tag exists already is recorded as published.",
 				"input": {
 					"type": "object",
@@ -570,6 +623,9 @@
 			{
 				"name": "edit",
 				"access": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Change a release's notes, in Markdown. The message of a tag that exists stays as it is.",
 				"input": {
 					"type": "object",
@@ -605,6 +661,9 @@
 			{
 				"name": "write_notes",
 				"access": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Replace a release's notes with ones written from its commits.",
 				"input": {
 					"type": "object",
@@ -635,6 +694,9 @@
 			{
 				"name": "update",
 				"access": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Move a draft to the tip of its branch. Notes nobody has edited are written again.",
 				"input": {
 					"type": "object",
@@ -665,6 +727,9 @@
 			{
 				"name": "publish",
 				"access": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Publish a draft: the forge creates its tag in the background. Call `get` until its state is `published`, or `draft` with a `problem` that says why not. `expected_commit` refuses if the draft has moved from the commit you looked at.",
 				"input": {
 					"type": "object",
@@ -699,6 +764,9 @@
 			{
 				"name": "discard",
 				"access": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Delete a draft. A published release can only be withdrawn.",
 				"input": {
 					"type": "object",
@@ -729,6 +797,9 @@
 			{
 				"name": "withdraw",
 				"access": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Mark a published release as not to be used, and say why. Its tag stays.",
 				"input": {
 					"type": "object",
@@ -765,6 +836,9 @@
 			{
 				"name": "restore",
 				"access": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Undo a withdrawal.",
 				"input": {
 					"type": "object",
@@ -795,6 +869,9 @@
 			{
 				"name": "attach",
 				"access": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Add a file to a release, or replace the one with its name. The file stays where it is: `url` is its https address and `digest` its `sha256:…`.",
 				"input": {
 					"type": "object",
@@ -841,6 +918,9 @@
 			{
 				"name": "detach",
 				"access": "write",
+				"allow": [
+					"publish"
+				],
 				"description": "Remove a file from a release.",
 				"input": {
 					"type": "object",

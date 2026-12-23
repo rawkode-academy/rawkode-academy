@@ -36,7 +36,7 @@ participants: ["did:plc:bcdefghijklmnopqrstuvwxy"]
 | `sources` | module path prefixes and the OCI registry each is copied from, written as `CUE_REGISTRY` writes one: `host[:port][/repository-prefix]`, with `+insecure` for plain HTTP |
 | `auth: oidc:` | the OpenID Connect providers people sign in with, by id (see below) |
 | `owners` | identity references of the forge's administrators: at least one, each listed once |
-| `readers` | who else may read private repositories: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
+| `readers` | who else the forge admits: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
 | `participants` | who may also open issues, comment and decide reviews assigned to them: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
 | `telemetry` | optional: the OIDC token metrics and traces are sent with (see [Observability](/observability/)) |
 | `ci` | optional native CI settings: concurrency cap, deadline, allowed repositories, runner image, `cuenv_pin`, and runner backend with pluggable OIDC workload identity (see [Native CI](/ci/)) |
@@ -87,17 +87,17 @@ Each person is a forge account (`acct_…`), created at their first sign-in. Onc
 
 A DID is a `did:plc` (`did:plc:` and 24 characters from `a-z` and `2-7`) or a hostname-level `did:web` (`did:web:rawkode.dev`); a `did:web` with a path, such as `did:web:example.com:alice`, is refused. Find a person's DID from their handle with `tt identity resolve <handle>`, or any ATProto tool. A reference must name a listed provider.
 
-Anyone can browse public repositories. `readers` grants access to [private repositories](/configuration/#repository-visibility) in addition to owners and participants.
+Anyone can browse public repositories. `readers` decides who else the forge admits, for example to make access tokens and connect agents. Private repositories show only to owners and to the people their own [`access`](/access/) names.
 
 | Value | Who may read |
 | --- | --- |
-| `"owners"` (the default) | no additional readers |
-| `"signed_in"` | anyone who can sign in with a listed provider: they may read every group, repository and issue |
+| `"owners"` (the default) | nobody else |
+| `"signed_in"` | anyone who can sign in with a listed provider |
 | a list of references | the owners and the people listed |
 
-`participants` takes the same values and decides who other than the owners may take part: participants read everything readers do, and may also call the extension tools and actions declared `participate`, such as Issues' `create` and `comment`, so they open issues, comment on them and propose [branches of other repositories](/pulls/#propose-a-branch-of-another-repository). They cannot set an issue's properties, edit, close or reopen issues, push, create groups or repositories, or make any other change. To keep an open forge from being flooded, each participant may make 10 participating calls at once and then one every 30 seconds, and the forge as a whole 200 at once and then one a second; past either limit the gateway answers 429 with `too many issues and comments for now; try again later`. Reads never count. An access token a participant creates only reads: participation stays with their own browser and CLI sessions.
+`participants` takes the same values and decides who other than the owners may take part: participants read everything readers do, and may also call the extension tools and actions declared `participate`, such as Issues' `create` and `comment`, so they open issues, comment on them and propose [branches of other repositories](/pulls/#propose-a-branch-of-another-repository). They cannot set an issue's properties, edit, close or reopen issues, push, create groups or repositories, or make any other change, unless a repository's [`access`](/access/) lets them. To keep an open forge from being flooded, each participant may make 10 participating calls at once and then one every 30 seconds, and the forge as a whole 200 at once and then one a second; past either limit the gateway answers 429 with `too many issues and comments for now; try again later`. Reads never count. An access token a participant creates only reads: participation stays with their own browser and CLI sessions.
 
-Until group and repository membership exist, only owners may make other changes. These settings change only when the forge restarts with a new configuration.
+These settings change only when the forge restarts with a new configuration.
 
 A module comes from the source whose prefix matches the most whole elements of its path, and its repository there is the source's prefix followed by the module path. A registry on `localhost` or `127.0.0.1` is reached over plain HTTP unless it says `+secure`.
 
@@ -138,7 +138,7 @@ People sign in with a listed OpenID provider and link their ATProto account; the
 | `TARTAN_JETSTREAM_URL` | the Jetstream the forge follows to learn of deleted signature records and account changes; default `wss://jetstream2.us-east.bsky.network/subscribe`, empty to disable |
 | `TARTAN_STATE_DIR` | where the Git object cache lives (default `$XDG_STATE_HOME/tartan`, else `~/.local/state/tartan`); disposable |
 
-**Owners** are the accounts the configuration's `owners` references name. **Readers** default to `"owners"`, which grants no additional access to private repositories. A list of references admits those people to read, and `"signed_in"` lets anyone who can sign in with a listed provider read every group, repository, issue and proof bundle; with a public provider, that is anyone. **Participants** default to `"owners"` too, so only owners open issues until the configuration names others. The forge logs both modes in force when it starts, for example `readers: owners (no additional readers of private repositories)`.
+**Owners** are the accounts the configuration's `owners` references name. **Readers** default to `"owners"`, which admits nobody else. A list of references admits those people, and `"signed_in"` anyone who can sign in with a listed provider. Neither shows them [private repositories](/access/#private-repositories). **Participants** default to `"owners"` too, so only owners open issues until the configuration names others. The forge logs both modes in force when it starts, for example `readers: owners (no additional readers of private repositories)`.
 
 **The public URL is load-bearing for signing.** `tt`'s signing sessions use the forge's client metadata (`<TARTAN_PUBLIC_URL>/-/auth/tt/client-metadata.json`), and authorization servers fetch it again at each token refresh, caching it for only about 10 minutes. While the forge is down for longer, `tt` queues signatures and publishes them once it is back. A decommissioned forge, or a changed `TARTAN_PUBLIC_URL`, ends every signing session made through it: people run `tt sign --login --forge <new URL>`. A private forge that ATProto authorization servers cannot reach cannot link ATProto accounts; people still sign in with an OpenID provider that can redirect to it, and it can be administered with operator tokens (below).
 
@@ -206,7 +206,7 @@ List the version the repositories' `cue.mod/module.cue` depends on.
 
 ## Upgrading an extension
 
-Publish the new version of its module to a source, add it to `modules`, and restart the forge. Repositories move to it by changing the version their `cue.mod/module.cue` depends on (`cue mod get tartan.rawkode.academy/issues@v0.11.1`) and pushing to `main`.
+Publish the new version of its module to a source, add it to `modules`, and restart the forge. Repositories move to it by changing the version their `cue.mod/module.cue` depends on (`cue mod get tartan.rawkode.academy/issues@v0.12.0`) and pushing to `main`.
 
 
 ## Diagnosing a slow repository or Issues page

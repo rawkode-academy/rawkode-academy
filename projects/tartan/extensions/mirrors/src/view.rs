@@ -8,7 +8,7 @@ use crate::model::{Mirror, Record, State};
 use crate::store::{self, Listed};
 
 const EXAMPLE: &str = r#"extensions: "mirrors.tartan.rawkode.academy": {
-	version: "0.1.3"
+	version: "0.2.0"
 	settings: mirrors: github: url: "git@github.com:acme/web.git"
 }"#;
 

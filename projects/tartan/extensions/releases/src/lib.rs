@@ -9,7 +9,7 @@ mod view;
 
 use serde::Deserialize;
 use tartan_ext::serde_json::{Value, json};
-use tartan_ext::{Error, Event, Extension, Json, SlotContext, export, has_right, parse_json, ui};
+use tartan_ext::{Error, Event, Extension, Json, SlotContext, export, may, parse_json, ui};
 
 use model::{Asset, Release, State};
 use store::decode;
@@ -90,8 +90,8 @@ fn mutate(op: &str, args: Value, ctx: &SlotContext) -> Result<Release, Error> {
 
 fn unreleased(ctx: &SlotContext) -> Result<Value, Error> {
     // Reading commits costs more than a visitor may ask for.
-    if !has_right(ctx, "write") {
-        return Err(Error::denied("write access required"));
+    if !may(ctx, "publish") {
+        return Err(Error::denied("releases.publish required"));
     }
     let unreleased = store::unreleased(&store::place())?;
     let commits: Vec<_> = unreleased

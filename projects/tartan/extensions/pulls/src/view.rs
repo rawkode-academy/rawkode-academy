@@ -2,7 +2,7 @@
 
 use tartan_ext::serde_json::{Value, json};
 use tartan_ext::ui::{self, Tone};
-use tartan_ext::{Error, SlotContext, account, context, has_right, host, route_param};
+use tartan_ext::{Error, SlotContext, account, context, has_right, host, may, route_param};
 
 use crate::checks::{self, Check, Verdict};
 use crate::model::{Asked, Author, Pull, State, Strategy};
@@ -159,7 +159,7 @@ fn new(ctx: &SlotContext) -> Result<Value, Error> {
         ui::form(fields, "Open pull request", ui::action("open", None, None))
     };
     let mut nodes = vec![ui::heading("New pull request", 2)];
-    if has_right(ctx, "write") {
+    if may(ctx, "open") {
         let branches = store::candidates(&settings.base)?;
         nodes.push(ui::heading("From a branch here", 3));
         if branches.is_empty() {
@@ -269,15 +269,24 @@ fn moment(entry: Entry) -> ui::Moment {
     }
 }
 
-/// The controls of someone who may change it, and those of someone who may `write`.
-fn controls(pull: &Pull, checks: &[Check], write: bool) -> Vec<Value> {
+/// The controls of someone who may `change` it, and of someone who may `land` it.
+fn controls(pull: &Pull, checks: &[Check], change: bool, lands: bool) -> Vec<Value> {
     let now = host::now_ms();
     let step = |op: &str, confirm: Option<&str>| {
         ui::action(op, Some(json!({"number": pull.number})), confirm)
     };
     let again = (pull.source.is_some() && !pull.fetching(now))
         .then(|| ui::button("Fetch again", step("update", None), Some(Tone::Muted)));
+    let ways = || {
+        let ready = lands && pull.mergeable(now).is_ok() && checks::refusal(checks).is_none();
+        let strategies = ready.then(|| store::settings().strategies);
+        let ways = strategies.into_iter().flatten();
+        ways.map(|strategy| land(pull, strategy))
+            .collect::<Vec<_>>()
+    };
     match pull.state {
+        State::Open if !change => ways(),
+        _ if !change => vec![],
         State::Draft => {
             let mut nodes = vec![ui::button("Ready to land", step("ready", None), None)];
             nodes.extend(again);
@@ -289,16 +298,7 @@ fn controls(pull: &Pull, checks: &[Check], write: bool) -> Vec<Value> {
             nodes
         }
         State::Open => {
-            let lands = write && pull.mergeable(now).is_ok() && checks::refusal(checks).is_none();
-            let mut nodes: Vec<Value> = if !lands {
-                vec![]
-            } else {
-                store::settings()
-                    .strategies
-                    .iter()
-                    .map(|strategy| land(pull, *strategy))
-                    .collect()
-            };
+            let mut nodes = ways();
             nodes.extend(again);
             nodes.push(ui::button(
                 "Make a draft",
@@ -366,7 +366,6 @@ fn commit(ctx: &SlotContext, sha: &str) -> Value {
 
 fn detail(ctx: &SlotContext, number: u32) -> Result<Value, Error> {
     let pull = store::read(number)?;
-    let write = has_right(ctx, "write");
     let change = store::may_change(&pull, ctx);
     let edit = change.then(|| ui::action("edit", Some(json!({"number": number})), None));
     let mut main = vec![
@@ -386,6 +385,13 @@ fn detail(ctx: &SlotContext, number: u32) -> Result<Value, Error> {
             ui::mono(&pull.base),
         ]),
     ];
+    // The configuration of no other branch says who may do what.
+    if matches!(pull.state, State::Draft | State::Open)
+        && pull.base == "main"
+        && !pull.head_sha.is_empty()
+    {
+        main.push(ui::access_changes(&pull.base_sha, &pull.head_sha));
+    }
     if let Some(problem) = &pull.problem {
         main.push(ui::alert(
             Tone::Danger,
@@ -413,7 +419,7 @@ fn detail(ctx: &SlotContext, number: u32) -> Result<Value, Error> {
             Some(ui::text(format!("The forge is reading {}.", pull.head))),
         ));
     } else if pull.needs_approval() {
-        main.push(approval(&pull, write));
+        main.push(approval(&pull, may(ctx, "builds.run")));
     }
     if change {
         main.push(ui::markdown_editor(
@@ -422,19 +428,22 @@ fn detail(ctx: &SlotContext, number: u32) -> Result<Value, Error> {
             Some("Description"),
             edit,
         ));
-        let checks = match pull.state {
-            State::Draft | State::Open if write => checks::of(&pull, &store::settings())?,
-            _ => vec![],
-        };
-        if !checks.is_empty() {
-            main.push(required(ctx, &checks));
-        }
-        let controls = controls(&pull, &checks, write);
-        if !controls.is_empty() {
-            main.push(ui::row(controls));
-        }
     } else if !pull.body.is_empty() {
         main.push(ui::markdown(&pull.body));
+    }
+    let lands = may(ctx, "land");
+    let checks = match pull.state {
+        State::Draft | State::Open if lands || may(ctx, "builds.read") => {
+            checks::of(&pull, &store::settings())?
+        }
+        _ => vec![],
+    };
+    if !checks.is_empty() {
+        main.push(required(ctx, &checks));
+    }
+    let controls = controls(&pull, &checks, change, lands);
+    if !controls.is_empty() {
+        main.push(ui::row(controls));
     }
     // A landed branch may be gone and its commits rewritten: show what landed.
     let shown = pull.merged_sha.as_deref().unwrap_or(&pull.head_sha);
@@ -469,14 +478,14 @@ fn detail(ctx: &SlotContext, number: u32) -> Result<Value, Error> {
 }
 
 /// Says that CI waits, with the button for those who may start it.
-fn approval(pull: &Pull, write: bool) -> Value {
+fn approval(pull: &Pull, starts: bool) -> Value {
     let short: String = pull.head_sha.chars().take(10).collect();
-    let mut nodes = vec![ui::text(&if write {
+    let mut nodes = vec![ui::text(&if starts {
         format!("These commits come from another repository. Look at them before CI runs {short}.")
     } else {
         format!("A maintainer has to look at {short} before CI runs it.")
     })];
-    if write {
+    if starts {
         nodes.push(ui::button(
             "Approve and run CI",
             ui::action(
@@ -537,7 +546,7 @@ pub fn render(renderer: &str, ctx: &SlotContext) -> Result<String, Error> {
         "x.pulls.tartan.rawkode.academy.pull.created",
         "x.pulls.tartan.rawkode.academy.pull.updated",
     ];
-    if has_right(ctx, "write") {
+    if may(ctx, "builds.read") {
         events.push("ci.run.updated");
     }
     Ok(ui::doc_refreshing(content, &events).to_string())

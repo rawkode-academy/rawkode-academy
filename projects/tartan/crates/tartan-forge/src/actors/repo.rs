@@ -21,6 +21,7 @@ use crate::actors::oci::{
     RecordOciBlob, ResolveOciManifest,
 };
 use crate::actors::projects::{self, ListProjects, PROJECTS_SCHEMA, ProjectInfo, ProjectQuery};
+use crate::actors::repo_access::{self, MirroredBranches};
 use crate::actors::revisions::{ChangeRevisions, REVISIONS_SCHEMA};
 use crate::actors::signing::{
     self, BranchSignatures, CONFIG_BRANCH, ConfigStatusQuery, Gate, ProofReferenced,
@@ -100,8 +101,11 @@ const SCHEMA: &str = "
 /// Where a repository actor runs, and what it is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoStatus {
-    /// Whether the applied configuration restricts browsing to forge readers.
+    /// Whether the applied configuration restricts browsing to the people of `access`.
     pub private: bool,
+    /// Who else may do what, in the applied configuration.
+    #[serde(default)]
+    pub access: tartan_config::access::Access,
     /// The repository actor's id.
     pub id: String,
     /// The parent group's id.
@@ -296,6 +300,7 @@ crate::actors::action_set!(
         RecordRefEvents,
         RepoStatusQuery,
         RepoImageQuery,
+        MirroredBranches,
         RecordOciBlob,
         OciBlobQuery,
         ResolveOciManifest,
@@ -367,6 +372,7 @@ impl Actor for Repo {
         apply_schema(ctx.sql(), REVISIONS_SCHEMA).await?;
         apply_schema(ctx.sql(), ROLLUP_SCHEMA).await?;
         apply_schema(ctx.sql(), OCI_SCHEMA).await?;
+        apply_schema(ctx.sql(), repo_access::ACCESS_SCHEMA).await?;
         let id = key_id(ctx.key())?;
         let outbox = Outbox::new(format!("repo:{id}"));
         outbox.set_repo(id.clone());
@@ -628,6 +634,7 @@ impl Repo {
                 let mut config_head = None;
                 let mut queued = false;
                 for (seq, event) in events {
+                    let (pusher, trusted) = crate::walgit::read_pusher(&event.pusher);
                     let seq_param = param_integer(i64::try_from(seq)?);
                     let new_push = tx
                         .execute(
@@ -638,7 +645,7 @@ impl Repo {
                     if new_push.changes == 1 {
                         let data = json!({
                             "host_seq": seq,
-                            "pusher": event.pusher,
+                            "pusher": pusher,
                             "entry_kind": event.walgit.entry_kind,
                         });
                         append(&tx, &source, "push.accepted", data).await?;
@@ -652,15 +659,18 @@ impl Repo {
                         )
                         .await?;
                     if new_update.changes == 1 {
-                        let data = json!({
+                        let mut data = json!({
                             "host_seq": seq,
                             "action": event.action,
                             "ref_type": event.ref_type,
                             "ref_name": event.ref_name,
                             "old": event.old,
                             "new": event.new,
-                            "pusher": event.pusher,
+                            "pusher": pusher,
                         });
+                        if !trusted {
+                            data["trusted"] = json!(false);
+                        }
                         append(&tx, &source, "ref.updated", data).await?;
                         appended += 1;
                         if signing::is_checked_ref(&event.ref_name, &event.new) {
@@ -887,6 +897,7 @@ impl Handler<RepoStatusQuery> for Repo {
             let node = self.node(&ctx).await?;
             Ok(RepoStatus {
                 private: self.is_private(&ctx, &node).await?,
+                access: repo_access::applied(&ctx).await?,
                 id: self.id.clone(),
                 git_location: node.git_location(),
                 parent_id: node.parent_id,
@@ -1109,15 +1120,25 @@ impl Repo {
                 .map(|rule| rule.signers())
                 .unwrap_or_default();
             let defaults = config.projects;
+            let access = config.access.unwrap_or_default();
             let wanted = installations::wanted(config.extensions);
             let applied = Applied {
                 sha: sha.clone(),
                 signing: config.signing.as_ref().map(|rule| rule.to_json()),
                 private: config.private,
                 image: config.image,
+                access: serde_json::to_string(&access)?,
             };
             let mut plan = Plan::load(ctx).await?;
-            let own = Packages::new(&available).resolve(ctx, &wanted).await?;
+            let mut packages = Packages::new(&available);
+            let mut own = packages.resolve(ctx, &wanted).await?;
+            if let Ok(installed) = &own {
+                let problems =
+                    repo_access::problems(ctx, &access, installed, &mut packages).await?;
+                if !problems.is_empty() {
+                    own = Err(problems);
+                }
+            }
             let accepted = own.is_ok();
             match own {
                 Ok(packages) => {

@@ -108,6 +108,13 @@ pub fn has_right(ctx: &SlotContext, right: &str) -> bool {
 	ctx.rights.iter().any(|r| r == right)
 }
 
+/// Whether the caller has `permission` in the repository: one that the manifest declares in
+/// `access`, or one of the forge's own such as `builds.run`. Whoever has the `write` right has
+/// them all.
+pub fn may(ctx: &SlotContext, permission: &str) -> bool {
+	has_right(ctx, permission) || has_right(ctx, "write")
+}
+
 /// Parses a JSON payload, mapping a syntax error to `invalid`.
 pub fn parse_json(input: &str) -> Result<serde_json::Value, Error> {
 	serde_json::from_str(input).map_err(|e| Error::invalid(format!("invalid JSON: {e}")))

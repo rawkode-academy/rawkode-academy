@@ -25,7 +25,7 @@ let status = types.#Select & {options: ["todo", "doing", "done"], labels: todo: 
 
 ## Versions
 
-`v0.2.1` checks short and long text defaults against their configured `maxLength` on CUE 0.18 and 0.17.1. For example, a two-character field accepts `"é🐙"` and rejects `"abc"`. Without a local limit the type-wide limit still applies. Issues `v0.11.1` and Kanban `v0.4.4` depend on this version. Existing repositories keep their pinned versions until they update their module.
+`v0.2.1` checks short and long text defaults against their configured `maxLength` on CUE 0.18 and 0.17.1. For example, a two-character field accepts `"é🐙"` and rejects `"abc"`. Without a local limit the type-wide limit still applies. Issues `v0.12.0` and Kanban `v0.4.5` depend on this version. Existing repositories keep their pinned versions until they update their module.
 
 `v0.2.0` identifies people by forge account id or [ATProto](https://atproto.com) DID: it adds `#AccountID`, `#DID` and `#Signing`, and `#Person` values are account ids or DIDs. A configuration written for `v0.1.0`, whose person values were free-form principal ids such as `usr_dev`, does not evaluate against `v0.2.0` until its person defaults are account ids or DIDs. `v0.1.0` stays published unchanged, so a repository that pins it keeps evaluating as before.
 

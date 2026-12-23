@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use rivetkit::client::Client;
+use tartan_config::access::Access;
 use tartan_forge::{
     NodeInfo, NodeKind, NodePath, ResolveChild, RootGroup, forge_handle, group_handle,
 };
@@ -79,15 +80,29 @@ impl<V: Clone> Recent<V> {
     }
 }
 
+/// Who may know of a repository.
+#[derive(Clone, Debug)]
+pub(crate) struct Guard {
+    pub(crate) private: bool,
+    pub(crate) access: Access,
+}
+
+/// A child of a group, with the guards of the repositories it is or holds.
+#[derive(Clone, Debug)]
+pub(crate) struct Child {
+    pub(crate) node: NodeInfo,
+    pub(crate) guards: Vec<Guard>,
+}
+
 /// The gateway's cache of the tree.
 #[derive(Debug)]
 pub struct Tree {
     root: OnceCell<String>,
     nodes: Mutex<NodeCache>,
-    /// What visitors who are not signed in see in each group. It takes a question to every
-    /// repository below the group, and each page they open lists the tree.
-    pub(crate) guest_children: Recent<Vec<NodeInfo>>,
-    /// The same, as the API answers it.
+    /// Each group's children and who may see them, for everybody but the forge's owners. It takes
+    /// a question to every repository below the group, and each page they open lists the tree.
+    pub(crate) children: Recent<Vec<Child>>,
+    /// What visitors who are not signed in see of them, as the API answers it.
     pub(crate) guest_views: Recent<Vec<serde_json::Value>>,
     guests: Semaphore,
     ttl: Duration,
@@ -106,7 +121,7 @@ impl Tree {
         Self {
             root: OnceCell::new(),
             nodes: Mutex::new(NodeCache::default()),
-            guest_children: Recent::default(),
+            children: Recent::default(),
             guest_views: Recent::default(),
             guests: Semaphore::new(GUEST_REQUESTS),
             ttl,
@@ -119,9 +134,9 @@ impl Tree {
         self.ttl
     }
 
-    /// Forgets what guests see, once the tree changes here.
+    /// Forgets who sees what, once the tree changes here.
     pub(crate) async fn changed(&self) {
-        self.guest_children.clear().await;
+        self.children.clear().await;
         self.guest_views.clear().await;
     }
 

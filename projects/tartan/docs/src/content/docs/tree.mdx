@@ -66,7 +66,7 @@ Every listing gives each child's `open_issues`: a repository's open issues, and 
 
 ## Who may read and change the tree
 
-Visitors can read groups and public repositories without signing in. [Private repositories](/configuration/#repository-visibility) are hidden from visitors. Owners create and delete groups and repositories. Readers (the deployment's `readers`) read every listing and repository; participants (`participants`) read too, and may also open issues and comment through the tools Issues declares `participate`, but change nothing in the tree. An access token limited to some repositories reads only those and the groups above them. See [Deploying](/deploying/#owners-readers-and-participants) and [Access tokens](/tokens/).
+Visitors can read groups and public repositories without signing in. [Private repositories](/configuration/#repository-visibility) show only to owners and the people their [`access`](/access/) names. Owners create and delete groups and repositories. Readers (the deployment's `readers`) read every listing and public repository; participants (`participants`) read too, and may also open issues and comment through the tools Issues declares `participate`, but change nothing in the tree. An access token limited to some repositories reads only those and the groups above them. See [Deploying](/deploying/#owners-readers-and-participants) and [Access tokens](/tokens/).
 
 ## Clone URLs
 

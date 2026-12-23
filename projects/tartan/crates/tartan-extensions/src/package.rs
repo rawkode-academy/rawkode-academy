@@ -37,6 +37,10 @@ pub struct Manifest {
     /// time and enforced on calls).
     #[serde(default)]
     pub permissions: Permissions,
+    /// The permissions a repository's `access` can give people for this extension, by name.
+    /// `open` of `pulls.tartan.rawkode.academy` is `pulls.open` there.
+    #[serde(default)]
+    pub access: BTreeMap<String, AccessPermission>,
     /// Where the extension may push the repository to.
     #[serde(default)]
     pub egress: Egress,
@@ -63,6 +67,18 @@ pub struct Permissions {
     pub git: BTreeSet<GitPermission>,
 }
 
+/// A permission of the extension's own, declared in a manifest's `access`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessPermission {
+    /// What it lets people do.
+    pub description: String,
+    /// What the extension may do with Git for somebody who has it and lacks the `write` right:
+    /// `update` for `git.update`, `tag` for `git.create-tag`, `push` for making deploy keys.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub git: BTreeSet<GitPermission>,
+}
+
 /// The Git hosts an installation may reach, worked out from its configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,27 +89,56 @@ pub struct Egress {
     pub from: Vec<String>,
 }
 
+/// The values at `path` in `settings`; the settings themselves for an empty one.
+fn select<'a>(settings: &'a serde_json::Value, path: &str) -> Vec<&'a serde_json::Value> {
+    let parts = path.split('.').filter(|part| !part.is_empty());
+    parts.fold(vec![settings], |found, part| {
+        found
+            .into_iter()
+            .filter_map(serde_json::Value::as_object)
+            .flat_map(|fields| {
+                fields
+                    .iter()
+                    .filter(move |(name, _)| part == "*" || *name == part)
+                    .map(|(_, value)| value)
+            })
+            .collect()
+    })
+}
+
 impl Egress {
     /// The remotes that `settings` names.
     pub fn remotes<'a>(&self, settings: &'a serde_json::Value) -> Vec<&'a str> {
         self.from
             .iter()
-            .flat_map(|path| {
-                path.split('.').fold(vec![settings], |found, part| {
-                    found
-                        .into_iter()
-                        .filter_map(serde_json::Value::as_object)
-                        .flat_map(|fields| {
-                            fields
-                                .iter()
-                                .filter(move |(name, _)| part == "*" || *name == part)
-                                .map(|(_, value)| value)
-                        })
-                        .collect()
-                })
-            })
+            .flat_map(|path| select(settings, path))
             .filter_map(serde_json::Value::as_str)
             .collect()
+    }
+
+    /// The branches of the repository that `settings` has pushed to those remotes, each a name
+    /// or the start of some followed by `*`: the list `branches` beside each remote's setting,
+    /// or `main` for a remote without one.
+    pub fn branches(&self, settings: &serde_json::Value) -> BTreeSet<String> {
+        let mut branches = BTreeSet::new();
+        for path in &self.from {
+            let (parent, name) = path.rsplit_once('.').unwrap_or(("", path));
+            for remote in select(settings, parent) {
+                if remote.get(name).is_none_or(serde_json::Value::is_null) {
+                    continue;
+                }
+                let listed = remote["branches"].as_array().into_iter().flatten();
+                let mut listed = listed
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .peekable();
+                if listed.peek().is_none() {
+                    branches.insert("main".to_owned());
+                }
+                branches.extend(listed);
+            }
+        }
+        branches
     }
 }
 
@@ -403,8 +448,42 @@ impl Manifest {
                 return Err(PackageError::Manifest(format!("egress.from {path:?}")));
             }
         }
+        manifest.check_access().map_err(PackageError::Manifest)?;
         check_limits(&manifest.limits)?;
         Ok(manifest)
+    }
+
+    /// Checks `access`, and that every `allow` names a permission of its own or of the forge.
+    fn check_access(&self) -> Result<(), String> {
+        for (name, permission) in &self.access {
+            if !tartan_config::access::valid_name(name) {
+                return Err(format!(
+                    "access: {name:?} is not a name (lower case letters, digits and -)"
+                ));
+            }
+            if permission.description.trim().is_empty() {
+                return Err(format!("access.{name} has no description"));
+            }
+            let undeclared = permission.git.difference(&self.permissions.git).next();
+            if let Some(git) = undeclared {
+                return Err(format!(
+                    "access.{name}: git {git:?} is not in permissions.git"
+                ));
+            }
+        }
+        for (at, names) in self.contributes.allowed() {
+            for name in names {
+                let known = self.access.contains_key(&name)
+                    || tartan_config::access::CORE.contains(&name.as_str());
+                if !known {
+                    return Err(format!(
+                        "contributes.{at}: allow {name:?} is neither in access nor a permission \
+                         of the forge"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Canonical UTF-8 JSON bytes of this manifest: every object's keys are sorted

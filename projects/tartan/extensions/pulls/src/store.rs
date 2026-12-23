@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tartan_ext::git::{self, ApproveRequest, FetchRequest, UpdateRequest};
 use tartan_ext::serde_json::{self, Value, json};
 use tartan_ext::sql::{self, Row, params};
-use tartan_ext::{EntityRef, Error, Event, SlotContext, effects, has_right, host, parse_json};
+use tartan_ext::{EntityRef, Error, Event, SlotContext, effects, host, may, parse_json};
 
 use crate::checks;
 use crate::model::{
@@ -140,11 +140,10 @@ fn tip(branch: &str) -> Result<String, Error> {
         .ok_or_else(|| Error::not_found(format!("there is no branch {branch}")))
 }
 
-/// Whether the caller may change `pull`: whoever may write, and the author of one from another
-/// repository.
+/// Whether the caller may change `pull`: whoever manages them all, and its author.
 pub fn may_change(pull: &Pull, ctx: &SlotContext) -> bool {
-    has_right(ctx, "write")
-        || pull.source.is_some()
+    may(ctx, "manage")
+        || (pull.source.is_some() || may(ctx, "open"))
             && Author::of(ctx.viewer.as_ref()).is_ok_and(|who| who.account == pull.author.account)
 }
 
@@ -152,7 +151,9 @@ pub fn may_change(pull: &Pull, ctx: &SlotContext) -> bool {
 fn own(number: u32, ctx: &SlotContext) -> Result<Pull, Error> {
     let pull = read(number)?;
     if !may_change(&pull, ctx) {
-        return Err(Error::denied("write"));
+        return Err(Error::denied(format!(
+            "#{number} is somebody else's: changing it needs pulls.manage"
+        )));
     }
     Ok(pull)
 }
@@ -258,8 +259,10 @@ fn check_proposals(author: &Author) -> Result<(), Error> {
 pub fn open(mut input: Open, ctx: &SlotContext) -> Result<Pull, Error> {
     let author = Author::of(ctx.viewer.as_ref())?;
     let source = input.take_source()?;
-    if source.is_none() && !has_right(ctx, "write") {
-        return Err(Error::denied("write"));
+    if source.is_none() && !may(ctx, "open") {
+        return Err(Error::denied(
+            "a pull request for a branch here needs pulls.open",
+        ));
     }
     let base = input
         .base
@@ -283,7 +286,7 @@ pub fn open(mut input: Open, ctx: &SlotContext) -> Result<Pull, Error> {
             opened.number
         )));
     }
-    if source.is_some() && !has_right(ctx, "write") {
+    if source.is_some() && !may(ctx, "open") {
         check_proposals(&author)?;
     }
     let tips = Tips {
@@ -349,7 +352,7 @@ pub fn step(op: &str, number: u32, ctx: &SlotContext) -> Result<Pull, Error> {
             ));
         }
         if pull.source.is_some() {
-            if !has_right(ctx, "write") {
+            if !may(ctx, "open") {
                 check_proposals(&author)?;
             }
             fetch(&mut pull, now)?;
