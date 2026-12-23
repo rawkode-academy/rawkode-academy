@@ -141,9 +141,11 @@ async fn main() -> Result<()> {
         .with_secret_access_key(required("TARTAN_S3_SECRET_KEY")?)
         .build()
         .context("the object store")?;
+    let links = Arc::new(object_store.clone());
     let store: Arc<dyn ObjectStore> = Arc::new(tartan::measured_store::MeasuredStore::new(
-        Arc::new(PrefixStore::new(object_store, "tartan")),
+        Arc::new(PrefixStore::new(object_store, STORE_PREFIX)),
     ));
+    let non_dev = !resolver.mode().is_development() && !settings.public_url.is_http();
     let secrets: Arc<dyn tartan::secrets::SecretStore> = match &deployment.secrets {
         Some(backend) => tartan::secrets::cloud_store(
             backend,
@@ -151,16 +153,22 @@ async fn main() -> Result<()> {
             Arc::new(SystemClock),
         )
         .context("the secrets backend")?,
-        None => {
-            let non_dev = !resolver.mode().is_development() && !settings.public_url.is_http();
-            Arc::new(build_local_secrets(
-                store.clone(),
-                &|name| std::env::var(name).ok(),
-                non_dev,
-            )?)
-        }
+        None => Arc::new(build_local_secrets(
+            store.clone(),
+            &|name| std::env::var(name).ok(),
+            non_dev,
+        )?),
     };
     tracing::info!(backend = secrets.kind(), "secrets backend");
+    let mut files =
+        tartan::extension_files::ExtensionFiles::new(store.clone()).with_links(links, STORE_PREFIX);
+    if !non_dev {
+        // A deployed forge holds no signing keys, so there it takes a key service to sign.
+        files = files.with_signer(Arc::new(tartan::extension_files::LocalSigner::new(
+            store.clone(),
+            secrets.clone(),
+        )));
+    }
     let registry = RegistryStore::new(store.clone());
     // The registry serves the listed modules it already holds from the moment it listens.
     registry.list(
@@ -290,6 +298,7 @@ async fn main() -> Result<()> {
         ci_self_issuer: ci_runtime.self_issuer_public.clone(),
         ci_job_signer: ci_runtime.job_signer.clone(),
         refused_crawlers: deployment.refused_crawlers.clone().into(),
+        files,
     };
     let orphan_sweeper = if ci_runtime.enabled {
         Some(tartan::ci_sweeper::spawn_orphan_sweeper(
@@ -460,6 +469,9 @@ fn build_local_secrets(
 fn allow_http_endpoint(endpoint: &str) -> bool {
     reqwest::Url::parse(endpoint.trim()).is_ok_and(|url| url.scheme() == "http")
 }
+
+/// What the forge's paths start with in the bucket.
+const STORE_PREFIX: &str = "tartan";
 
 /// Whether this build has the `dev-identity` feature.
 const DEV_COMPILED: bool = cfg!(feature = "dev-identity");

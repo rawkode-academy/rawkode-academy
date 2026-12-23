@@ -17,10 +17,12 @@
 //!   returned with its result, so the caller applies them only when the call succeeds.
 //!
 //! [`contributions`] holds the host's slot catalogue and checks the pages, slot contributions,
-//! actions and commands a manifest's `contributes` declares.
+//! actions and commands a manifest's `contributes` declares. [`files`] does the same for the files
+//! an extension keeps in the forge's bucket.
 
 mod bindings;
 pub mod contributions;
+pub mod files;
 mod held;
 mod host_state;
 mod migrations;

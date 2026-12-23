@@ -1515,6 +1515,7 @@ mod tests {
             client: Client::new(ClientConfig::new("http://127.0.0.1:1")),
             access: Arc::new(access),
             webhook_secret: Arc::from(b"secret".as_slice()),
+            files: crate::extension_files::ExtensionFiles::new(store.clone()),
             registry: crate::RegistryStore::new(store),
             tree: Arc::default(),
             web_dir: None,

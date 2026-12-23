@@ -57,7 +57,7 @@ pub(crate) async fn list_on_repo(
 
 /// Read an installed package's immutable manifest, shared by contribution discovery and
 /// participation checks. The caller must still resolve the current installation first.
-async fn installed_manifest(
+pub(crate) async fn installed_manifest(
     state: &GatewayState,
     installation: &InstallationInfo,
 ) -> Result<Option<std::sync::Arc<Value>>, ApiError> {
@@ -331,6 +331,33 @@ impl Operation<'static> {
             allow_grant: false,
         }
     }
+}
+
+/// Calls the `read` tool `tool` of `installation` for `principal`, whose other rights it doesn't
+/// get, so the call only reads whatever they may do.
+pub(crate) async fn call_read_tool(
+    state: &GatewayState,
+    target: (&NodeInfo, &InstallationInfo),
+    (tool, args): (&str, Value),
+    principal: &Principal,
+) -> Result<CallReply, ApiError> {
+    let (repo, installation) = target;
+    let handle = extension_handle(
+        &state.client,
+        &installation.installation_id,
+        repo.pool.clone(),
+    )?;
+    Ok(handle
+        .send(CallTool {
+            plan: Some(installation.plan(&repo.id)),
+            pin: None,
+            granted: false,
+            tool: tool.to_owned(),
+            args,
+            viewer: principal.caller(),
+            rights: vec![Right::Read.as_str().to_owned()],
+        })
+        .await?)
 }
 
 /// Calls a tool, renderer or action on a repository or project installation.

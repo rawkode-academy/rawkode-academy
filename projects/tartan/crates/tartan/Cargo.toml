@@ -49,6 +49,9 @@ tartan-runner-namespace.workspace = true
 tartan-telemetry.workspace = true
 chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
 zeroize = "1.8"
+# Unpack what extensions store, to measure it (`extension_files::intake`).
+liblzma = { version = "0.4", features = ["static"] }
+zstd = { version = "0.13", default-features = false }
 ssh-key = { version = "0.6.7", default-features = false, features = ["ed25519", "std"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }

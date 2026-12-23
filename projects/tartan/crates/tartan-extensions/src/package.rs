@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::EXTENSION_API;
-use crate::contributions::{Contributes, valid_contribution_id};
+use crate::contributions::{Contributes, Right, valid_contribution_id};
+use crate::files::Files;
 use crate::runtime::{CallEntry, CallLimits};
 
 /// The parts of an extension's `tartan.json` this host reads. Other fields are kept in
@@ -44,6 +45,9 @@ pub struct Manifest {
     /// Where the extension may push the repository to.
     #[serde(default)]
     pub egress: Egress,
+    /// The files the extension keeps in the forge's bucket, and their addresses.
+    #[serde(default)]
+    pub files: Option<Files>,
     /// Optional per-call resource limits (clamped to host maxima).
     #[serde(default)]
     pub limits: ManifestLimits,
@@ -466,6 +470,7 @@ impl Manifest {
             }
         }
         manifest.check_access().map_err(PackageError::Manifest)?;
+        manifest.check_files().map_err(PackageError::Manifest)?;
         check_limits(&manifest.limits)?;
         Ok(manifest)
     }
@@ -501,6 +506,20 @@ impl Manifest {
             }
         }
         Ok(())
+    }
+
+    /// Checks `files` against the permissions and tools the manifest declares.
+    fn check_files(&self) -> Result<(), String> {
+        let Some(files) = &self.files else {
+            return Ok(());
+        };
+        let access = self.access.keys().map(String::as_str).collect();
+        let tools = self.contributes.tools.iter();
+        let tools = tools
+            .filter(|tool| Right::tool_access(tool) == Right::Read)
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        files.check(&access, &tools)
     }
 
     /// Canonical UTF-8 JSON bytes of this manifest: every object's keys are sorted

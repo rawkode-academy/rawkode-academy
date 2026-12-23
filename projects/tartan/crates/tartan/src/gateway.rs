@@ -119,6 +119,8 @@ pub struct GatewayState {
     pub ci_job_signer: Option<Arc<crate::ci_oidc::JobSigner>>,
     /// Crawlers that ignore `robots.txt`, by a part of their user agent.
     pub refused_crawlers: Arc<[String]>,
+    /// The files extensions keep in the bucket.
+    pub files: crate::extension_files::ExtensionFiles,
 }
 
 /// The gateway's routes.
@@ -177,6 +179,12 @@ pub fn router(state: GatewayState) -> Router {
         .route("/readyz", get(ready))
         .route("/-/health", get(ready))
         .merge(registry)
+        // Files extensions keep, at `/-/<prefix>/<repository>/…`. It checks each request itself:
+        // clients such as Nix read public ones without a credential.
+        .route(
+            "/-/{prefix}/{*rest}",
+            axum::routing::any(crate::extension_files::serve),
+        )
         // `<path>.git/…`, and Git's requests at `<path>/…`: Git smart HTTP for the repository at
         // `<path>` (design D3). axum cannot match a wildcard before a suffix, so the fallback
         // matches, then serves the web interface when this gateway has one.
@@ -251,7 +259,7 @@ async fn ready(State(state): State<GatewayState>) -> (StatusCode, &'static str) 
 }
 
 /// Git smart HTTP for a repository path; else the web interface, when served here; else 404.
-async fn fallback(
+pub(crate) async fn fallback(
     State(state): State<GatewayState>,
     request: axum::extract::Request,
 ) -> axum::response::Response {

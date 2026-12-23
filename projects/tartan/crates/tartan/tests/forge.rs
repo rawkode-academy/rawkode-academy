@@ -272,6 +272,7 @@ async fn forge_end_to_end() {
             Arc::new(SystemClock),
         ),
         webhook_secret: Arc::from(WEBHOOK_SECRET),
+        files: tartan::extension_files::ExtensionFiles::new(store.clone()),
         registry: RegistryStore::new(store),
         tree: Arc::default(),
         web_dir: None,

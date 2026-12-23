@@ -251,9 +251,9 @@ async fn admitted(
     }
 }
 
-/// [`tartan_person`] for Git itself, which also takes the Git tokens of `tt` and not the CLI
-/// session behind them: that one lasts for weeks and administers the forge.
-async fn git_person(
+/// [`tartan_person`] for Git itself and for the files of extensions, which also take the Git tokens
+/// of `tt` and not the CLI session behind them: that one lasts for weeks and administers the forge.
+pub(crate) async fn git_person(
     state: &GatewayState,
     headers: &HeaderMap,
     repo: &NodeInfo,
@@ -262,7 +262,7 @@ async fn git_person(
     let secret = presented_secret(headers).unwrap_or_default();
     if secret.starts_with(CLI_SESSION_PREFIX) {
         return Err(Refusal::Challenge(
-            "Git takes no tt session; run `tt login` with a current tt, which sets Git up",
+            "a tt session is no password; run `tt login` with a current tt, which sets Git up",
         ));
     }
     if !secret.starts_with(GIT_PREFIX) || headers.get_all(header::AUTHORIZATION).iter().count() > 1

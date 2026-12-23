@@ -286,6 +286,7 @@ async fn m1_ci_ledger_end_to_end() {
         client: actors.client().clone(),
         access: identity.access(&base, Readers::default(), clock.clone()),
         webhook_secret: Arc::from(WEBHOOK_SECRET),
+        files: tartan::extension_files::ExtensionFiles::new(store.clone()),
         registry: RegistryStore::new(store.clone()),
         tree: Arc::default(),
         web_dir: None,

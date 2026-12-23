@@ -1205,6 +1205,15 @@ pub async fn sync(
     sync_modules(deployment, &targets).await
 }
 
+/// Extensions' files in `store`, signed with keys kept there, as in development.
+fn extension_files(
+    store: Arc<dyn object_store::ObjectStore>,
+) -> tartan::extension_files::ExtensionFiles {
+    let secrets = tartan::secrets::ObjectSecrets::new(store.clone(), None).expect("secrets");
+    let signer = tartan::extension_files::LocalSigner::new(store.clone(), Arc::new(secrets));
+    tartan::extension_files::ExtensionFiles::new(store).with_signer(Arc::new(signer))
+}
+
 /// A running forge.
 pub struct Forge {
     pub base: String,
@@ -1394,6 +1403,7 @@ impl Forge {
             },
             webhook_secret: Arc::from(WEBHOOK_SECRET),
             registry: registry.clone(),
+            files: extension_files(store.clone()),
             tree: Arc::default(),
             web_dir: None,
             imports: Default::default(),
@@ -1476,6 +1486,7 @@ impl Forge {
             ),
             webhook_secret: Arc::from(WEBHOOK_SECRET),
             registry: self.registry.clone(),
+            files: extension_files(self.proofs.clone()),
             tree: Arc::default(),
             web_dir: None,
             imports: Default::default(),

@@ -361,7 +361,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         participants: Default::default(),
         resolver: identity.resolver.clone(),
         identity_limits: tartan_forge::IdentityLimits::default(),
-        objects: store,
+        objects: store.clone(),
         state_dir: dir.join("state"),
         branch_updater: Arc::new(updater),
         // Mirrors push over a stand-in for ssh to repositories on this machine.
@@ -401,6 +401,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
             tartan::settings::WebClient::Confidential(identity.keyset.clone()),
         ),
         webhook_secret: Arc::from(WEBHOOK_SECRET.as_bytes()),
+        files: tartan::extension_files::ExtensionFiles::new(store.clone()),
         registry: registry.clone(),
         tree: Arc::default(),
         web_dir: Some(web_dir(dir).into()),

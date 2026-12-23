@@ -161,6 +161,43 @@ A push is queued only if the call succeeds. Its outcome reaches `on-event` once 
 
 [Pull requests](/pulls/), [Releases](/releases/) and [Mirrors](/mirrors/) are built on this import.
 
+## Files
+
+An extension on a repository can keep files in the forge's bucket and serve them at `/-/<prefix>/<repository>/…`, for clients that speak a protocol of their own, such as a package manager. The manifest declares the addresses, and the forge moves the bytes: the extension never sees them, and no download runs it.
+
+```json
+{
+  "access": { "push": { "description": "Store packages in the cache" } },
+  "files": {
+    "prefix": "nix",
+    "key": "public-key",
+    "fallback": "https://cache.nixos.org",
+    "allow": ["push"],
+    "static": {
+      "nix-cache-info": { "content_type": "text/x-nix-cache-info", "body": "StoreDir: /nix/store\n" }
+    },
+    "objects": [{
+      "path": "nar/{sha256.nix32}.nar.zst", "content_type": "application/zstd",
+      "unpack": "zstd", "max_bytes": 5000000000, "max_unpacked_bytes": 21474836480
+    }],
+    "documents": [{
+      "path": "{name}.narinfo", "content_type": "text/x-nix-narinfo", "max_bytes": 262144,
+      "object": "(?m)^URL: (\\S+)$", "tool": "describe"
+    }]
+  }
+}
+```
+
+- `objects` are files named by their own SHA-256, as `{sha256.nix32}` or `{sha256.hex}`. The forge refuses one whose content has another digest, so an object can't be replaced. It also unpacks it (`xz`, `zstd` or `none`) to measure what is inside.
+- `documents` are small texts about an object, named by the client. The first group of `object` finds the object's address in the text, and that object must have been stored before. The forge then calls `tool`, which must have access `read`, with `name`, `document` and `object: {path, facts}`, where `facts` has the measured `size`, `sha256` and `unpacked: {size, sha256}`. The tool refuses the document with an `invalid` error, or answers `{document, sign}`: the text to store and, if it has to be signed, the message to sign. The signature replaces `{signature}` in the text, as `<key name>:<base64>`. The first document stored at an address stays.
+- `static` are texts that are the same everywhere.
+- `key` is the address of the installation's Ed25519 public key, as `<key name>:<base64>`. The private half stays in the forge's key service. A forge without one refuses documents that need a signature.
+- `fallback` is where a client is redirected for an object or document that isn't here.
+
+Who may browse the repository may read its files. Storing them takes `branches.push`, `tags.push` or one of the extension's own permissions listed in `allow`. Clients sign in with a Tartan access token as the Basic password. A download of an object is a redirect to a link into the bucket that works for five minutes.
+
+[Nix cache](/nix-cache/) is built on this.
+
 ## CI
 
 The `builds` import lists the pipelines that the default branch declares, and starts them there. The manifest asks for what it needs in `permissions.builds`:

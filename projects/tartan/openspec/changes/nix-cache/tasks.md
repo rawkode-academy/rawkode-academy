@@ -1,0 +1,27 @@
+## 1. Files for extensions
+
+- [x] 1.1 Manifest `files`, checked when a package is read
+- [x] 1.2 Uploads: stream, hash packed and unpacked, limits, nothing stored on failure
+- [x] 1.3 Documents: check with the extension's tool, sign, first one stays
+- [x] 1.4 Downloads: rights, links into the bucket, fallback
+- [x] 1.5 `Signer`, with keys the forge keeps for development
+
+## 2. Nix cache extension
+
+- [x] 2.1 Check and rewrite `.narinfo`, Nix's fingerprint
+- [x] 2.2 Test with the Nix client: push, fetch, signatures, a private repository
+
+## 3. Signing in a deployment
+
+- [ ] 3.1 Test that the key service signs 16 KB messages with Ed25519
+- [ ] 3.2 `Signer` on it, with workload identity, and its block in `forge.cue`
+
+## 4. Use
+
+- [ ] 4.1 cuenv: push from builds of listed branches only
+- [ ] 4.2 Clean-up and a storage limit per repository
+- [ ] 4.3 Page with the address, the key and what is stored
+
+## 5. Docs
+
+- [x] 5.1 Nix cache, Extensions and Access pages

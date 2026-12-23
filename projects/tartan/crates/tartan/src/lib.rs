@@ -31,6 +31,7 @@ pub mod client_ip;
 mod code_routes;
 mod crawlers;
 pub mod engine_pool;
+pub mod extension_files;
 mod extension_routes;
 mod gateway;
 mod git_proxy;

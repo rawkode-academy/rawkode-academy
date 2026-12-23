@@ -959,6 +959,7 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
         client: client.clone(),
         access: identity.access(&base, Readers::default(), clock.clone()),
         webhook_secret: Arc::from(WEBHOOK_SECRET),
+        files: tartan::extension_files::ExtensionFiles::new(store.clone()),
         registry: RegistryStore::new(store.clone()),
         tree: Arc::default(),
         web_dir: None,
