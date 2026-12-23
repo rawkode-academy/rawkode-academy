@@ -1,6 +1,7 @@
 ---
 import { button } from "@rawkodeacademy/design-system";
 import { actions, isInputError } from "astro:actions";
+import { env } from "cloudflare:workers";
 import PartnershipApplicationForm from "@/components/organizations/PartnershipApplicationForm.vue";
 import EditorialShell from "@/components/ui/EditorialShell.astro";
 import { disableContentCache } from "@/lib/live-content";
@@ -174,7 +175,7 @@ const submittedValues =
 						{enquiryRateLimited && <p role="alert">Too many enquiries were sent recently. Please wait a minute and try again.</p>}
 						{enquiryFallback && <p role="alert" data-error-code={enquiryErrorCode}>Something went wrong, so your enquiry wasn't sent. Please <a href={`mailto:${PARTNERSHIP_EMAIL}`}>email me directly</a>.</p>}
 						{submittedEnquiry?.error && <p role="alert">Please check the highlighted fields.</p>}
-						<PartnershipApplicationForm client:visible initialPath={initialPath} submittedValues={submittedValues} serverFieldErrors={serverFieldErrors} />
+						<PartnershipApplicationForm client:visible initialPath={initialPath} submittedValues={submittedValues} serverFieldErrors={serverFieldErrors} turnstileSiteKey={env.TURNSTILE_SITE_KEY} />
 					</>
 				)}
 			</div>

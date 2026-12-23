@@ -123,6 +123,22 @@ tasks: {
 					secretName:  "BASIN_SQL_TOKEN"
 					apiUrl:      "https://app.infisical.com"
 				}
+				// Written to Infisical by infrastructure/website-turnstile. The
+				// partnership enquiry form refuses every enquiry without them.
+				TURNSTILE_SITE_KEY: schema.#InfisicalSecret & {
+					projectId:   "6575a392d7a5ef0555ade86b"
+					environment: "production"
+					secretPath:  "/projects/rawkode-academy/website"
+					secretName:  "TURNSTILE_SITE_KEY"
+					apiUrl:      "https://app.infisical.com"
+				}
+				TURNSTILE_SECRET_KEY: schema.#InfisicalSecret & {
+					projectId:   "6575a392d7a5ef0555ade86b"
+					environment: "production"
+					secretPath:  "/projects/rawkode-academy/website"
+					secretName:  "TURNSTILE_SECRET_KEY"
+					apiUrl:      "https://app.infisical.com"
+				}
 			}
 			// env.cue drives build-time vars (e.g. DISABLE_GAME_AUTH); include it so
 			// an env-only change marks this deploy affected (else CI skips it).
@@ -149,7 +165,26 @@ tasks: {
 			hermetic: false
 			command:  "sh"
 			args: ["-lc", "\(_toolchain) bun scripts/wrangler-deploy.ts versions upload"]
-			env: PATH: _taskPath
+			labels: ["infisical"]
+			env: {
+				PATH: _taskPath
+				// Written to Infisical by infrastructure/website-turnstile. The
+				// partnership enquiry form refuses every enquiry without them.
+				TURNSTILE_SITE_KEY: schema.#InfisicalSecret & {
+					projectId:   "6575a392d7a5ef0555ade86b"
+					environment: "production"
+					secretPath:  "/projects/rawkode-academy/website"
+					secretName:  "TURNSTILE_SITE_KEY"
+					apiUrl:      "https://app.infisical.com"
+				}
+				TURNSTILE_SECRET_KEY: schema.#InfisicalSecret & {
+					projectId:   "6575a392d7a5ef0555ade86b"
+					environment: "production"
+					secretPath:  "/projects/rawkode-academy/website"
+					secretName:  "TURNSTILE_SECRET_KEY"
+					apiUrl:      "https://app.infisical.com"
+				}
+			}
 			dependsOn: [_t.build]
 			// A pull-request preview is the pipeline's deliverable, so it must run
 			// whenever this pipeline is invoked. The build remains its dependency.

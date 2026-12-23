@@ -3,7 +3,11 @@ import { env } from "cloudflare:workers";
 import { escapeHtml } from "@rawkodeacademy/rich-text";
 import { z } from "astro/zod";
 import { GROWTH_EVENTS } from "@/lib/analytics/growth";
-import { analyticsFor, captureServerEvent, getDistinctId } from "@/server/analytics";
+import {
+	analyticsFor,
+	captureServerEvent,
+	getDistinctId,
+} from "@/server/analytics";
 import {
 	applicationPathLabels,
 	applicationPaths,
@@ -19,13 +23,43 @@ const ENQUIRY_SENDER = {
 type EnquiryErrorCode =
 	| "email_unconfigured"
 	| "email_send_failed"
-	| "enquiry_unavailable";
+	| "enquiry_unavailable"
+	| "verification_unconfigured";
 
 const enquiryFallback = (code: EnquiryErrorCode) => {
 	// Provider errors may contain the submitted address or message. Log only
 	// our own failure code; never expose submitted content or provider messages.
 	console.error("Failed to email Academy enquiry", { code });
 	return { success: false, fallback: "mailto", code } as const;
+};
+
+const SITEVERIFY_URL =
+	"https://challenges.cloudflare.com/turnstile/v0/siteverify";
+
+type Verification = "passed" | "failed" | "unavailable" | "unconfigured";
+
+// Checks the Turnstile token the browser got from the widget. Only the token
+// and the client address leave this Worker; nothing the visitor typed does.
+const verifyTurnstile = async (
+	token: string | undefined,
+	request: Request,
+): Promise<Verification> => {
+	const secret = env.TURNSTILE_SECRET_KEY;
+	if (!secret) return "unconfigured";
+	if (!token) return "failed";
+	const body = new FormData();
+	body.set("secret", secret);
+	body.set("response", token);
+	const address = request.headers.get("CF-Connecting-IP");
+	if (address) body.set("remoteip", address);
+	try {
+		const response = await fetch(SITEVERIFY_URL, { method: "POST", body });
+		if (!response.ok) return "unavailable";
+		const outcome = (await response.json()) as { success?: boolean };
+		return outcome.success === true ? "passed" : "failed";
+	} catch {
+		return "unavailable";
+	}
 };
 
 const rateLimitKey = async (request: Request): Promise<string> => {
@@ -51,6 +85,9 @@ const enquiryInput = z.object({
 	message: z.string().trim().min(1, "Please add a message").max(5000),
 	// Astro needs the outer optional to treat an empty FormData field as absent.
 	website: z.string().trim().max(500).default("").optional(),
+	// The widget's response token. Its field name is what Turnstile adds to a
+	// native form post. A missing or invalid token is rejected in the handler.
+	"cf-turnstile-response": z.string().max(4096).optional(),
 });
 
 const sendEnquiry = async (
@@ -69,6 +106,22 @@ const sendEnquiry = async (
 			return { success: false, rateLimited: true } as const;
 		}
 	} catch {
+		return enquiryFallback("enquiry_unavailable");
+	}
+
+	// Bots were submitting this form, and every enquiry is emailed to David:
+	// nothing is sent unless Cloudflare confirms the token.
+	const verification = await verifyTurnstile(
+		input["cf-turnstile-response"],
+		context.request,
+	);
+	if (verification === "failed") {
+		return { success: false, verificationFailed: true } as const;
+	}
+	if (verification === "unconfigured") {
+		return enquiryFallback("verification_unconfigured");
+	}
+	if (verification === "unavailable") {
 		return enquiryFallback("enquiry_unavailable");
 	}
 

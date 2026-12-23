@@ -116,6 +116,9 @@
 					<p v-if="fieldErrors.message" :id="messageErrorId" :class="s.fieldError">{{ fieldErrors.message }}</p>
 				</div>
 
+				<div v-if="turnstileSiteKey" ref="turnstileElement" :class="s.field" data-testid="turnstile"></div>
+				<input v-if="turnstileSiteKey" type="hidden" name="cf-turnstile-response" :value="turnstileToken" />
+
 				<button type="submit" :class="button({ fullWidth: true })" :disabled="loading">
 					{{ loading ? "Sending enquiry..." : "Send enquiry" }}
 				</button>
@@ -155,11 +158,15 @@ const props = withDefaults(
 			message?: string;
 		};
 		serverFieldErrors?: Record<string, string>;
+		// Public Turnstile site key. Without it the widget is not drawn and the
+		// server rejects the enquiry, so the visitor gets the email fallback.
+		turnstileSiteKey?: string | undefined;
 	}>(),
 	{
 		initialPath: "Partnership",
 		submittedValues: () => ({}),
 		serverFieldErrors: () => ({}),
+		turnstileSiteKey: undefined,
 	},
 );
 
@@ -226,6 +233,67 @@ const statusMessage = computed(() => {
 });
 
 const formElement = ref<HTMLFormElement | null>(null);
+const turnstileElement = ref<HTMLElement | null>(null);
+const turnstileToken = ref("");
+let turnstileWidgetId: string | undefined;
+
+type TurnstileApi = {
+	render: (
+		element: HTMLElement,
+		options: Record<string, unknown>,
+	) => string;
+	reset: (widgetId?: string) => void;
+	remove: (widgetId?: string) => void;
+};
+const TURNSTILE_SCRIPT =
+	"https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+const turnstileApi = () =>
+	(window as unknown as { turnstile?: TurnstileApi }).turnstile;
+
+const loadTurnstile = () =>
+	new Promise<TurnstileApi>((resolve, reject) => {
+		const existing = turnstileApi();
+		if (existing) return resolve(existing);
+		const script = document.createElement("script");
+		script.src = TURNSTILE_SCRIPT;
+		script.async = true;
+		script.onload = () => {
+			const api = turnstileApi();
+			if (api) resolve(api);
+			else reject(new Error("Turnstile did not load"));
+		};
+		script.onerror = () => reject(new Error("Turnstile did not load"));
+		document.head.append(script);
+	});
+
+const mountTurnstile = async () => {
+	if (!props.turnstileSiteKey) return;
+	await nextTick();
+	const element = turnstileElement.value;
+	if (!element) return;
+	try {
+		const api = await loadTurnstile();
+		turnstileWidgetId = api.render(element, {
+			sitekey: props.turnstileSiteKey,
+			callback: (token: string) => {
+				turnstileToken.value = token;
+			},
+			"expired-callback": () => {
+				turnstileToken.value = "";
+			},
+			"error-callback": () => {
+				turnstileToken.value = "";
+			},
+		});
+	} catch {
+		// The widget could not load: submitting reports it and offers email.
+	}
+};
+
+const resetTurnstile = () => {
+	turnstileToken.value = "";
+	if (turnstileWidgetId !== undefined) turnstileApi()?.reset(turnstileWidgetId);
+};
 const successHeading = ref<HTMLHeadingElement | null>(null);
 
 // The form is replaced on success and the submit button keeps focus on
@@ -259,10 +327,14 @@ onMounted(() => {
 		path.value = route;
 	}
 	document.addEventListener("click", onDocumentClick);
+	void mountTurnstile();
 });
 
 onBeforeUnmount(() => {
 	document.removeEventListener("click", onDocumentClick);
+	if (turnstileWidgetId !== undefined) {
+		turnstileApi()?.remove(turnstileWidgetId);
+	}
 });
 
 const capturePartnershipEvent = (
@@ -315,6 +387,14 @@ async function submit() {
 	errorCode.value = "";
 	fieldErrors.value = {};
 	fallback.value = false;
+
+	if (props.turnstileSiteKey && !turnstileToken.value) {
+		error.value =
+			"Please complete the verification, or email me directly if it doesn't load.";
+		fallback.value = true;
+		void focusResult();
+		return;
+	}
 	loading.value = true;
 
 	try {
@@ -325,6 +405,7 @@ async function submit() {
 			path: path.value,
 			message: message.value,
 			website: website.value,
+			"cf-turnstile-response": turnstileToken.value,
 		});
 
 		if (result.error) {
@@ -344,6 +425,10 @@ async function submit() {
 			if (result.data.accepted !== false) {
 				capturePartnershipEvent("enquiry_form_submitted");
 			}
+		} else if (result.data?.verificationFailed) {
+			resetTurnstile();
+			error.value =
+				"We couldn't verify that you're not a bot. Please try again.";
 		} else if (result.data?.rateLimited) {
 			error.value =
 				"Too many enquiries were sent recently. Please wait a minute and try again.";
@@ -362,6 +447,8 @@ async function submit() {
 		fallback.value = true;
 		error.value = FALLBACK_ERROR;
 	} finally {
+		// A token is single use, so a failed attempt needs a fresh one.
+		if (!submitted.value) resetTurnstile();
 		loading.value = false;
 		void focusResult();
 	}

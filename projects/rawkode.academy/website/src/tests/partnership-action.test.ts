@@ -10,7 +10,9 @@ const captureServerEvent = vi.fn();
 const workerEnv = {
 	PARTNERSHIP_FORM_RATE_LIMITER: { limit },
 	PARTNERSHIP_EMAIL: { send } as { send: typeof send } | undefined,
+	TURNSTILE_SECRET_KEY: "test-secret" as string | undefined,
 };
+const siteverify = vi.fn();
 const loadModule = (
 	filename: string,
 	imports: Record<string, unknown> = {},
@@ -75,6 +77,7 @@ const input = {
 	path: "Partnership",
 	message: "Please review our Kubernetes quick start.",
 	website: "",
+	"cf-turnstile-response": "valid-token",
 };
 const context = {
 	request: new Request("https://rawkode.academy/_actions/partnership.apply", {
@@ -89,7 +92,15 @@ beforeEach(() => {
 	limit.mockReset().mockResolvedValue({ success: true });
 	send.mockReset().mockResolvedValue({ messageId: "test-message" });
 	captureServerEvent.mockReset().mockResolvedValue(undefined);
-	vi.stubGlobal("fetch", vi.fn());
+	workerEnv.TURNSTILE_SECRET_KEY = "test-secret";
+	siteverify.mockReset().mockResolvedValue({ success: true });
+	vi.stubGlobal(
+		"fetch",
+		vi.fn(async (...args: unknown[]) => {
+			const outcome = await siteverify(...args);
+			return outcome instanceof Response ? outcome : Response.json(outcome);
+		}),
+	);
 	vi.spyOn(console, "error").mockImplementation(() => {});
 });
 
@@ -124,7 +135,10 @@ describe("partnership email action", () => {
 			expect(message.text).toContain(value);
 			expect(message.html).toContain(value);
 		}
-		expect(fetch).not.toHaveBeenCalled();
+		expect(fetch).toHaveBeenCalledOnce();
+		expect(vi.mocked(fetch).mock.calls[0]![0]).toBe(
+			"https://challenges.cloudflare.com/turnstile/v0/siteverify",
+		);
 	});
 
 	it("records the enquiry route without personal details", async () => {
@@ -254,6 +268,73 @@ describe("partnership email action", () => {
 		});
 		expect(limit).not.toHaveBeenCalled();
 		expect(send).not.toHaveBeenCalled();
+	});
+
+	describe("Turnstile verification", () => {
+		const rejected = { success: false, verificationFailed: true };
+
+		it("sends the secret, token and client address to Siteverify only", async () => {
+			await submit();
+			const [, init] = vi.mocked(fetch).mock.calls[0]!;
+			const body = (init as RequestInit).body as FormData;
+			expect(Object.fromEntries(body.entries())).toEqual({
+				secret: "test-secret",
+				response: "valid-token",
+				remoteip: "192.0.2.10",
+			});
+		});
+
+		it("rejects an invalid token without emailing or counting a lead", async () => {
+			siteverify.mockResolvedValue({
+				success: false,
+				"error-codes": ["invalid-input-response"],
+			});
+			await expect(submit()).resolves.toEqual(rejected);
+			expect(send).not.toHaveBeenCalled();
+			expect(captureServerEvent).not.toHaveBeenCalled();
+		});
+
+		it.each([
+			undefined,
+			"",
+		])("rejects a missing token (%j) without calling Siteverify", async (token) => {
+			await expect(
+				submit({ ...input, "cf-turnstile-response": token as string }),
+			).resolves.toEqual(rejected);
+			expect(fetch).not.toHaveBeenCalled();
+			expect(send).not.toHaveBeenCalled();
+		});
+
+		it("does not send when Siteverify is unavailable", async () => {
+			siteverify.mockRejectedValue(new Error("network"));
+			await expect(submit()).resolves.toEqual({
+				success: false,
+				fallback: "mailto",
+				code: "enquiry_unavailable",
+			});
+			siteverify.mockResolvedValue(new Response("nope", { status: 500 }));
+			await expect(submit()).resolves.toMatchObject({
+				code: "enquiry_unavailable",
+			});
+			expect(send).not.toHaveBeenCalled();
+		});
+
+		it("fails closed when the secret is not configured", async () => {
+			workerEnv.TURNSTILE_SECRET_KEY = undefined;
+			await expect(submit()).resolves.toEqual({
+				success: false,
+				fallback: "mailto",
+				code: "verification_unconfigured",
+			});
+			expect(fetch).not.toHaveBeenCalled();
+			expect(send).not.toHaveBeenCalled();
+		});
+
+		it("rate limits before spending a Siteverify call", async () => {
+			limit.mockResolvedValue({ success: false });
+			await submit();
+			expect(fetch).not.toHaveBeenCalled();
+		});
 	});
 
 	it("rate limits before sending and hashes the client address", async () => {

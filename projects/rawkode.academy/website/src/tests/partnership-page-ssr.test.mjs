@@ -52,6 +52,7 @@ async function renderPartnerships(
 		},
 		// Stand-in for the design-system button recipe.
 		"@rawkodeacademy/design-system": { button: () => "button" },
+		"cloudflare:workers": { env: { TURNSTILE_SITE_KEY: "test-site-key" } },
 		"astro:actions": {
 			actions: { partnership: { applyForm: {} } },
 			isInputError: () => false,
@@ -150,6 +151,7 @@ test("partnership SSR leads with one partnership and keeps scoped work discovera
 	assert.match(pageProps[0].description, /Awareness, Adoption, and Support/);
 	assert.match(pageProps[0].image.text, /working partnership/);
 	assert.equal(formProps[0].initialPath, "Partnership");
+	assert.equal(formProps[0].turnstileSiteKey, "test-site-key");
 	assert.equal(
 		dom.querySelector("#partnership-hero-cta").getAttribute("data-apply-path"),
 		"Partnership",
@@ -206,6 +208,7 @@ test("support SSR has its own identity, benefits, enquiry and partnership off-ra
 	assert.match(pageProps[0].image.text, /tutorials, live streams and shows/);
 	assert.equal(dom.querySelector("h1").text, "Support Our Work");
 	assert.equal(formProps[0].initialPath, "Support Our Work");
+	assert.equal(formProps[0].turnstileSiteKey, "test-site-key");
 	assert.match(dom.querySelector("#supporter").text, /\$1,000 a month/);
 	assert.match(
 		dom.querySelector("#supporter").text,
