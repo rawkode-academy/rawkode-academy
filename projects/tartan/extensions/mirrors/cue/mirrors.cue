@@ -10,7 +10,7 @@ package mirrors
 // An installation of Mirrors on a repository.
 #Extension: {
 	id:       "mirrors.tartan.rawkode.academy"
-	version:  "0.1.1"
+	version:  "0.1.0"
 	settings: #Settings
 }
 

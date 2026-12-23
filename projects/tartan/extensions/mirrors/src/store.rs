@@ -13,7 +13,11 @@ use crate::model::{self, Answer, Mirror, Push, Record};
 /// Every mirror is pushed again this long after the last push, to catch up with whatever an
 /// event did not tell.
 const SWEEP_MS: u64 = 10 * 60 * 1000;
+/// Settings come from the main branch and apply a moment after it moves.
+const SETTLE_MS: u64 = 30 * 1000;
 const SWEEP: &str = "sweep";
+const SETTLE: &str = "settle";
+const CONFIG_BRANCH: &str = "refs/heads/main";
 
 /// A mirror, what is wrong with its settings if anything, and what is known of it.
 pub struct Listed {
@@ -164,11 +168,11 @@ pub fn on_event(event: &Event) -> Result<(), Error> {
     match event.kind.as_str() {
         "ref.updated" => {
             let moved = data["ref_name"].as_str().unwrap_or_default();
+            if moved == CONFIG_BRANCH {
+                effects::set_timer(SETTLE, host::now_ms() + SETTLE_MS);
+            }
             push_those(|mirror| mirror.follows(moved))
         }
-        // It names every installation the push changed. A mirror that was added, or points
-        // somewhere else now, gets its first push here.
-        "settings.changed" => push_all(),
         "git.pushed" => answered(data),
         _ => Ok(()),
     }

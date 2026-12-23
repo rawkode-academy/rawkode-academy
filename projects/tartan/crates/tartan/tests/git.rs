@@ -1013,7 +1013,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         registered,
         vec![
             "issues.tartan.rawkode.academy@0.11.1",
-            "kanban.tartan.rawkode.academy@0.4.4"
+            "kanban.tartan.rawkode.academy@0.4.3"
         ],
         "{report:?}"
     );

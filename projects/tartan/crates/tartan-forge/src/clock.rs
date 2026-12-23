@@ -26,22 +26,13 @@ pub(crate) struct RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// Policy of open-issue rollup retries.
+    /// Policy shared by event outbox delivery and open-issue rollup retries.
     pub(crate) const fn delivery() -> Self {
         Self {
             initial: Duration::from_secs(5),
             max_interval: Duration::from_secs(300),
             max_consecutive_failures: Some(12),
             jitter_pct: 25,
-        }
-    }
-
-    /// Policy for a recipient of events that cannot be told: it is tried for as long as it is
-    /// registered.
-    pub(crate) const fn notify() -> Self {
-        Self {
-            max_consecutive_failures: None,
-            ..Self::delivery()
         }
     }
 
@@ -119,6 +110,11 @@ impl RetryBackoff {
     /// Resets the consecutive failure count after a successful attempt.
     pub(crate) fn record_success(&mut self) {
         self.consecutive_failures = 0;
+    }
+
+    /// How many consecutive failures have been recorded since the last success.
+    pub(crate) const fn failures(&self) -> u32 {
+        self.consecutive_failures
     }
 }
 
@@ -278,9 +274,9 @@ mod tests {
         assert_eq!(backoff.record_failure(), Some(Duration::from_secs(2)));
         assert_eq!(backoff.record_failure(), Some(Duration::from_secs(4)));
         assert_eq!(backoff.record_failure(), None);
-        assert_eq!(backoff.consecutive_failures, 3);
+        assert_eq!(backoff.failures(), 3);
         backoff.record_success();
-        assert_eq!(backoff.consecutive_failures, 0);
+        assert_eq!(backoff.failures(), 0);
         assert_eq!(backoff.record_failure(), Some(Duration::from_secs(2)));
     }
 }

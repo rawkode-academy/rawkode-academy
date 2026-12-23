@@ -60,17 +60,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" localhost:8080/-/api/notification
 
 ## Extensions
 
-An extension registers the events it wants with its manifest's `subscribe` patterns. Each installation receives them from its repository (`repo:<id>`), from the repository's CI ledger (`ci_ledger:<id>`) and from the other extensions installed beside it (`extension:<id>`): on the repository for an installation of the repository, on the same project for one on a [project](/projects/). It never receives its own events or another repository's. An installation on a project receives only the CI ledger events that concern its project, or that name none (`ci.attempt.*`).
-
-Every installation has an inbox:
-
-1. The source asks the repository which installations registered for the new events, and tells only those how far its log goes. An installation that registered for none of them is not woken.
-2. The installation fetches the events from the source and stores them in its inbox, together with its new place in that log.
-3. It hands them to the extension one at a time, each source's in order. An event leaves the inbox in the transaction that stores what the extension made of it.
-
-An actor that stops at any of these steps goes on where it was, within about a minute.
-
-An installation receives events from the moment it is installed. A pattern with `"history": true` also gets the matching events from before that. See [Extensions](/extensions/#events).
+An extension installation receives the events matching its manifest's `subscribe` patterns from its repository (`repo:<id>`), from the repository's CI ledger (`ci_ledger:<id>`) and from the other extensions installed on that repository (`extension:<id>`), never its own and never another repository's. When it subscribes, those sources deliver their history at once. An installation on a [project](/projects/) receives only the CI ledger events that concern its project, or that name none (`ci.attempt.*`). See [Extensions](/extensions/#events).
 
 ## Event types
 
@@ -92,9 +82,9 @@ An installation receives events from the moment it is installed. A pattern with 
 | `placement.set` | forge | a placement changed |
 | `subscriber.registered` | forge | a subscriber was added or changed |
 | `package.published` | forge | an extension package was published |
+| `extension.subscribed` | forge | an installation's subscriptions changed |
 | `config.applied`, `config.refused` | repo | a configuration was applied or refused (see [Configuration](/configuration/)) |
 | `extension.installed`, `.upgraded`, `.configured`, `.uninstalled` | repo | configuration changed an installation |
-| `settings.changed` | repo | a configuration changed the version or settings of installations that registered for this event, named in `installations`; only those receive it |
 | `ci.run.created` | ci_ledger | a push or manual CI run was recorded for a repository |
 | `ci.attempt.dispatched` | ci_ledger | a CI attempt committed persist-before-create dispatch with its lease |
 | `ci.attempt.completed` | ci_ledger | a CI attempt reached a terminal state (`passed`, `passed_no_work`, `report_invalid`, `failed`, `timed_out`, `cancelled`, `infra_error`) |

@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 const BASE: &str = "/-/api/tree/acme/app/-";
 const CONFIG: &str = r#"package tartan
 extensions: "issues.tartan.rawkode.academy": version: "0.11.1"
-extensions: "delivery.tartan.rawkode.academy": version: "0.1.1"
-extensions: "reviews.tartan.rawkode.academy": version: "0.1.1"
+extensions: "delivery.tartan.rawkode.academy": version: "0.1.0"
+extensions: "reviews.tartan.rawkode.academy": version: "0.1.0"
 "#;
 
 fn route(extension: &str, kind: &str, operation: &str) -> String {
@@ -51,9 +51,9 @@ async fn planning_review_and_release_follow_their_sources() {
         .until_installed(
             "acme/app",
             &[
-                "delivery.tartan.rawkode.academy@0.1.1",
+                "delivery.tartan.rawkode.academy@0.1.0",
                 "issues.tartan.rawkode.academy@0.11.1",
-                "reviews.tartan.rawkode.academy@0.1.1",
+                "reviews.tartan.rawkode.academy@0.1.0",
             ],
         )
         .await;

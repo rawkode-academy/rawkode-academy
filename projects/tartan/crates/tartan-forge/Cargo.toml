@@ -46,7 +46,6 @@ tracing.workspace = true
 ulid.workspace = true
 
 [dev-dependencies]
-rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 

@@ -92,43 +92,6 @@ pub(crate) async fn insert_rows(
     Ok(())
 }
 
-/// The most JSON one statement of [`insert_json`] carries, unless a single row is larger.
-const JSON_CHUNK: usize = 256 * 1024;
-
-/// Runs `insert`, which reads its rows from `json_each(?)`, for `rows`: one statement, or a few
-/// when they are large. An `INSERT ... VALUES` would need one for every few rows of many columns.
-pub(crate) async fn insert_json(
-    tx: &SqliteTransaction,
-    insert: &str,
-    rows: Vec<serde_json::Value>,
-) -> Result<()> {
-    for chunk in json_chunks(rows) {
-        tx.execute(insert, Some(vec![param_text(chunk)])).await?;
-    }
-    Ok(())
-}
-
-/// JSON arrays holding `rows` in order, each at most [`JSON_CHUNK`] long or of one row.
-fn json_chunks(rows: Vec<serde_json::Value>) -> Vec<String> {
-    let mut chunks = Vec::new();
-    let mut chunk = String::new();
-    for row in rows {
-        let row = row.to_string();
-        if !chunk.is_empty() && chunk.len() + row.len() > JSON_CHUNK {
-            chunks.push(format!("[{chunk}]"));
-            chunk.clear();
-        }
-        if !chunk.is_empty() {
-            chunk.push(',');
-        }
-        chunk.push_str(&row);
-    }
-    if !chunk.is_empty() {
-        chunks.push(format!("[{chunk}]"));
-    }
-    chunks
-}
-
 /// Builds a comma-separated placeholder list `"?, ?, ?"` of length `count`.
 pub(crate) fn placeholders(count: usize) -> String {
     if count == 0 {

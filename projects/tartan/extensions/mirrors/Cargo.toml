@@ -1,6 +1,6 @@
 [package]
 name = "mirrors"
-version = "0.1.1"
+version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "Mirrors: copies a repository to other Git hosts and keeps the copies in step"

@@ -7794,7 +7794,6 @@ dependencies = [
  "p256 0.13.2",
  "reqwest 0.12.28",
  "rivetkit",
- "rusqlite",
  "serde",
  "serde_ipld_dagcbor",
  "serde_json",

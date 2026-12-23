@@ -42,9 +42,10 @@ Long work is an operation with named steps. Each operation is a span and a point
 | `module.register` | registering the extension in one module | `read_manifest`, `read_zip`, `unzip`, `wait_for_forge` |
 | `extension.publish` | checking and storing one package | `look_up`, `compile`, `store`, `publish` |
 | `extension.load` | loading a package that is not in memory | `read_manifest`, `read_component`, `read_migrations`, `compile` |
-| `config.apply` | applying a repository's configuration | `wait_for_turn`, `check_signature`, `wait_for_module_sync`, `read_config`, `evaluate`, `apply_projects`, or `install` without projects |
-| `projects.apply` | the projects' part of that, in steps only | `read_cue`, `load_tree`, `discover`, `evaluate`, `store` |
-| `extension.init` | an installation catching up with the configuration on its next use, in steps only | `wait_for_calls`, `ask_repository`, `read_installation`, `load_package`, `begin_transaction`, `migrate`, `call_init`, `stage_effects`, `commit`, `finish_effects` |
+| `config.apply` | applying a repository's configuration | `wait_for_turn`, `check_signature`, `wait_for_module_sync`, `read_config`, `evaluate`, `install`, `apply_projects` |
+| `projects.apply` | the projects' part of that, in steps only | `read_cue`, `load_tree`, `discover`, `evaluate`, `install` |
+| `extension.install` | changing one installation; `change` is `installed`, `upgraded`, `configured` or `uninstalled` | `init`, `subscribe`, `record`, `disable`, `unsubscribe` |
+| `extension.init` | the installation's own part of that, in steps only | `wait_for_calls`, `read_installation`, `load_package`, `begin_transaction`, `migrate`, `call_init`, `stage_effects`, `commit`, `finish_effects` |
 | `mirror.sync` | bringing one repository's mirrors in step | `fetch`, `list_remote`, `push` |
 
 To find the slowest step of registering an extension:
@@ -75,7 +76,7 @@ The user agent itself is on each request's span, as `user_agent.original`.
 | --- | --- |
 | `http.server.request.duration`, `http.server.active_requests`, `http.server.response.body.size`, `tartan.http.server.body.duration` | requests by route, never by path. The duration ends with the response headers; the body's is apart |
 | `tartan.http.client.duration` | requests to walgit, GitHub, sign-in providers, the engine and secret stores |
-| `tartan.actor.call.duration` | calls to actors, timed where they are made; includes repeating a call that arrived just as the actor fell asleep |
+| `tartan.actor.call.duration` | calls to actors, timed where they are made |
 | `tartan.actor.rpc.duration`, `tartan.actor.rpc.errors` | actors' actions, timed where they run |
 | `tartan.sqlite.tx.duration` | actors' transactions |
 | `tartan.object_store.duration`, `tartan.object_store.io` | object store requests, reading the object included, and bytes, by the first part of the path |

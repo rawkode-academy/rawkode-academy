@@ -104,11 +104,7 @@ Each call runs in a fresh instance with its own fuel, 128 MiB of memory and 10 s
 
 ## Events
 
-The manifest's `subscribe` patterns decide what reaches `on-event`. An installation receives the matching events of its repository and of the other extensions installed beside it, on the repository or on the same project, never its own and never another repository's. They wait in the installation's [inbox](/events/#extensions) until it has handled them. An extension's emitted events appear as `x.<extension-id>.<type>`.
-
-- **History.** An installation receives events from when it was installed. An extension that keeps a copy of what others record asks for the earlier ones too, per pattern: `{ "event": "x.issues.tartan.rawkode.academy.issue.*", "history": true }`. Adding `history` to a pattern in a later version does not fetch history for installations that already had the pattern.
-- **Order and failures.** What `on-event` stores for an event is kept once, and each source's events arrive in order. An event the extension fails on is kept as a dead letter and does not block the next. When `on-event` answers `unavailable`, the event and those after it from the same source wait, with a growing delay. After a day it becomes a dead letter.
-- **New settings.** `settings.changed` arrives when a configuration changed the installation's version or settings, for an extension that must act on them without being called. Mirrors uses it to push to a mirror that was just added. Others need nothing: every call gets the settings in force.
+The manifest's `subscribe` patterns decide what reaches `on-event`. An installation receives the matching events of its repository and of the other extensions installed on that repository, never its own and never another repository's; when it is installed, it receives what those sources recorded before. Each event reaches `on-event` once, in order per source; an event the extension fails on is kept as a dead letter and does not block the next. An extension's emitted events appear as `x.<extension-id>.<type>`.
 
 ## Calls between extensions
 

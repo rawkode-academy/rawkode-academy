@@ -1,23 +1,43 @@
-//! A repository's installations: the plan of what runs on it and on each of its projects. They
-//! come only from configuration. A push stores them all in one transaction and calls no extension
-//! actor; each finds out from the next call or notice, which carries the plan's revision.
+//! A repository's installations. They come only from configuration: the repository actor
+//! reconciles its `installations` table, and the extension actors behind it, with the
+//! extensions its committed package `tartan` names.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::clients::TypedClientExt;
 use anyhow::Result;
-use rivetkit::SqliteTransaction;
+use rivetkit::client::GetOptions;
 use rivetkit::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::actors::extension::{Apply, Disable, InstallationSpec};
-use crate::actors::repo::{Repo, RepoNode};
-use crate::event_log::{append, append_all};
+use tartan_telemetry::{Operation, step};
+
+use crate::actors::extension::{Disable, Init as InitExtension, InstallationSpec};
+use crate::event_log::append;
 use crate::outbox::{Flush, Outbox, SubscriberSource};
-use crate::plan::{PlanEntry, PlanRef, Registration, SETTINGS_CHANGED, Subscriber, WhoWants};
-use crate::sql::{integer, optional_text, param_integer, param_optional_text, param_text, text};
-use crate::{EventPattern, PackageInfo, PackageQuery, extension_handle, forge_handle};
+use crate::sql::{integer, param_integer, param_optional_text, param_text, text};
+use crate::{
+    EventPattern, PackageInfo, PackageQuery, SubscribeInstallation, extension_handle, forge_handle,
+};
+
+/// The operation of installing, upgrading, configuring or removing one extension.
+const INSTALL: &str = "extension.install";
+
+/// The span of changing one installation.
+fn install_span(target: &InstallTarget, extension_id: &str, change: &str) -> tracing::Span {
+    tracing::info_span!(
+        "extension.install",
+        extension_id,
+        change,
+        repo_id = %target.repo_id,
+        project = target.scope(),
+        outcome = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+        error.message = tracing::field::Empty,
+    )
+}
 
 /// The installations table. A removed installation keeps its row (disabled), so configuring it
 /// again finds its id and its data. `project` is the name of the project the installation is
@@ -31,26 +51,9 @@ pub(crate) const INSTALLATIONS_SCHEMA: &str = "
         digest TEXT NOT NULL,
         config TEXT NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 0,
-        root TEXT,
-        registrations TEXT,
-        revision INTEGER NOT NULL DEFAULT 0,
-        sync TEXT,
         PRIMARY KEY (project, extension_id)
     );
 ";
-
-/// Adds what [`INSTALLATIONS_SCHEMA`] has that a table made before the plan does not.
-pub(crate) async fn upgrade(db: &rivetkit::SqliteDb) -> Result<()> {
-    for (column, declaration) in [
-        ("root", "TEXT"),
-        ("registrations", "TEXT"),
-        ("revision", "INTEGER NOT NULL DEFAULT 0"),
-        ("sync", "TEXT"),
-    ] {
-        crate::actors::add_column(db, "installations", column, declaration).await?;
-    }
-    Ok(())
-}
 
 /// Moves an installations table made before projects (keyed by `extension_id` alone) to
 /// [`INSTALLATIONS_SCHEMA`]; its installations are the repository's own. Run before the schema.
@@ -117,19 +120,6 @@ pub struct InstallationInfo {
     pub version: String,
     /// The package digest.
     pub digest: String,
-    /// The revision of the repository's plan in which it last changed.
-    #[serde(default)]
-    pub revision: i64,
-}
-
-impl InstallationInfo {
-    /// The plan a call to the installation, on repository `repo_id`, is made with.
-    pub fn plan(&self, repo_id: &str) -> PlanRef {
-        PlanRef {
-            repo_id: repo_id.to_owned(),
-            revision: self.revision,
-        }
-    }
 }
 
 /// Finds the enabled installation of an extension on the repository or one of its projects.
@@ -171,637 +161,303 @@ pub(crate) struct Wanted {
     pub(crate) config: Value,
 }
 
-/// The extensions a configuration names, as [`Plan::configure`] takes them.
-pub(crate) fn wanted(
-    extensions: BTreeMap<String, tartan_config::ExtensionEntry>,
-) -> BTreeMap<String, Wanted> {
-    extensions
-        .into_iter()
-        .map(|(id, entry)| {
-            let wanted = Wanted {
-                version: entry.version,
-                config: entry.settings,
-            };
-            (id, wanted)
-        })
-        .collect()
+/// The repository, or the project of it, installations are made on.
+pub(crate) struct InstallTarget {
+    /// The group the repository belongs to.
+    pub(crate) parent_id: String,
+    /// The repository.
+    pub(crate) repo_id: String,
+    /// The repository's path.
+    pub(crate) path: String,
+    /// The project, or `None` for the repository's own installations.
+    pub(crate) project: Option<ProjectRef>,
 }
 
-/// The packages a push's configurations name, each looked up in the forge once.
-pub(crate) struct Packages<'a> {
-    available: &'a BTreeSet<String>,
-    known: BTreeMap<String, Option<PackageInfo>>,
-}
-
-impl<'a> Packages<'a> {
-    /// `available`: the deployment's packages, as `id@version`.
-    pub(crate) fn new(available: &'a BTreeSet<String>) -> Self {
-        Self {
-            available,
-            known: BTreeMap::new(),
-        }
-    }
-
-    /// The package of each extension of `wanted`, or every reason to refuse the configuration: a
-    /// package that is not available, or one whose `requires` it does not also install.
-    pub(crate) async fn resolve<A: Actor>(
-        &mut self,
-        ctx: &Ctx<A>,
-        wanted: &BTreeMap<String, Wanted>,
-    ) -> Result<Result<BTreeMap<String, PackageInfo>, Vec<String>>> {
-        let mut packages = BTreeMap::new();
-        let mut problems = Vec::new();
-        for (extension_id, want) in wanted {
-            let name = format!("{extension_id}@{}", want.version);
-            if !self.available.contains(&name) {
-                problems.push(format!(
-                    "{name} is not available: no module the deployment lists holds it"
-                ));
-                continue;
-            }
-            if !self.known.contains_key(&name) {
-                let package = package(ctx, extension_id, &want.version).await?;
-                self.known.insert(name.clone(), package);
-            }
-            match &self.known[&name] {
-                None => problems.push(format!("{name} is not registered")),
-                Some(package) => {
-                    problems.extend(missing_requirements(package, wanted));
-                    packages.insert(extension_id.clone(), package.clone());
-                }
-            }
-        }
-        Ok(if problems.is_empty() {
-            Ok(packages)
-        } else {
-            Err(problems)
-        })
+impl InstallTarget {
+    fn scope(&self) -> &str {
+        self.project.as_ref().map_or("", |p| p.name.as_str())
     }
 }
 
-async fn package<A: Actor>(ctx: &Ctx<A>, id: &str, version: &str) -> Result<Option<PackageInfo>> {
-    forge_handle(&ctx.client()?)?
-        .send(PackageQuery {
-            id: id.to_owned(),
-            version: version.to_owned(),
-        })
-        .await
-}
-
-/// What an extension actor has yet to be told in the background: nothing it needs for its next
-/// call, which carries the plan's revision anyway.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Sync {
-    /// It was removed: its deploy keys and queued branch updates go, and its issues count no more.
-    Disable,
-    /// It is back: its issues count again.
-    Apply,
-}
-
-impl Sync {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Disable => "disable",
-            Self::Apply => "apply",
+/// Makes the installations match `wanted`, the configuration at commit `sha`.
+///
+/// The checks come first and are all or nothing: a configuration naming a package that is not
+/// in `available` (the deployment's, as `id@version`), or a package whose `requires` it does not
+/// also install, is refused, `config.refused` is recorded, and nothing changes. Then each
+/// extension is initialised in turn, the extensions a package requires before it. If one
+/// fails, the installations already changed stay changed, nothing is recorded, and the error is
+/// returned: the repository actor applies the same configuration again later, and the
+/// extensions already initialised are then unchanged, so the repository converges on the
+/// configuration. Once every extension is initialised, `config.applied` is recorded in
+/// `source`'s log, in the transaction that also stores the configuration's signing rule as the
+/// rule in force (`signing_rule`; no rule deletes the row) and `sha` as the applied commit.
+/// `signing_rule.config_commit` becomes `sha` only when the rule changes. Returns whether the
+/// configuration was applied.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reconcile<A>(
+    ctx: &Ctx<A>,
+    outbox: &Arc<Outbox>,
+    source: &str,
+    target: &InstallTarget,
+    sha: &str,
+    wanted: BTreeMap<String, Wanted>,
+    available: &BTreeSet<String>,
+    signing: Option<&tartan_config::signing::SigningRule>,
+    private: bool,
+    image: Option<&str>,
+    mirrors: &BTreeMap<String, tartan_config::mirrors::Mirror>,
+) -> Result<bool>
+where
+    A: Actor + Handler<Flush>,
+{
+    let client = ctx.client()?;
+    let forge = forge_handle(&client)?;
+    let mut packages: BTreeMap<String, PackageInfo> = BTreeMap::new();
+    let mut problems = Vec::new();
+    for (extension_id, want) in &wanted {
+        let package_name = format!("{extension_id}@{}", want.version);
+        if !available.contains(&package_name) {
+            problems.push(format!(
+                "{package_name} is not available: no module the deployment lists holds it"
+            ));
+            continue;
         }
-    }
-}
-
-/// The repository's plan, being changed by a push. Nothing is stored, and nobody is told, before
-/// [`Changes::store`].
-pub(crate) struct Plan {
-    rows: BTreeMap<(String, String), Row>,
-    revision: i64,
-    now_ms: i64,
-    changes: Changes,
-}
-
-/// What a push changes: the rows and the events to store in one transaction.
-#[derive(Debug, Default)]
-pub(crate) struct Changes {
-    own: Option<Applied>,
-    rows: Vec<Value>,
-    events: Vec<(String, Value)>,
-    // The changed installations that registered for `settings.changed`.
-    told: Vec<String>,
-}
-
-impl Plan {
-    /// The plan as it is. The caller holds the repository's reconcile lock until it has stored
-    /// the changes.
-    pub(crate) async fn load<A: Actor>(ctx: &Ctx<A>) -> Result<Self> {
-        // An installation from before the plan keeps getting the events it always got, also when
-        // this push gives it another version.
-        backfill(ctx).await?;
-        let result = ctx
-            .sql()
-            .query(format!("SELECT {ROW_COLUMNS} FROM installations"), None)
+        let found = forge
+            .send(PackageQuery {
+                id: extension_id.clone(),
+                version: want.version.clone(),
+            })
             .await?;
-        let rows = result
-            .rows
-            .iter()
-            .map(|row| {
-                row_from(row).map(|row| {
-                    let key = (row.info.project.clone(), row.info.extension_id.clone());
-                    (key, row)
-                })
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        Ok(Self::new(rows, crate::sql::now_ms()))
-    }
-
-    fn new(rows: BTreeMap<(String, String), Row>, now_ms: i64) -> Self {
-        Self {
-            revision: 1 + rows
-                .values()
-                .map(|row| row.info.revision)
-                .max()
-                .unwrap_or(0),
-            rows,
-            now_ms,
-            changes: Changes::default(),
-        }
-    }
-
-    /// Stores `applied`, the rest of the repository's own configuration, with the plan.
-    pub(crate) fn apply(&mut self, applied: Applied) {
-        self.changes.own = Some(applied);
-    }
-
-    /// The projects that have enabled installations.
-    pub(crate) fn projects(&self) -> BTreeSet<String> {
-        self.rows
-            .values()
-            .filter(|row| row.enabled && !row.info.project.is_empty())
-            .map(|row| row.info.project.clone())
-            .collect()
-    }
-
-    /// Makes the installations of the repository (`project` `None`) or of a project match
-    /// `wanted`, its configuration at commit `sha`, whose `packages` were resolved.
-    ///
-    /// A removed installation keeps its row, disabled, so configuring it again finds its data.
-    pub(crate) fn configure(
-        &mut self,
-        project: Option<&ProjectRef>,
-        sha: &str,
-        wanted: &BTreeMap<String, Wanted>,
-        packages: &BTreeMap<String, PackageInfo>,
-    ) -> Result<()> {
-        let scope = project.map_or("", |project| project.name.as_str());
-        let root = project.map(|project| project.root.clone());
-        let mut summary = Vec::new();
-        for extension_id in install_order(packages) {
-            let Some(want) = wanted.get(&extension_id) else {
-                continue;
-            };
-            let package = &packages[&extension_id];
-            let key = (scope.to_owned(), extension_id.clone());
-            let current = self.rows.get(&key);
-            let config = want.config.to_string();
-            let change = match current {
-                Some(row) if row.enabled && row.info.digest != package.digest => Some("upgraded"),
-                Some(row) if row.enabled && row.config != config => Some("configured"),
-                // A project that moved: its installations are told the new directory.
-                Some(row) if row.enabled && row.root != root && project.is_some() => None,
-                Some(row) if row.enabled => continue,
-                _ => Some("installed"),
-            };
-            let before = current
-                .filter(|row| row.enabled)
-                .and_then(|row| row.registrations.as_deref())
-                .unwrap_or_default();
-            let row = Row {
-                info: InstallationInfo {
-                    project: scope.to_owned(),
-                    installation_id: current.map_or_else(
-                        || ulid::Ulid::new().to_string().to_lowercase(),
-                        |row| row.info.installation_id.clone(),
-                    ),
-                    extension_id: extension_id.clone(),
-                    version: package.version.clone(),
-                    digest: package.digest.clone(),
-                    revision: self.revision,
-                },
-                config,
-                enabled: true,
-                root: root.clone(),
-                registrations: Some(registrations(&package.manifest, before, self.now_ms)?),
-            };
-            let sync = current.filter(|row| !row.enabled).map(|_| Sync::Apply);
-            if let Some(change) = change {
-                self.changes.record(change, &row.info, project, sha);
-                summary.push(json!({ "extension_id": extension_id, "change": change }));
-            }
-            self.set(key, row, sync);
-        }
-
-        let removed: Vec<_> = self
-            .rows
-            .iter()
-            .filter(|((project, extension_id), row)| {
-                row.enabled && project == scope && !packages.contains_key(extension_id)
-            })
-            .map(|(key, row)| (key.clone(), row.clone()))
-            .collect();
-        for (key, mut row) in removed {
-            row.enabled = false;
-            row.info.revision = self.revision;
-            self.changes.record("uninstalled", &row.info, project, sha);
-            summary.push(json!({ "extension_id": row.info.extension_id, "change": "uninstalled" }));
-            self.set(key, row, Some(Sync::Disable));
-        }
-
-        let mut data = json!({ "sha": sha, "changes": summary });
-        if let Some(project) = project {
-            data["project"] = json!(project.name);
-        }
-        self.changes
-            .events
-            .push(("config.applied".to_owned(), data));
-        Ok(())
-    }
-
-    /// Records that a project's configuration at `sha` was refused; its installations stay.
-    pub(crate) fn refuse(&mut self, project: &str, sha: &str, problems: &[String]) {
-        self.changes.events.push((
-            "config.refused".to_owned(),
-            json!({ "sha": sha, "problems": problems, "project": project }),
-        ));
-    }
-
-    fn set(&mut self, key: (String, String), row: Row, sync: Option<Sync>) {
-        self.changes.rows.push(json!({
-            "project": row.info.project,
-            "extension_id": row.info.extension_id,
-            "installation_id": row.info.installation_id,
-            "version": row.info.version,
-            "digest": row.info.digest,
-            "config": row.config,
-            "enabled": i64::from(row.enabled),
-            "root": row.root,
-            "registrations": row.registrations.as_ref().map(|r| json!(r).to_string()),
-            "revision": row.info.revision,
-            "sync": sync.map(Sync::as_str),
-        }));
-        let registered = row
-            .registrations
-            .iter()
-            .flatten()
-            .any(|registration| registration.event.matches(SETTINGS_CHANGED));
-        if row.enabled && registered {
-            self.changes.told.push(row.info.installation_id.clone());
-        }
-        self.rows.insert(key, row);
-    }
-
-    /// What changed.
-    pub(crate) fn finish(self, sha: &str) -> Changes {
-        let mut changes = self.changes;
-        if !changes.told.is_empty() {
-            let data = json!({ "sha": sha, "installations": changes.told });
-            changes.events.push((SETTINGS_CHANGED.to_owned(), data));
-        }
-        changes
-    }
-}
-
-impl Changes {
-    fn record(
-        &mut self,
-        change: &str,
-        info: &InstallationInfo,
-        project: Option<&ProjectRef>,
-        sha: &str,
-    ) {
-        let mut data = json!({
-            "extension_id": info.extension_id,
-            "installation_id": info.installation_id,
-            "version": info.version,
-            "sha": sha,
-        });
-        if let Some(project) = project {
-            data["project"] = json!(project.name);
-        }
-        self.events.push((format!("extension.{change}"), data));
-    }
-
-    /// Stores the rows and the events in the push's transaction, in as many statements for a
-    /// hundred projects as for two unless they are large.
-    pub(crate) async fn store(self, tx: &SqliteTransaction) -> Result<()> {
-        if let Some(own) = self.own {
-            own.store(tx).await?;
-        }
-        crate::sql::insert_json(
-            tx,
-            "INSERT INTO installations
-               (project, extension_id, installation_id, version, digest, config, enabled, root,
-                registrations, revision, sync)
-             SELECT value ->> 'project', value ->> 'extension_id', value ->> 'installation_id',
-                    value ->> 'version', value ->> 'digest', value ->> 'config',
-                    value ->> 'enabled', value ->> 'root', value ->> 'registrations',
-                    value ->> 'revision', value ->> 'sync'
-             FROM json_each(?) WHERE true
-             ON CONFLICT (project, extension_id) DO UPDATE SET version = excluded.version,
-               digest = excluded.digest, config = excluded.config, enabled = excluded.enabled,
-               root = excluded.root, registrations = excluded.registrations,
-               revision = excluded.revision, sync = COALESCE(excluded.sync, sync)",
-            self.rows,
-        )
-        .await?;
-        append_all(tx, self.events).await
-    }
-}
-
-/// The configuration of the repository itself that is stored with its installations.
-#[derive(Debug)]
-pub(crate) struct Applied {
-    /// The commit.
-    pub(crate) sha: String,
-    /// The signing rule, which becomes the one in force; none removes it.
-    pub(crate) signing: Option<String>,
-    /// Whether only members may read the repository.
-    pub(crate) private: bool,
-    /// The repository's image file.
-    pub(crate) image: Option<String>,
-    /// Its push mirrors, as JSON.
-    pub(crate) mirrors: String,
-}
-
-impl Applied {
-    /// Stores it. `signing_rule.config_commit` becomes the commit only when the rule changes.
-    async fn store(self, tx: &SqliteTransaction) -> Result<()> {
-        let sha = self.sha;
-        tx.execute(
-            "INSERT OR REPLACE INTO repo_visibility (id, private) VALUES (1, ?)",
-            Some(vec![param_integer(i64::from(self.private))]),
-        )
-        .await?;
-        tx.execute(
-            "INSERT OR REPLACE INTO repo_image (id, url, sha) VALUES (1, ?, ?)",
-            Some(vec![
-                param_optional_text(self.image),
-                param_text(sha.as_str()),
-            ]),
-        )
-        .await?;
-        tx.execute(
-            "INSERT OR REPLACE INTO repo_mirrors (id, mirrors) VALUES (1, ?)",
-            Some(vec![param_text(self.mirrors)]),
-        )
-        .await?;
-        match self.signing {
-            Some(rule) => {
-                tx.execute(
-                    "INSERT INTO signing_rule (id, rule, config_commit) VALUES (1, ?, ?)
-                     ON CONFLICT (id) DO UPDATE SET
-                       config_commit = CASE WHEN signing_rule.rule = excluded.rule
-                         THEN signing_rule.config_commit ELSE excluded.config_commit END,
-                       rule = excluded.rule",
-                    Some(vec![param_text(rule), param_text(sha.as_str())]),
-                )
-                .await?;
-            }
-            None => {
-                tx.execute("DELETE FROM signing_rule WHERE id = 1", None)
-                    .await?;
+        match found {
+            None => problems.push(format!("{package_name} is not registered")),
+            Some(package) => {
+                problems.extend(missing_requirements(&package, &wanted));
+                packages.insert(extension_id.clone(), package);
             }
         }
-        tx.execute(
-            "INSERT INTO config_applied (id, sha) VALUES (1, ?)
-             ON CONFLICT (id) DO UPDATE SET sha = excluded.sha",
-            Some(vec![param_text(sha)]),
-        )
-        .await?;
-        Ok(())
     }
-}
+    if !problems.is_empty() {
+        refuse(ctx, outbox, source, sha, target.scope(), problems).await?;
+        return Ok(false);
+    }
+    let scope = target.scope().to_owned();
 
-/// Fills in what installations made before the plan held their events registered for. They
-/// received their sources' events from the start, so they keep all of them.
-pub(crate) async fn backfill<A: Actor>(ctx: &Ctx<A>) -> Result<()> {
-    let missing = ctx
-        .sql()
-        .query(
-            "SELECT DISTINCT extension_id, version FROM installations
-             WHERE registrations IS NULL AND enabled = 1",
-            None,
-        )
-        .await?;
-    let mut found = Vec::new();
-    for row in &missing.rows {
-        let (id, version) = (text(row, 0)?, text(row, 1)?);
-        let Some(package) = package(ctx, &id, &version).await? else {
-            tracing::warn!(extension = %id, %version, "an installed package is not registered");
+    let pool = ctx.inner().client_pool_name().map(str::to_owned);
+    let project_name = target.project.as_ref().map(|p| p.name.clone());
+    let mut summary = Vec::new();
+    let mut wanted = wanted;
+    for extension_id in install_order(&packages) {
+        let Some(want) = wanted.remove(&extension_id) else {
             continue;
         };
-        let registrations = registrations(&package.manifest, &[], 0)?;
-        found.push(json!({
-            "id": id, "version": version, "registrations": json!(registrations).to_string(),
-        }));
-    }
-    if !found.is_empty() {
-        ctx.sql()
-            .execute(
-                "UPDATE installations SET registrations = package.value ->> 'registrations'
-                 FROM json_each(?) AS package
-                 WHERE installations.registrations IS NULL
-                   AND installations.extension_id = package.value ->> 'id'
-                   AND installations.version = package.value ->> 'version'",
-                Some(vec![param_text(Value::Array(found).to_string())]),
+        let package = &packages[&extension_id];
+        let current = row(ctx, &scope, &extension_id).await?;
+        let config = want.config.to_string();
+        let installation_id = current
+            .as_ref()
+            .map(|row| row.info.installation_id.clone())
+            .unwrap_or_else(|| ulid::Ulid::new().to_string().to_lowercase());
+        let change = match &current {
+            None => "installed",
+            Some(row) if !row.enabled => "installed",
+            Some(row) if row.info.digest != package.digest => "upgraded",
+            Some(row) if row.config != config => "configured",
+            Some(_) => continue,
+        };
+        let init = InitExtension {
+            spec: InstallationSpec {
+                installation_id: installation_id.clone(),
+                extension_id: extension_id.clone(),
+                version: package.version.clone(),
+                digest: package.digest.clone(),
+                config: config.clone(),
+                parent_id: target.parent_id.clone(),
+                repo_id: target.repo_id.clone(),
+                path: target.path.clone(),
+                project: target.project.clone(),
+            },
+        };
+        let subscribe = SubscribeInstallation {
+            installation_id: installation_id.clone(),
+            patterns: subscriptions(&package.manifest)?,
+            repo_id: target.repo_id.clone(),
+            pool: pool.clone(),
+            project: scope.clone(),
+        };
+        let extension = extension_handle(&client, &installation_id, pool.clone())?;
+        // Persist the installation row and its `extension.<change>` event atomically in one
+        // transaction so a failure on a subsequent extension never loses this event.
+        let (scope_tx, ext_tx, inst_tx, ver_tx, dig_tx, cfg_tx, src_tx, sha_tx, proj_tx) = (
+            scope.clone(),
+            extension_id.clone(),
+            installation_id.clone(),
+            package.version.clone(),
+            package.digest.clone(),
+            config,
+            source.to_owned(),
+            sha.to_owned(),
+            project_name.clone(),
+        );
+        let record = crate::sql::run_tx(ctx.sql(), "install_extension", move |tx| async move {
+            tx.execute(
+                "INSERT INTO installations
+                 (project, extension_id, installation_id, version, digest, config, enabled)
+                 VALUES (?, ?, ?, ?, ?, ?, 1)
+                 ON CONFLICT (project, extension_id) DO UPDATE SET version = excluded.version,
+                   digest = excluded.digest, config = excluded.config, enabled = 1",
+                Some(vec![
+                    param_text(scope_tx.as_str()),
+                    param_text(ext_tx.as_str()),
+                    param_text(inst_tx.as_str()),
+                    param_text(ver_tx.as_str()),
+                    param_text(dig_tx.as_str()),
+                    param_text(cfg_tx.as_str()),
+                ]),
             )
             .await?;
-    }
-    Ok(())
-}
-
-/// The installation `installation_id` as the plan has it, if it is enabled.
-pub(crate) async fn entry(
-    ctx: &Ctx<Repo>,
-    node: &RepoNode,
-    repo_id: &str,
-    installation_id: &str,
-) -> Result<Option<PlanEntry>> {
-    let result = ctx
-        .sql()
-        .query(
-            format!(
-                "SELECT {ROW_COLUMNS} FROM installations WHERE installation_id = ? AND enabled = 1"
-            ),
-            Some(vec![param_text(installation_id)]),
-        )
-        .await?;
-    let Some(row) = result.rows.first() else {
-        return Ok(None);
-    };
-    let row = row_from(row)?;
-    let project = match (row.info.project.as_str(), row.root) {
-        ("", _) => None,
-        (name, Some(root)) => Some(ProjectRef {
-            name: name.to_owned(),
-            root,
-        }),
-        // Installed before the plan held roots.
-        (name, None) => crate::actors::projects::present(ctx)
-            .await?
-            .into_iter()
-            .find(|project| project.name == name),
-    };
-    let registrations = row.registrations.unwrap_or_default();
-    let sources = if registrations
-        .iter()
-        .any(|registration| registration.history)
-    {
-        sources(ctx, repo_id, &row.info).await?
-    } else {
-        Vec::new()
-    };
-    Ok(Some(PlanEntry {
-        revision: row.info.revision,
-        registrations,
-        sources,
-        spec: InstallationSpec {
-            installation_id: row.info.installation_id,
-            extension_id: row.info.extension_id,
-            version: row.info.version,
-            digest: row.info.digest,
-            config: row.config,
-            parent_id: node.parent_id.clone(),
-            repo_id: repo_id.to_owned(),
-            path: node.path.to_string(),
-            project,
-        },
-    }))
-}
-
-/// The sources of the events an installation may receive: the repository, its CI ledger and the
-/// other installations in its scope.
-async fn sources<A: Actor>(
-    ctx: &Ctx<A>,
-    repo_id: &str,
-    info: &InstallationInfo,
-) -> Result<Vec<String>> {
-    let mut sources = vec![format!("repo:{repo_id}"), format!("ci_ledger:{repo_id}")];
-    let others = list(ctx, &info.project).await?;
-    sources.extend(
-        others
-            .iter()
-            .filter(|other| other.installation_id != info.installation_id)
-            .map(|other| format!("extension:{}", other.installation_id)),
-    );
-    Ok(sources)
-}
-
-/// The enabled installations that registered for what a source recorded.
-pub(crate) async fn who_wants<A: Actor>(
-    ctx: &Ctx<A>,
-    repo_id: &str,
-    asked: &WhoWants,
-) -> Result<Vec<Subscriber>> {
-    let result = ctx
-        .sql()
-        .query(
-            format!(
-                "SELECT {ROW_COLUMNS} FROM installations WHERE enabled = 1 AND registrations != '[]'
-                 ORDER BY project, extension_id"
-            ),
-            None,
-        )
-        .await?;
-    let pool = ctx.inner().client_pool_name().map(str::to_owned);
-    let mut subscribers = Vec::new();
-    for row in &result.rows {
-        let row = row_from(row)?;
-        if registered(&row, asked) {
-            subscribers.push(Subscriber {
-                plan: row.info.plan(repo_id),
-                installation_id: row.info.installation_id,
-                pool: pool.clone(),
+            let mut data = json!({
+                "extension_id": ext_tx,
+                "installation_id": inst_tx,
+                "version": ver_tx,
+                "sha": sha_tx,
             });
-        }
-    }
-    Ok(subscribers)
-}
-
-/// Whether the installation registered for something of what `asked` recorded in its scope.
-fn registered(row: &Row, asked: &WhoWants) -> bool {
-    let project = row.info.project.as_str();
-    if asked.source.strip_prefix("extension:") == Some(row.info.installation_id.as_str())
-        || asked.project.as_deref().is_some_and(|own| own != project)
-    {
-        return false;
-    }
-    asked.kinds.iter().any(|recorded| {
-        (project.is_empty()
-            || recorded
-                .project
-                .as_deref()
-                .is_none_or(|named| named == project))
-            && row
-                .registrations
-                .iter()
-                .flatten()
-                .any(|registration| registration.event.matches(&recorded.kind))
-    })
-}
-
-/// How many extension actors are told of a change at once.
-const SYNC_CONCURRENCY: usize = 8;
-
-/// Tells the extensions that were removed, or are back, so in the background of the push. Fails
-/// when one could not be told, and leaves only those for the next attempt.
-pub(crate) async fn sync<A: Actor>(ctx: &Ctx<A>, repo_id: &str) -> Result<()> {
-    let result = ctx
-        .sql()
-        .query(
-            "SELECT installation_id, revision, enabled FROM installations WHERE sync IS NOT NULL",
-            None,
-        )
-        .await?;
-    let client = ctx.client()?;
-    let pool = ctx.inner().client_pool_name().map(str::to_owned);
-    let mut told = Vec::new();
-    let mut failed = None;
-    let mut rows = result.rows.iter().peekable();
-    while rows.peek().is_some() {
-        let mut calls = tokio::task::JoinSet::new();
-        for row in rows.by_ref().take(SYNC_CONCURRENCY) {
-            let (id, enabled) = (text(row, 0)?, integer(row, 2)? != 0);
-            let plan = PlanRef {
-                repo_id: repo_id.to_owned(),
-                revision: integer(row, 1)?,
-            };
-            let extension = extension_handle(&client, &id, pool.clone())?;
-            calls.spawn(async move {
-                let done = json!({ "id": id, "revision": plan.revision });
-                let answer = if enabled {
-                    extension.send(Apply { plan }).await
-                } else {
-                    extension.send(Disable { plan: Some(plan) }).await
-                };
-                answer
-                    .map(|()| done)
-                    .map_err(|error| error.context(format!("installation {id}")))
-            });
-        }
-        while let Some(answer) = calls.join_next().await {
-            match answer? {
-                Ok(done) => told.push(done),
-                Err(error) => failed = Some(error),
+            if let Some(project) = &proj_tx {
+                data["project"] = json!(project);
             }
-        }
+            append(&tx, &src_tx, &format!("extension.{change}"), data).await?;
+            Ok(())
+        });
+        Operation::new(INSTALL, install_span(target, &extension_id, change))
+            .with("extension_id", extension_id.as_str())
+            .with("change", change)
+            .run(async {
+                step(INSTALL, "init", extension.send(init)).await?;
+                step(INSTALL, "subscribe", forge.send(subscribe)).await?;
+                step(INSTALL, "record", record).await
+            })
+            .await?;
+        summary.push(json!({ "extension_id": extension_id, "change": change }));
     }
-    if !told.is_empty() {
-        ctx.sql()
-            .execute(
-                "UPDATE installations SET sync = NULL FROM json_each(?) AS told
-                 WHERE installations.installation_id = told.value ->> 'id'
-                   AND installations.revision = told.value ->> 'revision'",
-                Some(vec![param_text(Value::Array(told).to_string())]),
+
+    for row in enabled_rows(ctx, Some(&scope)).await? {
+        if packages.contains_key(&row.info.extension_id) {
+            continue;
+        }
+        let extension = client.get_typed::<crate::Extension>(
+            crate::actors::EXTENSION,
+            [row.info.installation_id.as_str()],
+            GetOptions::default(),
+        )?;
+        let unsubscribe = SubscribeInstallation {
+            installation_id: row.info.installation_id.clone(),
+            patterns: Vec::new(),
+            repo_id: target.repo_id.clone(),
+            pool: pool.clone(),
+            project: scope.clone(),
+        };
+        let (scope_tx, ext_tx, inst_tx, ver_tx, src_tx, sha_tx, proj_tx) = (
+            scope.clone(),
+            row.info.extension_id.clone(),
+            row.info.installation_id.clone(),
+            row.info.version.clone(),
+            source.to_owned(),
+            sha.to_owned(),
+            project_name.clone(),
+        );
+        let record = crate::sql::run_tx(ctx.sql(), "uninstall_extension", move |tx| async move {
+            tx.execute(
+                "UPDATE installations SET enabled = 0 WHERE project = ? AND extension_id = ?",
+                Some(vec![
+                    param_text(scope_tx.as_str()),
+                    param_text(ext_tx.as_str()),
+                ]),
             )
             .await?;
+            let mut data = json!({
+                "extension_id": ext_tx,
+                "installation_id": inst_tx,
+                "version": ver_tx,
+                "sha": sha_tx,
+            });
+            if let Some(project) = &proj_tx {
+                data["project"] = json!(project);
+            }
+            append(&tx, &src_tx, "extension.uninstalled", data).await?;
+            Ok(())
+        });
+        let span = install_span(target, &row.info.extension_id, "uninstalled");
+        Operation::new(INSTALL, span)
+            .with("extension_id", row.info.extension_id.as_str())
+            .with("change", "uninstalled")
+            .run(async {
+                step(INSTALL, "disable", extension.send(Disable {})).await?;
+                step(INSTALL, "unsubscribe", forge.send(unsubscribe)).await?;
+                step(INSTALL, "record", record).await
+            })
+            .await?;
+        summary.push(json!({ "extension_id": row.info.extension_id, "change": "uninstalled" }));
     }
-    failed.map_or(Ok(()), Err)
+
+    let source = source.to_owned();
+    let sha = sha.to_owned();
+    let rule = signing.map(|rule| rule.to_json());
+    let image = image.map(str::to_owned);
+    let mirrors = serde_json::to_string(mirrors)?;
+    // A project's configuration has no signing rule and is not the repository's applied one.
+    let repository = target.project.is_none();
+    let project = project_name;
+    crate::sql::run_tx(ctx.sql(), "config_applied", move |tx| async move {
+        if repository {
+            // Apply visibility atomically with the accepted repository config.
+            tx.execute(
+                "INSERT OR REPLACE INTO repo_visibility (id, private) VALUES (1, ?)",
+                Some(vec![param_integer(i64::from(private))]),
+            )
+            .await?;
+            tx.execute(
+                "INSERT OR REPLACE INTO repo_image (id, url, sha) VALUES (1, ?, ?)",
+                Some(vec![param_optional_text(image), param_text(sha.as_str())]),
+            )
+            .await?;
+            tx.execute(
+                "INSERT OR REPLACE INTO repo_mirrors (id, mirrors) VALUES (1, ?)",
+                Some(vec![param_text(mirrors.as_str())]),
+            )
+            .await?;
+            match &rule {
+                Some(rule) => {
+                    tx.execute(
+                        "INSERT INTO signing_rule (id, rule, config_commit) VALUES (1, ?, ?)
+                         ON CONFLICT (id) DO UPDATE SET
+                           config_commit = CASE WHEN signing_rule.rule = excluded.rule
+                             THEN signing_rule.config_commit ELSE excluded.config_commit END,
+                           rule = excluded.rule",
+                        Some(vec![param_text(rule.as_str()), param_text(sha.as_str())]),
+                    )
+                    .await?;
+                }
+                None => {
+                    tx.execute("DELETE FROM signing_rule WHERE id = 1", None)
+                        .await?;
+                }
+            }
+            tx.execute(
+                "INSERT INTO config_applied (id, sha) VALUES (1, ?)
+                 ON CONFLICT (id) DO UPDATE SET sha = excluded.sha",
+                Some(vec![param_text(sha.as_str())]),
+            )
+            .await?;
+        }
+        let mut data = json!({ "sha": sha, "changes": summary });
+        if let Some(project) = &project {
+            data["project"] = json!(project);
+        }
+        append(&tx, &source, "config.applied", data).await?;
+        Ok(())
+    })
+    .await?;
+    outbox.flush_later(ctx, SubscriberSource::Forge);
+    Ok(true)
 }
 
 /// Records that the configuration at `sha` of the repository (`project` empty) or of a project
@@ -880,41 +536,25 @@ fn install_order(packages: &BTreeMap<String, PackageInfo>) -> Vec<String> {
     order
 }
 
-/// What a manifest registers for, with when: `now_ms` for a pattern that is not among `before`,
-/// those of the installation so far. One that only now asks for history does not go back.
-fn registrations(
-    manifest: &Value,
-    before: &[Registration],
-    now_ms: i64,
-) -> Result<Vec<Registration>> {
-    let mut registrations = Vec::new();
-    for entry in manifest["subscribe"].as_array().into_iter().flatten() {
-        let Some(event) = entry["event"].as_str() else {
-            continue;
-        };
-        let event: EventPattern = event.parse()?;
-        let known = before
-            .iter()
-            .find(|registration| registration.event == event);
-        registrations.push(known.cloned().unwrap_or_else(|| Registration {
-            event,
-            history: entry["history"].as_bool().unwrap_or_default(),
-            // The push's own `settings.changed`, recorded in the same millisecond, goes to it.
-            listed_at: (now_ms - 1).max(0),
-        }));
-    }
-    Ok(registrations)
+/// The event patterns a manifest subscribes to.
+fn subscriptions(manifest: &Value) -> Result<Vec<EventPattern>> {
+    Ok(manifest["subscribe"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry["event"].as_str())
+                .map(str::parse::<EventPattern>)
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?
+        .unwrap_or_default())
 }
 
-#[derive(Clone, Debug)]
 struct Row {
     info: InstallationInfo,
     config: String,
     enabled: bool,
-    // The project's directory.
-    root: Option<String>,
-    // What it registered for; `None` for an installation made before the plan held it.
-    registrations: Option<Vec<Registration>>,
 }
 
 fn row_from(row: &[rivetkit::ColumnValue]) -> Result<Row> {
@@ -925,19 +565,14 @@ fn row_from(row: &[rivetkit::ColumnValue]) -> Result<Row> {
             version: text(row, 2)?,
             digest: text(row, 3)?,
             project: text(row, 6)?,
-            revision: integer(row, 7)?,
         },
         config: text(row, 4)?,
         enabled: integer(row, 5)? != 0,
-        root: optional_text(row, 8)?,
-        registrations: optional_text(row, 9)?
-            .map(|json| serde_json::from_str(&json))
-            .transpose()?,
     })
 }
 
-const ROW_COLUMNS: &str = "extension_id, installation_id, version, digest, config, enabled,
-    project, revision, root, registrations";
+const ROW_COLUMNS: &str =
+    "extension_id, installation_id, version, digest, config, enabled, project";
 
 async fn row<A: Actor>(ctx: &Ctx<A>, project: &str, extension_id: &str) -> Result<Option<Row>> {
     let result = ctx
@@ -1025,6 +660,18 @@ pub(crate) async fn list_all<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<InstallationI
         .into_iter()
         .map(|row| row.info)
         .collect())
+}
+
+/// The projects that have installations, enabled or not.
+pub(crate) async fn scopes<A: Actor>(ctx: &Ctx<A>) -> Result<BTreeSet<String>> {
+    let result = ctx
+        .sql()
+        .query(
+            "SELECT DISTINCT project FROM installations WHERE project != ''",
+            None,
+        )
+        .await?;
+    result.rows.iter().map(|r| text(r, 0)).collect()
 }
 
 #[cfg(test)]

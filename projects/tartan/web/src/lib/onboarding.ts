@@ -12,7 +12,7 @@ import { joinPath } from "./paths.ts";
 export const MODULE_VERSIONS = {
 	types: "v0.2.1",
 	issues: "v0.11.1",
-	kanban: "v0.4.4",
+	kanban: "v0.4.3",
 } as const;
 
 /** `cue.mod/module.cue` for a repository. */

@@ -15,7 +15,7 @@ const ID: &str = "pulls.tartan.rawkode.academy";
 const REPO: &str = "/-/api/tree/acme/proposals/-";
 const CONFIG: &str = r#"package tartan
 extensions: "pulls.tartan.rawkode.academy": {
-	version: "0.5.1"
+	version: "0.5.0"
 	settings: {
 		protected: ["main"]
 		checks: [{project: "default", pipeline: "default"}]
@@ -142,7 +142,7 @@ pub(super) async fn pulls(
     modules.publish(&package, &package.manifest.raw, None).await;
     let report = sync(&modules).await;
     assert!(
-        report.registered.contains(&format!("{ID}@0.5.1")),
+        report.registered.contains(&format!("{ID}@0.5.0")),
         "{report:?}"
     );
 

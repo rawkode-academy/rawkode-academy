@@ -39,7 +39,6 @@ use crate::sql::{
     integer, now_ms, optional_integer, optional_text, param_integer, param_optional_text,
     param_text, text,
 };
-use crate::{PullEvents, Pulled};
 
 /// Default concurrency lease TTL (5 minutes), renewed while an attempt is running. It also
 /// bounds how long a slot stays taken after a forge dies mid-attempt.
@@ -742,7 +741,6 @@ type CiLedgerActions = (
     ReadEvents,
     ReadRecentEvents,
     Flush,
-    PullEvents,
     Destroy,
 );
 
@@ -787,7 +785,7 @@ impl Actor for CiLedger {
         // The repository's installations receive the ledger's events, a build extension's
         // `ci.run.updated` among them.
         outbox.set_repo(repo_id.clone());
-        outbox.set_event_project(&["$.run.project_name", "$.project_name"]);
+        outbox.set_event_project(&["/run/project_name", "/project_name"]);
         Ok(Self {
             repo_id,
             outbox,
@@ -4113,16 +4111,6 @@ impl Handler<ReadRecentEvents> for CiLedger {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, "ci_ledger", ReadRecentEvents::NAME, async move {
             read_recent(ctx.sql(), &self.source(), action.before, action.limit).await
-        })
-        .await
-    }
-}
-
-impl Handler<PullEvents> for CiLedger {
-    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: PullEvents) -> Result<Pulled> {
-        let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "ci_ledger", PullEvents::NAME, async move {
-            self.outbox.pull(&ctx, action).await
         })
         .await
     }

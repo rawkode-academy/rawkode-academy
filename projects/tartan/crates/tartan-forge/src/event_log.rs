@@ -8,8 +8,7 @@ use crate::sql::{
     integer, now_ms, optional_text, param_integer, param_optional_text, param_text, text,
 };
 
-/// The tables every event source keeps: its log, how far each subscriber has been sent, and who
-/// still has to be told of what (see [`crate::deliveries`]).
+/// The tables every event source keeps: its log, and how far each subscriber has been sent.
 pub(crate) const EVENT_LOG_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS _tartan_events (
         seq INTEGER PRIMARY KEY,
@@ -23,14 +22,6 @@ pub(crate) const EVENT_LOG_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS _tartan_deliveries (
         subscriber TEXT PRIMARY KEY,
         seq INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS _tartan_notify (
-        recipient TEXT PRIMARY KEY,
-        through INTEGER NOT NULL,
-        pool TEXT,
-        revision INTEGER NOT NULL DEFAULT 0,
-        attempts INTEGER NOT NULL DEFAULT 0,
-        next_at INTEGER NOT NULL DEFAULT 0
     );
 ";
 
@@ -116,37 +107,6 @@ pub(crate) async fn append(
     })
 }
 
-/// Appends events, type and data, in order: [`append`] for many at once.
-pub(crate) async fn append_all(
-    transaction: &SqliteTransaction,
-    events: Vec<(String, serde_json::Value)>,
-) -> Result<()> {
-    let at_ms = now_ms();
-    let (traceparent, tracestate) = tartan_telemetry::current_trace_headers();
-    let rows = events
-        .into_iter()
-        .map(|(kind, data)| {
-            serde_json::json!({
-                "id": ulid::Ulid::new().to_string().to_lowercase(),
-                "type": kind,
-                "at_ms": at_ms,
-                "data": data.to_string(),
-                "traceparent": traceparent,
-                "tracestate": tracestate,
-            })
-        })
-        .collect();
-    crate::sql::insert_json(
-        transaction,
-        "INSERT INTO _tartan_events (id, type, at_ms, data, traceparent, tracestate)
-         SELECT value ->> 'id', value ->> 'type', value ->> 'at_ms', value ->> 'data',
-                value ->> 'traceparent', value ->> 'tracestate'
-         FROM json_each(?) ORDER BY key",
-        rows,
-    )
-    .await
-}
-
 /// The events before `before` (or the newest), newest first.
 pub(crate) async fn read_recent(
     db: &SqliteDb,
@@ -189,8 +149,7 @@ pub(crate) async fn read(
     envelopes(&result.rows, source)
 }
 
-/// `rows` as events, up to [`READ_BYTES`] of them.
-pub(crate) fn envelopes(rows: &[Vec<ColumnValue>], source: &str) -> Result<Vec<Envelope>> {
+fn envelopes(rows: &[Vec<ColumnValue>], source: &str) -> Result<Vec<Envelope>> {
     let mut envelopes = Vec::new();
     let mut bytes = 0_usize;
     for row in rows {

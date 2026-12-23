@@ -9,7 +9,6 @@ impl Handler<GateRefs> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: GateRefs) -> Result<GateReply> {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, "extension", GateRefs::NAME, async move {
-            self.keep_up(&ctx, action.plan.as_ref()).await?;
             let _call = self.calls.read().await;
             let (spec, loaded) = self.installed(&ctx).await?;
             let point = GatePoint::RefUpdate;
