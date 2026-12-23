@@ -38,6 +38,14 @@ if (process.env.BASIN_SQL_TOKEN) {
 	secrets.BASIN_SQL_TOKEN = process.env.BASIN_SQL_TOKEN;
 }
 
+// The partnership enquiry form's Turnstile keys. The server refuses every
+// enquiry without them.
+for (const name of ["TURNSTILE_SITE_KEY", "TURNSTILE_SECRET_KEY"]) {
+	const value = process.env[name];
+	if (!value) throw new Error(`${name} is not set`);
+	secrets[name] = value;
+}
+
 const dir = mkdtempSync(join(tmpdir(), "wrangler-secrets-"));
 const file = join(dir, "secrets.json");
 let exitCode: number;

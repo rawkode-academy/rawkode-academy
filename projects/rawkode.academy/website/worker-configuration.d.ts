@@ -9,6 +9,10 @@ interface __BaseEnv_Env {
 	API: Fetcher /* platform-api-gateway */;
 	/** Secret: bearer token for POST /api/cache/invalidate. */
 	CACHE_INVALIDATION_TOKEN?: string;
+	/** Secret: Turnstile site key for the partnership enquiry form. */
+	TURNSTILE_SITE_KEY?: string;
+	/** Secret: Turnstile secret key, checked by Siteverify before an enquiry is emailed. */
+	TURNSTILE_SECRET_KEY?: string;
 	PARTNERSHIP_FORM_RATE_LIMITER: RateLimit;
 	ASSETS: Fetcher;
 	CLOUDFLARE_ACCOUNT_ID: "0aeb879de8e3cdde5fb3d413025222ce";
