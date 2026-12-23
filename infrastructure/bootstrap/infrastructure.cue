@@ -15,7 +15,7 @@ import (
 	github_actions_variable "registry.terraform.io/integrations/github/resources/github_actions_variable"
 	github_repository_environment "registry.terraform.io/integrations/github/resources/github_repository_environment"
 	github_repository_environment_deployment_policy "registry.terraform.io/integrations/github/resources/github_repository_environment_deployment_policy"
-	github_repository_ruleset "registry.terraform.io/integrations/github/resources/github_repository_ruleset"
+	infisical_identity_jwt_auth "registry.terraform.io/infisical/infisical/resources/infisical_identity_jwt_auth"
 	infisical_identity_oidc_auth "registry.terraform.io/infisical/infisical/resources/infisical_identity_oidc_auth"
 	infisical_project_role "registry.terraform.io/infisical/infisical/resources/infisical_project_role"
 	infisical_project_scoped_identity "registry.terraform.io/infisical/infisical/resources/infisical_project_scoped_identity"
@@ -39,8 +39,12 @@ import (
 //   `production` GitHub environment. It reads project secrets only.
 //
 // Every other pull request job gets no identity and no secrets. Only main can
-// enter the `infrastructure` environment, and the ruleset below lets only
-// Tartan's mirror move main. Tartan's own main takes pull requests only.
+// enter the `infrastructure` environment. Tartan's main takes pull requests
+// only, and its mirror moves GitHub's.
+//
+// Each identity trusts two CIs: GitHub Actions over OIDC Auth, and Tartan over
+// JWT Auth, because an identity holds one configuration of each kind. The
+// GitHub half goes once the deploys have moved to Tartan.
 //
 // The DNSimple delegations live here too. DNSimple has no read-only tokens,
 // so its token stays in 1Password and only this project, run by hand, holds
@@ -74,6 +78,8 @@ _projectSecretPaths: {
 	codeRawkodeAcademy: "/projects/code-rawkode-academy"
 	// Sough's Android upload keystore and Play publisher service account (set by hand).
 	sough: "/projects/sough"
+	// Holds nothing secret: a job reads it to show that its login works.
+	loginCheck: "/projects/login-check"
 	// Dern's Android upload keystore and Play publisher service account (set by hand).
 	dern: "/projects/dern"
 }
@@ -101,6 +107,31 @@ _github: {
 	infrastructureEnvironment: "infrastructure"
 	// The one infrastructure plans on pull requests run in.
 	planEnvironment: "infrastructure-plan"
+}
+
+// The forge signs a token for each CI job, which says what the job is. It adds
+// `environment` only after the Environments rules in the root tartan.cue let
+// the run start, so those rules decide who may be a deploy here.
+_tartan: {
+	issuer: "https://code.rawkode.academy"
+	jwks:   "\(issuer)/-/oidc/jwks.json"
+	// The repository's id, which survives a rename and is never used again.
+	repositoryId: "01m9rnqh7xpjn7v7rm8d6a8tsp"
+	// cuenv asks for a token meant for the Infisical API it logs in to.
+	audience: "https://app.infisical.com"
+}
+
+// How an identity trusts Tartan's jobs. Each one adds its environment and ref.
+_tartanLogin: infisical_identity_jwt_auth.#Resource & {
+	configuration: {
+		configuration_type: "jwks"
+		jwks_url:           _tartan.jwks
+		bound_issuer:       _tartan.issuer
+		bound_audiences: [_tartan.audience]
+		bound_claims: repository_id: _tartan.repositoryId
+		access_token_ttl:     3600
+		access_token_max_ttl: 3600
+	}
 }
 
 // Cloudflare API token permission groups, looked up by name so no ID is
@@ -243,6 +274,16 @@ infrastructure: {
 			}
 		}
 
+		ci_tartan_login: _tartanLogin & {
+			configuration: {
+				identity_id: infrastructure.resources.ci_identity.outputs.id
+				bound_claims: {
+					ref:         "refs/heads/main"
+					environment: _github.deployEnvironment
+				}
+			}
+		}
+
 		// The tokens infrastructure runs with, for reviewed applies only.
 		read_write_role: infisical_project_role.#Resource & {
 			configuration: {
@@ -300,6 +341,16 @@ infrastructure: {
 				}
 				access_token_ttl:     3600
 				access_token_max_ttl: 3600
+			}
+		}
+
+		read_write_tartan_login: _tartanLogin & {
+			configuration: {
+				identity_id: infrastructure.resources.read_write_identity.outputs.id
+				bound_claims: {
+					ref:         "refs/heads/main"
+					environment: _github.infrastructureEnvironment
+				}
 			}
 		}
 
@@ -361,6 +412,18 @@ infrastructure: {
 			}
 		}
 
+		// Plans run on the branch itself, so the same warning holds: whoever can
+		// push a branch can read what this identity reads.
+		read_only_tartan_login: _tartanLogin & {
+			configuration: {
+				identity_id: infrastructure.resources.read_only_identity.outputs.id
+				bound_claims: {
+					ref:         "refs/heads/*"
+					environment: _github.planEnvironment
+				}
+			}
+		}
+
 		// Deploys, and website previews on pull requests. Any branch can enter
 		// it and it holds no secrets: github-actions only logs in from main.
 		production_environment: github_repository_environment.#Resource & {
@@ -401,30 +464,6 @@ infrastructure: {
 			configuration: {
 				repository:  _github.repository
 				environment: _github.planEnvironment
-			}
-		}
-
-		// GitHub's main follows Tartan's: changes merge on Tartan, and its push
-		// mirror moves this branch with the repository's deploy key. Nobody else
-		// can, administrators included, because a merge here splits the two and
-		// stops the mirror. When Tartan is down and a fix has to deploy, disable
-		// this ruleset, push, and bring the commit into Tartan's main afterwards.
-		main_follows_tartan: github_repository_ruleset.#Resource & {
-			configuration: {
-				repository:  _github.repository
-				name:        "main: follows Tartan"
-				target:      "branch"
-				enforcement: "active"
-				conditions: [{ref_name: [{include: ["~DEFAULT_BRANCH"], exclude: []}]}]
-				bypass_actors: [{
-					actor_type:  "DeployKey"
-					bypass_mode: "always"
-				}]
-				rules: [{
-					update:           true
-					deletion:         true
-					non_fast_forward: true
-				}]
 			}
 		}
 
@@ -535,6 +574,23 @@ infrastructure: {
 				environment_slug: _infisical.environment
 				folder_path:      "/projects"
 				name:             "sough"
+			}
+		}
+		login_check_folder: infisical_secret_folder.#Resource & {
+			configuration: {
+				project_id:       _infisical.projectId
+				environment_slug: _infisical.environment
+				folder_path:      "/projects"
+				name:             "login-check"
+			}
+		}
+		login_check_secret: infisical_secret.#Resource & {
+			configuration: {
+				workspace_id: _infisical.projectId
+				env_slug:     _infisical.environment
+				folder_path:  infrastructure.resources.login_check_folder.outputs.path
+				name:         "LOGIN_CHECK"
+				value:        "this job may read production secrets"
 			}
 		}
 		website_folder: infisical_secret_folder.#Resource & {

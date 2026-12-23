@@ -6,7 +6,7 @@ This directory contains infrastructure-as-code configurations for DNS, GitHub or
 
 | Directory | Tool | Purpose |
 |-----------|------|---------|
-| `bootstrap/` | cuenv infrastructure | Identity access and credentials CI uses, the `production`, `infrastructure` and `infrastructure-plan` GitHub environments, and the ruleset that lets only Tartan's mirror move `main`; run by hand |
+| `bootstrap/` | cuenv infrastructure | Identity access and credentials CI uses, for GitHub Actions and Tartan jobs, and the `production`, `infrastructure` and `infrastructure-plan` GitHub environments; run by hand |
 | `dns/` | cuenv infrastructure | DNS records for all domains |
 | `review-drafts/` | cuenv infrastructure | The partner portal's private R2 drafts bucket (lifecycle, CORS, no public URL) and its read and write tokens, written to Infisical |
 | `website-turnstile/` | cuenv infrastructure | The Turnstile widget on the website partnership enquiry form; its site and secret keys are written to Infisical for the website |
