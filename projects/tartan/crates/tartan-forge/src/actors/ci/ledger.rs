@@ -612,7 +612,7 @@ impl Action for GetCiRun {
     const NAME: &'static str = "getCiRun";
 }
 
-/// Lists advisory CI checks for this repository.
+/// Lists advisory CI checks for this repository, the last updated first.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ListCiChecks {
     /// Optional ref filter.
@@ -624,6 +624,12 @@ pub struct ListCiChecks {
     /// Optional pipeline filter.
     #[serde(default)]
     pub pipeline_name: Option<String>,
+    /// Optional head SHA filter.
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    /// Maximum rows to return (default 50, capped at 200).
+    #[serde(default)]
+    pub limit: Option<u32>,
 }
 
 impl Action for ListCiChecks {
@@ -4117,6 +4123,7 @@ impl Handler<ListCiChecks> for CiLedger {
     ) -> Result<Vec<CiCheckView>> {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, "ci_ledger", ListCiChecks::NAME, async move {
+            let limit = i64::from(action.limit.unwrap_or(50).clamp(1, 200));
             let rows = ctx
                 .sql()
                 .query(
@@ -4127,7 +4134,10 @@ impl Handler<ListCiChecks> for CiLedger {
                      WHERE (? IS NULL OR ref_name = ?)
                        AND (? IS NULL OR project_name = ?)
                        AND (? IS NULL OR pipeline_name = ?)
-                     ORDER BY ref_name ASC, project_name ASC, pipeline_name ASC",
+                       AND (? IS NULL OR head_sha = ?)
+                     ORDER BY updated_at_ms DESC, ref_name ASC, project_name ASC,
+                              pipeline_name ASC
+                     LIMIT ?",
                     Some(vec![
                         param_optional_text(action.ref_name.clone()),
                         param_optional_text(action.ref_name),
@@ -4135,6 +4145,9 @@ impl Handler<ListCiChecks> for CiLedger {
                         param_optional_text(action.project_name),
                         param_optional_text(action.pipeline_name.clone()),
                         param_optional_text(action.pipeline_name),
+                        param_optional_text(action.head_sha.clone()),
+                        param_optional_text(action.head_sha),
+                        param_integer(limit),
                     ]),
                 )
                 .await?;

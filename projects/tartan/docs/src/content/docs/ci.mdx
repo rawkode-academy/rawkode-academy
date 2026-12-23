@@ -50,7 +50,7 @@ Repository routes live under `/-/api/tree/<repo>/-/ci/` and inherit repository t
 | `POST /-/api/tree/<repo>/-/ci/runs/<run_id>/cancel` | `builds.run` | Cancel any active attempt on `<run_id>` |
 | `GET /-/api/tree/<repo>/-/ci/runs` | `builds.read` | List runs (optional filters: `ref`, `project`, `pipeline`, `head_sha`, `limit`) |
 | `GET /-/api/tree/<repo>/-/ci/runs/<run_id>` | `builds.read` | Read one run and all of its attempts |
-| `GET /-/api/tree/<repo>/-/ci/checks` | reader | List advisory checks (optional filters: `ref`, `project`, `pipeline`) |
+| `GET /-/api/tree/<repo>/-/ci/checks` | reader | List advisory checks, the last updated first (optional filters: `ref`, `project`, `pipeline`, `head_sha`; `limit`, 50 unless given and at most 200) |
 | `GET /-/api/ci/admissions` | owner | Read global admissions state, concurrency cap, and active slot count |
 | `PUT /-/api/ci/admissions` | owner | Toggle global `admissions_enabled`, optional `drain_cancel_inflight`, and optional `max_concurrent` |
 

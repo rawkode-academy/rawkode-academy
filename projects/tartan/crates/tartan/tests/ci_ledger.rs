@@ -185,10 +185,14 @@ impl CiTestEnv {
     }
 
     async fn list_checks(&self, token: &str) -> Vec<CiCheckView> {
+        self.list_checks_where(token, "limit=200").await
+    }
+
+    async fn list_checks_where(&self, token: &str, query: &str) -> Vec<CiCheckView> {
         let resp = self
             .http
             .get(format!(
-                "{}/-/api/tree/{}/-/ci/checks",
+                "{}/-/api/tree/{}/-/ci/checks?{query}",
                 self.base, self.repo_path
             ))
             .bearer_auth(token)
@@ -575,6 +579,22 @@ async fn test_explicit_passed_no_work(env: &CiTestEnv) {
         .find(|c| c.ref_name == "refs/heads/no-work-branch")
         .expect("check");
     assert_eq!(check.state, "passed_no_work");
+
+    // A repository collects a check for every ref: the list has a limit, newest first.
+    let newest = env.list_checks_where(&env.reader_token, "limit=1").await;
+    assert_eq!(newest.len(), 1);
+    assert_eq!(newest[0].ref_name, "refs/heads/no-work-branch");
+    let of_commit = env
+        .list_checks_where(&env.reader_token, &format!("head_sha={SHA_A}"))
+        .await;
+    assert!(of_commit.iter().any(|c| c.ref_name == check.ref_name));
+    assert!(of_commit.iter().all(|c| c.head_sha == SHA_A));
+    assert_eq!(
+        env.list_checks_where(&env.reader_token, &format!("head_sha={}", "9".repeat(40)))
+            .await
+            .len(),
+        0
+    );
 }
 
 async fn test_report_validation_failures(env: &CiTestEnv) {

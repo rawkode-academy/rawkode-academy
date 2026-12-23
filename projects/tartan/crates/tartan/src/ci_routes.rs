@@ -373,6 +373,8 @@ pub(crate) async fn list_checks(
             ref_name: filter.ref_name,
             project_name: filter.project_name,
             pipeline_name: filter.pipeline_name,
+            head_sha: filter.head_sha,
+            limit: filter.limit.map(|n| n.clamp(1, MAX_CI_LIST_LIMIT)),
         })
         .await?;
     Ok(Json(checks))
