@@ -75,7 +75,7 @@ The user agent itself is on each request's span, as `user_agent.original`.
 | --- | --- |
 | `http.server.request.duration`, `http.server.active_requests`, `http.server.response.body.size`, `tartan.http.server.body.duration` | requests by route, never by path. The duration ends with the response headers; the body's is apart |
 | `tartan.http.client.duration` | requests to walgit, GitHub, sign-in providers, the engine and secret stores |
-| `tartan.actor.call.duration` | calls to actors, timed where they are made |
+| `tartan.actor.call.duration` | calls to actors, timed where they are made; includes repeating a call that arrived just as the actor fell asleep |
 | `tartan.actor.rpc.duration`, `tartan.actor.rpc.errors` | actors' actions, timed where they run |
 | `tartan.sqlite.tx.duration` | actors' transactions |
 | `tartan.object_store.duration`, `tartan.object_store.io` | object store requests, reading the object included, and bytes, by the first part of the path |

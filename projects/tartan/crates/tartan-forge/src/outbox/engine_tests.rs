@@ -287,6 +287,7 @@ async fn extensions_are_told_about_events() {
     registry.register_actor::<Source>("source");
     registry.register_actor::<Registrar>(REPO);
     registry.register_actor::<Listener>(EXTENSION);
+    registry.register_actor::<Sleeper>("sleeper");
     let engine = rivetkit::test::setup(registry).await.expect("an engine");
     let client = engine.client();
     tokio::join!(
@@ -294,6 +295,7 @@ async fn extensions_are_told_about_events() {
         a_source_that_stopped_before_it_told_anyone_is_woken_to_do_so(client),
         an_idle_source_stays_awake_for_a_slow_answer(client),
         an_installation_fetches_what_it_registered_for_page_by_page(client),
+        a_call_to_an_actor_falling_asleep_reaches_it_once(client),
     );
     engine.shutdown().await;
 }
@@ -398,4 +400,91 @@ async fn an_installation_fetches_what_it_registered_for_page_by_page(client: &Cl
     assert_eq!(page.events.len(), super::BATCH as usize);
     let page = test.send(pull(page.scanned, Some(all))).await;
     assert_eq!((page.events.len(), page.scanned), (0, all));
+}
+
+/// Goes to sleep whenever it is called.
+#[derive(Debug)]
+struct Sleeper;
+
+/// The calls that reached a sleeper, by number.
+static REACHED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Call {
+    number: u32,
+}
+
+impl Action for Call {
+    type Output = ();
+
+    const NAME: &'static str = "call";
+}
+
+#[async_trait]
+impl Actor for Sleeper {
+    type Input = ();
+    type Actions = (Call,);
+    type Events = ();
+    type ConnParams = ();
+    type Action = action::Raw;
+
+    async fn create(_ctx: &Ctx<Self>) -> Result<Self> {
+        Ok(Self)
+    }
+}
+
+impl Handler<Call> for Sleeper {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Call) -> Result<()> {
+        REACHED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(action.number);
+        // It takes a moment to fall asleep.
+        let moment = Duration::from_millis(u64::from(action.number % 7) * 20);
+        ctx.wait_until(tokio::time::sleep(moment));
+        // It fails when another call already asked for it.
+        let _ = ctx.sleep();
+        Ok(())
+    }
+}
+
+async fn a_call_to_an_actor_falling_asleep_reaches_it_once(client: &Client) {
+    const CALLERS: u32 = 48;
+    const CALLS: u32 = 20;
+    let mut calls = tokio::task::JoinSet::new();
+    for caller in 0..CALLERS {
+        let client = client.clone();
+        calls.spawn(async move {
+            let mut errors = Vec::new();
+            for number in caller * CALLS..(caller + 1) * CALLS {
+                let sleeper = crate::clients::TypedClientExt::get_or_create_typed::<Sleeper>(
+                    &client,
+                    "sleeper",
+                    [(number % 4).to_string()],
+                    GetOrCreateOptions::default(),
+                )
+                .expect("a handle");
+                tokio::time::sleep(Duration::from_millis(u64::from(number * 37 % 150))).await;
+                if let Err(error) = sleeper.send(Call { number }).await {
+                    errors.push((number, format!("{error:#}")));
+                }
+            }
+            errors
+        });
+    }
+    let errors = calls.join_all().await.concat();
+    let mut reached = REACHED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    reached.sort_unstable();
+    // A call can be cut off halfway, and only its caller knows whether it can be repeated.
+    for (number, error) in &errors {
+        assert!(error.contains("(actor/stopping)"), "{number}: {error}");
+    }
+    let failed = |number: &u32| errors.iter().any(|(failed, _)| failed == number);
+    let answered: Vec<_> = (0..CALLERS * CALLS).filter(|n| !failed(n)).collect();
+    let once: Vec<_> = reached.iter().copied().filter(|n| !failed(n)).collect();
+    assert_eq!(once, answered);
+    assert!(reached.is_sorted_by(|a, b| a < b), "a call arrived twice");
 }

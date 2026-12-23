@@ -1,11 +1,12 @@
 //! Typed handles to the actors, for the gateway and for actors calling each other.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use rivetkit::client::{Client, GetOptions, GetOrCreateOptions};
 use rivetkit::prelude::{Action, Actor};
 use rivetkit::{Handler, IntoActorKey};
+use serde_json::Value;
 use tracing::Instrument as _;
 
 use crate::actors::{
@@ -14,9 +15,18 @@ use crate::actors::{
 use crate::services::services;
 use crate::{CiControl, CiLedger, Extension, Forge, Group, Identity, Inbox, Repo, Subscriber};
 
-/// A typed handle that times every call from the caller's side. `tartan.actor.rpc.duration` starts
-/// when the actor's handler does, so what `tartan.actor.call.duration` has on top is the engine:
-/// finding the actor, starting it if it sleeps, and carrying the call there and back.
+/// How the engine refuses a call when the actor fell asleep as the call arrived. The actor never
+/// saw it, so it can be repeated. No other refusal is as clear: `actor/stopping` is also the answer
+/// to a call that was cut off halfway.
+const NEVER_ARRIVED: &str = "(guard/actor_stopped_while_waiting)";
+/// How often such a call is repeated.
+const REPEATS: u32 = 5;
+const FIRST_PAUSE: Duration = Duration::from_millis(25);
+
+/// A typed handle that repeats calls that never arrived, and times every call from the caller's
+/// side. `tartan.actor.rpc.duration` starts when the actor's handler does, so what
+/// `tartan.actor.call.duration` has on top is the engine: finding the actor, starting it if it
+/// sleeps, and carrying the call there and back.
 pub struct TypedActorHandle<A: Actor> {
     inner: rivetkit::TypedActorHandle<A>,
     actor: &'static str,
@@ -44,9 +54,7 @@ impl<A: Actor> TypedActorHandle<A> {
             otel.status_code = tracing::field::Empty,
         );
         // Boxed, because actors hold many calls in one future.
-        let result = Box::pin(self.inner.send(action))
-            .instrument(span.clone())
-            .await;
+        let result = Box::pin(self.call(&action)).instrument(span.clone()).await;
         if result.is_err() {
             span.record("otel.status_code", "ERROR");
         }
@@ -58,6 +66,34 @@ impl<A: Actor> TypedActorHandle<A> {
         );
         result
     }
+
+    async fn call<M: Action>(&self, action: &M) -> Result<M::Output> {
+        // As Rivet's own typed handle passes them.
+        let args = match serde_json::to_value(action).context("write an action's arguments")? {
+            Value::Array(args) => args,
+            Value::Null => Vec::new(),
+            argument => vec![argument],
+        };
+        let mut repeats = 0;
+        let output = loop {
+            match self.inner.inner().action(M::NAME, args.clone()).await {
+                Err(error) if repeats < REPEATS && never_arrived(&error) => {
+                    tracing::debug!(actor = self.actor, action = M::NAME, "it fell asleep");
+                    tokio::time::sleep(FIRST_PAUSE * 2_u32.pow(repeats)).await;
+                    repeats += 1;
+                }
+                answer => break answer?,
+            }
+        };
+        serde_json::from_value(output).context("read an action's answer")
+    }
+}
+
+/// The client gives errors as text only.
+fn never_arrived(error: &anyhow::Error) -> bool {
+    error
+        .to_string()
+        .starts_with(&format!("action failed {NEVER_ARRIVED}:"))
 }
 
 /// [`rivetkit::TypedClientExt`], with handles that time their calls.
