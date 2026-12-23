@@ -92,6 +92,7 @@ class ItemEditorScreenTest {
         return viewModel
     }
 
+    /** The secret fields, from the top of the screen down. */
     private fun secretEditTexts(): List<DernSecretEditText> {
         val found = mutableListOf<DernSecretEditText>()
         fun walk(view: View) {
@@ -99,7 +100,7 @@ class ItemEditorScreenTest {
             if (view is ViewGroup) for (index in 0 until view.childCount) walk(view.getChildAt(index))
         }
         walk(compose.activity.window.decorView)
-        return found
+        return found.sortedBy { field -> IntArray(2).also(field::getLocationInWindow)[1] }
     }
 
     private fun assertNoLearningAndNoSuggestions(field: DernSecretEditText) {
