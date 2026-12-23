@@ -124,12 +124,17 @@ fun VaultItemsScreen(
                         selected = state.filter == filter,
                         onClick = { onFilter(filter) },
                         label = { Text(filter.label) },
-                        leadingIcon = {
-                            Icon(
-                                filter.icon,
-                                contentDescription = null,
-                                modifier = Modifier.size(FilterChipDefaults.IconSize),
-                            )
+                        // One icon at a time, so every filter fits a phone's width.
+                        leadingIcon = if (state.filter == filter) {
+                            {
+                                Icon(
+                                    filter.icon,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(FilterChipDefaults.IconSize),
+                                )
+                            }
+                        } else {
+                            null
                         },
                     )
                 }

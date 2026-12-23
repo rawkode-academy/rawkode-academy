@@ -151,6 +151,7 @@ private fun NoLearningTextField(
         isError = isError,
         supportingText = supportingText,
         trailing = null,
+        empty = value.isEmpty(),
     ) {
         SecretEditText(
             mode = SecretFieldMode.Technical,

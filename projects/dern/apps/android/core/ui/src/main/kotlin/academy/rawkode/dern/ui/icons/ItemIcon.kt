@@ -114,9 +114,13 @@ fun ItemIcon(
 fun iconColors(text: String): Pair<Color, Color> {
     val scheme = MaterialTheme.colorScheme
     val dark = scheme.surface.luminance() < 0.5f
-    val hue = hueOf(scheme.primary) + text.lowercase().hashCode().mod(TINTS) * (360f / TINTS)
-    val content = Color.hsl(hue % 360f, saturation = if (dark) 0.6f else 0.5f, lightness = if (dark) 0.8f else 0.3f)
-    return content.copy(alpha = if (dark) 0.2f else 0.14f).compositeOver(scheme.surface) to content
+    // The golden angle keeps each kind's hue well apart from its neighbours'.
+    val known = ITEM_KINDS.indexOf(text)
+    val step = if (known >= 0) known * 137.5f else text.lowercase().hashCode().mod(TINTS) * (360f / TINTS)
+    val hue = hueOf(scheme.primary) + step
+    val content = Color.hsl(hue % 360f, saturation = if (dark) 0.6f else 0.5f, lightness = if (dark) 0.84f else 0.25f)
+    val base = if (dark) scheme.surfaceContainerHigh else scheme.surface
+    return content.copy(alpha = if (dark) 0.22f else 0.2f).compositeOver(base) to content
 }
 
 private fun hueOf(color: Color): Float {

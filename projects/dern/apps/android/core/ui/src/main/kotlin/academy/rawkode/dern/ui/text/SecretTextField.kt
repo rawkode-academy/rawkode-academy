@@ -30,7 +30,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -186,6 +190,7 @@ fun SecretTextField(
             modifier = modifier,
             isError = isError,
             supportingText = supportingText,
+            empty = !multiline && state.isEmpty,
             trailing = if (multiline) {
                 null
             } else {
@@ -269,12 +274,19 @@ internal fun SecretEditTextFrame(
     isError: Boolean,
     supportingText: String?,
     trailing: (@Composable () -> Unit)?,
+    empty: Boolean = false,
     field: @Composable () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val typography = MaterialTheme.typography
+    var focused by remember { mutableStateOf(false) }
+    var innerHeight by remember { mutableIntStateOf(0) }
+    // Like a Material text field, an empty one shows its label large and centred.
+    val resting = empty && !focused
     Column(modifier) {
         Row(
             modifier = Modifier
+                .onFocusChanged { focused = it.hasFocus }
                 .fillMaxWidth()
                 .heightIn(min = 56.dp)
                 .clip(RoundedCornerShape(DernRadius.Medium))
@@ -282,11 +294,20 @@ internal fun SecretEditTextFrame(
                 .padding(start = 16.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
+            Column(Modifier.weight(1f).padding(vertical = 8.dp).onSizeChanged { innerHeight = it.height }) {
                 Text(
                     text = label,
                     style = MaterialTheme.typography.bodySmall,
                     color = if (isError) colors.error else colors.onSurfaceVariant,
+                    modifier = Modifier.graphicsLayer {
+                        if (resting) {
+                            val scale = typography.bodyLarge.fontSize.value / typography.bodySmall.fontSize.value
+                            transformOrigin = TransformOrigin(0f, 0.5f)
+                            scaleX = scale
+                            scaleY = scale
+                            translationY = (innerHeight - size.height) / 2
+                        }
+                    },
                 )
                 field()
             }
