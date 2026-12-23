@@ -1158,7 +1158,7 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     
     /**
      * Searches the encrypted local Turso item index across all synced vaults
-     * by case-insensitive substring (`name`, `kind`, `tags`, `urls`).
+     * by case-insensitive substring (`name`, `kind`, `username`, `tags`, `urls`).
      */
     func searchItems(query: String) async throws  -> [SearchItemSummary]
     
@@ -2631,7 +2631,7 @@ open func reauthorize(listener: SignInListener)async throws   {
     
     /**
      * Searches the encrypted local Turso item index across all synced vaults
-     * by case-insensitive substring (`name`, `kind`, `tags`, `urls`).
+     * by case-insensitive substring (`name`, `kind`, `username`, `tags`, `urls`).
      */
 open func searchItems(query: String)async throws  -> [SearchItemSummary]  {
     return
@@ -11061,6 +11061,11 @@ public struct ItemSummary: Equatable, Hashable {
      * Soft-delete timestamp in Unix seconds if in Trash.
      */
     public var deletedAt: UInt64?
+    /**
+     * The name the item signs in with, when its type has one that is not
+     * secret.
+     */
+    public var username: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -11100,7 +11105,11 @@ public struct ItemSummary: Equatable, Hashable {
          */updatedAt: UInt64, 
         /**
          * Soft-delete timestamp in Unix seconds if in Trash.
-         */deletedAt: UInt64?) {
+         */deletedAt: UInt64?, 
+        /**
+         * The name the item signs in with, when its type has one that is not
+         * secret.
+         */username: String? = nil) {
         self.itemId = itemId
         self.name = name
         self.kind = kind
@@ -11113,6 +11122,7 @@ public struct ItemSummary: Equatable, Hashable {
         self.hasPasskey = hasPasskey
         self.updatedAt = updatedAt
         self.deletedAt = deletedAt
+        self.username = username
     }
 
     
@@ -11142,7 +11152,8 @@ public struct FfiConverterTypeItemSummary: FfiConverterRustBuffer {
                 hasTotp: FfiConverterBool.read(from: &buf), 
                 hasPasskey: FfiConverterBool.read(from: &buf), 
                 updatedAt: FfiConverterUInt64.read(from: &buf), 
-                deletedAt: FfiConverterOptionUInt64.read(from: &buf)
+                deletedAt: FfiConverterOptionUInt64.read(from: &buf), 
+                username: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -11159,6 +11170,7 @@ public struct FfiConverterTypeItemSummary: FfiConverterRustBuffer {
         FfiConverterBool.write(value.hasPasskey, into: &buf)
         FfiConverterUInt64.write(value.updatedAt, into: &buf)
         FfiConverterOptionUInt64.write(value.deletedAt, into: &buf)
+        FfiConverterOptionString.write(value.username, into: &buf)
     }
 }
 
@@ -14259,6 +14271,11 @@ public struct SearchItemSummary: Equatable, Hashable {
      * Last modification timestamp in Unix seconds.
      */
     public var updatedAt: UInt64
+    /**
+     * The name the item signs in with, when its type has one that is not
+     * secret.
+     */
+    public var username: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -14295,7 +14312,11 @@ public struct SearchItemSummary: Equatable, Hashable {
          */hasTotp: Bool, 
         /**
          * Last modification timestamp in Unix seconds.
-         */updatedAt: UInt64) {
+         */updatedAt: UInt64, 
+        /**
+         * The name the item signs in with, when its type has one that is not
+         * secret.
+         */username: String? = nil) {
         self.vault = vault
         self.itemId = itemId
         self.name = name
@@ -14307,6 +14328,7 @@ public struct SearchItemSummary: Equatable, Hashable {
         self.trashed = trashed
         self.hasTotp = hasTotp
         self.updatedAt = updatedAt
+        self.username = username
     }
 
     
@@ -14335,7 +14357,8 @@ public struct FfiConverterTypeSearchItemSummary: FfiConverterRustBuffer {
                 archived: FfiConverterBool.read(from: &buf), 
                 trashed: FfiConverterBool.read(from: &buf), 
                 hasTotp: FfiConverterBool.read(from: &buf), 
-                updatedAt: FfiConverterUInt64.read(from: &buf)
+                updatedAt: FfiConverterUInt64.read(from: &buf), 
+                username: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -14351,6 +14374,7 @@ public struct FfiConverterTypeSearchItemSummary: FfiConverterRustBuffer {
         FfiConverterBool.write(value.trashed, into: &buf)
         FfiConverterBool.write(value.hasTotp, into: &buf)
         FfiConverterUInt64.write(value.updatedAt, into: &buf)
+        FfiConverterOptionString.write(value.username, into: &buf)
     }
 }
 
@@ -20474,7 +20498,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_reauthorize() != 58424) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_search_items() != 51851) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_search_items() != 10621) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_status() != 46188) {
