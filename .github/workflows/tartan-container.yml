@@ -268,7 +268,8 @@ jobs:
           persist-credentials: false
       # The deployment names the image this run published, so Flux rolls out exactly it.
       - name: Pin the image to the commit
-        run: sed -i "s|$IMAGE:latest|$IMAGE:$GITHUB_SHA|g; s|value: latest|value: $GITHUB_SHA|" projects/tartan/gitops/deployment.yaml
+        run: |
+          sed -i "s|$IMAGE:latest|$IMAGE:$GITHUB_SHA|g; s|value: latest|value: $GITHUB_SHA|" projects/tartan/gitops/deployment.yaml
       - uses: fluxcd/flux2/action@main
       - uses: docker/login-action@v3
         with:
