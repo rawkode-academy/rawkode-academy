@@ -21,6 +21,7 @@ pub struct Decision {
 	message: String,
 	annotations: Vec<Annotation>,
 	full_scan: bool,
+	hosts: Option<Vec<String>>,
 }
 
 /// The kernel's limits (`GateDecisionSchema`): a longer message or more
@@ -40,6 +41,7 @@ impl Decision {
 			message: message.into(),
 			annotations: Vec::new(),
 			full_scan: false,
+			hosts: None,
 		}
 	}
 	pub fn allow(message: impl Into<String>) -> Self {
@@ -57,6 +59,12 @@ impl Decision {
 			line,
 			text: text.into(),
 		});
+		self
+	}
+	/// For `ci.start`: the hosts the run may reach besides those every run may, as full domain
+	/// names or `*.` and one. Such a decision carries no line annotations.
+	pub fn hosts(mut self, hosts: impl IntoIterator<Item = String>) -> Self {
+		self.hosts = Some(hosts.into_iter().collect());
 		self
 	}
 	/// The gate scanned the whole change although its input was truncated.
@@ -80,7 +88,11 @@ impl Decision {
 		GateDecision {
 			verdict: self.verdict,
 			message: cut(&self.message, MESSAGE_MAX_CHARS),
-			annotations: serde_json::Value::Array(annotations).to_string(),
+			annotations: match self.hosts {
+				Some(hosts) => json!({ "hosts": hosts }),
+				None => serde_json::Value::Array(annotations),
+			}
+			.to_string(),
 			full_scan: self.full_scan,
 		}
 	}
@@ -101,6 +113,12 @@ mod tests {
 		assert!(d.full_scan);
 		let parsed: serde_json::Value = serde_json::from_str(&d.annotations).unwrap();
 		assert_eq!(parsed, json!([{ "path": "a.env", "line": 3, "text": "key" }]));
+	}
+
+	#[test]
+	fn a_run_takes_its_hosts_along() {
+		let built = Decision::allow("").hosts(["api.example.com".to_owned()]).build();
+		assert_eq!(built.annotations, r#"{"hosts":["api.example.com"]}"#);
 	}
 
 	#[test]

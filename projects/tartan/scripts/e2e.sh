@@ -47,7 +47,7 @@ if runs checks; then
 	cargo clippy --all-targets "${features[@]}" -- -D warnings
 
 	# The extensions' own checks and tests.
-	for extension in issues kanban openspec adr reviews delivery cuenv-build pulls releases mirrors; do
+	for extension in issues kanban openspec adr reviews delivery cuenv-build pulls releases mirrors environments; do
 		(cd "$root/extensions/$extension" && cargo fmt --check && cargo clippy --quiet --all-targets -- -D warnings && cargo test --quiet)
 	done
 
@@ -145,6 +145,8 @@ TARTAN_RELEASES_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/
 export TARTAN_RELEASES_PACKAGE
 TARTAN_MIRRORS_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/mirrors" "$root/.dev/packages/mirrors")"
 export TARTAN_MIRRORS_PACKAGE
+TARTAN_ENVIRONMENTS_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/environments" "$root/.dev/packages/environments")"
+export TARTAN_ENVIRONMENTS_PACKAGE
 TARTAN_FIXTURE_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/fixture" "$root/.dev/packages/fixture")"
 export TARTAN_FIXTURE_PACKAGE
 
@@ -178,6 +180,7 @@ cargo test -p tartan --features dev-identity --test extensions -- --include-igno
 cargo test -p tartan --features dev-identity --test subscriptions -- --include-ignored
 cargo test -p tartan --features dev-identity --test kanban -- --include-ignored
 cargo test -p tartan --features dev-identity --test projects -- --include-ignored
+cargo test -p tartan --features dev-identity --test environments -- --include-ignored
 cargo test -p tartan --features dev-identity --test delivery -- --include-ignored
 cargo test -p tartan --features dev-identity --test many_projects -- --include-ignored
 

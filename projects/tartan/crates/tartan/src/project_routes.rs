@@ -162,6 +162,7 @@ mod tests {
             image: None,
             ci_pipelines: vec![],
             ci_refs: Default::default(),
+            ci_environments: Default::default(),
             open_issues: 0,
             installations: vec![],
         }

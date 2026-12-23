@@ -1,7 +1,7 @@
 //! [`NamespaceRunnerBackend`] implementing [`tartan_forge::ci::RunnerBackend`] against
 //! Namespace Compute (`ComputeService` and `CommandService`) over HTTPS Connect/JSON.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -394,13 +394,18 @@ impl NamespaceRunnerBackend {
         }
     }
 
-    fn build_network_policy(&self) -> NetworkPolicyPayload {
+    fn build_network_policy(&self, extra: &BTreeSet<String>) -> NetworkPolicyPayload {
         NetworkPolicyPayload {
             egress: EgressPolicyPayload {
                 mode: "BLOCK".to_owned(),
                 rules: self
                     .egress_allowlist
                     .iter()
+                    .chain(
+                        extra
+                            .iter()
+                            .filter(|host| !self.egress_allowlist.contains(host)),
+                    )
                     .map(|domain| EgressRulePayload {
                         op: "ALLOW".to_owned(),
                         matcher: EgressMatcherPayload {
@@ -706,7 +711,7 @@ impl RunnerBackend for NamespaceRunnerBackend {
             documented_purpose: DOCUMENTED_PURPOSE.to_owned(),
             deadline: deadline_rfc3339,
             labels,
-            network_policy: self.build_network_policy(),
+            network_policy: self.build_network_policy(&req.extra_hosts),
             containers: match self.runner {
                 // On a VM the instance has no workload: the attempt is started on the VM itself.
                 RunnerPlacement::Vm => Vec::new(),
@@ -1478,6 +1483,7 @@ mod tests {
             lease_token: "lease_secret_token".to_owned(),
             pool: None,
             runner_result: None,
+            extra_hosts: Default::default(),
         };
 
         let err = backend.create(&req).await.expect_err("quota failure");

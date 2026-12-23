@@ -67,6 +67,14 @@ pub struct Project {
     /// or globs of them. A pipeline that is not here runs for every branch and tag.
     #[serde(default, rename = "ciRefs", skip_serializing_if = "BTreeMap::is_empty")]
     pub ci_refs: BTreeMap<String, Vec<String>>,
+    /// The `environment` of those pipelines that name one: a run starts only once an extension
+    /// allows it there.
+    #[serde(
+        default,
+        rename = "ciEnvironments",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub ci_environments: BTreeMap<String, String>,
 }
 
 /// The cuenv CI provider that marks a pipeline the forge runs itself.
@@ -115,10 +123,16 @@ fn trigger_refs(pipeline: &dyn rscue_core::ValueView) -> Option<Vec<String>> {
     Some(refs)
 }
 
+/// What a pipeline the forge runs says about its runs.
+struct NativePipeline {
+    refs: Option<Vec<String>>,
+    environment: Option<String>,
+}
+
 /// The pipelines of a cuenv project whose providers include [`NATIVE_PROVIDER`]. A pipeline's
 /// own `providers` replaces `ci.providers`, as in cuenv; an empty list falls back to it.
 /// Names that could not name a project are left out, as they reach URLs and event data.
-fn native_pipelines(project: &dyn rscue_core::ValueView) -> BTreeMap<String, Option<Vec<String>>> {
+fn native_pipelines(project: &dyn rscue_core::ValueView) -> BTreeMap<String, NativePipeline> {
     use rscue_core::{ValueView, ValueViewExt};
     fn concrete(value: &dyn ValueView) -> &dyn ValueView {
         value.default_view().unwrap_or(value)
@@ -149,7 +163,18 @@ fn native_pipelines(project: &dyn rscue_core::ValueView) -> BTreeMap<String, Opt
             let effective = if own.is_empty() { &global } else { &own };
             effective.iter().any(|provider| provider == NATIVE_PROVIDER)
         })
-        .map(|(info, pipeline)| (info.label, trigger_refs(concrete(pipeline))))
+        .map(|(info, pipeline)| {
+            let pipeline = concrete(pipeline);
+            let found = NativePipeline {
+                refs: trigger_refs(pipeline),
+                environment: pipeline
+                    .lookup_field("environment")
+                    .map(concrete)
+                    .and_then(|value| value.as_str())
+                    .map(str::to_owned),
+            };
+            (info.label, found)
+        })
         .collect()
 }
 
@@ -241,8 +266,12 @@ fn discover_blocking(
                         group: label("group"),
                         ci_pipelines: pipelines.keys().cloned().collect(),
                         ci_refs: pipelines
+                            .iter()
+                            .filter_map(|(name, found)| Some((name.clone(), found.refs.clone()?)))
+                            .collect(),
+                        ci_environments: pipelines
                             .into_iter()
-                            .filter_map(|(name, refs)| Some((name, refs?)))
+                            .filter_map(|(name, found)| Some((name, found.environment?)))
                             .collect(),
                     });
                 }
@@ -393,7 +422,7 @@ mod tests {
             ),
             (
                 "apps/chat/env.cue",
-                "package cuenv\ndisplayName: \"Chat Room\"\nname: \"chat\"\nci: {\n\tproviders: [\"github\"]\n\tpipelines: {\n\t\tdefault: tasks: []\n\t\timage: {\n\t\t\tproviders: [\"tartan\"]\n\t\t\twhen: branch: [\"main\"]\n\t\t}\n\t\ttest: {\n\t\t\tproviders: [\"tartan\"]\n\t\t\twhen: {\n\t\t\t\tbranch: \"main\"\n\t\t\t\ttag: \"v*\"\n\t\t\t\tpullRequest: true\n\t\t\t}\n\t\t}\n\t\t_hidden: providers: [\"tartan\"]\n\t}\n}\n",
+                "package cuenv\ndisplayName: \"Chat Room\"\nname: \"chat\"\nci: {\n\tproviders: [\"github\"]\n\tpipelines: {\n\t\tdefault: tasks: []\n\t\timage: {\n\t\t\tproviders: [\"tartan\"]\n\t\t\tenvironment: \"production\"\n\t\t\twhen: branch: [\"main\"]\n\t\t}\n\t\ttest: {\n\t\t\tproviders: [\"tartan\"]\n\t\t\twhen: {\n\t\t\t\tbranch: \"main\"\n\t\t\t\ttag: \"v*\"\n\t\t\t\tpullRequest: true\n\t\t\t}\n\t\t}\n\t\t_hidden: providers: [\"tartan\"]\n\t}\n}\n",
             ),
             (
                 "apps/web/env.cue",
@@ -429,6 +458,7 @@ mod tests {
                             ],
                         ),
                     ]),
+                    ci_environments: BTreeMap::from([("image".into(), "production".into())]),
                 },
                 Project {
                     name: "web-site".into(),
@@ -437,6 +467,7 @@ mod tests {
                     group: Some("Applications".into()),
                     ci_pipelines: vec!["default".into()],
                     ci_refs: BTreeMap::new(),
+                    ci_environments: BTreeMap::new(),
                 },
             ]
         );
@@ -451,10 +482,11 @@ mod tests {
     async fn a_field_the_schema_only_allows_starts_nothing() {
         let found = discover(files(&[(
             "apps/chat/env.cue",
-            "package cuenv\n#Pipeline: {\n\tproviders?: [...string]\n\twhen?: {\n\t\tbranch?: string | [...string]\n\t\ttag?: string | [...string]\n\t\tpullRequest?: bool | {paths: [...string]}\n\t}\n}\nname: \"chat\"\nci: pipelines: [string]: #Pipeline\nci: pipelines: image: {\n\tproviders: [\"tartan\"]\n\twhen: branch: [\"main\"]\n}\nci: pipelines: docs: {\n\tproviders: [\"tartan\"]\n\twhen: {\n\t\tbranch: \"main\"\n\t\tpullRequest: paths: [\"docs/**\"]\n\t}\n}\n",
+            "package cuenv\n#Pipeline: {\n\tproviders?: [...string]\n\twhen?: {\n\t\tbranch?: string | [...string]\n\t\ttag?: string | [...string]\n\t\tpullRequest?: bool | {paths: [...string]}\n\t}\n\tenvironment?: string\n}\nname: \"chat\"\nci: pipelines: [string]: #Pipeline\nci: pipelines: image: {\n\tproviders: [\"tartan\"]\n\twhen: branch: [\"main\"]\n}\nci: pipelines: docs: {\n\tproviders: [\"tartan\"]\n\twhen: {\n\t\tbranch: \"main\"\n\t\tpullRequest: paths: [\"docs/**\"]\n\t}\n}\n",
         )]))
         .await
         .expect("discovers");
+        assert!(found.projects[0].ci_environments.is_empty());
         assert_eq!(
             found.projects[0].ci_refs,
             BTreeMap::from([

@@ -148,6 +148,9 @@ pub enum GatePoint {
     /// Whether refs of the repository may move.
     #[serde(rename = "ref.update")]
     RefUpdate,
+    /// Whether a CI run may start in the environment its pipeline names.
+    #[serde(rename = "ci.start")]
+    CiStart,
 }
 
 impl GatePoint {
@@ -155,6 +158,7 @@ impl GatePoint {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RefUpdate => "ref.update",
+            Self::CiStart => "ci.start",
         }
     }
 }

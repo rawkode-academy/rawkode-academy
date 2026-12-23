@@ -663,7 +663,9 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
     ));
 
     // Valid create verifies exact wire payload (no shared volumes, no secret env, BLOCK egress).
-    let req = sample_request();
+    // Its environment lets this attempt reach one more host.
+    let mut req = sample_request();
+    req.extra_hosts = ["api.example.com".to_owned(), "github.com".to_owned()].into();
     let handle = backend.create(&req).await.expect("create");
     assert_eq!(handle.instance_id, "ns-vm-01");
     assert_eq!(handle.attempt_id, "att_1");
@@ -690,7 +692,8 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
         payload["network_policy"]["egress"]["rules"],
         json!([
             {"op": "ALLOW", "matcher": {"match_domains": ["code.rawkode.academy"]}},
-            {"op": "ALLOW", "matcher": {"match_domains": ["github.com"]}}
+            {"op": "ALLOW", "matcher": {"match_domains": ["github.com"]}},
+            {"op": "ALLOW", "matcher": {"match_domains": ["api.example.com"]}}
         ])
     );
     let container = &payload["containers"][0];
@@ -888,6 +891,7 @@ fn sample_request() -> CreateInstanceRequest {
         lease_token: "lease_1".to_owned(),
         pool: Some("eu-west".to_owned()),
         runner_result: None,
+        extra_hosts: Default::default(),
     }
 }
 
@@ -1302,6 +1306,7 @@ JSON
         lease_token: "lease_vs".to_owned(),
         pool: None,
         runner_result: None,
+        extra_hosts: Default::default(),
     };
 
     let handle = backend.create(&req).await.expect("create");

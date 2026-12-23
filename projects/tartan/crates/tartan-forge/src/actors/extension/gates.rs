@@ -1,8 +1,9 @@
-//! The `gate` export: whether the extension lets refs move.
+//! The `gate` export: whether the extension lets refs move, and runs start.
 
 use super::*;
 use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::ref_gates::{GateRefs, GateReply};
+use crate::run_gates::{GateRun, RunGateReply};
 use tartan_extensions::{GatePoint, Verdict};
 
 impl Handler<GateRefs> for Extension {
@@ -40,6 +41,88 @@ impl Handler<GateRefs> for Extension {
     }
 }
 
+impl Handler<GateRun> for Extension {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: GateRun) -> Result<RunGateReply> {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "extension", GateRun::NAME, async move {
+            self.keep_up(&ctx, Some(&action.plan)).await?;
+            let _call = self.calls.read().await;
+            let (spec, loaded) = self.installed(&ctx).await?;
+            let point = GatePoint::CiStart;
+            if !loaded.package.manifest.gates.contains(&point) {
+                bail!("the extension no longer decides which runs start");
+            }
+            // Nobody asks: the forge does, before it starts the run.
+            let context = SlotContext {
+                viewer: None,
+                ..slot_context(&spec, &Caller::user(""))
+            };
+            let mut env =
+                self.environment(&spec, &loaded, CallEntry::Gate, self.read_only_sql(&ctx));
+            env.git = self.git(&ctx, &spec, &loaded, None);
+            let decision = loaded
+                .component
+                .gate(
+                    env,
+                    point.as_str(),
+                    &serde_json::to_string(&action.start)?,
+                    &context,
+                )
+                .await?
+                .result
+                .map_err(|error| anyhow!("the gate failed: {error:?}"))?;
+            Ok(match decision.verdict {
+                Verdict::Allow => RunGateReply::Allow {
+                    hosts: run_hosts(&decision.annotations)?,
+                },
+                Verdict::Advise => RunGateReply::Hold(one_line(&decision.message)),
+                Verdict::Veto => RunGateReply::Refuse(one_line(&decision.message)),
+            })
+        })
+        .await
+    }
+}
+
+/// The hosts in the `annotations` of a decision that lets a run start: `{"hosts": [...]}`, or an
+/// empty list of annotations.
+fn run_hosts(annotations: &str) -> Result<BTreeSet<String>> {
+    let annotations: Value = serde_json::from_str(annotations)?;
+    let Some(hosts) = annotations.get("hosts") else {
+        return Ok(BTreeSet::new());
+    };
+    let hosts: BTreeSet<String> = serde_json::from_value(hosts.clone())?;
+    if hosts.len() > MAX_RUN_HOSTS {
+        bail!("a run may reach at most {MAX_RUN_HOSTS} more hosts");
+    }
+    if let Some(bad) = hosts.iter().find(|host| !is_host_name(host)) {
+        bail!("{bad:?} is not a host a run can be let reach");
+    }
+    Ok(hosts)
+}
+
+/// The most hosts one run may reach besides those every run may.
+const MAX_RUN_HOSTS: usize = 50;
+
+/// Whether `host` is a full domain name in lower case, or `*.` before one. An address never is,
+/// so a run can't be let reach the runner's own network.
+fn is_host_name(host: &str) -> bool {
+    let name = host.strip_prefix("*.").unwrap_or(host);
+    let labels: Vec<&str> = name.split('.').collect();
+    name.len() <= 253
+        && labels.len() > 1
+        && labels.iter().all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        && labels
+            .last()
+            .is_some_and(|label| label.bytes().any(|b| b.is_ascii_lowercase()))
+}
+
 /// A Git client shows the reason on one line.
 fn one_line(message: &str) -> String {
     let line = message.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -48,5 +131,32 @@ fn one_line(message: &str) -> String {
         "refused".to_owned()
     } else {
         line
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_may_reach_named_hosts_only() {
+        let hosts = run_hosts(r#"{"hosts": ["api.cloudflare.com", "*.r2.example.com"]}"#)
+            .expect("two hosts");
+        assert_eq!(hosts.len(), 2);
+        assert!(run_hosts("[]").expect("none").is_empty());
+        for bad in [
+            "*",
+            "*.com",
+            "localhost",
+            "169.254.169.254",
+            "example.com:22",
+            "https://example.com",
+            "Example.com",
+            "a..com",
+            "",
+        ] {
+            let answer = json!({"hosts": [bad]}).to_string();
+            assert!(run_hosts(&answer).is_err(), "{bad:?}");
+        }
     }
 }

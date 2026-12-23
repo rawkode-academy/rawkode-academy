@@ -505,6 +505,7 @@ impl Actor for Extension {
         Timer,
         RunBranchUpdates,
         crate::ref_gates::GateRefs,
+        crate::run_gates::GateRun,
         ReadEvents,
         ReadRecentEvents,
         Flush,

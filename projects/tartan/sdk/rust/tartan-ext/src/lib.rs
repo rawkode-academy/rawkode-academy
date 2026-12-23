@@ -144,6 +144,13 @@ pub trait Extension {
 	/// `old` null for a new ref, `new` null for a deleted one and `via.kind`
 	/// `push`, or `update` with the `extension` that asked for it. It may only
 	/// read. A veto's message is shown to whoever moves the ref.
+	///
+	/// `ci.start` asks whether a CI run may start in the environment its
+	/// pipeline names: `input` is `{environment, run_id, attempt_id, attempt,
+	/// project, pipeline, ref, sha, requested_by, in_flight}`, with the runs
+	/// already started there in `in_flight`. An allowed run may reach more
+	/// hosts ([`gate::Decision::hosts`]), `advise` makes it wait and the forge
+	/// ask again, and a veto cancels it. Its message is shown on the run.
 	fn gate(point: String, _input: Json, _ctx: SlotContext) -> Result<GateDecision, Error> {
 		Err(Error::not_found(format!("gate {point}")))
 	}

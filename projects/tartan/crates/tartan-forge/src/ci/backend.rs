@@ -1,6 +1,7 @@
 //! Shared [`RunnerBackend`] trait, [`DisabledRunnerBackend`], and (in tests / `test-utils`)
 //! deterministic fault-injecting [`FakeRunnerBackend`].
 
+use std::collections::BTreeSet;
 #[cfg(any(test, feature = "test-utils"))]
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -66,6 +67,9 @@ pub struct CreateInstanceRequest {
     /// JSON), once it has. Backends whose runners push their result decode it on `observe`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_result: Option<String>,
+    /// The hosts the attempt may reach besides those every attempt may.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub extra_hosts: BTreeSet<String>,
 }
 
 /// Handle identifying an ephemeral runner instance managed by a [`RunnerBackend`].

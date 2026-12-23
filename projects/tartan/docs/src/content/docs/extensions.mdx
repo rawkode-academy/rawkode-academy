@@ -163,19 +163,33 @@ A push is queued only if the call succeeds. Its outcome reaches `on-event` once 
 
 ## Gates
 
-An extension can decide whether refs of its repository may move. It lists the gate in its manifest and answers through the `gate` export:
+An extension can decide whether refs of its repository may move, and whether a CI run may start in an environment. It lists the gates in its manifest and answers through the `gate` export:
 
 ```json
 {
-  "gates": ["ref.update"]
+  "gates": ["ref.update", "ci.start"]
 }
 ```
 
-The forge asks before it takes a push, and before it runs a branch update that another extension asked for. The input lists every ref with its old and new commit, and says whether it is a push or an update. The context holds who is asking and their rights. A gate may read its own database and the repository's refs but change nothing.
+### Moving refs
+
+For `ref.update`, the forge asks before it takes a push, and before it runs a branch update that another extension asked for. The input lists every ref with its old and new commit, and says whether it is a push or an update. The context holds who is asking and their rights. A gate may read its own database and the repository's refs but change nothing.
 
 If one extension answers `veto`, none of the push lands and `git push` shows the message beside each ref. If an extension fails or runs out of time, the push is refused too. Only people who administer the forge may push past a gate that fails, because the configuration that installs it lives in the repository.
 
 Moves the operator makes with the Git host's own credential, and imports, are not gated.
+
+### Starting runs
+
+For `ci.start`, the forge asks before it starts a run whose pipeline names an `environment`. The input holds `environment`, `run_id`, `attempt_id`, `attempt`, `project`, `pipeline`, `ref`, `sha`, `requested_by` for a repeated run, and `in_flight`: the runs that started in that environment and have not ended. Only extensions installed on the repository itself are asked.
+
+| Verdict | Does |
+| --- | --- |
+| `allow` | The run starts, if every gate allows it. `annotations` may be `{"hosts": ["api.example.com"]}`, up to 50 hosts the run may reach besides those every run may |
+| `advise` | The run waits, showing the message, and the forge asks again |
+| `veto` | The run is cancelled with the message |
+
+A run also waits when a gate fails and when no extension lists this gate. [Environments](/environments/) is built on it.
 
 ## Listing and calling installations
 

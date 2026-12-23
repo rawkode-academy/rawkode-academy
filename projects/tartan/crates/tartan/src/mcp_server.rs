@@ -2282,6 +2282,7 @@ mod tests {
                 image: None,
                 ci_pipelines: vec![],
                 ci_refs: Default::default(),
+                ci_environments: Default::default(),
                 sha: TEST_HEAD.into(),
                 open_issues: 0,
                 installations: vec![InstallationInfo {
@@ -2305,6 +2306,7 @@ mod tests {
                     image: None,
                     ci_pipelines: vec![],
                     ci_refs: Default::default(),
+                    ci_environments: Default::default(),
                     sha: TEST_HEAD.into(),
                     open_issues: 2,
                     installations: vec![InstallationInfo {
@@ -2324,6 +2326,7 @@ mod tests {
                     image: None,
                     ci_pipelines: vec![],
                     ci_refs: Default::default(),
+                    ci_environments: Default::default(),
                     sha: TEST_HEAD.into(),
                     open_issues: 0,
                     installations: vec![],

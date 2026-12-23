@@ -367,7 +367,10 @@ world extension {
   export on-event: func(e: event) -> result<_, error>;
   export on-timer: func(key: string) -> result<_, error>;
   // A decision the manifest lists in `gates`. `ref.update`: whether refs may move, with `input`
-  // {changes: [{ref, old, new}], via: {kind: "push"} | {kind: "update", extension}}. Read-only.
+  // {changes: [{ref, old, new}], via: {kind: "push"} | {kind: "update", extension}}. `ci.start`:
+  // whether a CI run may start in the environment its pipeline names, with `input` {environment,
+  // run_id, attempt_id, attempt, project, pipeline, ref, sha, requested_by, in_flight}; `advise`
+  // makes it wait, and the annotations of `allow` may be {hosts: [...]}. Read-only.
   export gate: func(point: string, input: json, ctx: slot-context) -> result<gate-decision, error>;
   export echo: func(e: event, input: json) -> result<list<string>, error>;
   // Renders a contribution: `renderer` is the `render` name its manifest entry

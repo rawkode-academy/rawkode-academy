@@ -5,7 +5,7 @@
 //! validation, bounded report storage in `Services::objects`, 4-way stale-success fencing on
 //! advisory checks, and `Repo` event-log cursor reconciliation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
@@ -36,6 +36,8 @@ use crate::event_log::{
     self, EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent,
 };
 use crate::outbox::{Flush, Outbox, SubscriberSource};
+use crate::ref_gates::GatedRepo;
+use crate::run_gates::{GatedRun, RunGateReply, RunStart, ask_run_gates};
 use crate::services::services;
 use crate::sql::{
     integer, now_ms, optional_integer, optional_text, param_integer, param_optional_text,
@@ -51,6 +53,8 @@ const LEASE_TTL_MS: i64 = 300_000;
 const LEASE_RENEW_MARGIN_MS: i64 = 120_000;
 /// Reconciliation poll interval when active CI attempts exist (5 seconds).
 const RECONCILE_POLL_MS: i64 = 5_000;
+/// How often it asks again whether a run may start in its environment, when nothing else runs.
+const HELD_POLL_MS: i64 = 30_000;
 /// Maximum retry attempts for pending OCI image promotions before stopping automatic retries.
 const MAX_PROMOTION_RETRIES: i64 = 20;
 /// Where an event's data names the project it concerns.
@@ -70,6 +74,8 @@ const DEFAULT_PIPELINE_NAME: &str = "default";
 #[derive(Default)]
 struct Pipelines {
     names: Vec<String>,
+    /// The environment of each pipeline that names one.
+    environments: BTreeMap<String, String>,
     /// The globs of the refs a pipeline runs for; one that is not here runs for all.
     refs: BTreeMap<String, Vec<String>>,
 }
@@ -81,6 +87,7 @@ impl Pipelines {
         names.dedup();
         Self {
             names,
+            environments: project.ci_environments,
             refs: project.ci_refs,
         }
     }
@@ -88,6 +95,7 @@ impl Pipelines {
     fn fallback() -> Self {
         Self {
             names: FALLBACK_PIPELINES.iter().map(|p| (*p).to_owned()).collect(),
+            environments: BTreeMap::new(),
             refs: BTreeMap::new(),
         }
     }
@@ -378,6 +386,12 @@ pub struct CiAttemptView {
     /// Dispatch timestamp in milliseconds since Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatched_at_ms: Option<i64>,
+    /// The environment the attempt waits for, or was allowed to start in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    /// Who asked for the attempt, if it is not the run's first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
     /// Completion timestamp in milliseconds since Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at_ms: Option<i64>,
@@ -699,6 +713,9 @@ pub struct JobIdentity {
     pub ref_name: String,
     /// The commit the job runs.
     pub sha: String,
+    /// The environment an extension let the attempt start in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
     /// What started the run.
     pub event: String,
     /// CI run id.
@@ -881,6 +898,9 @@ impl Actor for CiLedger {
         )
         .await?;
         add_column(ctx.sql(), "ci_attempts", "runner_log_read_at_ms", "INTEGER").await?;
+        for column in ["environment", "extra_hosts", "requested_by"] {
+            add_column(ctx.sql(), "ci_attempts", column, "TEXT").await?;
+        }
         add_column(
             ctx.sql(),
             "ci_attempts",
@@ -943,6 +963,34 @@ struct ActiveAttemptRow {
     events_seq: i64,
     /// When the forge last read the runner's log while the attempt was silent.
     runner_log_read_at_ms: Option<i64>,
+    /// The hosts it may reach besides those every attempt may, once it was allowed to start.
+    extra_hosts: BTreeSet<String>,
+    /// Who asked for it, if it is not the run's first.
+    requested_by: Option<String>,
+}
+
+/// What an attempt starts with, from the extensions that decide about its environment. Empty for
+/// a pipeline without one.
+#[derive(Clone, Debug, Default)]
+struct Clearance {
+    environment: Option<String>,
+    hosts: BTreeSet<String>,
+}
+
+/// Whether a queued attempt may start now.
+enum Cleared {
+    Yes(Clearance),
+    /// It stays queued, and shows why.
+    Waits(String),
+    Never(String),
+}
+
+/// What [`CiLedger::dispatch_queued`] did.
+#[derive(Clone, Copy, Debug, Default)]
+struct Dispatched {
+    started: u32,
+    /// Attempts an environment holds, which nothing in the ledger moves on.
+    held: u32,
 }
 
 impl CiLedger {
@@ -983,6 +1031,11 @@ impl CiLedger {
     }
 
     async fn has_active_attempts(&self, ctx: &Ctx<Self>) -> Result<bool> {
+        self.has_more_to_do(ctx, 0).await
+    }
+
+    /// Whether the ledger has more to follow up than `held` attempts.
+    async fn has_more_to_do(&self, ctx: &Ctx<Self>, held: u32) -> Result<bool> {
         let rows = ctx
             .sql()
             .query(
@@ -992,11 +1045,14 @@ impl CiLedger {
                  SELECT 1 FROM ci_pending_reaps
                  UNION ALL
                  SELECT 1 FROM ci_pending_promotions WHERE attempts < ?
-                 LIMIT 1",
-                Some(vec![param_integer(MAX_PROMOTION_RETRIES)]),
+                 LIMIT ?",
+                Some(vec![
+                    param_integer(MAX_PROMOTION_RETRIES),
+                    param_integer(i64::from(held) + 1),
+                ]),
             )
             .await?;
-        Ok(!rows.rows.is_empty())
+        Ok(rows.rows.len() > usize::try_from(held)?)
     }
 
     async fn cancel_reconcile_schedule(&self, ctx: &Ctx<Self>) {
@@ -1098,7 +1154,7 @@ impl CiLedger {
                 "SELECT attempt_id, run_id, repo_id, attempt_number, state,
                         lease_expires_at_ms, instance_id, exit_code, report_object_key,
                         report_sha256, summary, failure_reason, dispatched_at_ms,
-                        completed_at_ms, created_at_ms, updated_at_ms
+                        completed_at_ms, created_at_ms, updated_at_ms, environment, requested_by
                  FROM ci_attempts WHERE run_id = ? ORDER BY attempt_number DESC",
                 Some(vec![param_text(run_id)]),
             )
@@ -1182,7 +1238,8 @@ impl CiLedger {
                         r.trigger_kind, r.ref_name, r.head_sha, r.base_sha, r.no_base_reason,
                         r.project_name, r.project_root, r.pipeline_name,
                         r.runner_image, r.cuenv_pin, r.trust_tier, r.deadline_secs,
-                        a.failure_reason, a.runner_result, a.events_seq, a.runner_log_read_at_ms
+                        a.failure_reason, a.runner_result, a.events_seq, a.runner_log_read_at_ms,
+                        a.extra_hosts, a.requested_by
                  FROM ci_attempts a
                  JOIN ci_runs r ON r.run_id = a.run_id
                  WHERE a.state = ?
@@ -1216,6 +1273,11 @@ impl CiLedger {
                 runner_result: optional_text(row, 20)?,
                 events_seq: integer(row, 21)?,
                 runner_log_read_at_ms: optional_integer(row, 22)?,
+                extra_hosts: optional_text(row, 23)?
+                    .map(|hosts| serde_json::from_str(&hosts))
+                    .transpose()?
+                    .unwrap_or_default(),
+                requested_by: optional_text(row, 24)?,
             });
         }
         Ok(out)
@@ -2339,21 +2401,31 @@ impl CiLedger {
         Ok(completed)
     }
 
-    async fn dispatch_queued(&self, ctx: &Ctx<Self>) -> Result<u32> {
+    async fn dispatch_queued(&self, ctx: &Ctx<Self>) -> Result<Dispatched> {
         let backend = services()?.ci_runner.clone();
+        let mut dispatched = Dispatched::default();
         if backend.name() == "disabled" {
-            return Ok(0);
+            return Ok(dispatched);
         }
         let Ok(client) = ctx.client() else {
-            return Ok(0);
+            return Ok(dispatched);
         };
         let control = ci_control_handle(&client)?;
         let attempts = self.load_attempts_by_state(ctx, "queued").await?;
-        let mut dispatched = 0_u32;
-        let native = if attempts.iter().any(|a| a.trigger_kind == "push") {
-            self.native_pipelines(ctx, &client).await
-        } else {
-            None
+        if attempts.is_empty() {
+            return Ok(dispatched);
+        }
+        let native = match self.native_pipelines(ctx, &client).await {
+            Ok(native) => native,
+            Err(error) => {
+                // Without them nobody knows which environment a run is for.
+                tracing::warn!(
+                    repo_id = %self.repo_id,
+                    %error,
+                    "the repository did not list its pipelines; its CI waits for the next reconcile"
+                );
+                return Ok(dispatched);
+            }
         };
 
         for attempt in attempts {
@@ -2361,7 +2433,7 @@ impl CiLedger {
                 && let Some(native) = &native
                 && !native
                     .get(&attempt.project_name)
-                    .is_some_and(|pipelines| pipelines.contains(&attempt.pipeline_name))
+                    .is_some_and(|pipelines| pipelines.names.contains(&attempt.pipeline_name))
             {
                 // Queued before pushes ran only the `tartan` pipelines: never start it.
                 self.commit_attempt_outcome(
@@ -2381,10 +2453,36 @@ impl CiLedger {
                 .await?;
                 continue;
             }
+            let environment = native
+                .as_ref()
+                .and_then(|native| native.get(&attempt.project_name))
+                .and_then(|pipelines| pipelines.environments.get(&attempt.pipeline_name));
+            let clearance = match self.clear(ctx, &attempt, environment).await? {
+                Cleared::Yes(clearance) => clearance,
+                Cleared::Waits(reason) => {
+                    self.record_hold(ctx, &attempt, environment, reason).await?;
+                    dispatched.held += 1;
+                    continue;
+                }
+                Cleared::Never(reason) => {
+                    self.commit_attempt_outcome(
+                        ctx,
+                        &attempt,
+                        AttemptOutcome::Cancelled { reason },
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    continue;
+                }
+            };
             // Before the slot, so that nothing is held while the repository can't answer.
-            let Some(req) = self.build_create_request(ctx, &attempt).await else {
+            let Some(mut req) = self.build_create_request(ctx, &attempt).await else {
                 break;
             };
+            req.extra_hosts.clone_from(&clearance.hosts);
             let slot = control
                 .send(AcquireCiSlot {
                     repo_id: self.repo_id.clone(),
@@ -2406,14 +2504,14 @@ impl CiLedger {
             // PERSIST-BEFORE-CREATE: commit `state = 'dispatching'`, `lease_token`, and
             // `lease_expires_at_ms` BEFORE invoking `backend.create`.
             let committed = self
-                .mark_attempt_dispatching(ctx, &attempt, expires_at_ms)
+                .mark_attempt_dispatching(ctx, &attempt, expires_at_ms, clearance)
                 .await?;
             if !committed {
                 // Attempt was concurrently superseded or cancelled before dispatch commit.
                 self.release_slot(ctx, &attempt.lease_token).await;
                 continue;
             }
-            dispatched += 1;
+            dispatched.started += 1;
 
             let creating = std::time::Instant::now();
             let created = backend.create(&req).await;
@@ -2486,21 +2584,146 @@ impl CiLedger {
         Ok(dispatched)
     }
 
+    /// Whether `attempt` may start, and with what, in the environment its pipeline names.
+    async fn clear(
+        &self,
+        ctx: &Ctx<Self>,
+        attempt: &ActiveAttemptRow,
+        environment: Option<&String>,
+    ) -> Result<Cleared> {
+        let Some(environment) = environment else {
+            return Ok(Cleared::Yes(Clearance::default()));
+        };
+        if attempt.trust_tier == UNTRUSTED_TIER {
+            return Ok(Cleared::Never(format!(
+                "a run of untrusted work can't use {environment}"
+            )));
+        }
+        // A manual dispatch names its own ref and commit.
+        if attempt.trigger_kind != "push" {
+            return Ok(Cleared::Never(format!(
+                "only a run that a push started can use {environment}"
+            )));
+        }
+        let start = RunStart {
+            environment: environment.clone(),
+            run: GatedRun {
+                run_id: attempt.run_id.clone(),
+                attempt_id: attempt.attempt_id.clone(),
+                project: attempt.project_name.clone(),
+                pipeline: attempt.pipeline_name.clone(),
+                ref_name: attempt.ref_name.clone(),
+                sha: attempt.head_sha.clone(),
+            },
+            attempt: attempt.attempt_number,
+            requested_by: attempt.requested_by.clone(),
+            in_flight: self.in_flight(ctx, environment).await?,
+        };
+        let repo = GatedRepo {
+            id: &self.repo_id,
+            pool: self.pool(ctx),
+        };
+        let answer = ask_run_gates(&ctx.client()?, &repo, &start).await;
+        Ok(match answer {
+            Ok(RunGateReply::Allow { hosts }) => Cleared::Yes(Clearance {
+                environment: Some(start.environment),
+                hosts,
+            }),
+            Ok(RunGateReply::Hold(reason)) => Cleared::Waits(reason),
+            Ok(RunGateReply::Refuse(reason)) => Cleared::Never(reason),
+            Err(error) => {
+                tracing::warn!(
+                    repo_id = %self.repo_id,
+                    attempt_id = %attempt.attempt_id,
+                    %error,
+                    "could not ask who may start a run"
+                );
+                Cleared::Waits(format!("{environment} could not be checked"))
+            }
+        })
+    }
+
+    /// The attempts that started in `environment` and have not ended.
+    async fn in_flight(&self, ctx: &Ctx<Self>, environment: &str) -> Result<Vec<GatedRun>> {
+        let rows = ctx
+            .sql()
+            .query(
+                "SELECT a.run_id, a.attempt_id, r.project_name, r.pipeline_name, r.ref_name,
+                        r.head_sha
+                 FROM ci_attempts a JOIN ci_runs r ON r.run_id = a.run_id
+                 WHERE a.state IN ('dispatching', 'running', 'cancelling') AND a.environment = ?
+                 ORDER BY a.created_at_ms, a.attempt_id",
+                Some(vec![param_text(environment)]),
+            )
+            .await?;
+        rows.rows
+            .iter()
+            .map(|row| {
+                Ok(GatedRun {
+                    run_id: text(row, 0)?,
+                    attempt_id: text(row, 1)?,
+                    project: text(row, 2)?,
+                    pipeline: text(row, 3)?,
+                    ref_name: text(row, 4)?,
+                    sha: text(row, 5)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Shows on a queued attempt what it waits for. Says nothing when that is shown already.
+    async fn record_hold(
+        &self,
+        ctx: &Ctx<Self>,
+        attempt: &ActiveAttemptRow,
+        environment: Option<&String>,
+        reason: String,
+    ) -> Result<()> {
+        let source = self.source();
+        let attempt_id = attempt.attempt_id.clone();
+        let run_id = attempt.run_id.clone();
+        let environment = environment.cloned();
+        let changed = crate::sql::run_tx(ctx.sql(), "record_ci_hold", move |tx| async move {
+            let updated = tx
+                .execute(
+                    "UPDATE ci_attempts SET environment = ?1, summary = ?2, updated_at_ms = ?3
+                     WHERE attempt_id = ?4 AND state = 'queued'
+                       AND (environment IS NOT ?1 OR summary IS NOT ?2)",
+                    Some(vec![
+                        param_optional_text(environment.clone()),
+                        param_text(reason.as_str()),
+                        param_integer(now_ms()),
+                        param_text(attempt_id.as_str()),
+                    ]),
+                )
+                .await?;
+            if updated.changes == 1 {
+                Self::append_run_snapshot(&tx, &source, &run_id).await?;
+            }
+            Ok(updated.changes == 1)
+        })
+        .await?;
+        if changed {
+            self.outbox.flush_later(ctx, SubscriberSource::Forge);
+        }
+        Ok(())
+    }
+
     /// Each discovered project's Tartan pipelines, or `None` when the repository has no
-    /// discovered projects (pushes then run [`FALLBACK_PIPELINES`]) or they can't be read.
+    /// discovered projects (pushes then run [`FALLBACK_PIPELINES`]).
     async fn native_pipelines(
         &self,
         ctx: &Ctx<Self>,
         client: &rivetkit::client::Client,
-    ) -> Option<BTreeMap<String, Vec<String>>> {
-        let repo = repo_handle(client, &self.repo_id, self.pool(ctx)).ok()?;
-        let projects = repo.send(ListProjects {}).await.ok()?;
-        (!projects.is_empty()).then(|| {
+    ) -> Result<Option<BTreeMap<String, Pipelines>>> {
+        let repo = repo_handle(client, &self.repo_id, self.pool(ctx))?;
+        let projects = repo.send(ListProjects {}).await?;
+        Ok((!projects.is_empty()).then(|| {
             projects
                 .into_iter()
-                .map(|p| (p.name.clone(), Pipelines::of(p).names))
+                .map(|p| (p.name.clone(), Pipelines::of(p)))
                 .collect()
-        })
+        }))
     }
 
     /// Where a runner clones the repository from. A repository has no address but its path, so
@@ -2551,6 +2774,7 @@ impl CiLedger {
             lease_token: attempt.lease_token.clone(),
             pool: self.pool(ctx),
             runner_result: attempt.runner_result.clone(),
+            extra_hosts: attempt.extra_hosts.clone(),
         })
     }
 
@@ -2559,6 +2783,7 @@ impl CiLedger {
         ctx: &Ctx<Self>,
         attempt: &ActiveAttemptRow,
         lease_expires_at_ms: i64,
+        clearance: Clearance,
     ) -> Result<bool> {
         let source = self.source();
         let repo_id = self.repo_id.clone();
@@ -2573,12 +2798,18 @@ impl CiLedger {
                     .execute(
                         "UPDATE ci_attempts
                              SET state = 'dispatching', lease_expires_at_ms = ?,
-                                 dispatched_at_ms = ?, updated_at_ms = ?
+                                 dispatched_at_ms = ?, updated_at_ms = ?, environment = ?,
+                                 extra_hosts = ?, summary = NULL
                              WHERE attempt_id = ? AND state = 'queued' AND lease_token = ?",
                         Some(vec![
                             param_integer(lease_expires_at_ms),
                             param_integer(now),
                             param_integer(now),
+                            param_optional_text(clearance.environment.clone()),
+                            param_optional_text(
+                                (!clearance.hosts.is_empty())
+                                    .then(|| json!(clearance.hosts).to_string()),
+                            ),
                             param_text(attempt.attempt_id.as_str()),
                             param_text(attempt.lease_token.as_str()),
                         ]),
@@ -3259,15 +3490,25 @@ impl CiLedger {
         summary.dispatching_reconciled = self.reconcile_dispatching(ctx).await?;
         summary.cancelling_reconciled = self.reconcile_cancelling(ctx).await?;
         summary.running_completed = self.reconcile_running(ctx).await?;
-        summary.queued_dispatched = self.dispatch_queued(ctx).await?;
+        let dispatched = self.dispatch_queued(ctx).await?;
+        summary.queued_dispatched = dispatched.started;
 
         if self.has_active_attempts(ctx).await.unwrap_or(false)
             && services()
                 .ok()
                 .is_some_and(|s| s.ci_runner.name() != "disabled")
         {
+            let poll = if self
+                .has_more_to_do(ctx, dispatched.held)
+                .await
+                .unwrap_or(true)
+            {
+                RECONCILE_POLL_MS
+            } else {
+                HELD_POLL_MS
+            };
             let _ = self
-                .ensure_reconcile_at(ctx, now_ms().saturating_add(RECONCILE_POLL_MS))
+                .ensure_reconcile_at(ctx, now_ms().saturating_add(poll))
                 .await;
         } else {
             self.cancel_reconcile_schedule(ctx).await;
@@ -3694,8 +3935,9 @@ impl Handler<RerunCiRun> for CiLedger {
                     tx.execute(
                         "INSERT INTO ci_attempts (
                             attempt_id, run_id, repo_id, attempt_number, state,
-                            lease_token, lease_expires_at_ms, created_at_ms, updated_at_ms
-                         ) VALUES (?, ?, ?, ?, 'queued', ?, 0, ?, ?)",
+                            lease_token, lease_expires_at_ms, created_at_ms, updated_at_ms,
+                            requested_by
+                         ) VALUES (?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?)",
                         Some(vec![
                             param_text(attempt_id.as_str()),
                             param_text(run_id.as_str()),
@@ -3704,6 +3946,7 @@ impl Handler<RerunCiRun> for CiLedger {
                             param_text(lease_token.as_str()),
                             param_integer(now),
                             param_integer(now),
+                            param_text(requested_by.as_str()),
                         ]),
                     )
                     .await?;
@@ -3922,7 +4165,8 @@ impl Handler<IdentifyAttempt> for CiLedger {
                 .query(
                     "SELECT a.lease_token, a.state, COALESCE(a.dispatched_at_ms, a.created_at_ms),
                             r.deadline_secs, r.trust_tier, r.trigger_kind, r.project_name,
-                            r.project_root, r.pipeline_name, r.ref_name, r.head_sha, r.run_id
+                            r.project_root, r.pipeline_name, r.ref_name, r.head_sha, r.run_id,
+                            a.environment
                      FROM ci_attempts a JOIN ci_runs r ON r.run_id = a.run_id
                      WHERE a.attempt_id = ? AND a.repo_id = ?",
                     Some(vec![
@@ -3967,6 +4211,7 @@ impl Handler<IdentifyAttempt> for CiLedger {
                 pipeline: text(row, 8)?,
                 ref_name: text(row, 9)?,
                 sha: text(row, 10)?,
+                environment: optional_text(row, 12)?,
                 event,
                 run_id: text(row, 11)?,
                 attempt_id: action.attempt_id,
@@ -4449,6 +4694,8 @@ fn row_to_attempt_view(row: &[rivetkit::ColumnValue]) -> Result<CiAttemptView> {
         completed_at_ms: optional_integer(row, 13)?,
         created_at_ms: integer(row, 14)?,
         updated_at_ms: integer(row, 15)?,
+        environment: optional_text(row, 16)?,
+        requested_by: optional_text(row, 17)?,
     })
 }
 
@@ -4530,6 +4777,7 @@ mod tests {
     #[test]
     fn a_push_runs_the_pipelines_its_ref_triggers() {
         let pipelines = Pipelines {
+            environments: BTreeMap::new(),
             names: vec!["image".into(), "release".into(), "test".into()],
             refs: BTreeMap::from([
                 ("image".into(), vec!["refs/heads/main".into()]),
@@ -4564,6 +4812,8 @@ mod tests {
     #[test]
     fn attempt_view_never_serializes_lease_token() {
         let view = CiAttemptView {
+            environment: None,
+            requested_by: None,
             attempt_id: "att_1".to_owned(),
             run_id: "run_1".to_owned(),
             repo_id: "repo_1".to_owned(),

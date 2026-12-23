@@ -1097,6 +1097,7 @@ mod tests {
             pipeline: "x:ref:refs/heads/main".into(),
             ref_name: "refs/heads/topic".into(),
             sha: "a".repeat(40),
+            environment: Some("production".into()),
             event: "push".into(),
             run_id: "run_1".into(),
             attempt_id: "att_1".into(),
@@ -1122,6 +1123,7 @@ mod tests {
         assert_eq!(claims["ref"], "refs/heads/topic");
         assert_eq!(claims["repository_id"], "repo_1");
         assert_eq!(claims["project_root"], "projects/web");
+        assert_eq!(claims["environment"], "production");
         assert_eq!(claims["event"], "push");
         assert!(source.job_token(&job, " ").is_err());
     }

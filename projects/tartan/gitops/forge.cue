@@ -41,6 +41,7 @@ modules: [
 	"tartan.rawkode.academy/cuenv-build@v0.5.2",
 	"tartan.rawkode.academy/cuenv-build@v0.5.3",
 	"tartan.rawkode.academy/cuenv-build@v0.6.0",
+	"tartan.rawkode.academy/cuenv-build@v0.6.1",
 	"tartan.rawkode.academy/pulls@v0.1.0",
 	"tartan.rawkode.academy/pulls@v0.2.0",
 	"tartan.rawkode.academy/pulls@v0.3.0",
@@ -55,6 +56,7 @@ modules: [
 	"tartan.rawkode.academy/mirrors@v0.1.2",
 	"tartan.rawkode.academy/mirrors@v0.1.3",
 	"tartan.rawkode.academy/mirrors@v0.2.0",
+	"tartan.rawkode.academy/environments@v0.1.0",
 	"github.com/cuenv/cuenv@v0.86.0",
 	"github.com/cuenv/cuenv@v0.92.0",
 ]

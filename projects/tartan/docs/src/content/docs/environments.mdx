@@ -1,0 +1,78 @@
+---
+title: Environments
+description: Decide in tartan.cue which branches may deploy to production, who approves a deploy, what it may reach, and see what is live.
+sidebar:
+  order: 9.48
+---
+
+Environments (`environments.tartan.rawkode.academy`) guards the places a repository deploys to. A cuenv pipeline that names an `environment` starts only when the repository's rules let it, and services such as Infisical can hand their production secrets to exactly those runs.
+
+## Install it
+
+Name the environment on the pipeline, in the project's `env.cue`:
+
+```cue
+ci: pipelines: deploy: {
+	providers:   ["tartan"]
+	environment: "production"
+	when: branch: "main"
+	tasks: [tasks.deploy]
+}
+```
+
+Then add the rules to the repository's own `tartan.cue`. They cover every project in it, so don't install Environments on a project. The operator must publish the module and list it in the forge's `modules`.
+
+```cue
+package tartan
+
+extensions: "environments.tartan.rawkode.academy": {
+	version: "0.1.0"
+	settings: environments: {
+		production: hosts: ["api.cloudflare.com"]
+		infrastructure: approval: true
+		"infrastructure-plan": branches: ["*"]
+	}
+}
+```
+
+| Setting | Default | Does |
+| --- | --- | --- |
+| `branches` | `["main"]` | The branches whose runs may use the environment. An entry is a branch, or the start of some followed by `*`. Tags and commits from other repositories never may |
+| `approval` | `false` | Whether a person has to approve each run first |
+| `hosts` | none | The hosts its runs may reach besides those every run may: full domain names, or `*.` and one |
+
+Both the rules and the pipeline's `environment` are read from the default branch. A branch can't give itself an environment by changing either.
+
+## What happens to a run
+
+- **It starts** when the rules allow it. It then reaches the environment's `hosts`, and [its identity](/ci/#signing-in-from-a-job) carries an `environment` claim.
+- **It waits**, and its build says why, while it needs an approval or while an earlier run of the same pipeline is still in the environment. Two deploys of one pipeline never overlap, so an older commit can't land on top of a newer one. The forge asks again at least every 30 seconds.
+- **It is cancelled** when its branch may not use the environment, when `tartan.cue` doesn't have the environment, or when somebody rejects it.
+
+A newer push to the same branch replaces a run that still waits.
+
+Without this extension, or while it can't answer, a pipeline that names an environment waits. It never starts by default. A [manual dispatch](/ci/#http-api) can't use an environment, because it names its own ref and commit.
+
+## The Environments tab
+
+Each environment shows its rules, the runs that wait, what is live (the last run of each pipeline that passed) and its history, with who approved or repeated each run.
+
+People with write access, or the `environments.approve` [permission](/access/), see **Approve** and **Reject** on a run that waits for approval. Only a signed-in person can decide. An access token or an agent can't, even one with every right.
+
+The `list` tool answers the same to people and agents with `builds.read`.
+
+## Roll back
+
+Run the deploy of the earlier commit again: `POST <repo>/-/ci/runs/<run_id>/rerun`, or the `rerun_ci_run` tool. It checks out that commit, passes the same rules and becomes what is live. The next push to the branch deploys as usual.
+
+This needs `builds.run`, so whoever holds it can put an earlier commit back in an environment that needs no approval.
+
+## Trust an environment elsewhere
+
+A service that accepts [the job's token](/ci/#signing-in-from-a-job) should check these claims together:
+
+- `repository_id`, which no other repository can have
+- `environment`, which the forge adds only after the rules let the run start
+- `ref`, when only one branch may use the environment
+
+The environment is as strong as the rules in `tartan.cue`. Whoever can change the default branch can change them, so [protect it](/pulls/).

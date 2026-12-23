@@ -35,6 +35,7 @@ pub mod proof_cache;
 mod ref_gates;
 mod remotes;
 mod rollup;
+mod run_gates;
 mod services;
 mod slug;
 mod sql;
@@ -123,6 +124,7 @@ pub use crate::remotes::{
     KeyOwner, NoRemotes, PushMode, PushOutcome, PushReport, RefusedRef, RemotePush, Remotes,
 };
 pub use crate::rollup::{PushOpenIssues, ReportOpenIssues};
+pub use crate::run_gates::{GateRun, GatedRun, RunGateReply, RunStart};
 pub use crate::services::{
     BrowseReply, GitHost, IdentityLimits, Services, git_host_browse, git_host_changed_paths,
     git_host_conflicts, git_host_forwarding_token, git_host_jj_commits, git_host_local_objects,

@@ -80,6 +80,15 @@ pub struct GatedRepo<'a> {
 
 /// The repository's installations that gate ref updates.
 pub async fn ref_gates(client: &Client, repo_id: &str) -> Result<Vec<InstallationInfo>> {
+    gates_at(client, repo_id, GatePoint::RefUpdate).await
+}
+
+/// The repository's installations whose manifest lists `point` in `gates`.
+pub(crate) async fn gates_at(
+    client: &Client,
+    repo_id: &str,
+    point: GatePoint,
+) -> Result<Vec<InstallationInfo>> {
     let installed = existing_repo_handle(client, repo_id)?
         .send(ListInstallations::default())
         .await?;
@@ -93,12 +102,7 @@ pub async fn ref_gates(client: &Client, repo_id: &str) -> Result<Vec<Installatio
                 &installation.digest,
             )
             .await?;
-        if loaded
-            .package
-            .manifest
-            .gates
-            .contains(&GatePoint::RefUpdate)
-        {
+        if loaded.package.manifest.gates.contains(&point) {
             gates.push(installation);
         }
     }

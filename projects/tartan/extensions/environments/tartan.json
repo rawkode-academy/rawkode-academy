@@ -1,0 +1,156 @@
+{
+	"schema": 1,
+	"id": "environments.tartan.rawkode.academy",
+	"name": "Environments",
+	"description": "Which branches may deploy where, who approves it, and what is live in each environment.",
+	"version": "0.1.0",
+	"api": "tartan:ext@0.2.0",
+	"runtime": "wasm",
+	"requires": [],
+	"storage": {
+		"scope": "repo",
+		"migrations": [
+			"migrations/0001_environments.sql"
+		]
+	},
+	"subscribe": [
+		{
+			"event": "ci.run.updated",
+			"history": true
+		}
+	],
+	"gates": [
+		"ci.start"
+	],
+	"permissions": {},
+	"access": {
+		"approve": {
+			"description": "Approve and reject runs that wait for an environment"
+		}
+	},
+	"contributes": {
+		"pages": [
+			{
+				"id": "environments",
+				"route": "",
+				"title": "Environments",
+				"render": "environments"
+			}
+		],
+		"slots": [
+			{
+				"slot": "repo.tab",
+				"id": "environments-tab",
+				"page": "environments",
+				"icon": "play",
+				"right": "write",
+				"allow": [
+					"builds.read",
+					"approve"
+				]
+			}
+		],
+		"actions": [
+			{
+				"id": "approve",
+				"right": "write",
+				"allow": [
+					"approve"
+				],
+				"description": "Let a run that waits for approval start in its environment.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"attempt": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 64
+						}
+					},
+					"required": [
+						"attempt"
+					]
+				},
+				"invalidates": [
+					"environments-tab"
+				]
+			},
+			{
+				"id": "reject",
+				"right": "write",
+				"allow": [
+					"approve"
+				],
+				"description": "Cancel a run that waits for approval.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"attempt": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 64
+						}
+					},
+					"required": [
+						"attempt"
+					]
+				},
+				"invalidates": [
+					"environments-tab"
+				]
+			}
+		],
+		"tools": [
+			{
+				"name": "list",
+				"access": "write",
+				"allow": [
+					"builds.read"
+				],
+				"description": "Get the repository's environments and their rules, and the newest runs in them with each run's state, commit and who approved it. Name an environment to also get what is live there: the last run of each pipeline that passed.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"environment": {
+							"type": "string",
+							"maxLength": 63
+						},
+						"limit": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 100
+						}
+					}
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"environments": {
+							"type": "object"
+						},
+						"live": {
+							"type": "array",
+							"items": {
+								"type": "object"
+							}
+						},
+						"runs": {
+							"type": "array",
+							"items": {
+								"type": "object"
+							}
+						}
+					},
+					"required": [
+						"environments",
+						"live",
+						"runs"
+					]
+				}
+			}
+		]
+	}
+}

@@ -55,6 +55,13 @@ pub struct Attempt {
     pub updated_at_ms: i64,
 }
 
+impl Attempt {
+    /// Why a queued attempt has not started, when an environment holds it.
+    fn waits_for(&self) -> Option<&str> {
+        self.summary.as_deref().filter(|_| self.state == "queued")
+    }
+}
+
 /// A run and its attempts, newest first.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Run {
@@ -218,6 +225,9 @@ impl Run {
         if !status(&r.state).active {
             detail.push(duration_ms(r.updated_at_ms - r.created_at_ms));
         }
+        if let Some(waits) = latest.and_then(Attempt::waits_for) {
+            detail.push(first_line(waits, 140));
+        }
         if let Some(reason) = latest
             .and_then(|a| a.failure_reason.as_deref())
             .filter(|s| !s.is_empty())
@@ -250,7 +260,10 @@ impl Run {
             let n = a.attempt_number;
             out.push(Moment {
                 time: u64::try_from(a.created_at_ms).unwrap_or_default(),
-                text: format!("Attempt {n} queued"),
+                text: match a.waits_for() {
+                    Some(waits) => format!("Attempt {n} queued: {waits}"),
+                    None => format!("Attempt {n} queued"),
+                },
                 tone: Some(Tone::Muted),
                 ..Default::default()
             });
@@ -352,6 +365,21 @@ mod tests {
             "Attempt 1 started on instance vpjc259jc5k8c"
         );
         assert_eq!(moments[2].text, "Attempt 1: Passed · ran 10s");
+    }
+
+    #[test]
+    fn a_held_run_says_what_it_waits_for() {
+        let mut run = sample("queued", None);
+        run.attempts[0].dispatched_at_ms = None;
+        run.attempts[0].summary = Some("waits for approval to use production".into());
+        assert_eq!(
+            run.row(1)["detail"],
+            "main · aaaaaaa · waits for approval to use production"
+        );
+        assert_eq!(
+            run.moments()[0].text,
+            "Attempt 1 queued: waits for approval to use production"
+        );
     }
 
     #[test]

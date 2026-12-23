@@ -47,10 +47,13 @@ use tartan_atproto::Mode;
 use tartan_atproto::fetch::{FetchClient, FetchConfig};
 use tartan_atproto::resolver::{ResolverConfig, VerifyingResolver};
 use tartan_config::DirEntry;
-use tartan_config::deployment::{Deployment, ModuleVersion, OidcProvider, Readers};
+use tartan_config::deployment::{
+    CiBackendConfig, CiDeploymentConfig, Deployment, ModuleVersion, OidcProvider, Readers,
+};
 use tartan_config::identity_ref::IdentityRef;
 use tartan_devnet::{Devnet, DevnetConfig, OIDC_CLIENT_SECRET};
 use tartan_extensions::{COMPONENT_FILE, ExtensionPackage, ExtensionRuntime};
+use tartan_forge::ci::RunnerBackend;
 use tartan_forge::{
     Clock, Extensions, GitHost, Services, identity_handle, install_services, register_actors,
 };
@@ -1175,6 +1178,16 @@ pub struct Forge {
     heads: Mutex<HashMap<String, String>>,
 }
 
+/// How a [`Forge`] differs from the plain one.
+#[derive(Default)]
+struct ForgeOptions<'a> {
+    readers: Readers,
+    identity_limits: tartan_forge::IdentityLimits,
+    host: Option<Arc<dyn GitHost>>,
+    mcp_origin: Option<&'a str>,
+    runner: Option<Arc<dyn RunnerBackend>>,
+}
+
 impl Forge {
     /// Starts the engine, the actors and the gateway; `name` keeps this run's forge apart from
     /// earlier runs on the same engine.
@@ -1205,6 +1218,39 @@ impl Forge {
         host: Option<Arc<dyn GitHost>>,
         mcp_origin: Option<&str>,
     ) -> Self {
+        Self::start_as(
+            name,
+            ForgeOptions {
+                readers,
+                identity_limits,
+                host,
+                mcp_origin,
+                runner: None,
+            },
+        )
+        .await
+    }
+
+    /// Starts a forge that runs CI on `runner`.
+    pub async fn start_with_runner(name: &str, runner: Arc<dyn RunnerBackend>) -> Self {
+        Self::start_as(
+            name,
+            ForgeOptions {
+                runner: Some(runner),
+                ..ForgeOptions::default()
+            },
+        )
+        .await
+    }
+
+    async fn start_as(name: &str, options: ForgeOptions<'_>) -> Self {
+        let ForgeOptions {
+            readers,
+            identity_limits,
+            host,
+            mcp_origin,
+            runner,
+        } = options;
         // Warnings show with a failing test's output.
         let _ = tracing_subscriber::fmt()
             .with_env_filter("warn")
@@ -1243,8 +1289,15 @@ impl Forge {
             state_dir: std::env::temp_dir().join(format!("tartan-test-{name}-{nanos}")),
             branch_updater: Arc::new(tartan_forge::NoBranchUpdates),
             remotes: Arc::new(tartan_forge::NoRemotes),
-            ci_runner: Arc::new(tartan_forge::ci::DisabledRunnerBackend),
-            ci_config: None,
+            ci_config: runner.is_some().then(|| CiDeploymentConfig {
+                max_concurrent: 10,
+                default_deadline_secs: 300,
+                allowed_repos: vec!["acme/*".to_owned()],
+                runner_image: Some(format!("runner.test/ci@sha256:{}", "0".repeat(64))),
+                cuenv_pin: None,
+                backend: CiBackendConfig::Disabled,
+            }),
+            ci_runner: runner.unwrap_or_else(|| Arc::new(tartan_forge::ci::DisabledRunnerBackend)),
         })
         .expect("installed once");
         let mut actor_registry = Registry::new();
