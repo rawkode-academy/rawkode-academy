@@ -20,6 +20,7 @@ on:
     - infrastructure/tartan/**
     - infrastructure/tartan/env.cue
     - infrastructure/tartan/infrastructure.cue
+    - infrastructure/tartan/rehearsal.cue
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true

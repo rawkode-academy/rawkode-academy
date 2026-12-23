@@ -22,6 +22,7 @@ on:
     - infrastructure/tartan/**
     - infrastructure/tartan/env.cue
     - infrastructure/tartan/infrastructure.cue
+    - infrastructure/tartan/rehearsal.cue
   workflow_dispatch: {}
 concurrency:
   group: ${{ github.workflow }}

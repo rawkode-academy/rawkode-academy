@@ -165,25 +165,14 @@ tasks: {
 			hermetic: false
 			command:  "sh"
 			args: ["-lc", "\(_toolchain) bun scripts/wrangler-deploy.ts versions upload"]
-			labels: ["infisical"]
 			env: {
 				PATH: _taskPath
-				// Written to Infisical by infrastructure/website-turnstile. The
-				// partnership enquiry form refuses every enquiry without them.
-				TURNSTILE_SITE_KEY: schema.#InfisicalSecret & {
-					projectId:   "6575a392d7a5ef0555ade86b"
-					environment: "production"
-					secretPath:  "/projects/rawkode-academy/website"
-					secretName:  "TURNSTILE_SITE_KEY"
-					apiUrl:      "https://app.infisical.com"
-				}
-				TURNSTILE_SECRET_KEY: schema.#InfisicalSecret & {
-					projectId:   "6575a392d7a5ef0555ade86b"
-					environment: "production"
-					secretPath:  "/projects/rawkode-academy/website"
-					secretName:  "TURNSTILE_SECRET_KEY"
-					apiUrl:      "https://app.infisical.com"
-				}
+				// Pull request jobs never read Infisical (only main can), so a
+				// preview carries Cloudflare's published always-pass Turnstile
+				// test keys. They verify the form's plumbing; the real keys are
+				// checked on the production deploy.
+				TURNSTILE_SITE_KEY:   "1x00000000000000000000AA"
+				TURNSTILE_SECRET_KEY: "1x0000000000000000000000000000000AA"
 			}
 			dependsOn: [_t.build]
 			// A pull-request preview is the pipeline's deliverable, so it must run
