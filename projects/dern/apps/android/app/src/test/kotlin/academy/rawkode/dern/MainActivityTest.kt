@@ -30,6 +30,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeProvider
 import android.view.accessibility.AccessibilityRecord
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getAllSemanticsNodes
@@ -236,6 +237,9 @@ class MainActivityTest {
      * after the next frames, in the merged tree accessibility services see.
      */
     private fun semantics(activity: MainActivity): Set<String> {
+        // Robolectric resets the main looper between classes, which can drop
+        // Compose's pending notification and leave it marked as sent.
+        Snapshot.sendApplyNotifications()
         ShadowLooper.idleMainLooper(100, TimeUnit.MILLISECONDS)
         compose.mainClock.advanceTimeBy(100)
         val content = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ViewGroup
