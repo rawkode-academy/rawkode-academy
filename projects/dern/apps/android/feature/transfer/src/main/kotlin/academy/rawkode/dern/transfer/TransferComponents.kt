@@ -42,7 +42,7 @@ internal fun TransferPage(modifier: Modifier = Modifier, content: @Composable Co
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
         content = content,
     )
