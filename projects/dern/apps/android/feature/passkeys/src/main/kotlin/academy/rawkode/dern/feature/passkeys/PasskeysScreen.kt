@@ -64,6 +64,7 @@ object PasskeysTags {
     const val IMPORT = "passkeys-import"
     const val EXPORT = "passkeys-export"
     const val MESSAGE = "passkeys-message"
+    const val TRANSFER_TEST = "passkeys-transfer-test"
 }
 
 /** The title of the export dialogs, and the system prompt's. */
@@ -81,13 +82,22 @@ const val CXF_PASTE_LABEL = "CXF JSON"
 
 /** The Passkeys screen over [viewModel]. */
 @Composable
-fun PasskeysScreen(viewModel: PasskeysViewModel, modifier: Modifier = Modifier) {
+fun PasskeysScreen(
+    viewModel: PasskeysViewModel,
+    modifier: Modifier = Modifier,
+    onTransferTest: (() -> Unit)? = null,
+) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    PasskeysContent(state = state, actions = viewModel, modifier = modifier)
+    PasskeysContent(state = state, actions = viewModel, onTransferTest = onTransferTest, modifier = modifier)
 }
 
 @Composable
-private fun PasskeysContent(state: PasskeysUiState, actions: PasskeysViewModel, modifier: Modifier) {
+private fun PasskeysContent(
+    state: PasskeysUiState,
+    actions: PasskeysViewModel,
+    onTransferTest: (() -> Unit)?,
+    modifier: Modifier,
+) {
     val snackbars = LocalSnackbarHostState.current
     val message = state.message
     LaunchedEffect(message, snackbars) {
@@ -157,6 +167,19 @@ private fun PasskeysContent(state: PasskeysUiState, actions: PasskeysViewModel, 
                     modifier = Modifier.testTag(PasskeysTags.EXPORT),
                     leading = { RowIcon(DernIcons.Upload) },
                 )
+            }
+        }
+        if (onTransferTest != null) {
+            item {
+                DernGroup(Modifier.padding(top = 20.dp), title = "Temporary test") {
+                    DernRow(
+                        title = "Passkey transfer test",
+                        subtitle = "Checks whether another app will send a passkey. Nothing is imported or saved.",
+                        onClick = onTransferTest,
+                        modifier = Modifier.testTag(PasskeysTags.TRANSFER_TEST),
+                        leading = { RowIcon(DernIcons.Fingerprint) },
+                    )
+                }
             }
         }
     }

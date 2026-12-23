@@ -71,6 +71,7 @@ mod sponsor;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 mod totp;
+mod transfer_test;
 mod unlock_attempts;
 mod vaults;
 mod watchtower;

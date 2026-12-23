@@ -12,6 +12,8 @@ androidx-biometric = "1.1.0"
 androidx-browser = "1.8.0"
 androidx-core = "1.16.0"
 androidx-credentials = "1.5.0"
+# Temporary, for the passkey transfer test.
+androidx-credentials-providerevents = "1.0.0-beta01"
 androidx-fragment = "1.8.5"
 androidx-lifecycle = "2.9.1"
 # The native app's back stack. Its own per-entry ViewModel decorator lives
@@ -46,6 +48,8 @@ androidx-compose-ui-test-manifest = { module = "androidx.compose.ui:ui-test-mani
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "androidx-core" }
 androidx-credentials = { module = "androidx.credentials:credentials", version.ref = "androidx-credentials" }
 androidx-credentials-play-services-auth = { module = "androidx.credentials:credentials-play-services-auth", version.ref = "androidx-credentials" }
+androidx-credentials-providerevents = { module = "androidx.credentials.providerevents:providerevents", version.ref = "androidx-credentials-providerevents" }
+androidx-credentials-providerevents-play-services = { module = "androidx.credentials.providerevents:providerevents-play-services", version.ref = "androidx-credentials-providerevents" }
 androidx-fragment-ktx = { module = "androidx.fragment:fragment-ktx", version.ref = "androidx-fragment" }
 androidx-lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "androidx-lifecycle" }
 androidx-lifecycle-runtime-ktx = { module = "androidx.lifecycle:lifecycle-runtime-ktx", version.ref = "androidx-lifecycle" }

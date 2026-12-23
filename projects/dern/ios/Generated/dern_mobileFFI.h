@@ -1467,6 +1467,17 @@ RustBuffer uniffi_dern_mobile_fn_func_totp_now(RustBuffer totp, RustCallStatus *
 RustBuffer uniffi_dern_mobile_fn_func_validate_totp_secret(RustBuffer totp, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_PASSKEY_TRANSFER_TEST_REPORT
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_PASSKEY_TRANSFER_TEST_REPORT
+RustBuffer uniffi_dern_mobile_fn_func_passkey_transfer_test_report(RustBuffer json, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_PASSKEY_TRANSFER_TEST_SELF_CHECK
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_PASSKEY_TRANSFER_TEST_SELF_CHECK
+RustBuffer uniffi_dern_mobile_fn_func_passkey_transfer_test_self_check(RustCallStatus *_Nonnull out_status
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_FFI_DERN_MOBILE_RUSTBUFFER_ALLOC
 #define UNIFFI_FFIDEF_FFI_DERN_MOBILE_RUSTBUFFER_ALLOC
 RustBuffer ffi_dern_mobile_rustbuffer_alloc(uint64_t size, RustCallStatus *_Nonnull out_status
@@ -1832,6 +1843,18 @@ uint16_t uniffi_dern_mobile_checksum_func_totp_now(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_VALIDATE_TOTP_SECRET
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_VALIDATE_TOTP_SECRET
 uint16_t uniffi_dern_mobile_checksum_func_validate_totp_secret(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_PASSKEY_TRANSFER_TEST_REPORT
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_PASSKEY_TRANSFER_TEST_REPORT
+uint16_t uniffi_dern_mobile_checksum_func_passkey_transfer_test_report(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_PASSKEY_TRANSFER_TEST_SELF_CHECK
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_PASSKEY_TRANSFER_TEST_SELF_CHECK
+uint16_t uniffi_dern_mobile_checksum_func_passkey_transfer_test_self_check(void
     
 );
 #endif

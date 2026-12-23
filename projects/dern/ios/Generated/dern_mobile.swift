@@ -20417,6 +20417,30 @@ public func validateTotpSecret(totp: String)throws  -> String  {
     )
 })
 }
+/**
+ * Describes a credential transfer (CXF JSON) in words that hold no secret.
+ * Nothing is kept: of one passkey it names the site, the key type and the
+ * field names, and of several only how many there are.
+ */
+public func passkeyTransferTestReport(json: Data) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_passkey_transfer_test_report(
+        FfiConverterData.lower(json),uniffiCallStatus
+    )
+})
+}
+/**
+ * The report on a passkey made here: shows that the reader works on this
+ * device before another app is involved.
+ */
+public func passkeyTransferTestSelfCheck() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_passkey_transfer_test_self_check(uniffiCallStatus
+    )
+})
+}
 
 private enum InitializationResult {
     case ok
@@ -20485,6 +20509,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_validate_totp_secret() != 7482) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_func_passkey_transfer_test_report() != 35974) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_func_passkey_transfer_test_self_check() != 61957) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_account() != 62967) {

@@ -1,10 +1,13 @@
 package academy.rawkode.dern.root
 
+import academy.rawkode.dern.PasskeyTransferTestActivity
 import academy.rawkode.dern.feature.passkeys.PasskeysScreen
 import academy.rawkode.dern.feature.passkeys.PasskeysService
 import academy.rawkode.dern.feature.passkeys.PasskeysViewModel
 import academy.rawkode.dern.ui.navigation.DernRoute
+import android.content.Intent
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -21,5 +24,9 @@ internal fun PasskeysRoute(service: PasskeysService?) {
         return
     }
     val viewModel: PasskeysViewModel = viewModel(factory = viewModelFactory { initializer { PasskeysViewModel(service) } })
-    PasskeysScreen(viewModel)
+    val context = LocalContext.current
+    PasskeysScreen(
+        viewModel,
+        onTransferTest = { context.startActivity(Intent(context, PasskeyTransferTestActivity::class.java)) },
+    )
 }
