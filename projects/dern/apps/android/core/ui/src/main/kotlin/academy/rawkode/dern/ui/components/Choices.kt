@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -69,4 +70,27 @@ fun <T> SegmentedChoice(
             }
         }
     }
+}
+
+/** One choice of several, or something on or off, as a chip. */
+@Composable
+fun DernChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    leading: (@Composable () -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = { Text(label) },
+        modifier = modifier.heightIn(min = 36.dp),
+        enabled = enabled,
+        leadingIcon = leading,
+        trailingIcon = trailing,
+        shape = RoundedCornerShape(12.dp),
+    )
 }

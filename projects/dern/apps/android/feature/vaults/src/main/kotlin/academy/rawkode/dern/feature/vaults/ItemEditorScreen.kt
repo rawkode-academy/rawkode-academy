@@ -3,6 +3,7 @@ package academy.rawkode.dern.feature.vaults
 import academy.rawkode.dern.core.FieldTier
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.ui.components.DernChip
 import academy.rawkode.dern.ui.components.DernGroup
 import academy.rawkode.dern.ui.components.DernRow
 import academy.rawkode.dern.ui.components.EmptyState
@@ -45,12 +46,10 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -236,7 +235,7 @@ private fun EditorHeader(state: ItemEditorUiState, actions: ItemEditorActions) {
         Button(
             onClick = actions::save,
             enabled = current.canSave && !current.generating,
-            modifier = Modifier.padding(end = 12.dp),
+            modifier = Modifier.padding(end = 12.dp).heightIn(min = 48.dp),
         ) { Text(ItemEditorTexts.SAVE) }
     }
 }
@@ -249,7 +248,6 @@ private fun TypeAndVault(state: ItemEditorUiState, actions: ItemEditorActions) {
     var choosingKind by remember { mutableStateOf(false) }
     var choosingVault by remember { mutableStateOf(false) }
     FlowRow(
-        modifier = Modifier.padding(horizontal = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         ChoiceChip(
@@ -300,13 +298,12 @@ private fun TypeAndVault(state: ItemEditorUiState, actions: ItemEditorActions) {
 /** A chip that shows a [choice] made and, with [onClick], opens the others. */
 @Composable
 private fun ChoiceChip(label: String, icon: ImageVector, choice: String, selected: Boolean, onClick: (() -> Unit)?) {
-    FilterChip(
+    DernChip(
+        label = label,
         selected = selected,
         onClick = { onClick?.invoke() },
-        enabled = true,
-        label = { Text(label) },
-        leadingIcon = { Icon(icon, contentDescription = choice, modifier = Modifier.size(18.dp)) },
-        trailingIcon = if (onClick == null) {
+        leading = { Icon(icon, contentDescription = choice, modifier = Modifier.size(18.dp)) },
+        trailing = if (onClick == null) {
             null
         } else {
             { Icon(DernIcons.ExpandMore, contentDescription = null, modifier = Modifier.size(18.dp)) }
@@ -320,13 +317,10 @@ private fun NameField(state: ItemEditorUiState, actions: ItemEditorActions) {
         value = state.name,
         onValueChange = actions::setName,
         label = ItemEditorTexts.NAME,
-        trailing = {
-            val modifier = Modifier.padding(end = 6.dp)
-            if (state.name.isBlank()) {
-                ItemKindTile(state.kind, modifier, size = 36.dp)
-            } else {
-                ItemIcon(title = state.name, kind = state.kind, size = 36.dp, modifier = modifier)
-            }
+        trailing = if (state.name.isBlank()) {
+            null
+        } else {
+            { ItemIcon(title = state.name, kind = state.kind, size = 36.dp, modifier = Modifier.padding(end = 6.dp)) }
         },
         modifier = Modifier.fillMaxWidth(),
     )
@@ -360,15 +354,15 @@ private fun SshKeypairCard(state: ItemEditorUiState, actions: ItemEditorActions)
     SectionTitle(ItemEditorTexts.SSH_TITLE)
     Explanation(ItemEditorTexts.SSH_EXPLANATION)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(
+        DernChip(
+            label = ItemEditorTexts.SSH_ED25519,
             selected = state.sshAlgorithm == SshKeyAlgorithm.ED25519,
             onClick = { actions.setSshAlgorithm(SshKeyAlgorithm.ED25519) },
-            label = { Text(ItemEditorTexts.SSH_ED25519) },
         )
-        FilterChip(
+        DernChip(
+            label = ItemEditorTexts.SSH_MLDSA,
             selected = state.sshAlgorithm == SshKeyAlgorithm.MLDSA44_ED25519,
             onClick = { actions.setSshAlgorithm(SshKeyAlgorithm.MLDSA44_ED25519) },
-            label = { Text(ItemEditorTexts.SSH_MLDSA) },
         )
     }
     if (state.sshAlgorithm == SshKeyAlgorithm.MLDSA44_ED25519) {
@@ -569,7 +563,7 @@ private const val TILES_IN_A_ROW = 3
 private fun AddTile(icon: ImageVector, label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
     OutlinedCard(onClick = onClick, shape = RoundedCornerShape(DernRadius.Field), modifier = modifier) {
         Column(
-            modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 6.dp, vertical = 10.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 10.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
         ) {
@@ -649,10 +643,11 @@ private fun CustomFieldRow(section: EditorSection, field: EditorSectionField, ac
         )
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box {
-                AssistChip(
+                DernChip(
+                    label = customKindLabel(field.kind),
+                    selected = false,
                     onClick = { choosingKind = true },
-                    label = { Text(customKindLabel(field.kind)) },
-                    trailingIcon = {
+                    trailing = {
                         Icon(DernIcons.ExpandMore, contentDescription = null, modifier = Modifier.size(18.dp))
                     },
                 )
@@ -722,7 +717,7 @@ private fun AddUrlDialog(onAdd: (String, String) -> Unit, onDismiss: () -> Unit)
                 Text(ItemEditorTexts.MATCH_MODE, style = MaterialTheme.typography.labelLarge)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     URL_MATCH_MODES.forEach { option ->
-                        FilterChip(selected = mode == option, onClick = { mode = option }, label = { Text(matchModeLabel(option)) })
+                        DernChip(label = matchModeLabel(option), selected = mode == option, onClick = { mode = option })
                     }
                 }
             }

@@ -9,7 +9,6 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.TextView
 import androidx.annotation.RequiresApi
 import androidx.credentials.CreatePasswordRequest
 import androidx.credentials.CreatePasswordResponse
@@ -41,6 +40,7 @@ import academy.rawkode.dern.autofill.messageOf
 import academy.rawkode.dern.autofill.newLoginItem
 import academy.rawkode.dern.autofill.primaryButton
 import academy.rawkode.dern.autofill.renderUnlockSheet
+import academy.rawkode.dern.autofill.sheetText
 import academy.rawkode.dern.autofill.subtitleText
 import academy.rawkode.dern.autofill.titleText
 import academy.rawkode.dern.client
@@ -221,14 +221,14 @@ class CredentialCreateActivity : FragmentActivity() {
 
             val originCard = infoCard(this, colors)
             originCard.addView(
-                TextView(this).apply {
+                sheetText(this).apply {
                     text = "Requested by"
                     setTextColor(colors.onSurfaceVariant)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 },
             )
             originCard.addView(
-                TextView(this).apply {
+                sheetText(this).apply {
                     text = requester
                     setTextColor(colors.onSurface)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)

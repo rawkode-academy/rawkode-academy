@@ -2,6 +2,7 @@ package academy.rawkode.dern.settings
 
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.LockController
+import academy.rawkode.dern.ui.components.DernChip
 import academy.rawkode.dern.ui.components.DernGroup
 import academy.rawkode.dern.ui.components.DernRow
 import academy.rawkode.dern.ui.components.SectionHeader
@@ -38,7 +39,6 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -226,10 +226,10 @@ fun AppearanceScreen(dependencies: SettingsDependencies) {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     for (flavor in flavors) {
-                        FilterChip(
+                        DernChip(
+                            label = flavor.label,
                             selected = flavor.id == current.id,
                             onClick = { viewModel.setDarkFlavor(flavor.id) },
-                            label = { Text(flavor.label) },
                         )
                     }
                 }
@@ -247,7 +247,7 @@ fun AppearanceScreen(dependencies: SettingsDependencies) {
         }
 
         val icons = state.websiteIcons
-        DernGroup(Modifier.padding(horizontal = 12.dp)) {
+        DernGroup(Modifier.padding(horizontal = 12.dp), title = "Item icons") {
             SwitchRow(
                 title = "Website icons",
                 subtitle = WEBSITE_ICONS_DISCLOSURE,
@@ -294,8 +294,10 @@ private fun PresetSwatch(appearance: DernAppearance, selected: Boolean, onSelect
     Column(
         modifier = Modifier
             .width(82.dp)
-            .clip(RoundedCornerShape(18.dp))
-            .selectable(selected, role = Role.RadioButton, onClick = onSelect),
+            .clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 10.dp, bottomEnd = 10.dp))
+            .selectable(selected, role = Role.RadioButton, onClick = onSelect)
+            // Room for the label inside the rounded corners.
+            .padding(bottom = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {

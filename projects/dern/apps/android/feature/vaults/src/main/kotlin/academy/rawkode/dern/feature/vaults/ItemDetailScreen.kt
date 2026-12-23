@@ -273,8 +273,7 @@ fun ItemDetailScreen(
             if (item.isIdentity) ContactCardActions(item, state.busy, actions)
             DernRow(
                 title = ItemDetailTexts.changed(item.updatedAt),
-                shape = MaterialTheme.shapes.large,
-                plain = true,
+                shape = RoundedCornerShape(DernRadius.Panel),
                 onClick = actions::openHistory,
                 leading = { RowIcon(DernIcons.History) },
                 trailing = { RowChevron() },
@@ -362,6 +361,7 @@ private fun ItemHeading(
     }
     if (item.tags.isNotEmpty()) {
         FlowRow(
+            modifier = Modifier.padding(horizontal = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -534,7 +534,7 @@ private fun CardFace(item: ItemDetailView, card: CardFields, actions: ItemDetail
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Column(
             modifier = Modifier.fillMaxWidth()
-                .clip(RoundedCornerShape(DernRadius.ExtraLarge))
+                .clip(RoundedCornerShape(DernRadius.Panel))
                 .background(scheme.primaryContainer)
                 .padding(start = 20.dp, end = 8.dp, top = 8.dp, bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(28.dp),
@@ -678,7 +678,11 @@ private const val TOTP_ENDING_SECONDS = 5
 private fun Websites(urls: List<UrlBindingEntry>, actions: ItemDetailActions) {
     val site = urls.firstOrNull { siteName(listOf(it.url)) != null }
     if (site != null) {
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier.padding(end = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             val open = rememberOpenAddress()
             FilledTonalButton(onClick = { open(site.url) }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
                 Icon(DernIcons.OpenInNew, contentDescription = null, modifier = Modifier.size(20.dp))

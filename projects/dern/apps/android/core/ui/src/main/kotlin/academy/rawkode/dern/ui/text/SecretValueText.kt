@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.password
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -133,8 +134,8 @@ fun MaskedText(
 ) {
     Text(
         text = if (reveal.revealed) value else mask,
-        // Dots in the monospace face are spread too far apart.
-        style = if (reveal.revealed) style.mono() else style.copy(letterSpacing = 1.sp),
+        // Dern's own faces draw the dots small and square, or too far apart.
+        style = if (reveal.revealed) style.mono() else style.copy(fontFamily = FontFamily.Default, letterSpacing = 1.sp),
         maxLines = maxLines,
         overflow = TextOverflow.Ellipsis,
         modifier = modifier.semantics { if (!reveal.revealed) password() },

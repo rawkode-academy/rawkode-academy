@@ -15,7 +15,6 @@ import android.view.autofill.AutofillManager
 import android.view.inputmethod.InlineSuggestionsRequest
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
@@ -531,7 +530,7 @@ class AutofillActivity : FragmentActivity() {
             container.addView(titleText(this, colors, "Unencrypted HTTP page", errorColor = true))
             val box = infoCard(this, colors, isError = true)
             box.addView(
-                TextView(this).apply {
+                sheetText(this).apply {
                     text = "\"${target.name}\" is about to be filled into " +
                         "${targetDisplay.ifEmpty { "an unencrypted page" }}, " +
                         "which uses http:// instead of https://. Payment card numbers sent over HTTP are not encrypted."
@@ -633,7 +632,7 @@ class AutofillActivity : FragmentActivity() {
             container.addView(titleText(this, colors, "Fill these details?"))
             val box = infoCard(this, colors)
             box.addView(
-                TextView(this).apply {
+                sheetText(this).apply {
                     text = "${targetDisplay.ifEmpty { "This page" }} will receive from \"${fill.name}\": " +
                         received.joinToString(", ") + ".\n\n" +
                         "Pages can include fields you cannot see. Fill only if the page asks for all of these."
@@ -674,7 +673,7 @@ class AutofillActivity : FragmentActivity() {
         if (!form.webDomain.isNullOrBlank()) {
             val scheme = form.webScheme ?: "unknown"
             originBox.addView(
-                TextView(this).apply {
+                sheetText(this).apply {
                     text = "Website: $scheme://${form.webDomain}"
                     setTextColor(if (scheme == "http") colors.error else colors.onSurface)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -684,7 +683,7 @@ class AutofillActivity : FragmentActivity() {
         }
         form.packageName?.let { pkg ->
             originBox.addView(
-                TextView(this).apply {
+                sheetText(this).apply {
                     text = "App: $pkg" + if (form.trustedBrowser) " (verified browser)" else ""
                     setTextColor(colors.onSurfaceVariant)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -942,6 +941,7 @@ class AutofillActivity : FragmentActivity() {
                         } else {
                             shown.forEach { e ->
                                 val isMatch = (e.vault + "\n" + e.name) in matchedSet
+                                val isSuggested = onlyMatches && e === shown.first()
                                 val subtitle = buildList {
                                     e.username?.let { add(it) }
                                     add(e.vaultName)
@@ -953,9 +953,9 @@ class AutofillActivity : FragmentActivity() {
                                         colors = colors,
                                         title = e.name,
                                         subtitle = subtitle,
-                                        leading = itemAvatar(this, colors, e.name),
+                                        leading = itemAvatar(this, colors, e.name, onAccent = isSuggested),
                                         badgeText = if (!isMatch) "Mismatch" else null,
-                                        suggested = onlyMatches && e === shown.first(),
+                                        suggested = isSuggested,
                                     ) {
                                         if (isMatch) {
                                             openPicked(PickedTarget(e.vault, e.name, KIND_LOGIN))
@@ -969,20 +969,19 @@ class AutofillActivity : FragmentActivity() {
                             }
                         }
                         if (onlyMatches) {
-                            listContainer.addView(
-                                outlinedButton(this, colors, "Search Dern") {
-                                    searching = true
-                                    renderList()
-                                    searchInput.editText.requestFocus()
-                                },
-                            )
-                            if (form.canCreateLogin) {
-                                listContainer.addView(
-                                    outlinedButton(this, colors, getString(R.string.autofill_generate)) {
-                                        lifecycleScope.launch { showGenerateAndSave() }
-                                    },
-                                )
+                            val search = outlinedButton(this, colors, "Search Dern", fullWidth = false) {
+                                searching = true
+                                renderList()
+                                searchInput.editText.requestFocus()
                             }
+                            val create = if (form.canCreateLogin) {
+                                outlinedButton(this, colors, getString(R.string.autofill_generate), fullWidth = false) {
+                                    lifecycleScope.launch { showGenerateAndSave() }
+                                }
+                            } else {
+                                null
+                            }
+                            listContainer.addView(buttonRow(this, listOfNotNull(search, create)))
                         }
                     }
 
@@ -1118,7 +1117,7 @@ class AutofillActivity : FragmentActivity() {
             )
             val box = infoCard(this, colors, isError = true)
             box.addView(
-                TextView(this).apply {
+                sheetText(this).apply {
                     text = if (unverifiedApp) {
                         "\"${entry.name}\" is saved for the app name ${form.packageName} without the app's " +
                             "signing certificate, so Dern cannot tell this app from another one that uses the same name.\n\n" +
@@ -1220,7 +1219,7 @@ class AutofillActivity : FragmentActivity() {
                 container.addView(subtitleText(this, colors, saveTarget.url))
             }
 
-            val warningBanner = TextView(this).apply {
+            val warningBanner = sheetText(this).apply {
                 setTextColor(colors.error)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setPadding(0, 0, 0, dp(this@AutofillActivity, 6))
