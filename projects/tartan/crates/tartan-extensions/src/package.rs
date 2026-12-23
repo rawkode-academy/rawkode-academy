@@ -197,6 +197,10 @@ pub enum StorageScope {
 pub struct Subscription {
     /// The pattern.
     pub event: String,
+    /// Whether a new installation also receives the events recorded before it. Without it, an
+    /// installation starts with the first event after the push that installed it.
+    #[serde(default)]
+    pub history: bool,
 }
 
 /// A packaged extension: its manifest, its component and its migrations.

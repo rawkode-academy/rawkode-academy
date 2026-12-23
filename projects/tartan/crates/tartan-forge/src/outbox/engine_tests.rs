@@ -1,0 +1,401 @@
+//! Telling extensions about events, on a real Rivet engine (`RIVET_ENGINE_BINARY_PATH`), with
+//! stand-ins for the source, the repository and the extensions.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use async_trait::async_trait;
+use rivetkit::client::{Client, GetOrCreateOptions};
+use rivetkit::prelude::*;
+use rivetkit::{Handler, TypedClientExt as _, action};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::{Flush, Outbox, SubscriberSource};
+use crate::actors::{EXTENSION, REPO, apply_schema, key_id};
+use crate::event_log::{EVENT_LOG_SCHEMA, append};
+use crate::{EventSubscriber, Notify, PlanRef, PullEvents, Pulled, Registration, WhoWants};
+
+/// What the stand-ins do, and what happened to them, by id. The tests of this file share it, so
+/// each uses ids of its own.
+#[derive(Default)]
+struct World {
+    /// Who registered for `x.wanted` on each repository.
+    registered: HashMap<String, Vec<String>>,
+    /// How many notices an extension still refuses.
+    refusals: HashMap<String, u32>,
+    /// How long an extension takes to answer.
+    delays: HashMap<String, Duration>,
+    /// What each extension answered: the newest event of each notice.
+    heard: HashMap<String, Vec<u64>>,
+    /// How often each source started.
+    starts: HashMap<String, u32>,
+    lookups: HashMap<String, u32>,
+}
+
+static WORLD: std::sync::LazyLock<Mutex<World>> = std::sync::LazyLock::new(Mutex::default);
+
+fn world() -> MutexGuard<'static, World> {
+    WORLD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn heard(id: &str) -> Vec<u64> {
+    world().heard.get(id).cloned().unwrap_or_default()
+}
+
+/// Records an event of type `kind`. With `stop`, the actor only notes down whom to tell, and
+/// goes to sleep before it tells anyone.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Record {
+    kind: String,
+    project: Option<String>,
+    stop: bool,
+}
+
+impl Action for Record {
+    type Output = ();
+
+    const NAME: &'static str = "record";
+}
+
+/// How many recipients wait to be told.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CountWaiting {}
+
+impl Action for CountWaiting {
+    type Output = usize;
+
+    const NAME: &'static str = "countWaiting";
+}
+
+#[derive(Debug)]
+struct Source {
+    outbox: Arc<Outbox>,
+}
+
+#[async_trait]
+impl Actor for Source {
+    type Input = ();
+    type Actions = (Record, CountWaiting, PullEvents, Flush);
+    type Events = ();
+    type ConnParams = ();
+    type Action = action::Raw;
+
+    async fn create(ctx: &Ctx<Self>) -> Result<Self> {
+        apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
+        let id = key_id(ctx.key())?;
+        *world().starts.entry(id.clone()).or_default() += 1;
+        let mut outbox = Outbox::new(format!("repo:{id}"));
+        outbox.set_repo(id.clone());
+        outbox.set_event_project(&["$.project"]);
+        if id.starts_with("stopped")
+            && let Some(outbox) = Arc::get_mut(&mut outbox)
+        {
+            outbox.guard = Duration::from_secs(3);
+        }
+        Ok(Self { outbox })
+    }
+}
+
+impl Handler<Record> for Source {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Record) -> Result<()> {
+        let source = self.outbox.source.clone();
+        crate::sql::run_tx(ctx.sql(), "record", move |tx| async move {
+            let data = json!({ "project": action.project });
+            append(&tx, &source, &action.kind, data).await?;
+            Ok(())
+        })
+        .await?;
+        let mut nobody = SubscriberSource::Known(Vec::new());
+        if action.stop {
+            self.outbox.look_up(&ctx, &mut nobody).await?;
+            ctx.sleep()?;
+        } else {
+            self.outbox.flush_later(&ctx, nobody);
+        }
+        Ok(())
+    }
+}
+
+impl Handler<CountWaiting> for Source {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: CountWaiting) -> Result<usize> {
+        Ok(crate::deliveries::waiting(ctx.sql()).await?.len())
+    }
+}
+
+impl Handler<PullEvents> for Source {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: PullEvents) -> Result<Pulled> {
+        self.outbox.pull(&ctx, action).await
+    }
+}
+
+impl Handler<Flush> for Source {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
+        let nobody = SubscriberSource::Known(Vec::new());
+        self.outbox.flush(&ctx, nobody).await
+    }
+}
+
+/// The repository, which knows who registered.
+#[derive(Debug)]
+struct Registrar;
+
+#[async_trait]
+impl Actor for Registrar {
+    type Input = ();
+    type Actions = (WhoWants,);
+    type Events = ();
+    type ConnParams = ();
+    type Action = action::Raw;
+
+    async fn create(_ctx: &Ctx<Self>) -> Result<Self> {
+        Ok(Self)
+    }
+}
+
+impl Handler<WhoWants> for Registrar {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: WhoWants,
+    ) -> Result<Vec<EventSubscriber>> {
+        let repo_id = key_id(ctx.key())?;
+        let mut world = world();
+        *world.lookups.entry(repo_id.clone()).or_default() += 1;
+        if !action.kinds.iter().any(|kind| kind.kind == "x.wanted") {
+            return Ok(Vec::new());
+        }
+        let registered = world.registered.get(&repo_id).cloned();
+        Ok(registered
+            .unwrap_or_default()
+            .into_iter()
+            .map(|installation_id| EventSubscriber {
+                installation_id,
+                pool: None,
+                plan: PlanRef {
+                    repo_id: repo_id.clone(),
+                    revision: 7,
+                },
+            })
+            .collect())
+    }
+}
+
+#[derive(Debug)]
+struct Listener;
+
+#[async_trait]
+impl Actor for Listener {
+    type Input = ();
+    type Actions = (Notify,);
+    type Events = ();
+    type ConnParams = ();
+    type Action = action::Raw;
+
+    async fn create(_ctx: &Ctx<Self>) -> Result<Self> {
+        Ok(Self)
+    }
+}
+
+impl Handler<Notify> for Listener {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Notify) -> Result<()> {
+        let id = key_id(ctx.key())?;
+        assert_eq!(action.plan.revision, 7);
+        let delay = {
+            let mut world = world();
+            if let Some(refusals) = world.refusals.get_mut(&id).filter(|n| **n > 0) {
+                *refusals -= 1;
+                bail!("not now");
+            }
+            world.delays.get(&id).copied()
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        world().heard.entry(id).or_default().push(action.through);
+        Ok(())
+    }
+}
+
+/// A source whose id begins with `name`.
+struct Test<'a> {
+    client: &'a Client,
+    id: String,
+}
+
+impl<'a> Test<'a> {
+    /// `listeners` registered for `x.wanted`; their ids are answered.
+    async fn start(client: &'a Client, name: &str, listeners: &[&str]) -> (Self, Vec<String>) {
+        let id = format!("{name}-{}", ulid::Ulid::new());
+        let ids: Vec<_> = listeners.iter().map(|l| format!("{id}-{l}")).collect();
+        world().registered.insert(id.clone(), ids.clone());
+        // Finding the repository does not create it.
+        client
+            .get_or_create_typed::<Registrar>(REPO, [id.as_str()], GetOrCreateOptions::default())
+            .expect("a handle")
+            .send(WhoWants {
+                source: String::new(),
+                project: None,
+                kinds: Vec::new(),
+            })
+            .await
+            .expect("the repository");
+        world().lookups.remove(&id);
+        (Self { client, id }, ids)
+    }
+
+    async fn send<M: Action>(&self, action: M) -> M::Output
+    where
+        Source: Handler<M>,
+    {
+        self.client
+            .get_or_create_typed::<Source>(
+                "source",
+                [self.id.as_str()],
+                GetOrCreateOptions::default(),
+            )
+            .expect("a handle")
+            .send(action)
+            .await
+            .expect("answered")
+    }
+
+    async fn record(&self, kind: &str) {
+        self.send(Record {
+            kind: kind.to_owned(),
+            project: None,
+            stop: false,
+        })
+        .await;
+    }
+}
+
+async fn until(what: &str, within: Duration, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < within, "{what}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// One test, because the engine stops with the test that started it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extensions_are_told_about_events() {
+    let mut registry = Registry::new();
+    registry.register_actor::<Source>("source");
+    registry.register_actor::<Registrar>(REPO);
+    registry.register_actor::<Listener>(EXTENSION);
+    let engine = rivetkit::test::setup(registry).await.expect("an engine");
+    let client = engine.client();
+    tokio::join!(
+        only_those_registered_are_told_and_a_refusal_holds_up_nobody(client),
+        a_source_that_stopped_before_it_told_anyone_is_woken_to_do_so(client),
+        an_idle_source_stays_awake_for_a_slow_answer(client),
+        an_installation_fetches_what_it_registered_for_page_by_page(client),
+    );
+    engine.shutdown().await;
+}
+
+const SOON: Duration = Duration::from_secs(20);
+
+async fn only_those_registered_are_told_and_a_refusal_holds_up_nobody(client: &Client) {
+    let (test, ids) = Test::start(client, "refused", &["willing", "refusing"]).await;
+    world().refusals.insert(ids[1].clone(), 1);
+
+    test.record("x.other").await;
+    test.record("x.wanted").await;
+    until("the willing one hears", SOON, || heard(&ids[0]) == [2]).await;
+    test.record("x.wanted").await;
+    until("it hears again", SOON, || heard(&ids[0]) == [2, 3]).await;
+    assert_eq!(heard(&ids[1]), [0; 0], "it refused, and waits its turn");
+
+    // Its one note covers both events.
+    until("the refusing one hears", SOON, || heard(&ids[1]) == [3]).await;
+    until("nobody waits", SOON, || true).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(test.send(CountWaiting {}).await, 0);
+    assert_eq!(heard(&ids[0]), [2, 3], "nothing is told twice");
+    let lookups = world().lookups.get(&test.id).copied();
+    assert!(lookups <= Some(3), "a retry looks nobody up: {lookups:?}");
+}
+
+async fn a_source_that_stopped_before_it_told_anyone_is_woken_to_do_so(client: &Client) {
+    let (test, ids) = Test::start(client, "stopped", &["listener"]).await;
+    test.send(Record {
+        kind: "x.wanted".to_owned(),
+        project: None,
+        stop: true,
+    })
+    .await;
+    // Nothing calls the source again.
+    until("the listener hears", Duration::from_secs(40), || {
+        heard(&ids[0]) == [1]
+    })
+    .await;
+    assert_eq!(world().starts.get(&test.id), Some(&2));
+}
+
+/// An idle actor sleeps after 30 seconds, and what it runs in the background is cut off 15
+/// seconds later.
+async fn an_idle_source_stays_awake_for_a_slow_answer(client: &Client) {
+    let (test, ids) = Test::start(client, "slow", &["slow"]).await;
+    let slow = Duration::from_secs(50);
+    world().delays.insert(ids[0].clone(), slow);
+    test.record("x.wanted").await;
+    until("the slow one answers", slow + SOON, || {
+        heard(&ids[0]) == [1]
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(test.send(CountWaiting {}).await, 0);
+    assert_eq!(world().starts.get(&test.id), Some(&1), "it did not sleep");
+    assert_eq!(heard(&ids[0]), [1], "it is told once");
+}
+
+async fn an_installation_fetches_what_it_registered_for_page_by_page(client: &Client) {
+    let (test, _) = Test::start(client, "pulled", &[]).await;
+    for (kind, project) in [
+        ("x.wanted", Some("web")),
+        ("x.wanted", Some("api")),
+        ("x.other", Some("web")),
+        ("x.wanted", None),
+    ] {
+        test.send(Record {
+            kind: kind.to_owned(),
+            project: project.map(str::to_owned),
+            stop: false,
+        })
+        .await;
+    }
+    let pull = |after, through| PullEvents {
+        installation_id: "listener".to_owned(),
+        project: "web".to_owned(),
+        registrations: vec![Registration {
+            event: "x.wanted".parse().expect("a pattern"),
+            history: true,
+            listed_at: 0,
+        }],
+        after,
+        through,
+    };
+    let seen = |pulled: &Pulled| pulled.events.iter().map(|e| e.seq).collect::<Vec<_>>();
+
+    let end = test.send(pull(0, None)).await;
+    assert_eq!((seen(&end), end.scanned), (vec![], 4));
+    let first = test.send(pull(0, Some(3))).await;
+    assert_eq!((seen(&first), first.scanned), (vec![1], 3));
+    let rest = test.send(pull(3, Some(4))).await;
+    assert_eq!((seen(&rest), rest.scanned), (vec![4], 4));
+
+    // More than one page.
+    for _ in 0..super::BATCH {
+        test.record("x.wanted").await;
+    }
+    let all = u64::from(super::BATCH) + 4;
+    let page = test.send(pull(4, Some(all))).await;
+    assert_eq!(page.events.len(), super::BATCH as usize);
+    let page = test.send(pull(page.scanned, Some(all))).await;
+    assert_eq!((page.events.len(), page.scanned), (0, all));
+}

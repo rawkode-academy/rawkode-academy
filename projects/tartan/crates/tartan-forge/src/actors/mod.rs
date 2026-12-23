@@ -16,7 +16,7 @@ pub(crate) mod revisions;
 pub(crate) mod signing;
 pub(crate) mod subscriber;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
@@ -25,6 +25,7 @@ use std::time::Instant;
 use anyhow::Result;
 use rivetkit::SqliteDb;
 use rivetkit::prelude::Actor;
+use sha2::{Digest, Sha256};
 use tracing::Instrument as _;
 
 /// The registered name of the [`ci::CiControl`] actor type.
@@ -101,6 +102,104 @@ pub(crate) async fn apply_schema(db: &SqliteDb, schema: &str) -> Result<()> {
         add_column(db, "_tartan_events", "tracestate", "TEXT").await?;
     }
     Ok(())
+}
+
+/// One step of setting up an actor's tables.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Setup {
+    /// Creates the tables that do not exist, see [`apply_schema`].
+    Schema(&'static str),
+    /// Adds a column that [`Setup::Schema`] has to a table made without it.
+    Column {
+        table: &'static str,
+        column: &'static str,
+        declaration: &'static str,
+    },
+}
+
+/// The columns of an actor's own tables, by table.
+type Columns = BTreeMap<String, BTreeSet<String>>;
+
+/// Sets up an actor's tables, unless these same steps did so before. An actor starts whenever it
+/// is needed and every statement is a call to the engine, so a start that changes nothing costs
+/// one, and one that does costs the same few however many tables there are. The table that marks
+/// the steps done is named after them, so changed steps run again.
+pub(crate) async fn set_up(db: &SqliteDb, steps: &'static [Setup]) -> Result<()> {
+    let digest = Sha256::digest(format!("{steps:?}"));
+    let marker = format!("{MARKER}{}", hex::encode(&digest[..8]));
+    let made = db
+        .query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB '_tartan_*'",
+            None,
+        )
+        .await?;
+    let made = made
+        .rows
+        .iter()
+        .map(|row| crate::sql::text(row, 0))
+        .collect::<Result<BTreeSet<_>>>()?;
+    if made.contains(&marker) {
+        return Ok(());
+    }
+    crate::sql::run_tx(db, "set_up", move |tx| async move {
+        let mut columns = Columns::new();
+        if !made.is_empty() {
+            let found = tx.execute(COLUMNS_SQL, None).await?;
+            for row in &found.rows {
+                columns
+                    .entry(crate::sql::text(row, 0)?)
+                    .or_default()
+                    .insert(crate::sql::text(row, 1)?);
+            }
+        }
+        tx.exec(setup_sql(steps, &columns, &marker)?).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// How the tables that mark steps done begin.
+const MARKER: &str = "_tartan_schema_";
+
+const COLUMNS_SQL: &str = "
+    SELECT made.name, field.name
+    FROM sqlite_master AS made JOIN pragma_table_info(made.name) AS field
+    WHERE made.type = 'table' AND made.name GLOB '_tartan_*'";
+
+/// The statements of `steps` for a database that has `columns`, and those that mark them done as
+/// `marker`. A table that does not exist yet is created with all of its columns.
+fn setup_sql(steps: &[Setup], columns: &Columns, marker: &str) -> Result<String> {
+    let mut script = String::new();
+    for step in steps {
+        match step {
+            Setup::Schema(schema) => {
+                script.push_str(schema.trim().trim_end_matches(';'));
+                script.push_str(";\n");
+            }
+            Setup::Column {
+                table,
+                column,
+                declaration,
+            } => {
+                check_column(table, column, declaration)?;
+                if columns
+                    .get(*table)
+                    .is_some_and(|made| !made.contains(*column))
+                {
+                    script.push_str(&format!(
+                        "ALTER TABLE \"{table}\" ADD COLUMN \"{column}\" {declaration};\n"
+                    ));
+                }
+            }
+        }
+    }
+    for old in columns.keys().filter(|table| table.starts_with(MARKER)) {
+        script.push_str(&format!("DROP TABLE \"{old}\";\n"));
+    }
+    script.push_str(&format!(
+        "CREATE TABLE \"{marker}\" (id INTEGER PRIMARY KEY);"
+    ));
+    Ok(script)
 }
 
 /// Whether `name` is a safe ASCII SQL identifier (`[A-Za-z_][A-Za-z0-9_]*`).
@@ -249,14 +348,7 @@ pub(crate) async fn trace_actor_rpc<T>(
     result
 }
 
-/// Adds column `column` (`declaration` as `ALTER TABLE … ADD COLUMN` takes it) to `table` when
-/// the table exists without it: a column added to a table after actors made it.
-pub(crate) async fn add_column(
-    db: &SqliteDb,
-    table: &str,
-    column: &str,
-    declaration: &str,
-) -> Result<()> {
+fn check_column(table: &str, column: &str, declaration: &str) -> Result<()> {
     anyhow::ensure!(
         is_sql_identifier(table),
         "invalid SQL table identifier {table:?}"
@@ -269,6 +361,18 @@ pub(crate) async fn add_column(
         is_safe_column_declaration(declaration),
         "invalid SQL column declaration {declaration:?}"
     );
+    Ok(())
+}
+
+/// Adds column `column` (`declaration` as `ALTER TABLE … ADD COLUMN` takes it) to `table` when
+/// the table exists without it: a column added to a table after actors made it.
+pub(crate) async fn add_column(
+    db: &SqliteDb,
+    table: &str,
+    column: &str,
+    declaration: &str,
+) -> Result<()> {
+    check_column(table, column, declaration)?;
     let table = table.to_owned();
     let column = column.to_owned();
     let declaration = declaration.to_owned();
@@ -330,7 +434,52 @@ pub(crate) fn key_id(key: &rivetkit::ActorKey) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_safe_column_declaration, is_sql_identifier};
+    use super::{
+        COLUMNS_SQL, Columns, Setup, is_safe_column_declaration, is_sql_identifier, setup_sql,
+    };
+
+    fn columns(db: &rusqlite::Connection) -> Columns {
+        let mut found = Columns::new();
+        let mut query = db.prepare(COLUMNS_SQL).expect("valid SQL");
+        let mut rows = query.query([]).expect("columns");
+        while let Some(row) = rows.next().expect("a row") {
+            let table = found.entry(row.get(0).expect("a table")).or_default();
+            table.insert(row.get(1).expect("a column"));
+        }
+        found
+    }
+
+    #[test]
+    fn a_new_and_an_old_database_end_up_with_the_same_columns() {
+        const STEPS: &[Setup] = &[
+            Setup::Column {
+                table: "_tartan_things",
+                column: "size",
+                declaration: "INTEGER NOT NULL DEFAULT 0",
+            },
+            Setup::Schema(
+                "CREATE TABLE IF NOT EXISTS _tartan_things (
+                     id TEXT PRIMARY KEY, size INTEGER NOT NULL DEFAULT 0);
+                 CREATE INDEX IF NOT EXISTS _tartan_sizes ON _tartan_things (size);",
+            ),
+        ];
+        let set_up = |db: &rusqlite::Connection, marker| {
+            let script = setup_sql(STEPS, &columns(db), marker).expect("valid steps");
+            db.execute_batch(&script).expect("valid SQL");
+            columns(db)
+        };
+        let new = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        let old = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        old.execute_batch(
+            "CREATE TABLE _tartan_things (id TEXT PRIMARY KEY);
+             CREATE TABLE _tartan_schema_1 (id INTEGER PRIMARY KEY);",
+        )
+        .expect("valid SQL");
+        let made = set_up(&new, "_tartan_schema_2");
+        assert_eq!(made["_tartan_things"].len(), 2);
+        assert!(made.contains_key("_tartan_schema_2") && made.len() == 2);
+        assert_eq!(set_up(&old, "_tartan_schema_2"), made);
+    }
 
     #[test]
     fn validates_sql_identifiers_and_declarations() {

@@ -14,14 +14,16 @@ pub async fn apply_migrations(sql: &dyn SqlBackend, migrations: &[(String, Strin
         Vec::new(),
     )
     .await?;
+    let applied = sql
+        .exec("SELECT name FROM _tartan_migrations", Vec::new())
+        .await?;
+    let mut new = Vec::new();
     for (name, script) in migrations {
-        let applied = sql
-            .exec(
-                "SELECT 1 FROM _tartan_migrations WHERE name = ?",
-                vec![SqlValue::Text(name.clone())],
-            )
-            .await?;
-        if !applied.values.is_empty() {
+        if applied
+            .values
+            .iter()
+            .any(|row| matches!(row.first(), Some(SqlValue::Text(applied)) if applied == name))
+        {
             continue;
         }
         let statements = match validate_migration_script(script) {
@@ -33,11 +35,14 @@ pub async fn apply_migrations(sql: &dyn SqlBackend, migrations: &[(String, Strin
                 .await
                 .with_context(|| format!("migration {name}"))?;
         }
+        new.push(name);
+    }
+    if !new.is_empty() {
         sql.exec(
-            "INSERT INTO _tartan_migrations (name, applied_at_ms) VALUES (?, ?)",
+            "INSERT INTO _tartan_migrations (name, applied_at_ms) SELECT value, ? FROM json_each(?)",
             vec![
-                SqlValue::Text(name.clone()),
                 SqlValue::Integer(crate::host_state::now_ms()),
+                SqlValue::Text(serde_json::to_string(&new)?),
             ],
         )
         .await?;
@@ -86,7 +91,7 @@ mod tests {
             while let Some(row) = rows.next()? {
                 let mut out = Vec::with_capacity(width);
                 for i in 0..width {
-                    out.push(SqlValue::Integer(row.get(i)?));
+                    out.push(SqlValue::Text(row.get(i)?));
                 }
                 values.push(out);
             }

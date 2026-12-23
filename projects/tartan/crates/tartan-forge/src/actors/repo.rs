@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::actors::installations::{
-    self, INSTALLATIONS_SCHEMA, InstallTarget, InstallationInfo, InstallationQuery,
-    ListInstallations, Wanted,
+    self, Applied, INSTALLATIONS_SCHEMA, InstallationInfo, InstallationQuery, ListInstallations,
+    Packages, Plan,
 };
 use crate::actors::oci::{
     ListOciTagged, ListOciTags, OCI_SCHEMA, OciBlobQuery, PromoteOciImage, PutOciManifest,
@@ -30,11 +30,13 @@ use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::actors::{Destroy, apply_schema, destroy_quietly, key_id, table_exists};
 use crate::clients::TypedClientExt;
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent};
-use crate::outbox::{Flush, FlushTree, Outbox, SubscriberSource};
+use crate::outbox::{Flush, Outbox, SubscriberSource};
+use crate::plan::{PlanEntry, PlanQuery, Subscriber, WhoWants};
 use crate::rollup::{self, ChildCount, PushOpenIssues, ROLLUP_SCHEMA, ReportOpenIssues};
 use crate::services::services;
 use crate::sql::{param_integer, param_text, text};
 use crate::{Envelope, NodePath, RefEvent};
+use crate::{PullEvents, Pulled};
 use tartan_telemetry::{Operation, step, wait};
 
 /// The operation of applying the configuration at the head of `main`.
@@ -54,6 +56,10 @@ pub struct Repo {
     // Serialises `ensure_verify_at`, so two callers never both register a schedule. Never held
     // while `verifying` is acquired.
     pub(crate) verify_schedule_lock: tokio::sync::Mutex<()>,
+    // Extensions are told that they were removed, or are back, one round at a time.
+    syncing: tokio::sync::Mutex<()>,
+    // Set once every installation's registrations are known.
+    backfilled: tokio::sync::OnceCell<()>,
 }
 
 // `node` records where the repository is in the tree and on the Git host. A repository created
@@ -249,6 +255,20 @@ impl Action for DeleteRepo {
     const NAME: &'static str = "deleteRepo";
 }
 
+/// Tells the extensions that were removed, or are back, so. The repository schedules it when an
+/// earlier attempt failed for some.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SyncInstallations {
+    /// How many attempts failed before.
+    pub attempt: u32,
+}
+
+impl Action for SyncInstallations {
+    type Output = ();
+
+    const NAME: &'static str = "syncInstallations";
+}
+
 /// What and where the repository actor is.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RepoStatusQuery {}
@@ -290,7 +310,10 @@ crate::actors::action_set!(
         ReadEvents,
         ReadRecentEvents,
         Flush,
-        FlushTree,
+        PlanQuery,
+        WhoWants,
+        SyncInstallations,
+        PullEvents,
         ReportOpenIssues,
         PushOpenIssues,
         Verify,
@@ -324,6 +347,7 @@ impl Actor for Repo {
         apply_schema(ctx.sql(), SCHEMA).await?;
         installations::migrate(ctx.sql()).await?;
         apply_schema(ctx.sql(), INSTALLATIONS_SCHEMA).await?;
+        installations::upgrade(ctx.sql()).await?;
         apply_schema(ctx.sql(), PROJECTS_SCHEMA).await?;
         for column in [
             "display_name",
@@ -353,6 +377,8 @@ impl Actor for Repo {
             verifying: tokio::sync::Mutex::new(()),
             verify_rerun: std::sync::atomic::AtomicBool::new(false),
             verify_schedule_lock: tokio::sync::Mutex::new(()),
+            syncing: tokio::sync::Mutex::new(()),
+            backfilled: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -398,12 +424,8 @@ impl Repo {
         let client = ctx.client()?;
         if !rollup::counted(ctx.sql()).await? {
             for installation in installations::list_all(ctx).await? {
-                client
-                    .get_typed::<crate::Extension>(
-                        crate::actors::EXTENSION,
-                        [installation.installation_id.as_str()],
-                        rivetkit::client::GetOptions::default(),
-                    )?
+                let pool = ctx.inner().client_pool_name().map(str::to_owned);
+                crate::extension_handle(&client, &installation.installation_id, pool)?
                     .send(PushOpenIssues {})
                     .await?;
             }
@@ -743,18 +765,7 @@ impl Handler<DeleteRepo> for Repo {
             // No configuration is applied while the installations are removed.
             let _reconciling = self.reconciling.lock().await;
             let client = ctx.client()?;
-            let forge = crate::forge_handle(&client)?;
-            let pool = ctx.inner().client_pool_name().map(str::to_owned);
             for installation in installations::all(&ctx).await? {
-                forge
-                    .send(crate::SubscribeInstallation {
-                        installation_id: installation.installation_id.clone(),
-                        patterns: Vec::new(),
-                        repo_id: self.id.clone(),
-                        pool: pool.clone(),
-                        project: installation.project.clone(),
-                    })
-                    .await?;
                 destroy_quietly(
                     client.get_typed::<crate::Extension>(
                         crate::actors::EXTENSION,
@@ -921,6 +932,7 @@ impl Repo {
         let ctx = ctx.clone();
         ctx.clone().wait_until(async move {
             repo.run_reconcile_attempt(&ctx, 0).await;
+            repo.sync_installations(&ctx, 0).await;
         });
     }
 
@@ -1096,48 +1108,90 @@ impl Repo {
                 .as_ref()
                 .map(|rule| rule.signers())
                 .unwrap_or_default();
-            let wanted = config
-                .extensions
-                .into_iter()
-                .map(|(extension_id, entry)| {
-                    let wanted = Wanted {
-                        version: entry.version,
-                        config: entry.settings,
-                    };
-                    (extension_id, wanted)
-                })
-                .collect();
-            let target = InstallTarget {
-                parent_id: node.parent_id.clone(),
-                repo_id: self.id.clone(),
-                path: node.path.to_string(),
-                project: None,
+            let defaults = config.projects;
+            let wanted = installations::wanted(config.extensions);
+            let applied = Applied {
+                sha: sha.clone(),
+                signing: config.signing.as_ref().map(|rule| rule.to_json()),
+                private: config.private,
+                image: config.image,
             };
-            let defaults = config.projects.clone();
-            let source = self.source();
-            let installing = installations::reconcile(
-                ctx,
-                &self.outbox,
-                &source,
-                &target,
-                &sha,
-                wanted,
-                &available,
-                config.signing.as_ref(),
-                config.private,
-                config.image.as_deref(),
-            );
-            let applied = step(APPLY, "install", installing).await?;
-            if applied && !signers.is_empty() {
+            let mut plan = Plan::load(ctx).await?;
+            let own = Packages::new(&available).resolve(ctx, &wanted).await?;
+            let accepted = own.is_ok();
+            match own {
+                Ok(packages) => {
+                    plan.configure(None, &sha, &wanted, &packages)?;
+                    plan.apply(applied);
+                }
+                Err(problems) => {
+                    let source = self.source();
+                    installations::refuse(ctx, &self.outbox, &source, &sha, "", problems).await?;
+                }
+            }
+            // Stored with the projects', so the whole push applies at once.
+            let mut plan = Some(plan);
+            let projects = self.apply_projects(ctx, &node, &sha, defaults, &available, &mut plan);
+            let projects = step(APPLY, "apply_projects", projects).await;
+            // The projects could not be read, or are what they were.
+            if let Some(plan) = plan {
+                step(APPLY, "install", self.store_plan(ctx, plan, &sha)).await?;
+            }
+            if accepted && !signers.is_empty() {
                 self.know_rule_signers(ctx, signers);
             }
-            let projects = self.apply_projects(ctx, &node, &sha, defaults, &available);
-            if let Reconciled::Later(reason) = step(APPLY, "apply_projects", projects).await? {
+            if let Reconciled::Later(reason) = projects? {
                 return Ok(Reconciled::Later(reason));
             }
         }
         self.mark_applied(ctx, &sha).await?;
         Ok(Reconciled::Done)
+    }
+
+    /// Stores the repository's own part of a push whose projects did not store it with theirs.
+    async fn store_plan(&self, ctx: &Ctx<Self>, plan: Plan, sha: &str) -> Result<()> {
+        let changes = plan.finish(sha);
+        crate::sql::run_tx(ctx.sql(), "config_applied", move |tx| async move {
+            changes.store(&tx).await
+        })
+        .await?;
+        self.outbox.flush_later(ctx, SubscriberSource::Forge);
+        Ok(())
+    }
+
+    /// Tells the extensions that were removed, or are back, so.
+    async fn sync_installations(&self, ctx: &Ctx<Self>, attempt: u32) {
+        let _syncing = self.syncing.lock().await;
+        let Err(error) = ctx.keep_awake(installations::sync(ctx, &self.id)).await else {
+            return;
+        };
+        let attempt = attempt.saturating_add(1);
+        let error = format!("{error:#}");
+        // The next start or push tries again.
+        let Some(delay) = crate::clock::RetryPolicy::delivery().delay_for_failure(attempt) else {
+            tracing::error!(repo = %self.id, %error, "could not tell every extension that it was removed");
+            return;
+        };
+        tracing::warn!(repo = %self.id, %error, "could not tell every extension that it was removed; retrying");
+        let scheduled = match rivetkit::action::encode_positional(&SyncInstallations { attempt }) {
+            Ok(args) => {
+                ctx.schedule()
+                    .after(delay, SyncInstallations::NAME, &args)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = scheduled {
+            tracing::error!(repo = %self.id, %error, "could not schedule telling the extensions");
+        }
+    }
+
+    /// Fills in, once, what installations made before the plan held their events registered for.
+    async fn backfill_plan(&self, ctx: &Ctx<Self>) -> Result<()> {
+        self.backfilled
+            .get_or_try_init(|| installations::backfill(ctx))
+            .await
+            .copied()
     }
 
     /// Marks the configuration at `sha` handled, unless `main` has moved since.
@@ -1182,6 +1236,7 @@ impl Handler<ReconcileConfig> for Repo {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, "repo", ReconcileConfig::NAME, async move {
             self.run_reconcile_attempt(&ctx, action.attempt).await;
+            self.sync_installations(&ctx, 0).await;
             Ok(())
         })
         .await
@@ -1286,26 +1341,38 @@ impl Handler<ListInstallations> for Repo {
     }
 }
 
-impl Handler<FlushTree> for Repo {
-    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: FlushTree) -> Result<()> {
+impl Handler<PlanQuery> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: PlanQuery,
+    ) -> Result<Option<PlanEntry>> {
         let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "repo", FlushTree::NAME, async move {
-            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
-            let client = ctx.client()?;
-            for installation in installations::list(&ctx, &action.project).await? {
-                let flushed = client
-                    .get_typed::<crate::Extension>(
-                        crate::actors::EXTENSION,
-                        [installation.installation_id.as_str()],
-                        rivetkit::client::GetOptions::default(),
-                    )?
-                    .send(Flush {})
-                    .await;
-                if let Err(error) = flushed {
-                    tracing::warn!(installation = %installation.installation_id, %error,
-                        "could not flush an installation");
-                }
-            }
+        trace_actor_rpc(caller, "repo", PlanQuery::NAME, async move {
+            self.backfill_plan(&ctx).await?;
+            let node = self.node(&ctx).await?;
+            installations::entry(&ctx, &node, &self.id, &action.installation_id).await
+        })
+        .await
+    }
+}
+
+impl Handler<WhoWants> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: WhoWants) -> Result<Vec<Subscriber>> {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", WhoWants::NAME, async move {
+            self.backfill_plan(&ctx).await?;
+            installations::who_wants(&ctx, &self.id, &action).await
+        })
+        .await
+    }
+}
+
+impl Handler<SyncInstallations> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SyncInstallations) -> Result<()> {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", SyncInstallations::NAME, async move {
+            self.sync_installations(&ctx, action.attempt).await;
             Ok(())
         })
         .await
@@ -1331,6 +1398,16 @@ impl Handler<ReadRecentEvents> for Repo {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, "repo", ReadRecentEvents::NAME, async move {
             read_recent(ctx.sql(), &self.source(), action.before, action.limit).await
+        })
+        .await
+    }
+}
+
+impl Handler<PullEvents> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: PullEvents) -> Result<Pulled> {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", PullEvents::NAME, async move {
+            self.outbox.pull(&ctx, action).await
         })
         .await
     }

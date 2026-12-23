@@ -23,6 +23,11 @@ pub struct TypedActorHandle<A: Actor> {
 }
 
 impl<A: Actor> TypedActorHandle<A> {
+    /// Whether the actor exists. Only for a handle that would not create it.
+    pub(crate) async fn exists(&self) -> Result<bool> {
+        Ok(self.inner.inner().resolve_optional().await?.is_some())
+    }
+
     /// Calls the actor with `action` and waits for its answer.
     pub async fn send<M>(&self, action: M) -> Result<M::Output>
     where

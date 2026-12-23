@@ -94,6 +94,13 @@ fn to_u64(value: i64) -> u64 {
 
 /// Records child rows and recomputes the total inside `tx`. Returns whether the total changed.
 pub(crate) async fn record_in(tx: &SqliteTransaction, rows: &[ChildCount]) -> Result<bool> {
+    store_in(tx, rows).await?;
+    recompute(tx).await
+}
+
+/// Records child rows inside `tx` and leaves the total, for a node whose first count is still to
+/// come: that count may have read the log already, and adds up what is here.
+pub(crate) async fn store_in(tx: &SqliteTransaction, rows: &[ChildCount]) -> Result<()> {
     for row in rows {
         tx.execute(
             "INSERT INTO _tartan_open_issues (child, count, version) VALUES (?, ?, ?)
@@ -107,7 +114,7 @@ pub(crate) async fn record_in(tx: &SqliteTransaction, rows: &[ChildCount]) -> Re
         )
         .await?;
     }
-    recompute(tx).await
+    Ok(())
 }
 
 /// Sets whether the node's children count, and recomputes the total. Returns whether the total

@@ -1,7 +1,6 @@
 //! The forge actor: one per forge. It records the root group, and owns the placement directory
 //! and the subscriber registry. On start it migrates an org-based forge to the tree (design D5).
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -16,8 +15,8 @@ use crate::actors::subscriber::{Received, RenameSource};
 use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::actors::{apply_schema, table_exists};
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, append, read};
-use crate::outbox::{Flush, FlushTree, Outbox, SubscriberSource};
-use crate::sql::{integer, optional_text, param_integer, param_optional_text, param_text, text};
+use crate::outbox::{Flush, Outbox, SubscriberSource};
+use crate::sql::{integer, optional_text, param_text, text};
 use crate::{Envelope, EventPattern, NodePath, Slug, group_handle, subscriber_handle};
 
 /// The forge actor.
@@ -44,18 +43,6 @@ const SCHEMA: &str = "
         name TEXT PRIMARY KEY,
         pattern TEXT NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS installation_subscriptions (
-        installation_id TEXT NOT NULL,
-        pattern TEXT NOT NULL,
-        repo_id TEXT NOT NULL,
-        pool TEXT,
-        project TEXT NOT NULL DEFAULT '',
-        PRIMARY KEY (installation_id, pattern)
-    );
-    CREATE INDEX IF NOT EXISTS idx_installation_subscriptions_repo
-        ON installation_subscriptions (repo_id, installation_id, pattern);
-    CREATE INDEX IF NOT EXISTS idx_installation_subscriptions_repo_project
-        ON installation_subscriptions (repo_id, project, installation_id, pattern);
     CREATE TABLE IF NOT EXISTS packages (
         id TEXT NOT NULL,
         version TEXT NOT NULL,
@@ -90,23 +77,6 @@ pub enum Recipient {
         /// The subscriber.
         subscriber: SubscriberSpec,
     },
-    /// An extension installation, which receives matching events through `on-event` from its
-    /// repository and from the other extensions installed on that repository.
-    Installation {
-        /// The installation.
-        installation_id: String,
-        /// The event types it receives, in one delivery: it reads each source in order and
-        /// remembers one place in it.
-        patterns: Vec<EventPattern>,
-        /// The repository it is installed on.
-        repo_id: String,
-        /// The pool its actor was created in.
-        pool: Option<String>,
-        /// The project it is installed on, `""` for the repository: it receives the events of
-        /// its repository and of the installations on the same project.
-        #[serde(default)]
-        project: String,
-    },
     /// The forge's inbox, which receives every event and files notifications from them.
     Inbox,
 }
@@ -116,16 +86,13 @@ impl Recipient {
     pub(crate) fn delivery_key(&self) -> String {
         match self {
             Self::Store { subscriber } => subscriber.name.to_string(),
-            Self::Installation {
-                installation_id, ..
-            } => format!("installation:{installation_id}"),
             // Subscriber names are slugs, which cannot start with `_`.
             Self::Inbox => "_inbox".to_owned(),
         }
     }
 }
 
-/// Every recipient: the inbox, subscribers and extension installations.
+/// Every recipient: the inbox and the subscribers. Extensions are told by the repository's plan.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ListRecipients {}
 
@@ -133,85 +100,6 @@ impl Action for ListRecipients {
     type Output = Vec<Recipient>;
 
     const NAME: &'static str = "listRecipients";
-}
-
-/// Default and maximum page sizes for [`ListScopedRecipients`].
-pub(crate) const RECIPIENTS_PAGE_DEFAULT: u32 = 200;
-const RECIPIENTS_PAGE_MAX: u32 = 500;
-
-/// Pagination cursor for [`ListScopedRecipients`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "stage", rename_all = "snake_case")]
-pub enum RecipientCursor {
-    /// Continue scanning `subscribers` strictly after `after_name`.
-    Subscribers {
-        /// Last subscriber slug returned on the previous page.
-        after_name: String,
-    },
-    /// Continue scanning `installation_subscriptions` strictly after `after_installation_id`.
-    Installations {
-        /// Last installation id returned on the previous page.
-        after_installation_id: String,
-    },
-}
-
-/// One page of recipients scoped to a specific event source.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScopedRecipientsPage {
-    /// Recipients matching the requested scope in deterministic order.
-    pub recipients: Vec<Recipient>,
-    /// Cursor to fetch the next page, or `None` when complete.
-    pub next_cursor: Option<RecipientCursor>,
-}
-
-/// Lists recipients eligible to receive events from `source`, filtered in SQL by `repo_id` and
-/// `project` and paginated so large forges never perform forge-wide scans on every outbox flush.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ListScopedRecipients {
-    /// The event source name (e.g. `"repo:<id>"`, `"extension:<id>"`, `"forge"`).
-    pub source: String,
-    /// The repository `source` belongs to, if any. When `None`, installation subscriptions are
-    /// not queried.
-    #[serde(default)]
-    pub repo_id: Option<String>,
-    /// The project of an extension source (`""` for repository-level); ignored unless `source`
-    /// has the `"extension:"` prefix.
-    #[serde(default)]
-    pub project: String,
-    /// Pagination cursor from a prior [`ScopedRecipientsPage`].
-    #[serde(default)]
-    pub cursor: Option<RecipientCursor>,
-    /// Maximum recipients to return in this page (default 200, capped at 500).
-    #[serde(default)]
-    pub limit: u32,
-}
-
-impl Action for ListScopedRecipients {
-    type Output = ScopedRecipientsPage;
-
-    const NAME: &'static str = "listScopedRecipients";
-}
-
-/// Sets the event patterns an installation receives, replacing earlier ones.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SubscribeInstallation {
-    /// The installation.
-    pub installation_id: String,
-    /// The event types it receives.
-    pub patterns: Vec<EventPattern>,
-    /// The repository it is installed on, whose events and extensions' events it receives.
-    pub repo_id: String,
-    /// The pool its actor was created in.
-    pub pool: Option<String>,
-    /// The project it is installed on, `""` for the repository.
-    #[serde(default)]
-    pub project: String,
-}
-
-impl Action for SubscribeInstallation {
-    type Output = ();
-
-    const NAME: &'static str = "subscribeInstallation";
 }
 
 /// The root group, created on first use.
@@ -380,13 +268,6 @@ impl Actor for Forge {
 
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
-        crate::actors::add_column(
-            ctx.sql(),
-            "installation_subscriptions",
-            "project",
-            "TEXT NOT NULL DEFAULT ''",
-        )
-        .await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
         Ok(Self {
             outbox: Outbox::new(SOURCE.to_owned()),
@@ -409,8 +290,6 @@ crate::actors::action_set!(
         RegisterSubscriber,
         ListSubscribers,
         ListRecipients,
-        ListScopedRecipients,
-        SubscribeInstallation,
         PublishPackage,
         PackageQuery,
         ListPackages,
@@ -873,124 +752,13 @@ impl Handler<ListRecipients> for Forge {
     ) -> Result<Vec<Recipient>> {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, "forge", ListRecipients::NAME, async move {
-            recipients(&ctx).await
+            forge_recipients(&ctx).await
         })
         .await
     }
 }
 
-impl Handler<ListScopedRecipients> for Forge {
-    async fn handle(
-        self: Arc<Self>,
-        ctx: Ctx<Self>,
-        action: ListScopedRecipients,
-    ) -> Result<ScopedRecipientsPage> {
-        let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "forge", ListScopedRecipients::NAME, async move {
-            scoped_recipients(&ctx, &action).await
-        })
-        .await
-    }
-}
-
-impl Handler<SubscribeInstallation> for Forge {
-    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SubscribeInstallation) -> Result<()> {
-        let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "forge", SubscribeInstallation::NAME, async move {
-            // An upgrade usually keeps its subscriptions. Its sources then have nothing to send
-            // that they would not send anyway, and waking them all for each of a repository's
-            // projects is what overloads the engine.
-            if subscribed(&ctx, &action).await? {
-                return Ok(());
-            }
-            let (repo_id, project) = (action.repo_id.clone(), action.project.clone());
-            crate::sql::run_tx(ctx.sql(), "subscribe_installation", move |tx| async move {
-                tx.execute(
-                    "DELETE FROM installation_subscriptions WHERE installation_id = ?",
-                    Some(vec![param_text(action.installation_id.as_str())]),
-                )
-                .await?;
-                for pattern in &action.patterns {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO installation_subscriptions
-                         (installation_id, pattern, repo_id, pool, project)
-                         VALUES (?, ?, ?, ?, ?)",
-                        Some(vec![
-                            param_text(action.installation_id.as_str()),
-                            param_text(pattern.as_str()),
-                            param_text(action.repo_id.as_str()),
-                            param_optional_text(action.pool.clone()),
-                            param_text(action.project.as_str()),
-                        ]),
-                    )
-                    .await?;
-                }
-                let data = json!({
-                    "installation_id": action.installation_id,
-                    "patterns": action.patterns,
-                    "repo_id": action.repo_id,
-                });
-                append(&tx, SOURCE, "extension.subscribed", data).await?;
-                Ok(())
-            })
-            .await?;
-            self.flush_later(&ctx).await;
-            // Wake the sources it receives events from, so it gets their history now.
-            let client = ctx.client()?;
-            ctx.wait_until(async move {
-                use crate::clients::TypedClientExt;
-                use rivetkit::client::GetOptions;
-
-                let flushed = match client.get_typed::<crate::Repo>(
-                    crate::actors::REPO,
-                    [repo_id.as_str()],
-                    GetOptions::default(),
-                ) {
-                    Ok(repo) => repo.send(FlushTree { project }).await,
-                    Err(error) => Err(error),
-                };
-                if let Err(error) = flushed {
-                    tracing::warn!(repo = %repo_id, %error,
-                        "could not wake the sources of a new subscription");
-                }
-            });
-            Ok(())
-        })
-        .await
-    }
-}
-
-/// Whether the installation is subscribed exactly as `action` asks.
-async fn subscribed(ctx: &Ctx<Forge>, action: &SubscribeInstallation) -> Result<bool> {
-    let current = ctx
-        .sql()
-        .query(
-            "SELECT pattern, repo_id, COALESCE(pool, ''), project
-             FROM installation_subscriptions WHERE installation_id = ?",
-            Some(vec![param_text(action.installation_id.as_str())]),
-        )
-        .await?;
-    let pool = action.pool.as_deref().unwrap_or_default();
-    let mut patterns = BTreeSet::new();
-    for row in &current.rows {
-        if text(row, 1)? != action.repo_id
-            || text(row, 2)? != pool
-            || text(row, 3)? != action.project
-        {
-            return Ok(false);
-        }
-        patterns.insert(text(row, 0)?);
-    }
-    let wanted: BTreeSet<String> = action
-        .patterns
-        .iter()
-        .map(|pattern| pattern.as_str().to_owned())
-        .collect();
-    Ok(patterns == wanted)
-}
-
-/// Forge-wide recipients (the inbox and registered subscribers), without installation
-/// subscriptions which never receive forge-wide events.
+/// The inbox and the registered subscribers.
 async fn forge_recipients(ctx: &Ctx<Forge>) -> Result<Vec<Recipient>> {
     let mut list = vec![Recipient::Inbox];
     list.extend(
@@ -999,170 +767,6 @@ async fn forge_recipients(ctx: &Ctx<Forge>) -> Result<Vec<Recipient>> {
             .into_iter()
             .map(|subscriber| Recipient::Store { subscriber }),
     );
-    Ok(list)
-}
-
-async fn scoped_recipients(
-    ctx: &Ctx<Forge>,
-    query: &ListScopedRecipients,
-) -> Result<ScopedRecipientsPage> {
-    let limit = if query.limit == 0 {
-        RECIPIENTS_PAGE_DEFAULT
-    } else {
-        query.limit.clamp(1, RECIPIENTS_PAGE_MAX)
-    } as usize;
-    let mut list = Vec::with_capacity(limit.min(64));
-
-    let mut stage = query.cursor.clone();
-    if stage.is_none() {
-        list.push(Recipient::Inbox);
-        if list.len() >= limit {
-            return Ok(ScopedRecipientsPage {
-                recipients: list,
-                next_cursor: Some(RecipientCursor::Subscribers {
-                    after_name: String::new(),
-                }),
-            });
-        }
-    }
-
-    // Stage 1: forge-wide subscribers.
-    if stage.is_none() || matches!(stage, Some(RecipientCursor::Subscribers { .. })) {
-        let remaining = limit - list.len();
-        let fetch = i64::try_from(remaining + 1)?;
-        let rows = match &stage {
-            Some(RecipientCursor::Subscribers { after_name }) => ctx
-                .sql()
-                .query(
-                    "SELECT name, pattern FROM subscribers WHERE name > ? ORDER BY name LIMIT ?",
-                    Some(vec![param_text(after_name.as_str()), param_integer(fetch)]),
-                )
-                .await?
-                .rows,
-            _ => {
-                ctx.sql()
-                    .query(
-                        "SELECT name, pattern FROM subscribers ORDER BY name LIMIT ?",
-                        Some(vec![param_integer(fetch)]),
-                    )
-                    .await?
-                    .rows
-            }
-        };
-        let has_more = rows.len() > remaining;
-        let mut last_name = None;
-        for row in rows.iter().take(remaining) {
-            let name = text(row, 0)?;
-            let subscriber = SubscriberSpec {
-                name: name.parse()?,
-                pattern: text(row, 1)?.parse()?,
-            };
-            last_name = Some(name);
-            list.push(Recipient::Store { subscriber });
-        }
-        if has_more {
-            return Ok(ScopedRecipientsPage {
-                recipients: list,
-                next_cursor: last_name
-                    .map(|after_name| RecipientCursor::Subscribers { after_name }),
-            });
-        }
-        // Subscribers exhausted; move on to scoped installations if `repo_id` is set.
-        stage = None;
-    }
-
-    // Stage 2: repository-scoped installation subscriptions.
-    let Some(repo_id) = query.repo_id.as_deref() else {
-        return Ok(ScopedRecipientsPage {
-            recipients: list,
-            next_cursor: None,
-        });
-    };
-
-    let remaining = limit.saturating_sub(list.len());
-    if remaining == 0 {
-        return Ok(ScopedRecipientsPage {
-            recipients: list,
-            next_cursor: Some(RecipientCursor::Installations {
-                after_installation_id: String::new(),
-            }),
-        });
-    }
-
-    let own_installation = query.source.strip_prefix("extension:");
-    let after = match stage {
-        Some(RecipientCursor::Installations {
-            after_installation_id,
-        }) => after_installation_id,
-        _ => String::new(),
-    };
-    let rows = ctx
-        .sql()
-        .query(
-            &format!(
-                "{INSTALLATION_RECIPIENTS}
-                 WHERE repo_id = ?1 AND installation_id > ?2
-                   AND (?3 IS NULL OR (installation_id != ?3 AND project = ?4))
-                 GROUP BY installation_id ORDER BY installation_id LIMIT ?5"
-            ),
-            Some(vec![
-                param_text(repo_id),
-                param_text(after),
-                param_optional_text(own_installation.map(str::to_owned)),
-                param_text(query.project.as_str()),
-                param_integer(i64::try_from(remaining + 1)?),
-            ]),
-        )
-        .await?
-        .rows;
-    let has_more = rows.len() > remaining;
-    let mut last = None;
-    for row in rows.iter().take(remaining) {
-        last = Some(text(row, 0)?);
-        list.push(installation_recipient(row)?);
-    }
-    let next_cursor =
-        last.filter(|_| has_more)
-            .map(|after_installation_id| RecipientCursor::Installations {
-                after_installation_id,
-            });
-    Ok(ScopedRecipientsPage {
-        recipients: list,
-        next_cursor,
-    })
-}
-
-/// An installation with all its patterns; the columns [`installation_recipient`] reads.
-const INSTALLATION_RECIPIENTS: &str =
-    "SELECT installation_id, json_group_array(pattern), repo_id, pool, project
-     FROM installation_subscriptions";
-
-fn installation_recipient(row: &[rivetkit::ColumnValue]) -> Result<Recipient> {
-    let patterns: Vec<String> = serde_json::from_str(&text(row, 1)?)?;
-    Ok(Recipient::Installation {
-        installation_id: text(row, 0)?,
-        patterns: patterns
-            .iter()
-            .map(|pattern| Ok(pattern.parse()?))
-            .collect::<Result<_>>()?,
-        repo_id: text(row, 2)?,
-        pool: optional_text(row, 3)?,
-        project: text(row, 4)?,
-    })
-}
-
-async fn recipients(ctx: &Ctx<Forge>) -> Result<Vec<Recipient>> {
-    let mut list = forge_recipients(ctx).await?;
-    let result = ctx
-        .sql()
-        .query(
-            &format!("{INSTALLATION_RECIPIENTS} GROUP BY installation_id ORDER BY installation_id"),
-            None,
-        )
-        .await?;
-    for row in &result.rows {
-        list.push(installation_recipient(row)?);
-    }
     Ok(list)
 }
 

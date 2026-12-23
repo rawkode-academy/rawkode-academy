@@ -2284,6 +2284,7 @@ mod tests {
                     extension_id: "issues.x".into(),
                     version: "1.0.0".into(),
                     digest: "d1".into(),
+                    revision: 1,
                 }],
             })
         }
@@ -2306,6 +2307,7 @@ mod tests {
                         extension_id: "issues.x".into(),
                         version: "1.0.0".into(),
                         digest: "d1".into(),
+                        revision: 1,
                     }],
                 },
                 ProjectInfo {
@@ -2334,6 +2336,7 @@ mod tests {
                 extension_id: "issues.x".into(),
                 version: "1.0.0".into(),
                 digest: "d1".into(),
+                revision: 1,
             }])
         }
 

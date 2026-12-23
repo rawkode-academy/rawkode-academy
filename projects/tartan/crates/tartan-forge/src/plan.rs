@@ -75,6 +75,10 @@ pub struct PlanEntry {
     pub spec: InstallationSpec,
     /// The events it registered for.
     pub registrations: Vec<Registration>,
+    /// The sources of its events, when it registered for their history: it fetches that from each
+    /// of them once it is installed.
+    #[serde(default)]
+    pub sources: Vec<String>,
 }
 
 /// Asks the repository for an installation's entry in the plan; `None` when it is not installed.
@@ -107,9 +111,8 @@ pub struct RecordedKind {
 pub struct WhoWants {
     /// The source, as in [`Envelope::source`]. An extension never receives its own events.
     pub source: String,
-    /// The project of the extension the source is; events of an extension on a project reach the
-    /// others on it, and those of the repository's own that asked for history. `None` when the
-    /// source is not an extension.
+    /// The project of the extension the source is, `""` for one of the repository's own: its
+    /// events reach only the others there. `None` when the source is not an extension.
     #[serde(default)]
     pub project: Option<String>,
     /// What it recorded.

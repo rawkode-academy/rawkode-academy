@@ -8,9 +8,9 @@ use rivetkit::prelude::*;
 use serde::{Deserialize, Serialize};
 use tartan_extensions::GatePoint;
 
-use crate::clients::{existing_extension_handle, existing_repo_handle};
+use crate::clients::{existing_repo_handle, extension_handle};
 use crate::services::services;
-use crate::{Caller, InstallationInfo, ListInstallations};
+use crate::{Caller, InstallationInfo, ListInstallations, PlanRef};
 
 /// One ref a push or an update moves.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +41,9 @@ pub enum RefVia {
 /// Asks an installation whether refs may move.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GateRefs {
+    /// The plan the installation was found in; [`ask_ref_gates`] sets it.
+    #[serde(default)]
+    pub plan: Option<PlanRef>,
     /// The refs, all of one push.
     pub changes: Vec<RefChange>,
     /// How they are moved.
@@ -64,6 +67,15 @@ impl Action for GateRefs {
     type Output = GateReply;
 
     const NAME: &'static str = "gateRefs";
+}
+
+/// The repository whose gates are asked.
+#[derive(Clone, Debug)]
+pub struct GatedRepo<'a> {
+    /// Its id.
+    pub id: &'a str,
+    /// The pool its actors run in.
+    pub pool: Option<String>,
 }
 
 /// The repository's installations that gate ref updates.
@@ -97,13 +109,18 @@ pub async fn ref_gates(client: &Client, repo_id: &str) -> Result<Vec<Installatio
 /// could not answer and none refused.
 pub async fn ask_ref_gates(
     client: &Client,
+    repo: &GatedRepo<'_>,
     gates: &[InstallationInfo],
     ask: &GateRefs,
 ) -> Result<Option<String>> {
     let mut failed = None;
     for gate in gates {
-        let answer = existing_extension_handle(client, &gate.installation_id)?
-            .send(ask.clone())
+        let ask = GateRefs {
+            plan: Some(gate.plan(repo.id)),
+            ..ask.clone()
+        };
+        let answer = extension_handle(client, &gate.installation_id, repo.pool.clone())?
+            .send(ask)
             .await;
         match answer {
             Ok(GateReply::Allow) => {}
