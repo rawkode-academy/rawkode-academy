@@ -42,3 +42,7 @@ spec:
     config:
       gatewayAPI:
         enabled: true
+      # A pod can't reach the public address of its own node. With nameservers set, the check
+      # before a certificate order tries every address of a host instead of failing on that one.
+      acmeHTTP01Config:
+        solverNameservers: ["1.1.1.1:53", "8.8.8.8:53"]
