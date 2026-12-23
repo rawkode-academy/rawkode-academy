@@ -6,6 +6,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.colorspace.ColorSpaces
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toArgb
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -26,6 +27,12 @@ fun iconColors(text: String): Pair<Color, Color> {
     val primary = scheme.primary
     val dark = scheme.surface.luminance() < 0.5f
     return remember(text, primary, dark) { tileColors(tileHue(text), primary, dark) }
+}
+
+/** [iconColors] as plain colour integers, for the autofill sheets, which are not drawn with Compose. */
+fun iconColors(text: String, primary: Int, dark: Boolean): Pair<Int, Int> {
+    val (container, content) = tileColors(tileHue(text), Color(primary), dark)
+    return container.toArgb() to content.toArgb()
 }
 
 /** The hue of [text]'s tile, in degrees, before it is pulled towards the theme. */

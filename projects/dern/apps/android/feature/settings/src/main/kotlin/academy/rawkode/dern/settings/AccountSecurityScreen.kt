@@ -4,9 +4,11 @@ import academy.rawkode.dern.autofill.ChromeThirdPartyMode
 import academy.rawkode.dern.data.ReauthenticationMethod
 import academy.rawkode.dern.data.ReauthenticationScope
 import academy.rawkode.dern.ui.components.Callout
+import academy.rawkode.dern.ui.components.DernChip
 import academy.rawkode.dern.ui.components.DernGroup
 import academy.rawkode.dern.ui.components.DernRow
 import academy.rawkode.dern.ui.components.GroupPanel
+import academy.rawkode.dern.ui.components.RowChevron
 import academy.rawkode.dern.ui.components.RowIcon
 import academy.rawkode.dern.ui.components.SwitchRow
 import academy.rawkode.dern.ui.icons.DernIcons
@@ -24,7 +26,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
@@ -218,11 +219,11 @@ private fun AutoLockSection(state: AccountSecurityUiState, viewModel: AccountSec
             Text("Lock after inactivity", style = MaterialTheme.typography.bodyLarge)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (seconds in AccountSecurityViewModel.IDLE_TIMEOUT_CHOICES) {
-                    FilterChip(
-                        enabled = state.idleTimeoutSeconds != null && !state.busy,
+                    DernChip(
+                        label = AccountSecurityLabels.idleTimeout(seconds),
                         selected = state.idleTimeoutSeconds == seconds,
                         onClick = { viewModel.onIdleTimeoutPicked(seconds) },
-                        label = { Text(AccountSecurityLabels.idleTimeout(seconds)) },
+                        enabled = state.idleTimeoutSeconds != null && !state.busy,
                     )
                 }
             }
@@ -259,6 +260,7 @@ private fun AutoLockSection(state: AccountSecurityUiState, viewModel: AccountSec
             enabled = state.reauthenticationMethod != null,
             onClick = viewModel::onChangeProtection,
             leading = { RowIcon(DernIcons.Fingerprint) },
+            trailing = { RowChevron() },
         )
         DernRow(
             title = AccountSecurityLabels.LOCK_NOW,
@@ -353,7 +355,7 @@ private fun AutofillPasskeysCard(card: AutofillCardState?, viewModel: AccountSec
     DernGroup(modifier = Modifier.testTag(AccountSecurityLabels.AUTOFILL_CARD_TAG)) {
         GroupPanel {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                RowIcon(DernIcons.Password)
+                RowIcon(DernIcons.Edit)
                 Column(Modifier.weight(1f)) {
                     Text("Fill in other apps", style = MaterialTheme.typography.bodyLarge)
                     Text(

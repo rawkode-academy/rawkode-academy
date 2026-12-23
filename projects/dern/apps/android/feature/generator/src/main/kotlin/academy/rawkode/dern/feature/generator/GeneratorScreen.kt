@@ -2,6 +2,7 @@ package academy.rawkode.dern.feature.generator
 
 import academy.rawkode.dern.core.GeneratorStrengthInfo
 import academy.rawkode.dern.security.SecretInput
+import academy.rawkode.dern.ui.components.DernChip
 import academy.rawkode.dern.ui.components.LocalShellCommands
 import academy.rawkode.dern.ui.components.ScreenBar
 import academy.rawkode.dern.ui.components.SectionHeader
@@ -17,6 +18,7 @@ import academy.rawkode.dern.ui.text.SecretValueText
 import academy.rawkode.dern.ui.text.TechnicalTextField
 import academy.rawkode.dern.ui.text.rememberSecretFieldState
 import academy.rawkode.dern.ui.text.rememberSecretReveal
+import academy.rawkode.dern.ui.theme.DernRadius
 import academy.rawkode.dern.ui.theme.mono
 import academy.rawkode.dern.ui.window.ConfirmDialog
 import academy.rawkode.dern.ui.window.DernBottomSheet
@@ -31,6 +33,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -45,7 +48,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -234,16 +236,16 @@ private fun KindChips(settings: GeneratorSettings, onEvent: (GeneratorEvent) -> 
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         GeneratorKind.entries.filterNot { it.isSshKey }.forEach { kind ->
-            FilterChip(
+            DernChip(
+                label = kind.label,
                 selected = settings.kind == kind,
                 onClick = { onEvent(GeneratorEvent.SelectKind(kind)) },
-                label = { Text(kind.label) },
             )
         }
-        FilterChip(
+        DernChip(
+            label = GeneratorTexts.SSH_KEY,
             selected = settings.kind.isSshKey,
             onClick = { onEvent(GeneratorEvent.SelectKind(settings.sshKind)) },
-            label = { Text(GeneratorTexts.SSH_KEY) },
         )
     }
 }
@@ -256,7 +258,7 @@ private fun OutputCard(state: GeneratorUiState, onEvent: (GeneratorEvent) -> Uni
         modifier = Modifier
             .padding(horizontal = 12.dp, vertical = 8.dp)
             .fillMaxWidth()
-            .clip(RoundedCornerShape(26.dp))
+            .clip(RoundedCornerShape(DernRadius.Panel))
             .background(MaterialTheme.colorScheme.surfaceContainer)
             .padding(start = 16.dp, end = 16.dp, top = 18.dp, bottom = 16.dp)
             .testTag(GeneratorTags.OUTPUT),
@@ -270,8 +272,6 @@ private fun OutputCard(state: GeneratorUiState, onEvent: (GeneratorEvent) -> Uni
                     else -> Text(
                         text = readable(output.value),
                         style = MaterialTheme.typography.headlineSmall.mono().copy(fontSize = 26.sp, lineHeight = 36.sp),
-                        // Room for two lines, so the buttons stay put while the length changes.
-                        modifier = Modifier.heightIn(min = 72.dp),
                     )
                 }
                 output?.let { StrengthLine(it.strength) }
@@ -282,13 +282,25 @@ private fun OutputCard(state: GeneratorUiState, onEvent: (GeneratorEvent) -> Uni
                 modifier = Modifier.size(48.dp),
             ) { Icon(DernIcons.Autorenew, contentDescription = GeneratorTexts.MAKE_ANOTHER) }
         }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { onEvent(GeneratorEvent.CopyOutput) }, enabled = output != null) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = { onEvent(GeneratorEvent.CopyOutput) },
+                enabled = output != null,
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp),
+            ) {
                 ButtonIcon(DernIcons.Copy)
                 Text(if (state.settings.kind.isSshKey) "Copy private key" else "Copy")
             }
             if (output != null && output.kind.isPassword) {
-                FilledTonalButton(onClick = { onUseInLogin(output) }) {
+                FilledTonalButton(
+                    onClick = { onUseInLogin(output) },
+                    modifier = Modifier.weight(2f).heightIn(min = 48.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                ) {
                     ButtonIcon(DernIcons.Add)
                     Text(GeneratorTexts.USE_IN_LOGIN)
                 }
@@ -365,7 +377,7 @@ private fun ButtonIcon(icon: ImageVector) {
 private fun <T> ChipChoice(label: String, options: List<T>, selected: T, name: (T) -> String, onSelect: (T) -> Unit) {
     ChipGroup(label) {
         options.forEach { option ->
-            FilterChip(selected = option == selected, onClick = { onSelect(option) }, label = { Text(name(option)) })
+            DernChip(label = name(option), selected = option == selected, onClick = { onSelect(option) })
         }
     }
 }
@@ -382,11 +394,11 @@ private fun ChipGroup(label: String, chips: @Composable () -> Unit) {
 /** Something the value may hold: on with a tick, off without. */
 @Composable
 private fun ToggleChip(label: String, on: Boolean, onChange: (Boolean) -> Unit) {
-    FilterChip(
+    DernChip(
+        label = label,
         selected = on,
         onClick = { onChange(!on) },
-        label = { Text(label) },
-        leadingIcon = if (on) {
+        leading = if (on) {
             { Icon(DernIcons.Check, contentDescription = null, modifier = Modifier.size(18.dp)) }
         } else {
             null

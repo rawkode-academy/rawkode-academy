@@ -42,6 +42,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /**
@@ -157,6 +158,7 @@ fun DernRow(
             below,
             selected,
             titleMatch,
+            textPadding = if (action != null) TextBesideButton else 0.dp,
         )
     }
 }
@@ -290,6 +292,9 @@ private fun RowFrame(
 /** A button's touch target is 12 dp wider than its icon on each side: this puts the icon at the usual margin. */
 private val ButtonEnd = 4.dp
 
+/** What keeps text of several lines off the edges of a row that has no room of its own. */
+private val TextBesideButton = 6.dp
+
 private const val DISABLED_ALPHA = 0.5f
 
 @Composable
@@ -304,6 +309,7 @@ private fun RowBody(
     below: (@Composable ColumnScope.() -> Unit)?,
     selected: Boolean = false,
     titleMatch: IntRange? = null,
+    textPadding: Dp = 0.dp,
 ) {
     val scheme = MaterialTheme.colorScheme
     Row(
@@ -312,7 +318,7 @@ private fun RowBody(
         horizontalArrangement = Arrangement.spacedBy(LocalDernMetrics.current.rowGap),
     ) {
         leading?.invoke()
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.weight(1f).padding(vertical = textPadding)) {
             Text(
                 buildAnnotatedString {
                     append(title)

@@ -17,6 +17,7 @@ import academy.rawkode.dern.ui.components.SwitchRow
 import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.icons.ItemIcon
 import academy.rawkode.dern.ui.theme.DernRadius
+import academy.rawkode.dern.ui.theme.LocalDernMetrics
 import academy.rawkode.dern.ui.window.DernBottomSheet
 import academy.rawkode.dern.ui.window.DernDropdownMenu
 import academy.rawkode.dern.ui.window.MenuChoice
@@ -31,7 +32,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
@@ -198,7 +202,7 @@ fun WatchtowerScreen(
             }
             val (now, later) = groups.partition { it.urgent || state.showDismissed }
             now.forEach { group ->
-                item(key = group.key) { GroupHeading(group.title, group.why) }
+                item(key = group.key) { GroupHeading(group) }
                 findings(group, state, onEvent, onOpenItem)
             }
             if (later.isNotEmpty()) {
@@ -279,7 +283,7 @@ private fun BeforeTheFirstCheck(state: WatchtowerUiState, onEvent: (WatchtowerEv
         Button(
             onClick = { onEvent(WatchtowerEvent.Run) },
             enabled = !state.running,
-            modifier = Modifier.testTag(WatchtowerTags.RUN),
+            modifier = Modifier.heightIn(min = 48.dp).testTag(WatchtowerTags.RUN),
         ) { Text(WatchtowerTexts.RUN) }
     }
 }
@@ -320,7 +324,7 @@ private fun ChecksSheet(state: WatchtowerUiState, onEvent: (WatchtowerEvent) -> 
                     onEvent(WatchtowerEvent.Run)
                 },
                 enabled = !state.running,
-                modifier = Modifier.padding(top = 16.dp).fillMaxWidth(),
+                modifier = Modifier.padding(top = 16.dp).fillMaxWidth().heightIn(min = 48.dp),
             ) { Text(WatchtowerTexts.RUN_AGAIN) }
         }
     }
@@ -380,10 +384,20 @@ private fun Summary(report: WatchtowerReportInfo, breachCheckEnabled: Boolean) {
 }
 
 @Composable
-private fun GroupHeading(title: String, why: String) {
+private fun GroupHeading(group: FindingGroup) {
     Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 4.dp)) {
-        Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
-        Text(why, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (group.urgent) {
+                Icon(
+                    DernIcons.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            Text(group.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+        }
+        Text(group.why, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -397,7 +411,12 @@ private fun LaterRow(group: FindingGroup, open: Boolean, onToggle: () -> Unit) {
         plain = true,
         titleMaxLines = 2,
         onClick = onToggle,
-        leading = { RowIcon(laterIcon(group.findings.first().category)) },
+        leading = {
+            // As wide as the tiles of the items above and below it.
+            Box(Modifier.width(LocalDernMetrics.current.tile), contentAlignment = Alignment.Center) {
+                RowIcon(laterIcon(group.findings.first().category))
+            }
+        },
         trailing = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(

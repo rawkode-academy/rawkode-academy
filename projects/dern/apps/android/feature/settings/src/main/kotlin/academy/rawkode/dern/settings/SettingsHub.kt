@@ -220,7 +220,7 @@ private val SettingsPane.icon: ImageVector
     get() = when (this) {
         SettingsPane.Account -> DernIcons.Person
         SettingsPane.Locking -> DernIcons.Lock
-        SettingsPane.Autofill -> DernIcons.Password
+        SettingsPane.Autofill -> DernIcons.Edit
         SettingsPane.Appearance -> DernIcons.Palette
         SettingsPane.DevicesSync -> DernIcons.Devices
         SettingsPane.Passkeys -> DernIcons.Key
@@ -248,7 +248,6 @@ private fun SettingsHubList(
             subtitle = if (account == null) null else SettingsPane.Account.title,
             modifier = Modifier.semantics { selected = highlighted == SettingsPane.Account },
             shape = RoundedCornerShape(DernRadius.Panel),
-            plain = true,
             selected = highlighted == SettingsPane.Account,
             onClick = { onPick(SettingsPane.Account) },
             leading = { if (account == null) RowIcon(SettingsPane.Account.icon) else ItemIcon(account) },

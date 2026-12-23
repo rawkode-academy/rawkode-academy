@@ -1,12 +1,12 @@
 package academy.rawkode.dern.ui.text
 
 import academy.rawkode.dern.security.SecretInput
+import academy.rawkode.dern.ui.R
 import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.secure.LocalSessionActivity
 import academy.rawkode.dern.ui.secure.LocalWindowProtection
 import academy.rawkode.dern.ui.theme.DernRadius
 import academy.rawkode.dern.ui.theme.LocalDernMetrics
-import android.graphics.Typeface
 import android.os.Build
 import android.util.TypedValue
 import android.view.ViewGroup
@@ -39,6 +39,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.res.ResourcesCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 
@@ -278,7 +279,7 @@ internal fun SecretEditText(
         update = { field ->
             field.mode = mode
             // The input type for text the keyboard may not learn also sets a monospace face.
-            if (showHint) field.typeface = Typeface.DEFAULT
+            if (showHint) field.typeface = ResourcesCompat.getFont(field.context, R.font.hanken_grotesk_regular)
             field.sessionActivity = activity
             field.isEnabled = enabled
             field.hint = hint

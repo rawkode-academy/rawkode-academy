@@ -1,6 +1,7 @@
 package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.core.SearchItemSummary
+import academy.rawkode.dern.ui.components.DernChip
 import academy.rawkode.dern.ui.components.DernRow
 import academy.rawkode.dern.ui.components.EmptyState
 import academy.rawkode.dern.ui.components.LocalShellCommands
@@ -48,7 +49,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -71,6 +71,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -313,10 +314,10 @@ private fun Favourites(
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         // Five fill the width; more of them scroll, with the next one showing.
         val shown = if (favourites.size > STRIP_TILES) STRIP_TILES + 0.4f else STRIP_TILES.toFloat()
-        val width = maxOf((maxWidth - 8.dp) / shown, 72.dp).coerceAtMost(104.dp)
+        val width = maxOf((maxWidth - 24.dp) / shown, 66.dp).coerceAtMost(104.dp)
         LazyRow(
             modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 10.dp),
+            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 10.dp),
         ) {
             items(favourites, key = { "${it.vault}\u0000${it.itemId}" }) { item ->
                 Column(
@@ -338,7 +339,8 @@ private fun Favourites(
                     Text(
                         item.name,
                         style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -453,10 +455,10 @@ private fun ColumnScope.SearchPane(state: VaultsHomeUiState, actions: VaultsHome
         modifier = Modifier.fillMaxWidth(),
     ) {
         items(listOf<String?>(null) + state.kinds, key = { it.orEmpty() }) { kind ->
-            FilterChip(
+            DernChip(
+                label = kind?.let(::itemKindLabel) ?: VaultsHomeTexts.ANY_TYPE,
                 selected = state.kind == kind,
                 onClick = { actions.onShowKind(kind) },
-                label = { Text(kind?.let(::itemKindLabel) ?: VaultsHomeTexts.ANY_TYPE) },
             )
         }
     }
@@ -503,7 +505,7 @@ private fun BestMatch(
             ) {
                 copies.forEachIndexed { index, copy ->
                     val description = VaultsHomeTexts.copy(copy, item.name)
-                    val modifier = Modifier.weight(1f).semantics { contentDescription = description }
+                    val modifier = Modifier.weight(1f).heightIn(min = 48.dp).semantics { contentDescription = description }
                     val padding = PaddingValues(horizontal = 10.dp)
                     val label: @Composable RowScope.() -> Unit = {
                         Icon(DernIcons.Copy, contentDescription = null, modifier = Modifier.size(18.dp))

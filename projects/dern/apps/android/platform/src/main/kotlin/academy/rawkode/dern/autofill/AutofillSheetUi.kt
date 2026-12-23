@@ -1,5 +1,8 @@
 package academy.rawkode.dern.autofill
 
+import academy.rawkode.dern.ui.R as UiR
+import academy.rawkode.dern.ui.icons.iconColors
+import academy.rawkode.dern.ui.icons.monogram
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color
@@ -24,6 +27,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.annotation.RequiresApi
+import androidx.core.content.res.ResourcesCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -72,10 +76,6 @@ private class SheetPalette(
     val onPrimary: Int,
     val primaryContainer: Int,
     val onPrimaryContainer: Int,
-    val secondaryContainer: Int,
-    val onSecondaryContainer: Int,
-    val tertiaryContainer: Int,
-    val onTertiaryContainer: Int,
     val onSurface: Int,
     val onSurfaceVariant: Int,
     val outline: Int,
@@ -93,10 +93,6 @@ private fun systemPalette(context: Context, night: Boolean): SheetPalette {
         onPrimary = pick(android.R.color.system_accent1_0, android.R.color.system_accent1_800),
         primaryContainer = pick(android.R.color.system_accent1_100, android.R.color.system_accent1_700),
         onPrimaryContainer = pick(android.R.color.system_accent1_900, android.R.color.system_accent1_100),
-        secondaryContainer = pick(android.R.color.system_accent2_100, android.R.color.system_accent2_700),
-        onSecondaryContainer = pick(android.R.color.system_accent2_900, android.R.color.system_accent2_100),
-        tertiaryContainer = pick(android.R.color.system_accent3_100, android.R.color.system_accent3_700),
-        onTertiaryContainer = pick(android.R.color.system_accent3_900, android.R.color.system_accent3_100),
         onSurface = pick(android.R.color.system_neutral1_900, android.R.color.system_neutral1_100),
         onSurfaceVariant = pick(android.R.color.system_neutral2_700, android.R.color.system_neutral2_200),
         outline = pick(android.R.color.system_neutral2_200, android.R.color.system_neutral2_700),
@@ -113,10 +109,6 @@ private fun dernPalette(night: Boolean): SheetPalette = if (night) {
         onPrimary = 0xFF00382C.toInt(),
         primaryContainer = 0xFF005141.toInt(),
         onPrimaryContainer = 0xFFA0F2D6.toInt(),
-        secondaryContainer = 0xFF334B44.toInt(),
-        onSecondaryContainer = 0xFFCDE8DD.toInt(),
-        tertiaryContainer = 0xFF284A5E.toInt(),
-        onTertiaryContainer = 0xFFC5E7FF.toInt(),
         onSurface = 0xFFDEE4E1.toInt(),
         onSurfaceVariant = 0xFFBFC9C4.toInt(),
         outline = 0xFF3F4945.toInt(),
@@ -130,10 +122,6 @@ private fun dernPalette(night: Boolean): SheetPalette = if (night) {
         onPrimary = 0xFFFFFFFF.toInt(),
         primaryContainer = 0xFFA0F2D6.toInt(),
         onPrimaryContainer = 0xFF002019.toInt(),
-        secondaryContainer = 0xFFCDE8DD.toInt(),
-        onSecondaryContainer = 0xFF072019.toInt(),
-        tertiaryContainer = 0xFFC5E7FF.toInt(),
-        onTertiaryContainer = 0xFF001E2D.toInt(),
         onSurface = 0xFF171D1B.toInt(),
         onSurfaceVariant = 0xFF3F4945.toInt(),
         outline = 0xFFBFC9C4.toInt(),
@@ -154,10 +142,6 @@ internal class SheetColors(context: Context) {
     val onPrimary: Int = palette.onPrimary
     val primaryContainer: Int = palette.primaryContainer
     val onPrimaryContainer: Int = palette.onPrimaryContainer
-    val secondaryContainer: Int = palette.secondaryContainer
-    val onSecondaryContainer: Int = palette.onSecondaryContainer
-    val tertiaryContainer: Int = palette.tertiaryContainer
-    val onTertiaryContainer: Int = palette.onTertiaryContainer
     val onSurface: Int = palette.onSurface
     val onSurfaceVariant: Int = palette.onSurfaceVariant
     val outline: Int = palette.outline
@@ -167,12 +151,8 @@ internal class SheetColors(context: Context) {
     val errorContainer: Int = if (night) 0xFF93000A.toInt() else 0xFFFFDAD6.toInt()
     val onErrorContainer: Int = if (night) 0xFFFFDAD6.toInt() else 0xFF410002.toInt()
 
-    val avatarPalette: List<Pair<Int, Int>> = listOf(
-        primaryContainer to onPrimaryContainer,
-        secondaryContainer to onSecondaryContainer,
-        tertiaryContainer to onTertiaryContainer,
-        surfaceContainerLow to onSurfaceVariant,
-    )
+    /** The container and content colours of [name]'s tile, as the app draws it. */
+    fun tile(name: String): Pair<Int, Int> = iconColors(name, primary, night)
 }
 
 internal fun dp(context: Context, value: Int): Int =
@@ -210,7 +190,7 @@ internal class SheetScaffold(
     val content = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
     }
-    private val errorView = TextView(activity).apply {
+    private val errorView = sheetText(activity).apply {
         setTextColor(colors.error)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
         visibility = View.GONE
@@ -287,7 +267,12 @@ internal class SheetScaffold(
             gravity = Gravity.END
             setPadding(0, dp(activity, 8), 0, 0)
         }
-        cancelRow.addView(textButton(activity, colors, "Cancel") { onCancel() })
+        cancelRow.addView(
+            textButton(activity, colors, "Cancel") { onCancel() },
+            // The word, not its button's margin, ends where the rows above it do.
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { marginEnd = -dp(activity, 12) },
+        )
         sheet.addView(
             cancelRow,
             LinearLayout.LayoutParams(
@@ -354,17 +339,24 @@ internal class SheetScaffold(
     }
 }
 
+/** The app's own typeface, for a sheet's text. */
+internal fun sheetTypeface(context: Context, bold: Boolean = false): Typeface? =
+    ResourcesCompat.getFont(context, if (bold) UiR.font.hanken_grotesk_semibold else UiR.font.hanken_grotesk_regular)
+
+/** An empty text of a sheet, in the app's typeface. */
+internal fun sheetText(context: Context): TextView = TextView(context).apply { typeface = sheetTypeface(context) }
+
 internal fun titleText(context: Context, colors: SheetColors, text: String, errorColor: Boolean = false): TextView =
-    TextView(context).apply {
+    sheetText(context).apply {
         this.text = text
         setTextColor(if (errorColor) colors.error else colors.onSurface)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-        setTypeface(typeface, Typeface.BOLD)
+        typeface = sheetTypeface(context, bold = true)
         setPadding(0, 0, 0, dp(context, 4))
     }
 
 internal fun subtitleText(context: Context, colors: SheetColors, text: String): TextView =
-    TextView(context).apply {
+    sheetText(context).apply {
         this.text = text
         setTextColor(colors.onSurfaceVariant)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -391,15 +383,26 @@ internal fun infoCard(context: Context, colors: SheetColors, isError: Boolean = 
 /** How round an avatar is, as in the app: a share of its size. */
 private const val AVATAR_CORNER = 0.3f
 
-internal fun itemAvatar(context: Context, colors: SheetColors, name: String, sizeDp: Int = 40): TextView {
-    val (bg, fg) = colors.avatarPalette[Math.floorMod(name.lowercase().hashCode(), colors.avatarPalette.size)]
-    val letter = name.trim().firstOrNull()?.uppercase() ?: "?"
+/**
+ * The tile of the item called [name]. [onAccent] turns its colours around, to
+ * stand out from a row that is itself on the accent colour.
+ */
+internal fun itemAvatar(
+    context: Context,
+    colors: SheetColors,
+    name: String,
+    sizeDp: Int = 40,
+    onAccent: Boolean = false,
+): TextView {
+    val (container, content) = colors.tile(name)
+    val bg = if (onAccent) content else container
+    val fg = if (onAccent) container else content
     val sizePx = dp(context, sizeDp)
-    return TextView(context).apply {
-        text = letter
+    return sheetText(context).apply {
+        text = monogram(name)
         setTextColor(fg)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, if (sizeDp >= 56) 22f else 16f)
-        setTypeface(typeface, Typeface.BOLD)
+        typeface = sheetTypeface(context, bold = true)
         gravity = Gravity.CENTER
         background = GradientDrawable().apply {
             cornerRadius = sizePx * AVATAR_CORNER
@@ -420,7 +423,7 @@ internal fun primaryButton(
     isAllCaps = false
     setTextColor(colors.onPrimary)
     setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-    setTypeface(typeface, Typeface.BOLD)
+    typeface = sheetTypeface(context, bold = true)
     background = GradientDrawable().apply {
         setColor(colors.primary)
         cornerRadius = dp(context, 24).toFloat()
@@ -447,6 +450,7 @@ internal fun outlinedButton(
     onClick: () -> Unit,
 ): Button = Button(context).apply {
     text = label
+    typeface = sheetTypeface(context, bold = true)
     isAllCaps = false
     setTextColor(colors.primary)
     setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
@@ -469,6 +473,19 @@ internal fun outlinedButton(
     setOnClickListener { onClick() }
 }
 
+/** [buttons] side by side, sharing the width of the sheet. */
+internal fun buttonRow(context: Context, buttons: List<Button>): LinearLayout = LinearLayout(context).apply {
+    orientation = LinearLayout.HORIZONTAL
+    setPadding(0, dp(context, 8), 0, 0)
+    buttons.forEachIndexed { index, button ->
+        addView(
+            button,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { if (index > 0) marginStart = dp(context, 8) },
+        )
+    }
+}
+
 internal fun textButton(
     context: Context,
     colors: SheetColors,
@@ -479,7 +496,7 @@ internal fun textButton(
     isAllCaps = false
     setTextColor(colors.primary)
     setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-    setTypeface(typeface, Typeface.BOLD)
+    typeface = sheetTypeface(context, bold = true)
     setBackgroundColor(Color.TRANSPARENT)
     minimumHeight = dp(context, 40)
     minWidth = dp(context, 64)
@@ -495,6 +512,7 @@ internal fun chipButton(
     onClick: () -> Unit,
 ): Button = Button(context).apply {
     text = label
+    typeface = sheetTypeface(context, bold = true)
     isAllCaps = false
     setTextColor(if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant)
     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -570,11 +588,11 @@ internal fun labeledInput(
             bottomMargin = dp(context, 6)
         }
     }
-    val labelView = TextView(context).apply {
+    val labelView = sheetText(context).apply {
         text = label
         setTextColor(colors.onSurfaceVariant)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        setTypeface(typeface, Typeface.BOLD)
+        typeface = sheetTypeface(context, bold = true)
         setPadding(0, 0, 0, dp(context, 4))
     }
     wrap.addView(labelView)
@@ -605,6 +623,8 @@ internal fun labeledInput(
         // and a login name or site names the account it belongs to.
         isSaveEnabled = false
         applySheetInputConfiguration(isPassword, passwordVisible = false, submitsOnDone = onDone != null)
+        // A password's input type sets a monospace face, which its reveal keeps.
+        if (!isPassword) typeface = sheetTypeface(context)
         setPadding(0, dp(context, 10), dp(context, 6), dp(context, 10))
         addTextChangedListener(
             object : TextWatcher {
@@ -659,7 +679,7 @@ internal fun labeledInput(
     }
 
     wrap.addView(row)
-    val err = TextView(context).apply {
+    val err = sheetText(context).apply {
         setTextColor(colors.error)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         visibility = View.GONE
@@ -710,17 +730,17 @@ internal fun buildListRowView(
         layoutParams = lp
     }
     textCol.addView(
-        TextView(context).apply {
+        sheetText(context).apply {
             text = title
             setTextColor(if (suggested) colors.onPrimaryContainer else colors.onSurface)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setTypeface(typeface, Typeface.BOLD)
+            typeface = sheetTypeface(context, bold = true)
             maxLines = 1
         },
     )
     if (!subtitle.isNullOrBlank()) {
         textCol.addView(
-            TextView(context).apply {
+            sheetText(context).apply {
                 text = subtitle
                 setTextColor(if (suggested) colors.onPrimaryContainer else colors.onSurfaceVariant)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -731,22 +751,22 @@ internal fun buildListRowView(
     row.addView(textCol)
     if (suggested) {
         row.addView(
-            TextView(context).apply {
+            sheetText(context).apply {
                 text = "Fill"
                 setTextColor(colors.onPrimaryContainer)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                setTypeface(typeface, Typeface.BOLD)
+                typeface = sheetTypeface(context, bold = true)
                 setPadding(dp(context, 8), 0, 0, 0)
             },
         )
     }
     if (!badgeText.isNullOrBlank()) {
         row.addView(
-            TextView(context).apply {
+            sheetText(context).apply {
                 text = badgeText
                 setTextColor(colors.error)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTypeface(typeface, Typeface.BOLD)
+                typeface = sheetTypeface(context, bold = true)
                 setPadding(dp(context, 8), 0, 0, 0)
             },
         )
@@ -774,7 +794,7 @@ internal fun renderSecretMismatchConfirm(
         container.addView(titleText(activity, colors, "Fill secret on another site or app?", errorColor = true))
         val box = infoCard(activity, colors, isError = true)
         box.addView(
-            TextView(activity).apply {
+            sheetText(activity).apply {
                 text = "\"$itemName\" is not saved for $target.\n\n" +
                     "Giving its $fieldLabel to the wrong site or app can expose it."
                 setTextColor(colors.onErrorContainer)
@@ -828,7 +848,7 @@ internal fun renderUnlockSheet(
         }
 
         if (unlocker.usesDeviceKey) {
-            val errorLabel = TextView(activity).apply {
+            val errorLabel = sheetText(activity).apply {
                 setTextColor(colors.error)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 visibility = View.GONE

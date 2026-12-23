@@ -2,6 +2,7 @@ package academy.rawkode.dern.transfer
 
 import academy.rawkode.dern.core.ImportDuplicatePolicy
 import academy.rawkode.dern.core.ImportSourceFormat
+import academy.rawkode.dern.ui.components.DernChip
 import academy.rawkode.dern.ui.components.DernGroup
 import academy.rawkode.dern.ui.components.DernRow
 import academy.rawkode.dern.ui.components.RowChevron
@@ -17,7 +18,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -370,10 +370,10 @@ fun PlaintextExportScreen(viewModel: PlaintextExportViewModel) {
         TransferSection(title = "Format") {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PlaintextFormat.entries.forEach { format ->
-                    FilterChip(
+                    DernChip(
+                        label = format.label,
                         selected = state.format == format,
                         onClick = { viewModel.selectFormat(format) },
-                        label = { Text(format.label) },
                         enabled = !state.busy,
                     )
                 }
