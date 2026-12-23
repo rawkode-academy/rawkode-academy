@@ -14,7 +14,7 @@ use anyhow::Result;
 use rivetkit::SqliteDb;
 use serde::Serialize;
 
-use crate::event_log::envelopes;
+use crate::event_log::{READ_BYTES, envelopes, project_sql};
 use crate::sql::{
     integer, optional_integer, optional_text, param_integer, param_optional_text, param_text, text,
 };
@@ -26,52 +26,86 @@ const ROUTED: &str = "_routed";
 /// The most entries a lookup names, so that it stays well below the engine's message limit.
 const KINDS_MAX: usize = 200;
 
-/// What a source recorded and has not looked up yet.
+/// The most events one statement looks at. A log grows without end and a statement has 30 seconds,
+/// so none may look at all of it.
+const STEP: u32 = 1000;
+
+/// [`STEP`] for a log whose events each concern a project, where that is only in their data (see
+/// [`crate::event_log::index`]). The CI ledger's events are tens of kilobytes each.
+const UNINDEXED_STEP: u32 = 100;
+
+/// The first events a source recorded and has not looked up yet.
 #[derive(Debug, Default)]
 pub(crate) struct Pending {
     pub(crate) kinds: Vec<RecordedKind>,
     /// The newest of those events; 0 when there are none.
     pub(crate) through: u64,
+    /// Whether there may be events after them.
+    pub(crate) more: bool,
+    /// Nothing was looked up before, in a log that was delivered from: everyone goes on from the
+    /// place it had reached, and nobody has to read what was recorded until now to know that.
+    pub(crate) everyone: bool,
 }
 
-/// The project an event concerns, from the first of `paths` (JSON paths into its data) it has.
-fn project_sql(paths: &[&str]) -> String {
-    let paths: String = paths
-        .iter()
-        .map(|path| format!("json_extract(data, '{path}'), "))
-        .collect();
-    // COALESCE takes two values at least.
-    format!("CAST(COALESCE({paths}NULL, NULL) AS TEXT)")
+impl Pending {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.kinds.is_empty() && !self.everyone
+    }
 }
 
-/// The last event that was looked up. A source that has not looked anything up yet starts at the
-/// oldest place it had delivered to.
+/// Whether anything was ever delivered.
+const DELIVERED: &str = "EXISTS (SELECT 1 FROM _tartan_deliveries)";
+
+/// The last event that was looked up. See [`Pending::everyone`] for a log that was delivered from
+/// before anything was looked up.
 fn routed_sql() -> String {
     format!(
         "COALESCE((SELECT through FROM _tartan_notify WHERE recipient = '{ROUTED}'),
-                  (SELECT MIN(seq) FROM _tartan_deliveries), 0)"
+                  CASE WHEN {DELIVERED} THEN (SELECT MAX(seq) FROM _tartan_events) END, 0)"
     )
 }
 
-fn pending_sql(paths: &[&str]) -> String {
+/// The first row is without a type when everyone has to be told. An event that was recorded before
+/// its log had an index may concern any project.
+fn pending_sql(indexed: bool) -> String {
+    let (project, join) = if indexed {
+        (
+            "i.project",
+            "LEFT JOIN _tartan_event_index AS i ON i.seq = e.seq",
+        )
+    } else {
+        ("NULL", "")
+    };
     format!(
-        "SELECT type, {project}, MAX(seq) FROM _tartan_events WHERE seq > {routed} GROUP BY 1, 2",
-        project = project_sql(paths),
+        "SELECT NULL, NULL, MAX(seq), 0 FROM _tartan_events
+         WHERE {DELIVERED} AND NOT EXISTS (SELECT 1 FROM _tartan_notify WHERE recipient = '{ROUTED}')
+         HAVING MAX(seq) IS NOT NULL
+         UNION ALL
+         SELECT type, project, MAX(seq), COUNT(*) FROM (
+             SELECT e.type, {project} AS project, e.seq FROM _tartan_events AS e {join}
+             WHERE e.seq > {routed} ORDER BY e.seq LIMIT {STEP})
+         GROUP BY 1, 2",
         routed = routed_sql(),
     )
 }
 
-/// What the source recorded and has not looked up yet.
-pub(crate) async fn pending(db: &SqliteDb, project_paths: &[&str]) -> Result<Pending> {
-    let result = db.query(&pending_sql(project_paths), None).await?;
+/// The first events the source recorded and has not looked up yet: there may be more after them.
+pub(crate) async fn pending(db: &SqliteDb, indexed: bool) -> Result<Pending> {
+    let result = db.query(&pending_sql(indexed), None).await?;
     let mut pending = Pending::default();
+    let mut read = 0;
     for row in &result.rows {
-        pending.kinds.push(RecordedKind {
-            kind: text(row, 0)?,
-            project: optional_text(row, 1)?,
-        });
+        match optional_text(row, 0)? {
+            Some(kind) => pending.kinds.push(RecordedKind {
+                kind,
+                project: optional_text(row, 1)?,
+            }),
+            None => pending.everyone = true,
+        }
         pending.through = pending.through.max(u64::try_from(integer(row, 2)?)?);
+        read += integer(row, 3)?;
     }
+    pending.more = read >= i64::from(STEP);
     pending.kinds = bounded(pending.kinds);
     Ok(pending)
 }
@@ -274,7 +308,7 @@ pub(crate) struct Selection<'a> {
     pub(crate) registrations: &'a [Registration],
     /// The recipient's project; `""` receives the events of every project.
     pub(crate) project: &'a str,
-    /// Where an event's data names the project it concerns.
+    /// Where an event's data names the project it concerns; empty when none does.
     pub(crate) project_paths: &'a [&'a str],
     /// The first event looked at is the one after this.
     pub(crate) after: u64,
@@ -297,24 +331,51 @@ fn registered(registrations: &[Registration]) -> Result<String> {
     Ok(serde_json::to_string(&list)?)
 }
 
-fn select_sql(paths: &[&str]) -> String {
+/// Where [`select_sql`] finds events.
+#[derive(Clone, Copy, Debug)]
+enum Search<'a> {
+    /// In the log. With JSON paths, each event concerns the project that its data has at the first
+    /// of them it has.
+    Log(&'a [&'a str]),
+    /// In the log's index.
+    Index,
+}
+
+/// What does not fit in one answer is counted, not read: the last column says how many events
+/// were found, and those that begin past [`READ_BYTES`] are left out.
+fn select_sql(search: Search<'_>) -> String {
+    let (table, bytes, project) = match search {
+        Search::Log([]) => ("_tartan_events", "octet_length(data)", "NULL".to_owned()),
+        Search::Log(paths) => (
+            "_tartan_events",
+            "octet_length(data)",
+            project_sql("data", paths),
+        ),
+        Search::Index => ("_tartan_event_index", "bytes", "project".to_owned()),
+    };
     // `json_each` has a column `type` of its own.
     format!(
-        "SELECT seq, id, type, at_ms, data, traceparent, tracestate FROM _tartan_events
-         WHERE seq > ?1 AND seq <= ?2
-           AND EXISTS (
-               SELECT 1 FROM json_each(?3)
-               WHERE _tartan_events.type GLOB json_extract(value, '$[0]')
-                 AND (json_extract(value, '$[1]') OR at_ms > json_extract(value, '$[2]')))
-           AND (?4 IS NULL OR COALESCE({project}, ?4) = ?4)
-         ORDER BY seq LIMIT ?5",
-        project = project_sql(paths)
+        "WITH found AS (
+             SELECT seq, {bytes} AS bytes FROM {table} AS log
+             WHERE seq > ?1 AND seq <= ?2
+               AND EXISTS (
+                   SELECT 1 FROM json_each(?3)
+                   WHERE log.type GLOB json_extract(value, '$[0]')
+                     AND (json_extract(value, '$[1]') OR at_ms > json_extract(value, '$[2]')))
+               AND (?4 IS NULL OR COALESCE({project}, ?4) = ?4)
+             ORDER BY seq LIMIT ?5),
+         placed AS (
+             SELECT seq, SUM(bytes) OVER (ORDER BY seq) - bytes AS begins, COUNT(*) OVER () AS found
+             FROM found)
+         SELECT seq, id, type, at_ms, data, traceparent, tracestate, found
+         FROM placed JOIN _tartan_events USING (seq)
+         WHERE begins <= {READ_BYTES} ORDER BY seq",
     )
 }
 
 /// The first events that `selection` names, oldest first, at most `limit` of them, and the last
-/// event looked at: `selection.through` when there are no more. A wildcard may select an event
-/// that the registration does not name.
+/// event looked at: `selection.through` when there are no more. It may find none and still not be
+/// at the end. A wildcard may select an event that the registration does not name.
 pub(crate) async fn select(
     db: &SqliteDb,
     source: &str,
@@ -322,12 +383,22 @@ pub(crate) async fn select(
     limit: u32,
 ) -> Result<(Vec<Envelope>, u64)> {
     let project = Some(selection.project.to_owned()).filter(|project| !project.is_empty());
+    let (search, step) = if project.is_none() || selection.project_paths.is_empty() {
+        (Search::Log(&[]), STEP)
+    } else if indexed_after(db, selection.after).await? {
+        (Search::Index, STEP)
+    } else {
+        (Search::Log(selection.project_paths), UNINDEXED_STEP)
+    };
+    let end = selection
+        .through
+        .min(selection.after.saturating_add(step.into()));
     let result = db
         .query(
-            &select_sql(selection.project_paths),
+            &select_sql(search),
             Some(vec![
                 param_integer(i64::try_from(selection.after)?),
-                param_integer(i64::try_from(selection.through)?),
+                param_integer(i64::try_from(end)?),
                 param_text(registered(selection.registrations)?),
                 param_optional_text(project),
                 param_integer(i64::from(limit)),
@@ -335,12 +406,28 @@ pub(crate) async fn select(
         )
         .await?;
     let events = envelopes(&result.rows, source)?;
-    let more = events.len() < result.rows.len() || result.rows.len() >= limit as usize;
+    let found = match result.rows.first() {
+        Some(row) => usize::try_from(integer(row, 7)?)?,
+        None => 0,
+    };
+    let more = events.len() < found || found >= limit as usize;
     let scanned = match events.last() {
         Some(last) if more => last.seq,
-        _ => selection.through,
+        _ => end,
     };
     Ok((events, scanned))
+}
+
+/// Whether every event after `seq` is in the log's index.
+async fn indexed_after(db: &SqliteDb, seq: u64) -> Result<bool> {
+    let result = db
+        .query("SELECT MIN(seq) FROM _tartan_event_index", None)
+        .await?;
+    let first = match result.rows.first() {
+        Some(row) => optional_integer(row, 0)?,
+        None => None,
+    };
+    Ok(first.is_some_and(|first| u64::try_from(first).is_ok_and(|first| first <= seq + 1)))
 }
 
 /// The newest event of the log; 0 when it is empty.
@@ -360,7 +447,7 @@ mod tests {
     use rusqlite::{Connection, params};
 
     use super::*;
-    use crate::event_log::EVENT_LOG_SCHEMA;
+    use crate::event_log::{EVENT_LOG_SCHEMA, index_sql};
 
     const PATHS: &[&str] = &["$.run.project_name", "$.project_name"];
 
@@ -368,6 +455,9 @@ mod tests {
     fn log(events: &[(&str, &str)]) -> Connection {
         let db = Connection::open_in_memory().expect("a database");
         db.execute_batch(EVENT_LOG_SCHEMA).expect("the schema");
+        for statement in index_sql(PATHS) {
+            db.execute(&statement, []).expect("the schema");
+        }
         for (kind, data) in events {
             record(&db, kind, data);
         }
@@ -383,10 +473,17 @@ mod tests {
         .expect("an event");
     }
 
-    fn pending(db: &Connection, paths: &[&str]) -> Vec<(String, Option<String>, i64)> {
-        db.prepare(&format!("{} ORDER BY 3", pending_sql(paths)))
+    /// What is pending; an empty type stands for everyone.
+    fn pending(db: &Connection, indexed: bool) -> Vec<(String, Option<String>, i64)> {
+        db.prepare(&format!("{} ORDER BY 3", pending_sql(indexed)))
             .expect("prepares")
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Option<_>>(0)?.unwrap_or_default(),
+                    row.get(1)?,
+                    row.get(2)?,
+                ))
+            })
             .expect("runs")
             .collect::<Result<_, _>>()
             .expect("rows")
@@ -438,39 +535,86 @@ mod tests {
         }
     }
 
-    fn select(db: &Connection, registrations: &[Registration], project: Option<&str>) -> Vec<i64> {
-        db.prepare(&select_sql(PATHS))
+    fn found(
+        db: &Connection,
+        search: Search<'_>,
+        registrations: &[Registration],
+        project: Option<&str>,
+    ) -> Vec<i64> {
+        let registrations = registered(registrations).expect("json");
+        db.prepare(&select_sql(search))
             .expect("prepares")
-            .query_map(
-                params![
-                    0,
-                    100,
-                    registered(registrations).expect("json"),
-                    project,
-                    100
-                ],
-                |row| row.get(0),
-            )
+            .query_map(params![0, 100, registrations, project, 100], |row| {
+                row.get(0)
+            })
             .expect("runs")
             .collect::<Result<_, _>>()
             .expect("rows")
     }
 
-    #[test]
-    fn only_what_was_recorded_since_the_last_lookup_is_pending() {
-        let db = log(&[("ref.updated", "{}"), ("config.applied", "{}")]);
-        assert_eq!(pending(&db, &[]).len(), 2, "the whole log, at first");
-        note(&db, &[], 2);
-        assert_eq!(pending(&db, &[]), []);
-        record(&db, "ref.updated", "{}");
-        assert_eq!(pending(&db, &[]), [("ref.updated".to_owned(), None, 3)]);
+    /// What a search of the log finds, and one of its index.
+    fn select(db: &Connection, registrations: &[Registration], project: Option<&str>) -> Vec<i64> {
+        let events = found(db, Search::Log(PATHS), registrations, project);
+        assert_eq!(events, found(db, Search::Index, registrations, project));
+        events
     }
 
     #[test]
-    fn a_source_starts_at_the_oldest_place_it_had_delivered_to() {
+    fn only_what_was_recorded_since_the_last_lookup_is_pending() {
+        let db = log(&[("ref.updated", "{}"), ("config.applied", "{}")]);
+        assert_eq!(pending(&db, false).len(), 2, "the whole log, at first");
+        note(&db, &[], 2);
+        assert_eq!(pending(&db, false), []);
+        record(&db, "ref.updated", "{}");
+        assert_eq!(pending(&db, false), [("ref.updated".to_owned(), None, 3)]);
+    }
+
+    #[test]
+    fn a_long_log_is_looked_up_in_steps() {
+        let step = i64::from(STEP);
+        let db = log(&vec![("a", "{}"); STEP as usize + 50]);
+        assert_eq!(pending(&db, true), [("a".to_owned(), None, step)]);
+        note(&db, &[], STEP.into());
+        assert_eq!(pending(&db, true), [("a".to_owned(), None, step + 50)]);
+    }
+
+    #[test]
+    fn an_event_recorded_before_its_log_had_an_index_may_concern_any_project() {
+        let run = r#"{"run":{"project_name":"web"}}"#;
+        let db = log(&[("ci.run.updated", run), ("ci.run.updated", run)]);
+        db.execute("DELETE FROM _tartan_event_index WHERE seq = 1", [])
+            .expect("runs");
+        let kind = "ci.run.updated".to_owned();
+        assert_eq!(
+            pending(&db, true),
+            [(kind.clone(), None, 1), (kind, Some("web".to_owned()), 2)]
+        );
+        let any = [registration(">", None)];
+        assert_eq!(found(&db, Search::Log(PATHS), &any, Some("web")), [1, 2]);
+        assert_eq!(found(&db, Search::Log(PATHS), &any, Some("api")), [0; 0]);
+    }
+
+    #[test]
+    fn only_the_events_that_fit_in_an_answer_are_read() {
+        let large = format!(r#"{{"pad":"{}"}}"#, "x".repeat(READ_BYTES * 2 / 3));
+        let db = log(&[("a", &large), ("a", &large), ("a", &large)]);
+        // The second is cut off by `envelopes`, which then knows that there are more.
+        assert_eq!(select(&db, &[registration("a", None)], None), [1, 2]);
+        let huge = format!(r#"{{"pad":"{}"}}"#, "x".repeat(READ_BYTES * 2));
+        let db = log(&[("a", &huge), ("a", "{}")]);
+        assert_eq!(select(&db, &[registration("a", None)], None), [1]);
+    }
+
+    #[test]
+    fn everyone_goes_on_from_the_place_they_had_in_a_log_nobody_looked_up() {
         let db = log(&[("a", "{}"), ("b", "{}"), ("c", "{}")]);
         run(&db, ADVANCE_SQL, &[("_inbox", 3), ("installation:a", 1)]);
-        assert_eq!(pending(&db, &[]).len(), 2);
+        assert_eq!(pending(&db, false), [(String::new(), None, 3)]);
+        note(&db, &["installation:a"], 3);
+        assert_eq!(waiting(&db), [("installation:a".to_owned(), 3, 0, 0, 1)]);
+        assert_eq!(pending(&db, false), []);
+        record(&db, "d", "{}");
+        assert_eq!(pending(&db, false), [("d".to_owned(), None, 4)]);
     }
 
     #[test]
@@ -482,7 +626,7 @@ mod tests {
             ("ci.attempt.events", r#"{"attempt_id":"a"}"#),
         ]);
         assert_eq!(
-            pending(&db, PATHS),
+            pending(&db, true),
             [
                 ("ci.run.updated".to_owned(), Some("web".to_owned()), 2),
                 ("ci.check.updated".to_owned(), Some("api".to_owned()), 3),
@@ -520,7 +664,7 @@ mod tests {
         assert_eq!(waiting(&db), [row("installation:a", 6, 0)]);
         run(&db, TOLD_SQL, &[("installation:a", 6)]);
         assert_eq!(waiting(&db), []);
-        assert_eq!(pending(&db, &[]), [], "the source keeps its own row");
+        assert_eq!(pending(&db, false), [], "the source keeps its own row");
     }
 
     #[test]

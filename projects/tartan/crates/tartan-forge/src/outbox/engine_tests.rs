@@ -15,7 +15,7 @@ use serde_json::json;
 
 use super::{Flush, Outbox, SubscriberSource};
 use crate::actors::{EXTENSION, REPO, apply_schema, key_id};
-use crate::event_log::{EVENT_LOG_SCHEMA, append};
+use crate::event_log::{EVENT_LOG_SCHEMA, append, index};
 use crate::{EventSubscriber, Notify, PlanRef, PullEvents, Pulled, Registration, WhoWants};
 
 /// What the stand-ins do, and what happened to them, by id. The tests of this file share it, so
@@ -45,6 +45,9 @@ fn heard(id: &str) -> Vec<u64> {
     world().heard.get(id).cloned().unwrap_or_default()
 }
 
+/// Where the events name their project.
+const PATHS: &[&str] = &["$.project"];
+
 /// Records an event of type `kind`. With `stop`, the actor only notes down whom to tell, and
 /// goes to sleep before it tells anyone.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,6 +61,18 @@ impl Action for Record {
     type Output = ();
 
     const NAME: &'static str = "record";
+}
+
+/// Records many events of type `x.other`, and tells nobody.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Fill {
+    events: u32,
+}
+
+impl Action for Fill {
+    type Output = ();
+
+    const NAME: &'static str = "fill";
 }
 
 /// How many recipients wait to be told.
@@ -78,18 +93,19 @@ struct Source {
 #[async_trait]
 impl Actor for Source {
     type Input = ();
-    type Actions = (Record, CountWaiting, PullEvents, Flush);
+    type Actions = (Record, Fill, CountWaiting, PullEvents, Flush);
     type Events = ();
     type ConnParams = ();
     type Action = action::Raw;
 
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
+        index(ctx.sql(), PATHS).await?;
         let id = key_id(ctx.key())?;
         *world().starts.entry(id.clone()).or_default() += 1;
         let mut outbox = Outbox::new(format!("repo:{id}"));
         outbox.set_repo(id.clone());
-        outbox.set_event_project(&["$.project"]);
+        outbox.set_event_project(PATHS);
         if id.starts_with("stopped")
             && let Some(outbox) = Arc::get_mut(&mut outbox)
         {
@@ -115,6 +131,19 @@ impl Handler<Record> for Source {
         } else {
             self.outbox.flush_later(&ctx, nobody);
         }
+        Ok(())
+    }
+}
+
+impl Handler<Fill> for Source {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Fill) -> Result<()> {
+        let fill = format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {})
+             INSERT INTO _tartan_events (id, type, at_ms, data)
+             SELECT hex(randomblob(16)), 'x.other', 1, '{{\"project\":\"web\"}}' FROM n",
+            action.events
+        );
+        ctx.sql().query(&fill, None).await?;
         Ok(())
     }
 }
@@ -164,7 +193,7 @@ impl Handler<WhoWants> for Registrar {
         let repo_id = key_id(ctx.key())?;
         let mut world = world();
         *world.lookups.entry(repo_id.clone()).or_default() += 1;
-        if !action.kinds.iter().any(|kind| kind.kind == "x.wanted") {
+        if !action.everyone && !action.kinds.iter().any(|kind| kind.kind == "x.wanted") {
             return Ok(Vec::new());
         }
         let registered = world.registered.get(&repo_id).cloned();
@@ -239,6 +268,7 @@ impl<'a> Test<'a> {
                 source: String::new(),
                 project: None,
                 kinds: Vec::new(),
+                everyone: false,
             })
             .await
             .expect("the repository");
@@ -295,6 +325,7 @@ async fn extensions_are_told_about_events() {
         a_source_that_stopped_before_it_told_anyone_is_woken_to_do_so(client),
         an_idle_source_stays_awake_for_a_slow_answer(client),
         an_installation_fetches_what_it_registered_for_page_by_page(client),
+        a_long_log_is_read_in_steps(client),
         a_call_to_an_actor_falling_asleep_reaches_it_once(client),
     );
     engine.shutdown().await;
@@ -400,6 +431,30 @@ async fn an_installation_fetches_what_it_registered_for_page_by_page(client: &Cl
     assert_eq!(page.events.len(), super::BATCH as usize);
     let page = test.send(pull(page.scanned, Some(all))).await;
     assert_eq!((page.events.len(), page.scanned), (0, all));
+}
+
+async fn a_long_log_is_read_in_steps(client: &Client) {
+    let (test, ids) = Test::start(client, "long", &["listener"]).await;
+    test.send(Fill { events: 2100 }).await;
+    test.record("x.wanted").await;
+    until("the listener hears", SOON, || heard(&ids[0]) == [2101]).await;
+    let lookups = world().lookups.get(&test.id).copied();
+    assert_eq!(lookups, Some(3), "one for each step");
+
+    let pulled = test
+        .send(PullEvents {
+            installation_id: "listener".to_owned(),
+            project: "web".to_owned(),
+            registrations: vec![Registration {
+                event: "x.wanted".parse().expect("a pattern"),
+                history: true,
+                listed_at: 0,
+            }],
+            after: 0,
+            through: Some(2101),
+        })
+        .await;
+    assert_eq!((pulled.events.len(), pulled.scanned), (1, 2101));
 }
 
 /// Goes to sleep whenever it is called.

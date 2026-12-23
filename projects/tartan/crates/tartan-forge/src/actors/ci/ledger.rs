@@ -32,7 +32,9 @@ use crate::ci::backend::{
 use crate::ci::report::{AttemptOutcome, ExpectedReportContext, MAX_REPORT_BYTES, classify_exit};
 use crate::clients::{ci_control_handle, repo_handle};
 use crate::clock::real_time_ms;
-use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent};
+use crate::event_log::{
+    self, EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent,
+};
 use crate::outbox::{Flush, Outbox, SubscriberSource};
 use crate::services::services;
 use crate::sql::{
@@ -51,6 +53,8 @@ const LEASE_RENEW_MARGIN_MS: i64 = 120_000;
 const RECONCILE_POLL_MS: i64 = 5_000;
 /// Maximum retry attempts for pending OCI image promotions before stopping automatic retries.
 const MAX_PROMOTION_RETRIES: i64 = 20;
+/// Where an event's data names the project it concerns.
+const EVENT_PROJECT: &[&str] = &["$.run.project_name", "$.project_name"];
 /// Default project name when a repository has no discovered cuenv projects.
 const DEFAULT_PROJECT_NAME: &str = "default";
 /// Default project root when a repository has no discovered cuenv projects.
@@ -758,6 +762,7 @@ impl Actor for CiLedger {
 
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
+        event_log::index(ctx.sql(), EVENT_PROJECT).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
         add_column(ctx.sql(), "ci_attempts", "runner_result", "TEXT").await?;
         add_column(
@@ -787,7 +792,7 @@ impl Actor for CiLedger {
         // The repository's installations receive the ledger's events, a build extension's
         // `ci.run.updated` among them.
         outbox.set_repo(repo_id.clone());
-        outbox.set_event_project(&["$.run.project_name", "$.project_name"]);
+        outbox.set_event_project(EVENT_PROJECT);
         Ok(Self {
             repo_id,
             outbox,

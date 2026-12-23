@@ -21,6 +21,13 @@ A source SHALL look up which installations registered for its new events and SHA
 - **WHEN** a source stops after it recorded an event and before it told anyone
 - **THEN** it wakes by itself and tells them
 
+### Requirement: Logs of any size are delivered
+A source SHALL NOT read its whole log at once, and SHALL go on answering while it looks up who registered for its events.
+
+#### Scenario: A long log from an earlier version
+- **WHEN** a CI ledger with thousands of large events starts for the first time after the upgrade
+- **THEN** every installation goes on from the event it had reached, without the source reading what it recorded before
+
 ### Requirement: A new subscriber receives history
 A source SHALL deliver to a subscriber it has not delivered to before every event in its log that matches the subscriber's pattern, the next time it delivers, whether or not its newest events match. Registering a subscriber SHALL make the forge's and the identity log deliver at once.
 

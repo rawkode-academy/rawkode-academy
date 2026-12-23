@@ -724,6 +724,9 @@ fn registered(row: &Row, asked: &WhoWants) -> bool {
     {
         return false;
     }
+    if asked.everyone {
+        return true;
+    }
     asked.kinds.iter().any(|recorded| {
         (project.is_empty()
             || recorded

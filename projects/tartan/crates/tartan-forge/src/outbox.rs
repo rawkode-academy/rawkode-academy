@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use rivetkit::prelude::*;
@@ -36,6 +36,8 @@ use tracing::Instrument as _;
 
 /// The most events sent to a subscriber, or fetched by an extension, in one call.
 const BATCH: u32 = 100;
+/// How long a source looks for an installation's next events before it answers without any.
+const SEARCH: Duration = Duration::from_secs(5);
 
 /// How many recipients are told at once.
 const CONCURRENCY: usize = 8;
@@ -132,7 +134,8 @@ impl Outbox {
     }
 
     /// Records where each event's data names the project it concerns: JSON paths such as
-    /// `$.run.project_name`, the first present wins.
+    /// `$.run.project_name`, the first present wins. The log needs
+    /// [`crate::event_log::index`] with the same paths.
     pub(crate) fn set_event_project(&self, paths: &'static [&'static str]) {
         *self
             .event_project
@@ -192,15 +195,23 @@ impl Outbox {
                 scanned: through.max(pull.after),
             });
         }
-        let selection = Selection {
+        let mut selection = Selection {
             registrations: &pull.registrations,
             project: &pull.project,
             project_paths: self.event_project(),
             after: pull.after,
             through,
         };
-        let (mut events, scanned) =
-            deliveries::select(ctx.sql(), &self.source, selection, BATCH).await?;
+        // Its events may be far apart, and it writes down its place for every answer.
+        let started = Instant::now();
+        let (mut events, scanned) = loop {
+            let (events, scanned) =
+                deliveries::select(ctx.sql(), &self.source, selection, BATCH).await?;
+            if !events.is_empty() || scanned >= through || started.elapsed() > SEARCH {
+                break (events, scanned);
+            }
+            selection.after = scanned;
+        };
         events.retain(|event| plan::wants(&pull.registrations, &pull.installation_id, event));
         Ok(Pulled { events, scanned })
     }
@@ -301,18 +312,32 @@ impl Outbox {
         ctx: &Ctx<A>,
         subscribers: &mut SubscriberSource,
     ) -> Result<()> {
-        let pending = deliveries::pending(ctx.sql(), self.event_project()).await?;
-        if pending.kinds.is_empty() && matches!(subscribers, SubscriberSource::Forge) {
-            return Ok(());
+        while self.look_up_next(ctx, subscribers).await? {}
+        Ok(())
+    }
+
+    /// Notes down who registered for the first of those events. Whether there may be more.
+    async fn look_up_next<A: Actor>(
+        &self,
+        ctx: &Ctx<A>,
+        subscribers: &mut SubscriberSource,
+    ) -> Result<bool> {
+        let pending = deliveries::pending(ctx.sql(), !self.event_project().is_empty()).await?;
+        if pending.is_empty() && matches!(subscribers, SubscriberSource::Forge) {
+            return Ok(false);
         }
+        let more = pending.more;
         let (mut registered, mut others) = (Vec::new(), Vec::new());
         for recipient in subscribers.list(ctx).await? {
             let wants = match recipient {
-                Recipient::Store { subscriber } => pending
-                    .kinds
-                    .iter()
-                    .any(|kind| subscriber.pattern.matches(&kind.kind)),
-                Recipient::Inbox => !pending.kinds.is_empty(),
+                Recipient::Store { subscriber } => {
+                    pending.everyone
+                        || pending
+                            .kinds
+                            .iter()
+                            .any(|kind| subscriber.pattern.matches(&kind.kind))
+                }
+                Recipient::Inbox => !pending.is_empty(),
             };
             if wants {
                 registered.push(recipient.delivery_key());
@@ -322,8 +347,8 @@ impl Outbox {
         }
         let (new, routed) = deliveries::newcomers(ctx.sql(), &others).await?;
         let through = pending.through.max(routed);
-        if pending.kinds.is_empty() && (new.is_empty() || through == 0) {
-            return Ok(());
+        if pending.is_empty() && (new.is_empty() || through == 0) {
+            return Ok(false);
         }
         registered.extend(new);
         let mut wanted: Vec<_> = registered
@@ -335,13 +360,14 @@ impl Outbox {
             })
             .collect();
         if let Some(repo_id) = self.repo()
-            && !pending.kinds.is_empty()
+            && !pending.is_empty()
         {
             let installations = existing_repo_handle(&ctx.client()?, &repo_id)?
                 .send(WhoWants {
                     source: self.source.clone(),
                     project: self.extension_project(),
                     kinds: pending.kinds,
+                    everyone: pending.everyone,
                 })
                 .await?;
             wanted.extend(installations.into_iter().map(|installation| Wanted {
@@ -355,7 +381,8 @@ impl Outbox {
             self.set_alarm(ctx, Some(self.guard)).await;
             self.noted.store(true, Ordering::Release);
         }
-        deliveries::note(ctx.sql(), wanted, through).await
+        deliveries::note(ctx.sql(), wanted, through).await?;
+        Ok(more)
     }
 
     /// Tells everyone whose time has come, and returns how long the next one still waits.

@@ -117,6 +117,9 @@ pub struct WhoWants {
     pub project: Option<String>,
     /// What it recorded.
     pub kinds: Vec<RecordedKind>,
+    /// Asks for everyone registered for any event at all.
+    #[serde(default)]
+    pub everyone: bool,
 }
 
 impl Action for WhoWants {

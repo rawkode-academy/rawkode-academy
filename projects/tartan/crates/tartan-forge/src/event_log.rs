@@ -44,6 +44,53 @@ pub(crate) const READ_LIMIT: u32 = 500;
 /// good: a repository with a long import history has far more than that in 500 events.
 pub(crate) const READ_BYTES: usize = 48 * 1024;
 
+/// The project an event concerns, from the first of `paths` (JSON paths into its data) it has.
+pub(crate) fn project_sql(data: &str, paths: &[&str]) -> String {
+    let paths: String = paths
+        .iter()
+        .map(|path| format!("json_extract({data}, '{path}'), "))
+        .collect();
+    // COALESCE takes two values at least.
+    format!("CAST(COALESCE({paths}NULL, NULL) AS TEXT)")
+}
+
+/// The statements that [`index`] runs.
+pub(crate) fn index_sql(paths: &[&str]) -> [String; 2] {
+    [
+        "CREATE TABLE IF NOT EXISTS _tartan_event_index (
+             seq INTEGER PRIMARY KEY,
+             type TEXT NOT NULL,
+             at_ms INTEGER NOT NULL,
+             bytes INTEGER NOT NULL,
+             project TEXT
+         )"
+        .to_owned(),
+        format!(
+            "CREATE TRIGGER IF NOT EXISTS _tartan_index_event AFTER INSERT ON _tartan_events
+             BEGIN
+                 INSERT INTO _tartan_event_index (seq, type, at_ms, bytes, project)
+                 VALUES (NEW.seq, NEW.type, NEW.at_ms, octet_length(NEW.data), {});
+             END",
+            project_sql("NEW.data", paths)
+        ),
+    ]
+}
+
+/// Keeps an index of the events recorded from now on, with the project each concerns: the first of
+/// `paths` its data has. Looking for one project's events in a log of large ones then reads only
+/// those. A trigger does it, so that recording an event stays one statement, also for an older
+/// version of the forge. Events recorded earlier are not in it.
+pub(crate) async fn index(db: &SqliteDb, paths: &[&str]) -> Result<()> {
+    let statements = index_sql(paths);
+    crate::sql::run_tx(db, "index_events", move |tx| async move {
+        for statement in &statements {
+            tx.execute(statement, None).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Reads a source's events after `after`, at most `limit` of them.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReadEvents {
