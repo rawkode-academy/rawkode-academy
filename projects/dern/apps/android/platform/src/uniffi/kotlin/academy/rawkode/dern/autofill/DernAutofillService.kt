@@ -10,6 +10,7 @@ import android.service.autofill.SaveRequest
 import android.view.inputmethod.InlineSuggestionsRequest
 import academy.rawkode.dern.DernApplication
 import academy.rawkode.dern.client
+import academy.rawkode.dern.core.DernClient
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.TotpEntry
 import academy.rawkode.dern.core.autofillMatches
@@ -24,9 +25,10 @@ import kotlinx.coroutines.launch
 /**
  * Offers Dern's logins, payment cards, identities, and manual field picks to
  * other apps and web pages, in the keyboard where it can show them, and offers
- * to save new logins. No secret, card number, or identity detail leaves Dern
+ * to save new logins. No password, card number, or identity detail leaves Dern
  * until the user explicitly picks an entry in [AutofillActivity], which unlocks
- * Dern if needed and reads the item then.
+ * Dern if needed and reads the item then. While Dern is unlocked, a one-time
+ * code for the site or app is shown in the keyboard before that ([currentCodes]).
  */
 class DernAutofillService : AutofillService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -104,6 +106,7 @@ class DernAutofillService : AutofillService() {
                         identities = identities,
                         totpMatches = totpMatches,
                         totpKeys = totpKeys,
+                        codes = if (keyboard == null) emptyMap() else currentCodes(client, totpMatches),
                         canGenerate = true,
                         unverifiedAppMatches = unverifiedAppMatches,
                     )
@@ -174,6 +177,29 @@ class DernAutofillService : AutofillService() {
         super.onDestroy()
     }
 
+    /**
+     * The current codes of [entries], which Rust matched to the site or app
+     * that asks. One that cannot be read is left out: its suggestion then
+     * shows the item's name. A tap fills the code of that moment, not these.
+     */
+    private suspend fun currentCodes(client: DernClient, entries: List<TotpEntry>): Map<Pair<String, String>, String> =
+        buildMap {
+            for (entry in entries.take(MAX_SHOWN_CODES)) {
+                try {
+                    put(entry.vault to entry.name, client.totpCode(entry.vault, entry.name).code)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Shown by name, as without a keyboard.
+                }
+            }
+        }
+
     private fun keyboardRequest(request: FillRequest): InlineSuggestionsRequest? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) request.inlineSuggestionsRequest else null
+
+    private companion object {
+        /** The most codes read ahead of a tap; a keyboard shows few suggestions at once. */
+        const val MAX_SHOWN_CODES = 4
+    }
 }
