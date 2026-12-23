@@ -103,7 +103,7 @@ extensions: "adr.tartan.rawkode.academy": {
 let build = extensions."cuenv-build.tartan.rawkode.academy"
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.7.0"
+	version: "0.7.1"
 	settings: {}
 }
 
