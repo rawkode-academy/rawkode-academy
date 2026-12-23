@@ -637,6 +637,9 @@ you both see the same code.
 
 After a vault has synced once, Android can open its verified local copy and
 save editor and autofill changes to the encrypted outbox without a connection.
+A file added in the item editor is the exception: Dern attaches it once the item
+is published, so without a connection the item is saved and the file is not. Dern
+says so, and the file can be added from the item later.
 The cloud icon counts changes still on this device. Tap it to retry, or open
 **Settings → Devices & Sync** to inspect pending changes and conflicts. Keep the app installed
 and its data intact until sync completes. Other devices and account recovery

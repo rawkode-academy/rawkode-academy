@@ -8,6 +8,7 @@ import academy.rawkode.dern.core.ItemField
 import academy.rawkode.dern.core.ItemTypeInfo
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.core.UrlBindingEntry
+import academy.rawkode.dern.data.BoundedBytes
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.edited
 import academy.rawkode.dern.security.SecretInput
@@ -505,5 +506,105 @@ class ItemEditorViewModelTest {
         assertTrue(handed.value.isWiped)
         assertTrue("the user chose it, so leaving asks", model.hasUnsavedChanges)
         assertTrue(fakes.generator.offers.isEmpty())
+    }
+
+    // ── Files ──────────────────────────────────────────────
+
+    private fun FakeItemEditor.pick(model: ItemEditorViewModel, name: String, contents: String = name): ByteArray {
+        val bytes = contents.toByteArray()
+        documents.opened = BoundedBytes(name, bytes)
+        model.pickFile()
+        return bytes
+    }
+
+    @Test
+    fun aFilePickedForANewItemIsAttachedOnceTheItemIsPublished() {
+        val fakes = FakeItemEditor()
+        val model = editor(fakes, itemId = null)
+        val effects = model.effects()
+        model.setName("Juniper")
+        val bytes = fakes.pick(model, "codes.txt", "one two")
+        assertEquals("codes.txt", model.state.value.files.single().name)
+        assertTrue("nothing is sent before the save", fakes.source.attached.isEmpty())
+
+        model.save()
+
+        assertEquals(listOf("save", "publish write", "attach new-item"), fakes.source.calls.takeLast(3))
+        assertEquals(listOf("codes.txt" to "one two"), fakes.source.attached)
+        assertTrue("the bytes are wiped", bytes.all { it == 0.toByte() })
+        assertEquals(ItemEditorEffect.Saved(ItemEditorViewModel.attachedNotice("Juniper", 1)), effects.single())
+        assertFalse(model.hasUnsavedChanges)
+    }
+
+    @Test
+    fun offlineTheItemIsKeptAndTheUserIsToldTheFileIsNotOnIt() {
+        val fakes = FakeItemEditor()
+        fakes.source.publishes = false
+        val model = editor(fakes, itemId = null)
+        val effects = model.effects()
+        model.setName("Juniper")
+        val bytes = fakes.pick(model, "codes.txt")
+
+        model.save()
+
+        assertEquals(1, fakes.source.saves.size)
+        assertTrue(fakes.source.attached.isEmpty())
+        assertTrue(bytes.all { it == 0.toByte() })
+        assertEquals(
+            ItemEditorEffect.Saved("Saved “Juniper”, but “codes.txt” was not attached. The item has not synced yet. Add it from the item."),
+            effects.single(),
+        )
+    }
+
+    @Test
+    fun aRefusedFileIsNamedAndTheOthersAreAttached() {
+        val fakes = FakeItemEditor()
+        fakes.source.refused += "bad.bin"
+        val model = editor(fakes)
+        val effects = model.effects()
+        fakes.pick(model, "bad.bin")
+        fakes.pick(model, "good.txt")
+
+        model.save()
+
+        assertEquals(listOf("good.txt"), fakes.source.attached.map { it.first })
+        assertEquals(
+            ItemEditorEffect.Saved("Saved “Forge”, but “bad.bin” was not attached. The file was refused. Add it from the item."),
+            effects.single(),
+        )
+    }
+
+    @Test
+    fun aRemovedFileAndALockWipeTheBytes() {
+        val fakes = FakeItemEditor()
+        val model = editor(fakes)
+        val removed = fakes.pick(model, "a.txt")
+        val held = fakes.pick(model, "b.txt")
+
+        model.removeFile(model.state.value.files.first().id)
+        assertTrue(removed.all { it == 0.toByte() })
+        assertEquals(listOf("b.txt"), model.state.value.files.map { it.name })
+
+        fakes.lockEpoch.value++
+        assertTrue(held.all { it == 0.toByte() })
+        assertTrue(model.state.value.files.isEmpty())
+    }
+
+    @Test
+    fun stoppingWhileFilesAreAttachedLeavesTheRestOut() {
+        val fakes = FakeItemEditor()
+        val gate = CompletableDeferred<Unit>()
+        fakes.source.attachGate = gate
+        val model = editor(fakes)
+        fakes.pick(model, "a.txt")
+        fakes.pick(model, "b.txt")
+
+        model.save()
+        assertTrue(model.state.value.attaching)
+        assertTrue("leaving asks first", model.hasUnsavedChanges)
+        model.discard()
+        gate.complete(Unit)
+
+        assertFalse("a wiped file is never sent", fakes.source.attached.any { it.first == "b.txt" })
     }
 }

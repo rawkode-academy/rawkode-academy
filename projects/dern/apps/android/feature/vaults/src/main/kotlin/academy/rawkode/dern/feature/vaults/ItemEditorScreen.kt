@@ -7,6 +7,7 @@ import academy.rawkode.dern.ui.components.DernChip
 import academy.rawkode.dern.ui.components.DernGroup
 import academy.rawkode.dern.ui.components.DernRow
 import academy.rawkode.dern.ui.components.EmptyState
+import academy.rawkode.dern.ui.components.RowIcon
 import academy.rawkode.dern.ui.components.ScreenBar
 import academy.rawkode.dern.ui.components.SectionHeader
 import academy.rawkode.dern.ui.components.StrengthBar
@@ -126,6 +127,14 @@ object ItemEditorTexts {
     const val ADD_FIELD = "Field"
     const val ADD_SECTION_FIELD = "Add field"
     const val REMOVE_FIELD = "Remove field"
+    const val ADD_FILE = "File"
+    const val FILES = "Files"
+    const val REMOVE_FILE = "Remove file"
+    const val ATTACHING = "Saved. Attaching files…"
+    const val STOP_TITLE = "Stop attaching files?"
+    const val STOP_MESSAGE = "The item is saved. Files that are not attached yet will be left out."
+    const val STOP = "Stop"
+    const val KEEP_WAITING = "Keep waiting"
     const val DISCARD_TITLE = "Discard changes?"
     const val DISCARD_MESSAGE = "Your changes to this item have not been saved and will be lost."
     const val DISCARD = "Discard"
@@ -178,10 +187,12 @@ fun ItemEditorScreen(
 ) {
     val unsaved = state.changed || actions.hasUnsavedChanges
     var pendingLeave by remember { mutableStateOf<(() -> Unit)?>(null) }
-    val currentSaving by rememberUpdatedState(state.saving)
+    // A save is not interrupted; attaching files after it can be, if the user says so.
+    val held = state.saving && !state.attaching
+    val currentHeld by rememberUpdatedState(held)
     val currentClose by rememberUpdatedState(onClose)
-    BackHandler(enabled = unsaved && !state.saving) { pendingLeave = { currentClose() } }
-    LeaveGuard(enabled = { actions.hasUnsavedChanges && !currentSaving }) { leave -> pendingLeave = leave }
+    BackHandler(enabled = unsaved && !held) { pendingLeave = { currentClose() } }
+    LeaveGuard(enabled = { actions.hasUnsavedChanges && !currentHeld }) { leave -> pendingLeave = leave }
 
     Column(modifier.fillMaxSize().testTag(ItemEditorTexts.EDITOR_TAG)) {
         EditorHeader(state, actions)
@@ -193,6 +204,10 @@ fun ItemEditorScreen(
             return@Column
         }
         if (state.loading) return@Column
+        if (state.attaching) {
+            EmptyState(icon = DernIcons.Attachment, title = ItemEditorTexts.ATTACHING)
+            return@Column
+        }
         Column(
             modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -205,6 +220,7 @@ fun ItemEditorScreen(
             UrlBindings(state, actions)
             CustomSections(state, actions)
             NotesAndTags(state, actions)
+            Files(state, actions)
             AddMore(state, actions)
         }
     }
@@ -213,10 +229,10 @@ fun ItemEditorScreen(
     state.generatorOptions?.let { target -> GeneratorOptionsSheet(state, target, actions) }
     pendingLeave?.let { leave ->
         ConfirmDialog(
-            title = ItemEditorTexts.DISCARD_TITLE,
-            message = ItemEditorTexts.DISCARD_MESSAGE,
-            confirmLabel = ItemEditorTexts.DISCARD,
-            dismissLabel = ItemEditorTexts.KEEP_EDITING,
+            title = if (state.attaching) ItemEditorTexts.STOP_TITLE else ItemEditorTexts.DISCARD_TITLE,
+            message = if (state.attaching) ItemEditorTexts.STOP_MESSAGE else ItemEditorTexts.DISCARD_MESSAGE,
+            confirmLabel = if (state.attaching) ItemEditorTexts.STOP else ItemEditorTexts.DISCARD,
+            dismissLabel = if (state.attaching) ItemEditorTexts.KEEP_WAITING else ItemEditorTexts.KEEP_EDITING,
             destructive = true,
             onConfirm = {
                 pendingLeave = null
@@ -234,7 +250,7 @@ private fun EditorHeader(state: ItemEditorUiState, actions: ItemEditorActions) {
     ScreenBar(if (state.isNew) ItemEditorTexts.NEW_ITEM else ItemEditorTexts.EDIT_ITEM, task = true) {
         Button(
             onClick = actions::save,
-            enabled = current.canSave && !current.generating,
+            enabled = current.canSave && !current.generating && !current.picking,
             modifier = Modifier.padding(end = 12.dp).heightIn(min = 48.dp),
         ) { Text(ItemEditorTexts.SAVE) }
     }
@@ -542,13 +558,35 @@ private fun NotesAndTags(state: ItemEditorUiState, actions: ItemEditorActions) {
     }
 }
 
+/** The files the save will attach. */
+@Composable
+private fun Files(state: ItemEditorUiState, actions: ItemEditorActions) {
+    if (state.files.isEmpty()) return
+    SectionTitle(ItemEditorTexts.FILES)
+    DernGroup {
+        state.files.forEach { file ->
+            DernRow(
+                title = file.name,
+                subtitle = ItemDetailTexts.size(file.sizeBytes),
+                leading = { RowIcon(DernIcons.Attachment) },
+                action = {
+                    IconButton(onClick = { actions.removeFile(file.id) }) {
+                        Icon(DernIcons.Close, contentDescription = ItemEditorTexts.REMOVE_FILE)
+                    }
+                },
+            )
+        }
+    }
+}
+
 /** What an item can hold besides, each part shown once it is added. */
 @Composable
 private fun AddMore(state: ItemEditorUiState, actions: ItemEditorActions) {
     val parts = buildList<Triple<ImageVector, String, () -> Unit>> {
         if (state.canAddTotp) add(Triple(DernIcons.QrCode, ItemEditorTexts.ADD_TOTP) { actions.showField(TOTP_FIELD) })
-        add(Triple(DernIcons.Web, ItemEditorTexts.ADD_URL, actions::openAddUrl))
         add(Triple(DernIcons.Text, ItemEditorTexts.ADD_FIELD, actions::addField))
+        add(Triple(DernIcons.Attachment, ItemEditorTexts.ADD_FILE, actions::pickFile))
+        add(Triple(DernIcons.Web, ItemEditorTexts.ADD_URL, actions::openAddUrl))
         if (!state.notesShown) add(Triple(DernIcons.Note, ItemEditorTexts.NOTES, actions::showNotes))
         if (!state.tagsShown) add(Triple(DernIcons.Label, ItemEditorTexts.ADD_TAGS, actions::showTags))
     }

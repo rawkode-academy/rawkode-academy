@@ -7,6 +7,7 @@ import academy.rawkode.dern.core.GeneratorStrengthInfo
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemField
 import academy.rawkode.dern.core.ItemTypeInfo
+import academy.rawkode.dern.core.PendingWriteSummary
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.core.VaultSummary
@@ -72,6 +73,16 @@ class FakeItemEditorSource(
     var saveFailure: DernFailure? = null
     var saveGate: CompletableDeferred<Unit>? = null
 
+    /** Whether a save can be published at once: false is offline. */
+    var publishes = true
+
+    /** The files attached, by name, with a copy of their bytes. */
+    val attached = mutableListOf<Pair<String, String>>()
+
+    /** The names of files that cannot be attached. */
+    val refused = mutableSetOf<String>()
+    var attachGate: CompletableDeferred<Unit>? = null
+
     /** The types of a vault other than [VAULT], when it has its own. */
     val typesOf = mutableMapOf<String, List<ItemTypeInfo>>()
 
@@ -92,11 +103,24 @@ class FakeItemEditorSource(
         return keys.filterTo(LinkedHashSet()) { kind == "#Env" || it !in PublicKeys }
     }
 
-    override suspend fun save(vault: String, edited: EditedItem?, input: RichItemInput) {
+    override suspend fun save(vault: String, edited: EditedItem?, input: RichItemInput): PendingWriteSummary {
         calls += "save"
         saveGate?.await()
         saveFailure?.let { throw it }
         saves += Triple(vault, edited, input)
+        return PendingWriteSummary("write", vault, "Personal", edited?.itemId ?: "new-item", input.name, "upsert", edited?.version, 0uL, null)
+    }
+
+    override suspend fun publish(write: PendingWriteSummary): Boolean {
+        calls += "publish ${write.id}"
+        return publishes
+    }
+
+    override suspend fun attach(write: PendingWriteSummary, filename: String, mimeType: String, data: ByteArray) {
+        calls += "attach ${write.itemId}"
+        attachGate?.await()
+        if (filename in refused) throw DernFailure.Failed("The file was refused.")
+        attached += filename to String(data)
     }
 }
 
@@ -138,8 +162,9 @@ class FakeItemEditor(
     val source: FakeItemEditorSource = FakeItemEditorSource(),
     val generator: FakeItemSecretGenerator = FakeItemSecretGenerator(),
 ) {
+    val documents = FakeItemDocuments()
     val lockEpoch = MutableStateFlow(0L)
-    val dependencies = ItemEditorDependencies(source, generator, lockEpoch)
+    val dependencies = ItemEditorDependencies(source, generator, documents, lockEpoch)
 }
 
 /** An `#Env` item with one variable. */

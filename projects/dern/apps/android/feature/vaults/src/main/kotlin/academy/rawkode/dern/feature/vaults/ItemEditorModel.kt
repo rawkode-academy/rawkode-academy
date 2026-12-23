@@ -68,6 +68,9 @@ data class EditorSectionField(val id: Long, val label: String, val kind: String)
 /** A custom section and its fields. */
 data class EditorSection(val id: Long, val title: String, val fields: List<EditorSectionField>)
 
+/** A file picked for the item, attached once the item is saved. Its bytes are held apart. */
+data class EditorFile(val id: Long, val name: String, val sizeBytes: ULong)
+
 /** Where a secret the editor holds lives. */
 sealed interface SecretSlot {
     /** A secret field of the item's type. */
@@ -107,6 +110,9 @@ sealed interface GeneratorTarget {
  *   user asked for them. [tagsShown] is the same for the tags.
  * @property generated the field Dern filled last and how strong Rust calls
  *   that value. It holds while the field is as Dern left it.
+ * @property files the files a save attaches.
+ * @property picking the file picker is open.
+ * @property attaching the item is saved and its files are being attached.
  * @property generatorOptions the field whose "Generate" options sheet is open.
  * @property sshFingerprint the fingerprint of the keypair just generated.
  */
@@ -127,6 +133,7 @@ data class ItemEditorUiState(
     val tagsShown: Boolean = false,
     val urls: List<UrlBindingEntry> = emptyList(),
     val sections: List<EditorSection> = emptyList(),
+    val files: List<EditorFile> = emptyList(),
     val sshAlgorithm: SshKeyAlgorithm = SshKeyAlgorithm.ED25519,
     val sshComment: String = "",
     val sshFingerprint: String? = null,
@@ -136,6 +143,8 @@ data class ItemEditorUiState(
     val changed: Boolean = false,
     val saving: Boolean = false,
     val generating: Boolean = false,
+    val picking: Boolean = false,
+    val attaching: Boolean = false,
     val addingUrl: Boolean = false,
     val generatorOptions: GeneratorTarget? = null,
 ) {

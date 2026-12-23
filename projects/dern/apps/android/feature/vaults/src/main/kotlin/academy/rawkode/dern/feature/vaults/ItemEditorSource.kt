@@ -3,10 +3,12 @@ package academy.rawkode.dern.feature.vaults
 import academy.rawkode.dern.core.GeneratedSecretInfo
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemTypeInfo
+import academy.rawkode.dern.core.PendingWriteSummary
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.data.DernRepository
+import academy.rawkode.dern.data.DocumentIo
 import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.data.FieldSecrecy
 import academy.rawkode.dern.security.SecretInput
@@ -41,7 +43,17 @@ interface ItemEditorSource {
      * fails if the item changed since; without, it creates an item, and
      * fails if the name is in use.
      */
-    suspend fun save(vault: String, edited: EditedItem?, input: RichItemInput)
+    suspend fun save(vault: String, edited: EditedItem?, input: RichItemInput): PendingWriteSummary
+
+    /**
+     * Publishes [write] now, since only a published item can take a file.
+     * Returns whether it was: without a connection, or after a conflict, it
+     * stays in the outbox.
+     */
+    suspend fun publish(write: PendingWriteSummary): Boolean
+
+    /** Encrypts [data] and attaches it to the item [write] saved. */
+    suspend fun attach(write: PendingWriteSummary, filename: String, mimeType: String, data: ByteArray)
 }
 
 /** [ItemEditorSource] over the app's [DernRepository]. */
@@ -58,8 +70,16 @@ class RepositoryItemEditorSource(private val repository: DernRepository) : ItemE
     override suspend fun secretKeys(vault: String, kind: String, keys: Collection<String>): Set<String> =
         secrecy.secretKeys(vault, kind, keys)
 
-    override suspend fun save(vault: String, edited: EditedItem?, input: RichItemInput) {
+    override suspend fun save(vault: String, edited: EditedItem?, input: RichItemInput): PendingWriteSummary =
         repository.saveItem(vault, edited, input)
+
+    override suspend fun publish(write: PendingWriteSummary): Boolean {
+        repository.flushOutbox(write.vault)
+        return repository.pendingWrites(write.vault).none { it.id == write.id }
+    }
+
+    override suspend fun attach(write: PendingWriteSummary, filename: String, mimeType: String, data: ByteArray) {
+        repository.uploadAttachment(write.vault, write.itemId, filename, mimeType, data)
     }
 }
 
@@ -121,12 +141,15 @@ interface ItemSecretGenerator {
 /**
  * What the item editor needs from the app.
  *
+ * @property documents the Storage Access Framework, for picking a file to
+ *   attach.
  * @property lockEpoch the lock signal: the editor wipes every value it
  *   holds when it moves.
  */
 class ItemEditorDependencies(
     val source: ItemEditorSource,
     val generator: ItemSecretGenerator,
+    val documents: DocumentIo,
     val lockEpoch: StateFlow<Long>,
 )
 

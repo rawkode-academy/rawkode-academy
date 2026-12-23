@@ -5,10 +5,12 @@ import academy.rawkode.dern.core.CustomSectionEntry
 import academy.rawkode.dern.core.FieldTier
 import academy.rawkode.dern.core.ItemField
 import academy.rawkode.dern.core.ItemTypeInfo
+import academy.rawkode.dern.core.PendingWriteSummary
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.core.UrlBindingEntry
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.DocumentIo
 import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.data.edited
 import academy.rawkode.dern.ui.text.SecretFieldState
@@ -68,6 +70,8 @@ interface ItemEditorActions {
     fun setSectionFieldLabel(sectionId: Long, fieldId: Long, label: String)
     fun setSectionFieldKind(sectionId: Long, fieldId: Long, kind: String)
     fun removeSectionField(sectionId: Long, fieldId: Long)
+    fun pickFile()
+    fun removeFile(id: Long)
     fun generate(target: GeneratorTarget)
     fun openGeneratorOptions(target: GeneratorTarget)
     fun closeGeneratorOptions()
@@ -93,7 +97,9 @@ interface ItemEditorActions {
  * Secret values live only in [SecretFieldState]s owned here, never in
  * [state]. A save reads them once into the [RichItemInput] Rust takes and
  * queues it in the offline outbox; the repository then schedules the sync
- * and clears the autofill login index. Every secret is wiped after a save,
+ * and clears the autofill login index. Files picked for the item are held
+ * in memory until then, and attached once the item is published: a file
+ * cannot wait in the outbox. Every secret and file is wiped after a save,
  * on the first lock epoch change and when the editor is cleared.
  */
 class ItemEditorViewModel(
@@ -109,6 +115,7 @@ class ItemEditorViewModel(
     private val mutableState = MutableStateFlow(ItemEditorUiState(isNew = itemId == null, vault = vault.orEmpty()))
     private val effects = Channel<ItemEditorEffect>(Channel.BUFFERED)
     private val secrets = mutableMapOf<SecretSlot, SecretFieldState>()
+    private val fileBytes = mutableMapOf<Long, ByteArray>()
     private var nextId = 0L
     private var locked = false
     private var loaded = false
@@ -291,6 +298,45 @@ class ItemEditorViewModel(
         changeSection(sectionId) { section -> section.copy(fields = section.fields.filterNot { it.id == fieldId }) }
     }
 
+    // ── Files ───────────────────────────────────────────────────────────
+
+    /** Lets the user pick a file, which the save attaches encrypted. */
+    override fun pickFile() {
+        val current = mutableState.value
+        if (locked || current.loading || current.saving || current.picking) return
+        mutableState.update { it.copy(picking = true) }
+        viewModelScope.launch {
+            try {
+                val picked = guarded(lockEpoch, ::fail) { dependencies.documents.pickForOpen(listOf("*/*")) }
+                    ?.getOrNull() ?: return@launch
+                if (locked || mutableState.value.saving) {
+                    picked.bytes.fill(0)
+                    return@launch
+                }
+                if (fileBytes.values.sumOf { it.size } + picked.bytes.size > MAXIMUM_FILES_BYTES) {
+                    picked.bytes.fill(0)
+                    fail(DernFailure.Failed(FILES_TOO_LARGE_TEXT))
+                    return@launch
+                }
+                val file = EditorFile(
+                    id = newId(),
+                    name = picked.displayName?.takeIf { it.isNotBlank() } ?: "attachment",
+                    sizeBytes = picked.bytes.size.toULong(),
+                )
+                fileBytes[file.id] = picked.bytes
+                change { it.copy(files = it.files + file) }
+            } finally {
+                mutableState.update { it.copy(picking = false) }
+            }
+        }
+    }
+
+    override fun removeFile(id: Long) {
+        if (mutableState.value.saving) return
+        fileBytes.remove(id)?.fill(0)
+        change { state -> state.copy(files = state.files.filterNot { it.id == id }) }
+    }
+
     // ── Generate ────────────────────────────────────────────────────────
 
     /** Fills [target] with what its field generates, made in Rust. */
@@ -328,28 +374,34 @@ class ItemEditorViewModel(
     /**
      * Queues the item in the offline outbox. The secrets are read once,
      * into the input Rust takes, and wiped from the fields once it is saved.
+     * The files are attached after that, while the editor is still open.
      */
     override fun save() {
         val current = mutableState.value
-        if (locked || !current.canSave || current.generating) return
+        if (locked || !current.canSave || current.generating || current.picking) return
         mutableState.update { it.copy(saving = true) }
         viewModelScope.launch {
             val name = current.name.trim()
             val saved = guarded(lockEpoch, ::fail) { source.save(current.vault, edited, input(current)) }
             if (locked) return@launch
-            if (saved?.isSuccess != true) {
+            val write = saved?.getOrNull()
+            if (write == null) {
                 mutableState.update { it.copy(saving = false) }
                 return@launch
             }
             wipeSecrets()
-            mutableState.update { it.copy(saving = false, changed = false) }
-            effects.trySend(ItemEditorEffect.Saved(savedNotice(name)))
+            val notice = if (current.files.isEmpty()) savedNotice(name) else attachFiles(write, name, current.files)
+            if (locked) return@launch
+            wipeFiles()
+            mutableState.update { it.copy(saving = false, attaching = false, changed = false) }
+            effects.trySend(ItemEditorEffect.Saved(notice))
         }
     }
 
     /** The user chose to lose the changes: every secret typed is wiped. */
     override fun discard() {
         wipeSecrets()
+        wipeFiles()
         mutableState.update { it.copy(changed = false) }
     }
 
@@ -648,6 +700,33 @@ class ItemEditorViewModel(
         secrets.clear()
     }
 
+    private fun wipeFiles() {
+        fileBytes.values.forEach { it.fill(0) }
+        fileBytes.clear()
+    }
+
+    /**
+     * Attaches [files] to the item [write] saved and says how it went. The
+     * item is safe whatever happens here, so a failure is part of what is
+     * said, not a reason to save again.
+     */
+    private suspend fun attachFiles(write: PendingWriteSummary, name: String, files: List<EditorFile>): String {
+        mutableState.update { it.copy(attaching = true) }
+        var reason: String? = null
+        val onFailure = { failure: DernFailure -> reason = failure.userMessage }
+        if (guarded(lockEpoch, onFailure) { source.publish(write) }?.getOrNull() != true) {
+            return notAttachedNotice(name, files.map { it.name }, reason)
+        }
+        val missing = files.filter { file ->
+            // Gone once the user stopped or Dern locked.
+            val bytes = fileBytes[file.id] ?: return@filter true
+            guarded(lockEpoch, onFailure) {
+                source.attach(write, file.name, ItemDetailViewModel.mimeTypeOf(file.name), bytes)
+            }?.isSuccess != true
+        }
+        return if (missing.isEmpty()) attachedNotice(name, files.size) else notAttachedNotice(name, missing.map { it.name }, reason)
+    }
+
     private fun fail(failure: DernFailure) {
         if (!locked) effects.trySend(ItemEditorEffect.Failure(failure))
     }
@@ -656,12 +735,30 @@ class ItemEditorViewModel(
         locked = true
         handed?.value?.wipe()
         wipeSecrets()
+        wipeFiles()
         mutableState.value = ItemEditorUiState(isNew = itemId == null, loading = false, unavailable = true)
     }
 
     companion object {
         /** What the shell says once an item is queued in the outbox. */
         fun savedNotice(name: String) = "Saved “$name” on this device. Sync pending."
+
+        /** The most the files of one save may hold together: Dern keeps them in memory until then. */
+        internal const val MAXIMUM_FILES_BYTES = DocumentIo.MAXIMUM_DOCUMENT_BYTES
+
+        internal const val FILES_TOO_LARGE_TEXT =
+            "These files are larger than 64 MB together. Save the item, then add this one to it."
+
+        /** What the shell says once an item is published with its [files] files. */
+        fun attachedNotice(name: String, files: Int) =
+            "Saved “$name” with ${if (files == 1) "its file" else "its $files files"}."
+
+        /** What the shell says when the item was saved but [files] were not attached, for [reason] if known. */
+        fun notAttachedNotice(name: String, files: List<String>, reason: String?): String {
+            val which = if (files.size == 1) "“${files.single()}” was not attached" else "${files.size} files were not attached"
+            val why = reason?.let { " $it" } ?: " The item has not synced yet."
+            return "Saved “$name”, but $which.$why Add ${if (files.size == 1) "it" else "them"} from the item."
+        }
 
         /** Builds the editor's ViewModel for a new item in [vault] ([itemId] `null`) or for one item. */
         fun factory(
