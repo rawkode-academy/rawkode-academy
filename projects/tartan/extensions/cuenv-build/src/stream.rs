@@ -17,6 +17,13 @@ pub const SHOWN_LINES: i64 = 2000;
 /// The most lines one statement writes: two parameters each, under the host's limit of 1000.
 const LINES_PER_INSERT: usize = 400;
 
+/// How much the installation stores before it deletes output: well below the 256 MiB at which its
+/// database takes no more writes.
+const MAX_STORED_BYTES: i64 = 128 * 1024 * 1024;
+
+/// The most lines one event deletes: more than a batch brings, so that it catches up.
+const LINES_PER_DELETE: i64 = 1000;
+
 /// One `ci.attempt.events` batch.
 #[derive(Deserialize)]
 pub struct Batch {
@@ -27,6 +34,22 @@ pub struct Batch {
     #[serde(default)]
     pub events: Vec<Value>,
 }
+
+/// Deletes the oldest output while the installation stores more than [`MAX_STORED_BYTES`]. The
+/// builds and their tasks stay. Nothing is lost: the forge's ledger has the events this output came
+/// from, and saves them to its object store before it deletes them.
+pub fn trim() -> Result<(), Error> {
+    sql::execute(TRIM, &params![LINES_PER_DELETE, MAX_STORED_BYTES])?;
+    Ok(())
+}
+
+const TRIM: &str = "
+    DELETE FROM attempt_output WHERE n IN (
+        SELECT n FROM attempt_output
+        WHERE (SELECT (pages.page_count - free.freelist_count) * size.page_size
+               FROM pragma_page_count AS pages, pragma_freelist_count AS free,
+                    pragma_page_size AS size) > ?2
+        ORDER BY n LIMIT ?1)";
 
 /// Applies `batch`, unless it was applied before.
 pub fn apply(batch: &Batch) -> Result<(), Error> {

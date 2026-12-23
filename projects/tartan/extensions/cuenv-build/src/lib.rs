@@ -549,7 +549,9 @@ fn task_doc(ctx: &SlotContext, run_id: &str, name: &str) -> Result<Value, Error>
     let lines = stream::output(&stream.attempt_id, &task.name)?;
     if lines.is_empty() {
         nodes.push(ui::text_toned(
-            if task.state == "cached" {
+            if task.lines > 0 {
+                "This output is no longer shown here. Tartan still has it among its stored build events."
+            } else if task.state == "cached" {
                 "Restored from the cache: the task did not run."
             } else {
                 "No output yet."
@@ -668,6 +670,8 @@ impl Extension for CuenvBuild {
                 pipelines::keep_schedules()
             }
             "ci.attempt.events" if event.source.starts_with(LEDGER) => {
+                // First, because nothing can be written once the database is full.
+                stream::trim()?;
                 stream::apply(&decode(parse_json(&event.data)?)?)
             }
             "build.started" => pipelines::on_started(&event),

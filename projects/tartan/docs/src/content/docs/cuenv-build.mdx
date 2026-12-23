@@ -23,7 +23,7 @@ A repository that is one project installs Cuenv Build on the repository. Its **B
 package tartan
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.7.1"
+	version: "0.7.2"
 	settings: {}
 }
 ```
@@ -38,7 +38,7 @@ package tartan
 let build = extensions."cuenv-build.tartan.rawkode.academy"
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.7.1"
+	version: "0.7.2"
 	settings: {}
 }
 
@@ -61,7 +61,7 @@ The extension subscribes to two events:
   - the CI context, how many files changed and how many projects cuenv found;
   - a row for each task of the graph in the order cuenv planned it. Each row has the task's state, cache result (hit, miss, or not cached and why), how long it took and what it waits for. A task the pipeline reaches only as a dependency is marked as one;
   - the projects cuenv skipped, and why.
-- **A task** (`<run>/<task>`) shows its command, cache result, duration, exit code, the tasks it waits for (linked) and any error. Below them is its output, with stderr lines marked `!`. The page shows the last 2,000 lines and keeps up to 5,000 per task.
+- **A task** (`<run>/<task>`) shows its command, cache result, duration, exit code, the tasks it waits for (linked) and any error. Below them is its output, with stderr lines marked `!`. The page shows the last 2,000 lines and keeps up to 5,000 per task. Once an installation stores more than 128 MiB, it deletes the oldest builds' output. The builds and their tasks stay. No output is lost by this: it is a second copy of the events in the repository's CI ledger, which saves them to the object store before it deletes them (see [What cuenv reports while it runs](/ci/#what-cuenv-reports-while-it-runs)).
 - **A change** lists the builds of that commit.
 
 The pages refresh when a new `ci.run.updated` or `ci.attempt.events` arrives, so a running build's tasks and output update as cuenv reports them.

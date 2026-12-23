@@ -13,11 +13,11 @@ use std::time::{Duration, Instant};
 use common::{Forge, package};
 use serde_json::{Value, json};
 use tartan_config::deployment::Readers;
-use tartan_forge::ci::registry::identity_secret;
+use tartan_forge::ci::registry::{identity_secret, result_secret};
 use tartan_forge::ci::{FakeRunnerBackend, FakeScript};
 use tartan_forge::{
-    CiRunSummary, IdentifyAttempt, IdentifyAttemptReply, ListCiRuns, ReconcileCi, RunOrigin,
-    ci_ledger_handle,
+    CiRunSummary, IdentifyAttempt, IdentifyAttemptReply, ListCiRuns, ReconcileCi,
+    RecordRunnerEvents, RunOrigin, ci_ledger_handle,
 };
 
 const EXTENSION: &str = "cuenv-build.tartan.rawkode.academy";
@@ -100,6 +100,56 @@ impl World {
                 job.event
             }
             other => panic!("no identity: {other:?}"),
+        }
+    }
+
+    /// Has the first attempt of `run` print `lines` as the output of `task`, in batch `seq`.
+    async fn print(&self, run: &CiRunSummary, seq: i64, task: &str, lines: &[String]) {
+        let request = self
+            .runner
+            .create_calls()
+            .into_iter()
+            .find(|request| request.run_id == run.run_id)
+            .expect("the run started");
+        let events = lines
+            .iter()
+            .map(|line| {
+                json!({ "category": { "type": "Task", "data": { "event": "Output", "data": {
+                    "name": task, "stream": "stdout", "content": line } } } })
+            })
+            .collect();
+        let recorded = ci_ledger_handle(&self.forge.client, &self.repo_id, None)
+            .expect("ledger")
+            .send(RecordRunnerEvents {
+                secret: result_secret(&request.attempt_id, &request.lease_token),
+                attempt_id: request.attempt_id,
+                seq,
+                events,
+            })
+            .await
+            .expect("records");
+        assert!(recorded, "the attempt runs");
+    }
+
+    /// The output of `task` in `run`, once Cuenv Build has all `lines` of it.
+    async fn printed(&self, run: &CiRunSummary, task: &str, lines: i64) -> Vec<Value> {
+        let start = Instant::now();
+        loop {
+            let (status, found) = self
+                .tool("tasks", json!({"run_id": run.run_id, "task": task}))
+                .await;
+            let read = found["attempt"]["tasks"]
+                .as_array()
+                .and_then(|tasks| tasks.iter().find(|item| item["name"] == task))
+                .is_some_and(|item| item["lines"] == lines);
+            if status == 200 && read {
+                return found["output"][0]["lines"]
+                    .as_array()
+                    .expect("lines")
+                    .clone();
+            }
+            assert!(start.elapsed() < Duration::from_secs(45), "{found:#}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
@@ -292,6 +342,18 @@ async fn a_pipeline_starts_on_its_schedule_or_when_asked() {
     );
 
     world.pages_render(&released[0]).await;
+
+    // What a task prints is kept and shown.
+    let lines = ["one".to_owned(), "two".to_owned()];
+    world.print(&released[0], 1, "build", &lines).await;
+    let shown = world.printed(&released[0], "build", 2).await;
+    assert_eq!(
+        shown,
+        [
+            json!({"stream": "stdout", "line": "one"}),
+            json!({"stream": "stdout", "line": "two"})
+        ]
+    );
 
     // A later commit without the schedule takes it away.
     let without = PIPELINES.replace("scheduled: \"* * * * *\"", "manual: true");
