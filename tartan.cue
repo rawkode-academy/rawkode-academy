@@ -142,3 +142,10 @@ extensions: "releases.tartan.rawkode.academy": {
 	version: "0.2.0"
 	settings: {}
 }
+
+// Who besides the forge's owners may do what here, by GitHub username. Contributors push
+// branches and open pull requests; main stays closed to them.
+access: {
+	roles: contributor: permissions: ["branches.push", "pulls.open", "builds.read"]
+	users: icepuma: roles: ["contributor"]
+}
