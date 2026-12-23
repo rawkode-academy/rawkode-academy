@@ -202,6 +202,18 @@ export const createAuth = async (env: AuthEnv) => {
 								error,
 							);
 						}
+					} else if (client.clientId === "tartan") {
+						// Tartan gives access to repositories by GitHub login, so it only
+						// ever gets one that GitHub confirms now. Sign-in goes on without.
+						try {
+							username = await refreshGitHubUsername(user.id);
+						} catch (error) {
+							username = undefined;
+							console.error(
+								"[auth] GitHub username refresh failed; Tartan gets none:",
+								error,
+							);
+						}
 					}
 					const organisationClaims =
 						client.clientId === "rawkode-collab"
