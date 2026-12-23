@@ -75,7 +75,7 @@ class RepositoryHooksTest {
         "itemVersionDiff", "downloadAttachment", "pendingWrites", "vaultConflicts", "listPasskeys",
         "exportPasskeysCxf", "runWatchtowerAudit", "generateSecret", "generateSshKey", "generatorHistory",
         "measureSecretStrength",
-        "totpNow", "validateTotpSecret", "previewImport", "inspectDernBackup", "exportDernBackup",
+        "totpNow", "totpCode", "validateTotpSecret", "previewImport", "inspectDernBackup", "exportDernBackup",
         "exportPlaintextReauth", "devices", "previewRevokeDevice", "recoveryPasskeys", "copyItemField",
         "copyItemSectionField", "copyItemSectionFieldLabelled",
         "copySecret", "copyPublic", "expireClipboard", "clearClipboard", "clipboardStatus",

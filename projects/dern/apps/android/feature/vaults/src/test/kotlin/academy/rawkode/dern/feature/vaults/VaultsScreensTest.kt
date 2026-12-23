@@ -3,17 +3,21 @@ package academy.rawkode.dern.feature.vaults
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.ui.navigation.ItemShelf
 import academy.rawkode.dern.ui.text.CLOSE_SEARCH_LABEL
+import academy.rawkode.dern.ui.text.DernSecretEditText
 import academy.rawkode.dern.ui.window.LocalSnackbarHostState
 import android.Manifest
 import android.app.Application
+import android.view.View
+import android.view.ViewGroup
+import android.view.inspector.WindowInspector
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertTextEquals
@@ -75,13 +79,25 @@ class VaultsScreensTest {
         compose.onNodeWithText(VaultsHomeTexts.ALL_VAULTS).performClick()
     }
 
+    /** Types into the search, which is a native field and has no Compose text action. */
+    private fun typeInSearch(text: String) {
+        fun fields(view: View): List<DernSecretEditText> = when (view) {
+            is DernSecretEditText -> listOf(view)
+            is ViewGroup -> (0 until view.childCount).flatMap { fields(view.getChildAt(it)) }
+            else -> emptyList()
+        }
+        compose.runOnIdle { WindowInspector.getGlobalWindowViews().flatMap(::fields).single().append(text) }
+        compose.waitForIdle()
+    }
+
     @Composable
     private fun WithSnackbars(content: @Composable () -> Unit) {
         val snackbars = remember { SnackbarHostState() }
         CompositionLocalProvider(LocalSnackbarHostState provides snackbars) {
-            Box(Modifier.fillMaxSize()) {
-                content()
-                SnackbarHost(snackbars, Modifier.align(Alignment.BottomCenter))
+            // As the shell does: under the screen, never over its bottom bar.
+            Column(Modifier.fillMaxSize()) {
+                Box(Modifier.weight(1f)) { content() }
+                SnackbarHost(snackbars)
             }
         }
     }
@@ -293,7 +309,7 @@ class VaultsScreensTest {
         showHome(fakes)
 
         compose.onNodeWithText(VaultsHomeTexts.search(2)).performClick()
-        compose.onNode(hasSetTextAction()).performTextInput("git")
+        typeInSearch("git")
         compose.onNodeWithContentDescription("Copy username for GitHub").performClick()
         compose.waitForIdle()
 

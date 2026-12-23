@@ -175,8 +175,9 @@ internal fun UnlockedShell(
                                 entryProvider = { route -> NavEntry(route) { routeContent(it, session) } },
                             )
                         }
-                        SnackbarHost(snackbars, Modifier.align(Alignment.BottomCenter))
                     }
+                    // Under the screen, not over it: what is at its bottom stays in reach.
+                    SnackbarHost(snackbars, Modifier.align(Alignment.CenterHorizontally))
                     banner()
                     // The keyboard needs the room more than the tabs do.
                     val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
