@@ -499,11 +499,21 @@ impl RateLimitPolicy {
         waited: Duration,
         headers: &HeaderMap,
     ) -> Option<Duration> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        self.delay(attempt, waited, headers, now, OsRng.next_u32() % 1_000)
+        self.delay(
+            attempt,
+            waited,
+            headers,
+            unix_now(),
+            OsRng.next_u32() % 1_000,
+        )
     }
+}
+
+/// The current time in Unix seconds.
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Values at or above this are Unix timestamps, below it delta seconds
@@ -512,7 +522,7 @@ const UNIX_SECONDS_FLOOR: u64 = 100_000_000;
 
 /// The wait a 429 response asks for, from `Retry-After` (delta seconds) or
 /// `RateLimit-Reset` (Unix or delta seconds).
-fn rate_limit_hint(headers: &HeaderMap, now_unix: u64) -> Option<Duration> {
+pub(crate) fn rate_limit_hint(headers: &HeaderMap, now_unix: u64) -> Option<Duration> {
     let number = |name: &str| {
         headers
             .get(name)

@@ -764,6 +764,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .await
     }
 
+    pub(super) async fn create_records(
+        &self,
+        vault: &VaultRef,
+        records: &[RawRecord],
+    ) -> Result<()> {
+        self.forget(vault);
+        self.net.create_records(vault, records).await
+    }
+
     pub(super) async fn delete_record(
         &self,
         vault: &VaultRef,

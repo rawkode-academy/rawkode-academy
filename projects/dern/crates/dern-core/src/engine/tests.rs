@@ -5856,8 +5856,11 @@ async fn importing_a_batch_syncs_once_and_reports_each_item() {
     items.push(entry("one", "1b"));
 
     let listed = net.listings();
+    let created = net.create_calls();
     let results = alice.import_items(&v, Some(head), &items).await.unwrap();
     assert!(net.listings() - listed <= 1, "one sync for the whole batch");
+    // The refused name splits the batch, and so does the repeated one.
+    assert_eq!(net.create_calls() - created, 3);
     assert_eq!(results.len(), items.len());
     assert!(matches!(results[1], Err(Error::Protocol(_))));
     assert!(results.iter().enumerate().all(|(i, r)| i == 1 || r.is_ok()));
@@ -5909,6 +5912,114 @@ async fn importing_a_batch_syncs_once_and_reports_each_item() {
         alice.import_items(&v, Some(stale), &items[..1]).await,
         Err(Error::NotAuthorized(_))
     ));
+}
+
+fn batch_login(name: &str, pw: &str) -> BatchItem {
+    BatchItem {
+        input: login(name, pw).into(),
+        source: None,
+        attachments: vec![],
+    }
+}
+
+#[tokio::test]
+async fn a_large_import_takes_a_few_requests() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let v = personal("did:plc:alice");
+    let items: Vec<_> = (0..250)
+        .map(|i| batch_login(&format!("bulk-{i}"), "pw"))
+        .collect();
+    let created = net.create_calls();
+    let results = alice.import_items(&v, None, &items).await.unwrap();
+    assert!(results.iter().all(Result::is_ok));
+    assert_eq!(net.create_calls() - created, 3);
+    assert_eq!(alice.open_vault(&v).await.unwrap().items().len(), 250);
+
+    // Records too big to share one request body are split over several.
+    let large: Vec<_> = (0..8)
+        .map(|i| batch_login(&format!("large-{i}"), &"x".repeat(200_000)))
+        .collect();
+    let created = net.create_calls();
+    let results = alice.import_items(&v, None, &large).await.unwrap();
+    assert!(results.iter().all(Result::is_ok));
+    assert!(net.create_calls() - created >= 2);
+}
+
+#[tokio::test]
+async fn an_import_refuses_only_the_items_the_config_rejects() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let alice = alice.with_evaluator(std::sync::Arc::new(LoginRules));
+    let v = personal("did:plc:alice");
+    let module = BTreeMap::from([
+        ("cue.mod/module.cue".to_owned(), "module: \"x\"".to_owned()),
+        ("vault.cue".to_owned(), "package vault".to_owned()),
+    ]);
+    alice.put_config(&v, module, None).await.unwrap();
+    let mut items: Vec<_> = (0..5)
+        .map(|i| batch_login(&format!("item-{i}"), "pw"))
+        .collect();
+    items[2].input.fields.clear();
+    let mut archived = batch_login("archived", "pw");
+    archived.input.archived = true;
+    archived.input.fields.clear();
+    items.push(archived);
+    let results = alice.import_items(&v, None, &items).await.unwrap();
+    let ok: Vec<_> = results.iter().map(Result::is_ok).collect();
+    assert_eq!(ok, [true, true, false, true, true, false]);
+    let view = alice.open_vault(&v).await.unwrap();
+    assert_eq!(view.items().len(), 4);
+    assert!(view.item("item-2").is_err());
+}
+
+#[tokio::test]
+async fn an_import_batch_another_device_beat_is_written_on_top() {
+    let net = MemoryNetwork::new();
+    let (laptop, phone, v, id) = two_devices_with_bank(&net).await;
+    let mut view = laptop.open_for_write(&v).await.unwrap();
+    let base = view.item("bank").unwrap().record.version;
+    phone.put_item(&v, login("bank", "phone")).await.unwrap();
+
+    let chunk = [batch_login("new", "1"), batch_login("bank", "laptop")];
+    let results = laptop.import_chunk(&mut view, None, &chunk).await;
+    assert!(results.iter().all(Result::is_ok));
+    let synced = phone.open_vault(&v).await.unwrap();
+    assert_eq!(synced.item("new").unwrap().record.version, 1);
+    let bank = synced.item("bank").unwrap();
+    assert_eq!(bank.record.version, base + 2);
+    assert_eq!(bank.plaintext.fields["password"], "laptop");
+    // The other device's version stays in the history.
+    assert!(
+        synced
+            .item_versions(&id)
+            .iter()
+            .any(|i| i.plaintext.fields["password"] == "phone")
+    );
+    assert_eq!(view.latest[&id].record.digest(), bank.record.digest());
+}
+
+#[tokio::test]
+async fn a_failed_import_batch_writes_nothing_and_ends_the_import() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let v = personal("did:plc:alice");
+    let mut view = alice.open_for_write(&v).await.unwrap();
+    let items: Vec<_> = (0..3)
+        .map(|i| batch_login(&format!("item-{i}"), "pw"))
+        .collect();
+    net.set_refused_collection(nsid::ITEM, true);
+    let results = alice.import_chunk(&mut view, None, &items).await;
+    assert_eq!(results.len(), 1);
+    assert!(matches!(results[0], Err(Error::Port { .. })));
+    assert!(view.items().is_empty(), "the view holds only what landed");
+    let results = alice.import_items(&v, None, &items).await.unwrap();
+    assert_eq!(results.len(), 1);
+
+    net.set_refused_collection(nsid::ITEM, false);
+    let results = alice.import_items(&v, None, &items).await.unwrap();
+    assert!(results.iter().all(Result::is_ok));
+    assert_eq!(alice.open_vault(&v).await.unwrap().items().len(), 3);
 }
 
 #[tokio::test]

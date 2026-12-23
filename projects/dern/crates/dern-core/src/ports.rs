@@ -190,6 +190,10 @@ pub enum RepoDelta {
     },
 }
 
+/// Most records one [`VaultTransport::create_records`] call may carry, which
+/// is what `com.atproto.space.applyWrites` accepts.
+pub const MAX_BATCH_WRITES: usize = 200;
+
 /// Moves vault records between this device and the network.
 #[async_trait]
 pub trait VaultTransport: Send + Sync {
@@ -216,6 +220,10 @@ pub trait VaultTransport: Send + Sync {
         record: &RawRecord,
         precondition: RecordPrecondition<'_>,
     ) -> Result<Option<String>>;
+    /// Creates every record in one transaction: all of them or none. A key
+    /// that is already taken fails the whole call with a `conflict` port
+    /// error. At most [`MAX_BATCH_WRITES`] records.
+    async fn create_records(&self, vault: &VaultRef, records: &[RawRecord]) -> Result<()>;
     /// Deletes a record from the signed-in account's repo in `vault`.
     async fn delete_record(&self, vault: &VaultRef, collection: &str, rkey: &str) -> Result<()>;
     /// Uploads encrypted blob ciphertext for `vault`, returning its CID and SHA-256.

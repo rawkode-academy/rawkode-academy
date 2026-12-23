@@ -12,8 +12,9 @@ use dern_core::membership::Role;
 use dern_core::nsid;
 use dern_core::pairing::PairingPost;
 use dern_core::ports::{
-    Directory, IntroductionMailbox, PairingMailbox, Publisher, RecordPrecondition, RepoDelta,
-    RepoSnapshot, SpacePolicy, SyncCursor, UploadedBlob, VaultSnapshot, VaultTransport,
+    Directory, IntroductionMailbox, MAX_BATCH_WRITES, PairingMailbox, Publisher,
+    RecordPrecondition, RepoDelta, RepoSnapshot, SpacePolicy, SyncCursor, UploadedBlob,
+    VaultSnapshot, VaultTransport,
 };
 use dern_core::records::RawRecord;
 use dern_core::shamir::RecoveryShareRecord;
@@ -1125,6 +1126,42 @@ impl VaultTransport for AtprotoNetwork {
         Ok(res["cid"].as_str().map(str::to_owned))
     }
 
+    async fn create_records(&self, vault: &VaultRef, records: &[RawRecord]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        if records.len() > MAX_BATCH_WRITES {
+            return Err(Error::Protocol(format!(
+                "a batch may hold at most {MAX_BATCH_WRITES} writes"
+            )));
+        }
+        // The host applies the writes in one transaction, and a create of a
+        // key that is taken fails them all with `RecordAlreadyExists`.
+        let writes: Vec<Value> = records
+            .iter()
+            .map(|r| {
+                json!({
+                    "$type": "com.atproto.space.applyWrites#create",
+                    "collection": r.collection,
+                    "rkey": r.rkey,
+                    "value": r.value,
+                })
+            })
+            .collect();
+        self.session
+            .procedure(
+                "com.atproto.space.applyWrites",
+                &json!({
+                    "space": vault.as_str(),
+                    "repo": self.session.did(),
+                    "validate": false,
+                    "writes": writes,
+                }),
+            )
+            .await
+            .map(|_| ())
+    }
+
     async fn delete_record(&self, vault: &VaultRef, collection: &str, rkey: &str) -> Result<()> {
         match self
             .session
@@ -2179,6 +2216,55 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn batches_create_every_record_in_one_apply_writes() {
+        let (net, _) = mock_session(|req| {
+            if req.contains("createSession") {
+                (
+                    200,
+                    json!({"did": DID_A, "accessJwt":"at", "refreshJwt":"rt"}).to_string(),
+                )
+            } else if req.contains("com.atproto.space.applyWrites") && req.contains("taken.1") {
+                (
+                    400,
+                    json!({"error":"RecordAlreadyExists", "message":"exists"}).to_string(),
+                )
+            } else if req.contains("com.atproto.space.applyWrites")
+                && req.matches("com.atproto.space.applyWrites#create").count() == 2
+                && req.contains("a.1")
+                && req.contains("b.1")
+            {
+                (200, json!({"results":[]}).to_string())
+            } else {
+                (500, "{}".into())
+            }
+        })
+        .await;
+        let vault =
+            VaultRef::parse(&format!("at:space/{DID_A}/{}/personal", nsid::VAULT_SPACE)).unwrap();
+        let rec = |rkey: &str| RawRecord {
+            collection: nsid::ITEM.into(),
+            rkey: rkey.into(),
+            value: json!({}),
+        };
+        net.create_records(&vault, &[rec("a.1"), rec("b.1")])
+            .await
+            .unwrap();
+        assert!(matches!(
+            net.create_records(&vault, &[rec("a.1"), rec("taken.1")])
+                .await,
+            Err(Error::Port {
+                port: "conflict",
+                ..
+            })
+        ));
+        let many = vec![rec("a.1"); MAX_BATCH_WRITES + 1];
+        assert!(matches!(
+            net.create_records(&vault, &many).await,
+            Err(Error::Protocol(_))
+        ));
     }
 
     #[tokio::test]

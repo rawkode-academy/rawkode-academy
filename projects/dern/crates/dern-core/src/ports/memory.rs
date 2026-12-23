@@ -9,10 +9,10 @@ use async_trait::async_trait;
 
 use super::{
     Directory, GENERATOR_HISTORY_TTL_SECS, GeneratorHistoryEntry, GeneratorHistoryStore,
-    IndexedItemMeta, IntroductionMailbox, ItemIndexFilter, ItemMark, OutboxStore, PairingMailbox,
-    PendingWrite, PinStore, Publisher, RecordPrecondition, RepoDelta, RepoSnapshot, RollbackStore,
-    RotationStore, SpacePolicy, SyncCursor, TravelStore, UploadedBlob, VaultCacheStore,
-    VaultSnapshot, VaultTransport,
+    IndexedItemMeta, IntroductionMailbox, ItemIndexFilter, ItemMark, MAX_BATCH_WRITES, OutboxStore,
+    PairingMailbox, PendingWrite, PinStore, Publisher, RecordPrecondition, RepoDelta, RepoSnapshot,
+    RollbackStore, RotationStore, SpacePolicy, SyncCursor, TravelStore, UploadedBlob,
+    VaultCacheStore, VaultSnapshot, VaultTransport,
 };
 use crate::cert::AccountRecords;
 use crate::crypto::VerifyingKey;
@@ -88,6 +88,8 @@ struct World {
     leaky: bool,
     /// Repo sync fetches performed so far (full or incremental).
     listings: u64,
+    /// Requests that created records so far: a batch counts once.
+    create_calls: u64,
     /// Full repo scans performed so far (excluding incremental deltas).
     full_listings: u64,
     /// Incremental delta fetches performed so far.
@@ -214,6 +216,12 @@ impl MemoryNetwork {
     #[must_use]
     pub fn listings(&self) -> u64 {
         self.world.lock().expect("lock").listings
+    }
+
+    /// How many requests have created records, a whole batch counting once.
+    #[must_use]
+    pub fn create_calls(&self) -> u64 {
+        self.world.lock().expect("lock").create_calls
     }
 
     /// How many full repo listings have occurred (excluding incremental deltas).
@@ -821,6 +829,9 @@ impl VaultTransport for MemoryClient {
     ) -> Result<Option<String>> {
         self.reachable()?;
         self.with(|w| {
+            if precondition == RecordPrecondition::MustNotExist {
+                w.create_calls += 1;
+            }
             let leaky = w.leaky;
             let space = w
                 .spaces
@@ -869,6 +880,53 @@ impl VaultTransport for MemoryClient {
                 Some(record.value.clone()),
             );
             Ok(Some(new_cid))
+        })
+    }
+
+    async fn create_records(&self, vault: &VaultRef, records: &[RawRecord]) -> Result<()> {
+        self.reachable()?;
+        if records.len() > MAX_BATCH_WRITES {
+            return Err(Error::Protocol("too many writes in one batch".into()));
+        }
+        self.with(|w| {
+            w.create_calls += 1;
+            if records.iter().any(|r| w.refused.contains(&r.collection)) {
+                return Err(Error::port("network", "the host refused the write"));
+            }
+            let leaky = w.leaky;
+            let space = w
+                .spaces
+                .get_mut(vault)
+                .ok_or_else(|| Error::NotFound(vault.to_string()))?;
+            if !can_write(space, vault, &self.did, leaky) {
+                return Err(Error::NotAuthorized(format!(
+                    "{} may not write to {vault}",
+                    self.did
+                )));
+            }
+            let repo = space.repos.entry(self.did.clone()).or_default();
+            let mut taken = BTreeSet::new();
+            for r in records {
+                let key = (r.collection.clone(), r.rkey.clone());
+                if repo.contains_key(&key) || !taken.insert(key) {
+                    return Err(Error::port(
+                        "conflict",
+                        format!("record {}/{} already exists", r.collection, r.rkey),
+                    ));
+                }
+            }
+            for r in records {
+                repo.insert((r.collection.clone(), r.rkey.clone()), r.value.clone());
+            }
+            for r in records {
+                space.record_change(
+                    &self.did,
+                    r.collection.clone(),
+                    r.rkey.clone(),
+                    Some(r.value.clone()),
+                );
+            }
+            Ok(())
         })
     }
 

@@ -6,13 +6,14 @@ use dern_core::{Error, Result};
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::endpoint::{
     MAX_XRPC_BODY_BYTES, RateLimitPolicy, build_http_client, checked_base_url, checked_url,
-    is_transient_status, read_bounded, read_bounded_bytes, transient_backoff,
+    is_transient_status, rate_limit_hint, read_bounded, read_bounded_bytes, transient_backoff,
+    unix_now,
 };
 use crate::identity::validate_did;
 use crate::oauth::{GrantSink, OAuthAuth, OAuthGrant, SharedGrant};
@@ -212,7 +213,7 @@ impl Xrpc {
                     .rate_limit
                     .next_delay(limited, limited_wait, &res.headers)
                 else {
-                    return Ok(res);
+                    return Ok(explain_rate_limit(res));
                 };
                 tokio::time::sleep(wait).await;
                 limited += 1;
@@ -317,6 +318,21 @@ pub(crate) fn parse_bytes(nsid: &str, res: BytesResponse) -> Result<Vec<u8>> {
     }
     let text = String::from_utf8_lossy(&res.bytes).into_owned();
     Err(map_error_response(nsid, res.status, &text))
+}
+
+/// `res`, a final 429, with an error that says when to try again.
+fn explain_rate_limit(mut res: BytesResponse) -> BytesResponse {
+    if let Some(wait) = rate_limit_hint(&res.headers, unix_now()) {
+        let minutes = wait.as_secs().div_ceil(60).max(1);
+        let message = format!(
+            "the server's limit on how much this account may do in a period is used up. \
+             Try again in {minutes} minute(s)"
+        );
+        res.bytes = json!({ "error": "RateLimitExceeded", "message": message })
+            .to_string()
+            .into_bytes();
+    }
+    res
 }
 
 fn map_error_response(nsid: &str, status: StatusCode, text: &str) -> Error {
@@ -1170,11 +1186,11 @@ mod tests {
         let (port, calls) = rate_limited_server(usize::MAX, "ratelimit-reset: 3600\r\n").await;
         let base = format!("http://localhost:{port}");
         let xrpc = Xrpc::new().with_insecure_local(true);
-        assert!(
-            xrpc.query(&base, "app.bsky.limited", &[], HeaderMap::new())
-                .await
-                .is_err()
-        );
+        let err = xrpc
+            .query(&base, "app.bsky.limited", &[], HeaderMap::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("in 60 minute(s)"), "{err}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
