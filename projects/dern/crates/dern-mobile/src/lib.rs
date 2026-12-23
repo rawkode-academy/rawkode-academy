@@ -72,6 +72,7 @@ mod sponsor;
 pub mod test_support;
 mod totp;
 mod transfer_test;
+mod trusted_apps;
 mod unlock_attempts;
 mod vaults;
 mod watchtower;
@@ -123,6 +124,7 @@ pub use session::{
 pub use shamir::{ShamirSecretInfo, ShamirShareInfo, ShamirSplitInfo};
 pub use sponsor::SponsorListener;
 pub use totp::{TotpCode, totp_now, validate_totp_secret};
+pub use trusted_apps::TrustedApp;
 pub use vaults::{AccountCheck, MemberInfo, ShareInvite};
 pub use watchtower::{
     GeneratedSecretInfo, GeneratorHistoryInfo, GeneratorParams, GeneratorStrengthInfo,

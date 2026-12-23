@@ -5,7 +5,8 @@
 //! Every release is bound to its target (S13). The client describes the
 //! caller as the platform verified it ([`AutofillTarget`]); Rust decides
 //! from the package and certificate digests whether the caller is a
-//! trusted browser that may name a web page, matches the item against the
+//! trusted browser that may name a web page, built in or chosen by the
+//! user on this device (`trusted_apps`), matches the item against the
 //! target with the same rules the suggestion list used
 //! ([`dern_session::autofill`]), and refuses a secret that does not fit
 //! unless the user confirmed it ([`OverrideConfirmation`]). A release that
@@ -18,7 +19,7 @@ use dern_session::autofill::{
     self as rules, AutofillTarget as Target, LoginUrls, OverrideConfirmation as Confirmation,
     Refusal, UrlBinding,
 };
-use dern_session::browsers::is_trusted_autofill_browser;
+use dern_session::browsers::{ChosenBrowser, is_chosen_browser, is_trusted_autofill_browser};
 use dern_session::fields::is_unrevealable;
 use zeroize::Zeroizing;
 
@@ -59,7 +60,8 @@ pub struct ServiceIdentifier {
 pub struct AutofillTarget {
     /// The web page's domain (Android `ViewNode.webDomain`, or the origin
     /// a credential request named). Used only when the caller is a trusted
-    /// browser; any other app that names a page is treated as itself.
+    /// browser, built in or chosen by the user; any other app that names a
+    /// page is treated as itself.
     pub web_domain: Option<String>,
     /// The web page's scheme, `https` or `http`.
     pub web_scheme: Option<String>,
@@ -260,8 +262,8 @@ impl OverrideLog {
 impl AutofillTarget {
     /// The targets the request names: each iOS service identifier, or the
     /// page a trusted browser shows, or else the calling app. Empty when
-    /// none is usable.
-    fn targets(&self) -> Vec<Target> {
+    /// none is usable. `chosen` are the apps the user trusts as browsers.
+    fn targets(&self, chosen: &[ChosenBrowser]) -> Vec<Target> {
         if !self.service_identifiers.is_empty() {
             return self
                 .service_identifiers
@@ -290,7 +292,7 @@ impl AutofillTarget {
                 package,
                 &self.app_cert_sha256s,
                 self.android_build_type.as_deref(),
-            )
+            ) || is_chosen_browser(chosen, package, &self.app_cert_sha256s)
         });
         let target = if names_page && trusted_browser {
             Target::from_request(
@@ -662,8 +664,8 @@ impl DernClient {
     /// Refused for a page, for an app whose certificate is unknown, for a
     /// card or an identity (they name no target), and for a browser, which
     /// would pass the login to any site: one on the trusted-browser table,
-    /// or one the platform reports with `opens_any_website`. The write is
-    /// queued like any offline edit.
+    /// one the user trusts as a browser, or one the platform reports with
+    /// `opens_any_website`. The write is queued like any offline edit.
     pub async fn pin_app_binding(
         &self,
         vault: String,
@@ -671,11 +673,16 @@ impl DernClient {
         target: AutofillTarget,
         opens_any_website: bool,
     ) -> Result<()> {
-        let targets = target.targets();
+        let chosen = self.chosen_browsers().await?;
+        let targets = target.targets(&chosen);
         let [app] = targets.as_slice() else {
             return Err(cannot_allow(rules::PinRefusal::NotAnApp));
         };
-        let pin = rules::app_pin(app, opens_any_website).map_err(cannot_allow)?;
+        let trusted = target
+            .app_package
+            .as_deref()
+            .is_some_and(|package| is_chosen_browser(&chosen, package, &target.app_cert_sha256s));
+        let pin = rules::app_pin(app, opens_any_website || trusted).map_err(cannot_allow)?;
         let detail = self.item_detail(&vault, &item).await?;
         if class_of(&detail.kind) != Class::Login {
             return Err(DernError::new(format!("{} is not a login", detail.name)));
@@ -821,7 +828,7 @@ impl DernClient {
         let generation = self.lock_generation();
         let engine = self.engine().await?;
         let detail = Self::item_detail_in(&engine, vault, item).await?;
-        let targets = target.targets();
+        let targets = target.targets(&self.chosen_browsers().await?);
         let relied = check_release(&targets, confirmation, |t, c| item_rule(&detail, t, c))?;
         let mut fill = FillCredential {
             vault: detail.vault.clone(),
@@ -889,7 +896,8 @@ impl DernClient {
             .into_iter()
             .find(|f| f.choice.id == field)
             .ok_or_else(|| DernError::new(format!("{} has no field {field:?}", detail.name)))?;
-        let targets = target.map_or_default(AutofillTarget::targets);
+        let chosen = self.chosen_browsers().await?;
+        let targets = target.map_or_default(|t| t.targets(&chosen));
         let relied = if picked.choice.sensitive {
             check_release(&targets, confirmation, |t, c| field_rule(&detail, t, c))?
         } else {
@@ -1061,15 +1069,28 @@ mod tests {
 
     #[test]
     fn only_a_trusted_browser_names_a_page() {
-        let page = request(Some("github.com"), "com.android.chrome", CHROME).targets();
+        let page = request(Some("github.com"), "com.android.chrome", CHROME).targets(&[]);
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].display(), "https://github.com");
         // Chrome's package with another certificate, or an app that names
         // a page, is only itself.
         for (package, cert) in [("com.android.chrome", OTHER), ("com.evil.app", CHROME)] {
-            let targets = request(Some("github.com"), package, cert).targets();
+            let targets = request(Some("github.com"), package, cert).targets(&[]);
             assert_eq!(targets.len(), 1);
             assert_eq!(targets[0].display(), package);
+        }
+        // An app the user chose names a page, with the certificate it had.
+        let chosen = [ChosenBrowser {
+            package: "com.example.browser".into(),
+            cert_sha256: OTHER.into(),
+        }];
+        for (cert, shown) in [
+            (OTHER, "https://github.com"),
+            (CHROME, "com.example.browser"),
+        ] {
+            let targets = request(Some("github.com"), "com.example.browser", cert).targets(&chosen);
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].display(), shown);
         }
     }
 
@@ -1096,7 +1117,7 @@ mod tests {
                 },
             ],
         };
-        let shown: Vec<String> = target.targets().iter().map(Target::display).collect();
+        let shown: Vec<String> = target.targets(&[]).iter().map(Target::display).collect();
         assert_eq!(shown, ["https://example.com", "https://login.example.org"]);
     }
 

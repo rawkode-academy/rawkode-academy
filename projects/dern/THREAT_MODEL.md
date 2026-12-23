@@ -50,6 +50,11 @@ had an external audit.
 4. **The browser extension trusts `dern-agent`, not the page.** The extension
    holds no secrets; every request goes to the agent over an X-Wing channel
    confirmed by a six-digit code.
+5. **An Android app names its website only if Dern knows it as a browser.**
+   Dern has the common browsers built in, each by package name and signing
+   certificate. The user can add others, one at a time, on one phone
+   (accepted risk below). Any other app is only itself, whatever page it
+   says it shows.
 
 ## Non-goals
 
@@ -85,6 +90,16 @@ had an external audit.
   item keeps its copy, warns that the server no longer returns it, and
   carries it through a key rotation. A device that has never seen the item,
   or no longer has the copy, cannot know what it says; the second still warns.
+- **A browser the user chose to trust:** Android autofill believes such an app
+  about the website it shows, so a dishonest or compromised one can claim any
+  website and be offered, and filled with, the login saved for it. Dern says
+  so before it adds the app, and asks the user to prove who they are. It ties
+  the choice to the one signing certificate the app had at that moment, so
+  another app with the same name, or an update signed by someone else, is not
+  trusted. The choice is sealed in that phone's keyring and never syncs: no
+  other device, vault member or server can add one. It stops counting as soon
+  as it is removed, which needs no proof, but a login already filled stays
+  with the app. It never lets an app use a passkey for a website.
 - **No external audit yet** ([rawkode/dern#29](https://github.com/rawkode/dern/issues/29)),
   and the post-quantum crates are pre-1.0 (pinned, with known-answer tests).
 

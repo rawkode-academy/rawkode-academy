@@ -5,8 +5,11 @@ import academy.rawkode.dern.core.AccountInfo
 import academy.rawkode.dern.core.AccountProfileSummary
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.SecretCopyKind
+import academy.rawkode.dern.core.TrustedApp
 import academy.rawkode.dern.data.AutofillServiceStatus
 import academy.rawkode.dern.data.AutofillSettingsIntents
+import academy.rawkode.dern.data.InstalledApp
+import academy.rawkode.dern.data.InstalledApps
 import academy.rawkode.dern.data.ProtectionChoice
 import academy.rawkode.dern.data.ReauthenticationMethod
 import academy.rawkode.dern.data.SensitiveClipboard
@@ -17,6 +20,7 @@ import academy.rawkode.dern.settings.AppearanceSettings
 import academy.rawkode.dern.settings.SettingsDependencies
 import academy.rawkode.dern.settings.SettingsHubSource
 import academy.rawkode.dern.settings.SettingsPane
+import academy.rawkode.dern.settings.TrustedAppsSource
 import academy.rawkode.dern.ui.navigation.DernRoute
 import academy.rawkode.dern.ui.secure.SessionActivity
 import academy.rawkode.dern.ui.theme.DernAppearance
@@ -183,6 +187,18 @@ private class ShellSettings(override val lock: FakeLockController) : SettingsDep
         override fun openCredentialProviderSettings() = true
         override fun chromeChannels() = emptyList<ChromeChannelStatus>()
         override fun openChromeAutofillSettings(packageName: String) = true
+    }
+
+    override val trustedApps = object : TrustedAppsSource {
+        override suspend fun trusted() = emptyList<TrustedApp>()
+        override suspend fun trust(packageName: String, certSha256s: List<String>, passphrase: SecretInput?) = Unit
+        override suspend fun untrust(packageName: String) = Unit
+    }
+
+    override val installedApps = object : InstalledApps {
+        override fun candidates() = emptyList<InstalledApp>()
+        override fun label(packageName: String): String? = null
+        override fun certSha256s(packageName: String) = emptyList<String>()
     }
 
     override val clipboard = object : SensitiveClipboard {

@@ -637,6 +637,14 @@ login, so it also applies on your other devices and to the members of a shared
 vault. The app is listed under **Websites and apps** on the login; remove it by
 editing the login. Browsers can only be allowed once.
 
+Dern knows the common Android browsers and fills by the website they show. To
+use another one, open **Settings › Autofill › Trusted browsers**, tap **Trust
+another browser** and choose the app. Only do this for a browser you would type
+every password into yourself: a trusted app can claim to be any website and be
+offered the login you saved there. Dern asks you to confirm it is you, ties the
+choice to the app's signing certificate, and keeps it on that phone. It does not
+sync, and it does not cover passkeys. Remove the app in the same place.
+
 When you join a shared vault on Android, compare the owner's fingerprint or
 choose **Compare a code instead**. Dern then exchanges a six-digit code with
 the owner, who runs `dern contacts verify` naming your account; join only if

@@ -8,11 +8,18 @@
 //! certificate. Rust decides this from the digests the platform collected;
 //! the client never decides it.
 //!
+//! The user can add apps of their own for autofill ([`ChosenBrowser`]):
+//! one the table lacks, pinned to the certificate it had when they chose
+//! it. A chosen app can name any page, and so be offered any login. It
+//! never counts for passkeys, whose origins only the table may state.
+//!
 //! The table is versioned: [`TRUSTED_BROWSERS_VERSION`] changes with every
 //! edit, so a client can tell which list it is running.
 
 use dern_core::passkey::{validate_rp_and_origin, validate_rp_id};
 use url::Url;
+
+use crate::autofill::is_valid_app_package;
 
 /// The version of [`TRUSTED_BROWSERS`]. Bump it with every change to the
 /// table.
@@ -252,6 +259,108 @@ pub fn is_trusted_autofill_browser(
         return false;
     };
     accepted_digests(browser, build_type).any(|accepted| accepted == cert)
+}
+
+/// The most apps a user can choose to trust.
+pub const MAX_CHOSEN_BROWSERS: usize = 32;
+
+/// An app the user chose to trust with naming the page it shows, though
+/// [`TRUSTED_BROWSERS`] lacks it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChosenBrowser {
+    /// Its Android package name.
+    pub package: String,
+    /// The SHA-256 digest of its only signing certificate when the user
+    /// chose it, as 64 lower-case hex digits.
+    pub cert_sha256: String,
+}
+
+/// Why an app cannot be trusted to name the page it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChooseRefusal {
+    /// The package name is not valid.
+    NotAnApp,
+    /// Dern cannot see one signing certificate to know the app by: it has
+    /// none Dern can see, several, or one that is not a SHA-256 digest.
+    NoSingleCertificate,
+    /// The app is on [`TRUSTED_BROWSERS`]: either Dern trusts it already,
+    /// or it uses a known browser's name without that browser's
+    /// certificate.
+    BuiltIn,
+    /// [`MAX_CHOSEN_BROWSERS`] apps are trusted already.
+    TooMany,
+}
+
+impl std::fmt::Display for ChooseRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotAnApp => "that is not an app Dern can trust",
+            Self::NoSingleCertificate => {
+                "Dern cannot see one signing certificate to know the app by"
+            }
+            Self::BuiltIn => {
+                "the app has the name of a browser Dern already knows, by its own certificate"
+            }
+            Self::TooMany => "too many apps are trusted already; remove one first",
+        })
+    }
+}
+
+impl std::error::Error for ChooseRefusal {}
+
+/// Adds the app `package`, signed by exactly the certificates
+/// `cert_sha256s`, to the `chosen` apps the user trusts, and returns the
+/// new list. Choosing an app again replaces its certificate.
+pub fn choose_browser(
+    chosen: &[ChosenBrowser],
+    package: &str,
+    cert_sha256s: &[String],
+) -> Result<Vec<ChosenBrowser>, ChooseRefusal> {
+    let package = package.trim();
+    if !is_valid_app_package(package) {
+        return Err(ChooseRefusal::NotAnApp);
+    }
+    if trusted_browser(package).is_some() {
+        return Err(ChooseRefusal::BuiltIn);
+    }
+    let [cert] = cert_sha256s else {
+        return Err(ChooseRefusal::NoSingleCertificate);
+    };
+    let cert_sha256 = normalize_sha256(cert).ok_or(ChooseRefusal::NoSingleCertificate)?;
+    let mut next: Vec<ChosenBrowser> = chosen
+        .iter()
+        .filter(|b| b.package != package)
+        .cloned()
+        .collect();
+    if next.len() >= MAX_CHOSEN_BROWSERS {
+        return Err(ChooseRefusal::TooMany);
+    }
+    next.push(ChosenBrowser {
+        package: package.to_owned(),
+        cert_sha256,
+    });
+    Ok(next)
+}
+
+/// Whether an autofill request from `package`, signed by exactly the
+/// certificates `cert_sha256s`, comes from an app in `chosen`: the same
+/// package, with the one certificate it had when the user chose it. A
+/// package on [`TRUSTED_BROWSERS`] is judged by the table alone.
+#[must_use]
+pub fn is_chosen_browser(chosen: &[ChosenBrowser], package: &str, cert_sha256s: &[String]) -> bool {
+    let package = package.trim();
+    if trusted_browser(package).is_some() {
+        return false;
+    }
+    let [cert] = cert_sha256s else {
+        return false;
+    };
+    let Some(cert) = normalize_sha256(cert) else {
+        return false;
+    };
+    chosen
+        .iter()
+        .any(|b| b.package == package && normalize_sha256(&b.cert_sha256).as_ref() == Some(&cert))
 }
 
 /// Whether a passkey request from `package`, whose signing certificates
@@ -508,6 +617,85 @@ mod tests {
             &certs(&[CHROMIUM_USERDEBUG]),
             Some("userdebug")
         ));
+    }
+
+    #[test]
+    fn a_chosen_app_is_known_by_its_package_and_the_certificate_it_had() {
+        let chosen = choose_browser(&[], " com.example.browser ", &certs(&[SAMSUNG_COLONS]))
+            .expect("an app the table lacks can be chosen");
+        assert_eq!(
+            chosen,
+            [ChosenBrowser {
+                package: "com.example.browser".into(),
+                cert_sha256: SAMSUNG.into(),
+            }]
+        );
+        let trusted =
+            |package: &str, list: &[&str]| is_chosen_browser(&chosen, package, &certs(list));
+        assert!(trusted("com.example.browser", &[SAMSUNG]));
+        // Another certificate, another package, several signers, none.
+        assert!(!trusted("com.example.browser", &[FIREFOX]));
+        assert!(!trusted("com.example.other", &[SAMSUNG]));
+        assert!(!trusted("com.example.browser", &[SAMSUNG, FIREFOX]));
+        assert!(!trusted("com.example.browser", &[]));
+        // Chosen again after a reinstall, only the new certificate counts.
+        let again = choose_browser(&chosen, "com.example.browser", &certs(&[FIREFOX])).unwrap();
+        assert_eq!(again.len(), 1);
+        assert!(is_chosen_browser(
+            &again,
+            "com.example.browser",
+            &certs(&[FIREFOX])
+        ));
+        assert!(!is_chosen_browser(
+            &again,
+            "com.example.browser",
+            &certs(&[SAMSUNG])
+        ));
+        // It never speaks for a passkey's origin.
+        assert!(!is_privileged_browser(
+            "com.example.browser",
+            &certs(&[SAMSUNG]),
+            None
+        ));
+    }
+
+    #[test]
+    fn an_app_dern_cannot_know_again_is_never_chosen() {
+        let choose = |package: &str, list: &[&str]| choose_browser(&[], package, &certs(list));
+        for package in ["", ".", "com..example", "com.example/browser"] {
+            assert_eq!(
+                choose(package, &[SAMSUNG]),
+                Err(ChooseRefusal::NotAnApp),
+                "{package}"
+            );
+        }
+        for list in [&[][..], &[SAMSUNG, FIREFOX], &["not a digest"]] {
+            assert_eq!(
+                choose("com.example.browser", list),
+                Err(ChooseRefusal::NoSingleCertificate)
+            );
+        }
+        // A copy of a known browser is not trusted by its name, not even
+        // when it reached the list some other way.
+        for package in ["com.android.chrome", "com.google.android.gms"] {
+            assert_eq!(choose(package, &[SAMSUNG]), Err(ChooseRefusal::BuiltIn));
+            let smuggled = [ChosenBrowser {
+                package: package.into(),
+                cert_sha256: SAMSUNG.into(),
+            }];
+            assert!(!is_chosen_browser(&smuggled, package, &certs(&[SAMSUNG])));
+        }
+        let full: Vec<ChosenBrowser> = (0..MAX_CHOSEN_BROWSERS)
+            .map(|i| ChosenBrowser {
+                package: format!("com.example.app{i}"),
+                cert_sha256: SAMSUNG.into(),
+            })
+            .collect();
+        assert_eq!(
+            choose_browser(&full, "com.example.more", &certs(&[SAMSUNG])),
+            Err(ChooseRefusal::TooMany)
+        );
+        assert!(choose_browser(&full, "com.example.app0", &certs(&[SAMSUNG])).is_ok());
     }
 
     #[test]

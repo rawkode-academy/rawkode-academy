@@ -49,11 +49,13 @@ pub enum ReauthScope {
     DeletePasskey,
     /// Revoking a device.
     RevokeDevice,
+    /// Trusting an app to name the website it shows.
+    TrustApp,
 }
 
 impl ReauthScope {
     /// Every scope.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Export,
         Self::ChangeProtection,
         Self::Purge,
@@ -63,6 +65,7 @@ impl ReauthScope {
         Self::LoosenPolicy,
         Self::DeletePasskey,
         Self::RevokeDevice,
+        Self::TrustApp,
     ];
 
     /// The scope's name in the signed message. Never change one: existing
@@ -79,6 +82,7 @@ impl ReauthScope {
             Self::LoosenPolicy => "loosen-policy",
             Self::DeletePasskey => "delete-passkey",
             Self::RevokeDevice => "revoke-device",
+            Self::TrustApp => "trust-app",
         }
     }
 }

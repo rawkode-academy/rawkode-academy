@@ -35,6 +35,7 @@ class RepositoryReauthenticationTest {
         "confirmAccountWithCode" to "confirmAccountWithCode",
         "shareVault" to "shareVaultWithReauth",
         "shareItem" to "shareItemWithReauth",
+        "trustApp" to "trustApp",
     )
 
     /**

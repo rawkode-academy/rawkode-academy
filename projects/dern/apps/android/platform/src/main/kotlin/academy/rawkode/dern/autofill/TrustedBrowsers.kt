@@ -168,6 +168,9 @@ object TrustedBrowsers {
         return activeCerts.size == 1 && activeCerts[0] in allowedCerts
     }
 
+    /** Whether [packageName] is in the built-in table, whatever certificate it is signed with. */
+    fun isBuiltIn(packageName: String): Boolean = packageName in ALLOWLIST
+
     /**
      * Whether [packageName] opens any website: it answers a web link that
      * names no host, which an app that only opens its own links does not.
@@ -176,9 +179,16 @@ object TrustedBrowsers {
      */
     fun opensAnyWebsite(context: Context, packageName: String?): Boolean {
         val pkg = packageName?.takeIf { it.isNotBlank() } ?: return false
+        return pkg in websiteOpeners(context, pkg)
+    }
+
+    /** The installed apps that open any website, as [opensAnyWebsite] tells them. */
+    fun installedBrowsers(context: Context): Set<String> = websiteOpeners(context, null)
+
+    private fun websiteOpeners(context: Context, packageName: String?): Set<String> {
         val link = Intent(Intent.ACTION_VIEW, Uri.fromParts("https", "", null))
             .addCategory(Intent.CATEGORY_BROWSABLE)
-            .setPackage(pkg)
+            .setPackage(packageName)
         val handlers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.packageManager.queryIntentActivities(
                 link,
@@ -188,7 +198,7 @@ object TrustedBrowsers {
             @Suppress("DEPRECATION")
             context.packageManager.queryIntentActivities(link, PackageManager.MATCH_ALL)
         }
-        return handlers.isNotEmpty()
+        return handlers.mapNotNullTo(mutableSetOf()) { it.activityInfo?.packageName }
     }
 
     /**

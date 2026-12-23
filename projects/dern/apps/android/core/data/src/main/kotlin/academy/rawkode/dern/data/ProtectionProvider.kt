@@ -72,6 +72,9 @@ enum class ReauthenticationScope(
 
     /** A longer idle timeout or a looser background lock. */
     LoosenPolicy("Keep Dern unlocked longer", ReauthScope.LOOSEN_POLICY),
+
+    /** Trusting an app to name the website it shows, for autofill. */
+    TrustApp("Trust a browser with every login", ReauthScope.TRUST_APP),
 }
 
 /** What a device-key prompt authorises; its text is what the system prompt shows. */

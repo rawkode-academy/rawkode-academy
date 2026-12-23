@@ -711,6 +711,13 @@ pub struct KeyringContents {
     /// `None`, and an older binary that re-saves the keyring drops it,
     /// which falls back to the default.
     pub watchtower_breach_check: Option<bool>,
+    /// Apps on this phone the user trusts to name the website they show
+    /// for autofill, beside `dern-session`'s built-in browsers. Sealed
+    /// here, per device, so nobody can add one while the keyring is locked
+    /// and none arrives by sync. A keyring written before the field
+    /// existed opens with none, and an older binary that re-saves the
+    /// keyring drops them, which trusts fewer apps.
+    pub trusted_apps: Vec<StoredTrustedApp>,
     /// Last synchronized digests so direct field mutations and profile mutations
     /// stay consistent without breaking existing single-account callers.
     sync_state: SyncShadow,
@@ -726,6 +733,17 @@ pub struct StoredSessionPolicy {
     pub idle_ttl_secs: u64,
     /// How long the app may stay unlocked in the background, in seconds.
     pub background_grace_secs: u64,
+}
+
+/// An app the user trusts to name the website it shows, as the keyring
+/// stores it. `dern-session` applies its rules whenever it reads one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredTrustedApp {
+    /// The app's Android package name.
+    pub package: String,
+    /// The SHA-256 digest of its signing certificate when the user chose
+    /// it, in hex.
+    pub cert_sha256: String,
 }
 
 impl std::fmt::Debug for KeyringContents {
@@ -756,6 +774,7 @@ impl Zeroize for KeyringContents {
         self.presence_public_key = None;
         self.website_icons = false;
         self.watchtower_breach_check = None;
+        self.trusted_apps.clear();
         self.sync_state.zeroize();
     }
 }
@@ -777,6 +796,7 @@ impl KeyringContents {
             presence_public_key: None,
             website_icons: false,
             watchtower_breach_check: None,
+            trusted_apps: Vec::new(),
             sync_state,
         }
     }
@@ -1131,6 +1151,8 @@ struct ContentsWireV3 {
     website_icons: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     watchtower_breach_check: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trusted_apps: Vec<StoredTrustedApp>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference.
@@ -1336,6 +1358,7 @@ fn decode_v1_v2_contents(plain: &[u8]) -> Result<KeyringContents> {
         presence_public_key: None,
         website_icons: false,
         watchtower_breach_check: None,
+        trusted_apps: Vec::new(),
         sync_state,
     })
 }
@@ -1402,6 +1425,7 @@ fn decode_v3_contents(plain: &[u8]) -> Result<KeyringContents> {
         presence_public_key: wire.presence_public_key.clone(),
         website_icons: wire.website_icons,
         watchtower_breach_check: wire.watchtower_breach_check,
+        trusted_apps: wire.trusted_apps.clone(),
         sync_state,
     })
 }
@@ -1499,6 +1523,7 @@ fn save_unlocked<P: KeyProtector>(
         presence_public_key: normalized.presence_public_key.clone(),
         website_icons: normalized.website_icons,
         watchtower_breach_check: normalized.watchtower_breach_check,
+        trusted_apps: normalized.trusted_apps.clone(),
     };
     normalized.zeroize();
     drop(normalized);
@@ -2150,6 +2175,33 @@ mod tests {
                     .contains("watchtower_breach_check")
             );
         }
+    }
+
+    #[test]
+    fn trusted_apps_are_sealed_empty_by_default_and_survive_a_rekey() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyring.json");
+        let ring = Keyring::new(&path, PassphraseProtector::new("correct horse").unwrap());
+        let contents = ring.load().unwrap();
+        ring.save(&contents).unwrap();
+        assert_eq!(ring.load().unwrap().trusted_apps, []);
+
+        let app = StoredTrustedApp {
+            package: "com.example.browser".into(),
+            cert_sha256: "ab".repeat(32),
+        };
+        ring.update(|contents| {
+            contents.trusted_apps.push(app.clone());
+            Ok(())
+        })
+        .unwrap();
+        // Sealed: the plain file does not show it.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("trusted_apps") && !raw.contains("com.example.browser"));
+        let rekeyed = PassphraseProtector::new("battery staple").unwrap();
+        ring.rekey(&rekeyed, |_| Ok(())).unwrap();
+        let reopened = Keyring::new(&path, rekeyed).load().unwrap();
+        assert_eq!(reopened.trusted_apps, [app]);
     }
 
     #[test]

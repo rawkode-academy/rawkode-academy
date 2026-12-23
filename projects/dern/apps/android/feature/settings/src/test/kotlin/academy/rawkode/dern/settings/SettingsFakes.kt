@@ -6,10 +6,13 @@ import academy.rawkode.dern.core.AccountInfo
 import academy.rawkode.dern.core.AccountProfileSummary
 import academy.rawkode.dern.core.LockReason
 import academy.rawkode.dern.core.SecretCopyKind
+import academy.rawkode.dern.core.TrustedApp
 import academy.rawkode.dern.core.UnlockOrigin
 import academy.rawkode.dern.data.AutofillServiceStatus
 import academy.rawkode.dern.data.AutofillSettingsIntents
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.InstalledApp
+import academy.rawkode.dern.data.InstalledApps
 import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.ProtectionChoice
 import academy.rawkode.dern.data.ReauthenticationMethod
@@ -173,6 +176,44 @@ class FakeAutofillSettings : AutofillSettingsIntents {
     }
 }
 
+/** Rust's list of trusted apps, with the calls it received. */
+class FakeTrustedApps : TrustedAppsSource {
+    val apps = mutableListOf<TrustedApp>()
+    var failure: DernFailure? = null
+
+    /** Each app trusted: its package, the certificates sent, and the passphrase typed. */
+    val trusts = mutableListOf<Triple<String, List<String>, String?>>()
+
+    override suspend fun trusted(): List<TrustedApp> = apps.toList()
+
+    override suspend fun trust(packageName: String, certSha256s: List<String>, passphrase: SecretInput?) {
+        trusts += Triple(packageName, certSha256s, passphrase?.use { String(it) })
+        failure?.let { throw it }
+        apps += TrustedApp(packageName, certSha256s.single())
+    }
+
+    override suspend fun untrust(packageName: String) {
+        apps.removeAll { it.packageName == packageName }
+    }
+}
+
+/** The apps on the phone, and the certificates each is signed with. */
+class FakeInstalledApps : InstalledApps {
+    val installed = mutableListOf<InstalledApp>()
+    val certificates = mutableMapOf<String, List<String>>()
+
+    fun install(packageName: String, label: String, browser: Boolean, vararg certificates: String) {
+        installed += InstalledApp(packageName, label, browser)
+        this.certificates[packageName] = certificates.toList()
+    }
+
+    override fun candidates(): List<InstalledApp> = installed.toList()
+
+    override fun label(packageName: String): String? = installed.firstOrNull { it.packageName == packageName }?.label
+
+    override fun certSha256s(packageName: String): List<String> = certificates[packageName].orEmpty()
+}
+
 /** The stored appearance and the icons opt-in. */
 class FakeAppearanceSettings : AppearanceSettings {
     override val appearance = MutableStateFlow(DernAppearance())
@@ -209,6 +250,8 @@ class FakeSettingsDependencies : SettingsDependencies {
     override val appearance = FakeAppearanceSettings()
     override val accountSecurity = FakeAccountSecurity()
     override val autofill = FakeAutofillSettings()
+    override val trustedApps = FakeTrustedApps()
+    override val installedApps = FakeInstalledApps()
     override val lock = FakeLockController()
     override val clipboard = FakeClipboard()
     override val io: CoroutineDispatcher = Dispatchers.Unconfined

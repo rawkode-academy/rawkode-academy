@@ -78,6 +78,11 @@ class FakeReleaseClient : DernClient(NoHandle) {
     var savedLogins: List<LoginEntry> = emptyList()
     var clearedClipboard = 0
 
+    /** The apps the user trusts to name the website they show. */
+    var trusted: Set<String> = emptySet()
+
+    override suspend fun isTrustedApp(packageName: String, certSha256s: List<String>): Boolean = packageName in trusted
+
     override suspend fun status(): DeviceStatus = DeviceStatus.UNLOCKED
 
     override suspend fun cachedVaults(): List<VaultSummary> =
@@ -430,6 +435,35 @@ class SheetReleaseTest {
         val unknown = confirmGitHub("com.example.missing")
         assertFalse(shows(unknown, ALWAYS_ALLOW))
         assertTrue(shows(unknown, "Fill anyway"))
+    }
+
+    /** Opens the manual picker for a page [packageName] says is github.com. */
+    private fun pickByHand(packageName: String): Activity {
+        val form = form(webDomain = null, packageName = packageName, passwordIds = emptyList())
+            .copy(manualIds = listOf(autofillId()), claimedPage = ClaimedPage("github.com", "https"))
+        return launch(AutofillActivity::class.java, AutofillActivity.chooseIntent(app, form)).get()
+    }
+
+    @Test
+    fun onlyAnAppTheUserTrustsIsShownByTheWebsiteItNames() {
+        install("com.example.browser", opensAnyWebsite = true)
+        val untrusted = pickByHand("com.example.browser")
+        assertTrue(shows(untrusted, "App: com.example.browser"))
+        assertFalse(shows(untrusted, "github.com"))
+
+        client.trusted = setOf("com.example.browser")
+        val trusted = pickByHand("com.example.browser")
+        assertTrue(shows(trusted, "github.com"))
+        assertFalse(shows(trusted, "App: com.example.browser"))
+    }
+
+    @Test
+    fun aBrowserTheUserDoesNotTrustSaysWhereToTrustIt() {
+        install("com.example.browser", opensAnyWebsite = true)
+        assertTrue(shows(confirmGitHub("com.example.browser"), TRUST_BROWSER_HINT))
+
+        client.trusted = setOf("com.example.browser")
+        assertFalse(shows(confirmGitHub("com.example.browser"), TRUST_BROWSER_HINT))
     }
 
     @Test

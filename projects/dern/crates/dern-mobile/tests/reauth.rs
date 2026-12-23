@@ -1149,3 +1149,137 @@ async fn session_client_refuses_unreauthenticated_legacy_sensitive_entrypoints()
     // Session clients must audit via run_watchtower_audit instead.
     assert!(client.run_watchtower_audit(false).await.is_ok());
 }
+
+/// A request to fill from the app `package` signed by `cert`, showing
+/// `domain`.
+fn showing(domain: &str, package: &str, cert: &str) -> dern_mobile::AutofillTarget {
+    dern_mobile::AutofillTarget {
+        web_domain: Some(domain.into()),
+        web_scheme: Some("https".into()),
+        app_package: Some(package.into()),
+        app_cert_sha256s: vec![cert.into()],
+        android_build_type: Some("user".into()),
+        service_identifiers: vec![],
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn an_app_the_user_trusts_names_its_site_until_it_is_removed() {
+    const BROWSER: &str = "com.example.browser";
+    let cert = "ab".repeat(32);
+    let other = "cd".repeat(32);
+    let dir = tempfile::tempdir().unwrap();
+    let signer = PresenceSigner::new(3);
+    let (client, vault) = unlocked_with_presence(&dir, &signer).await;
+    client
+        .create_login(
+            vault.clone(),
+            dern_mobile::ItemInput {
+                name: "GitHub".into(),
+                kind: "#Login".into(),
+                fields: [
+                    ("username", "alice"),
+                    ("password", "hunter2"),
+                    ("url", "https://github.com"),
+                ]
+                .into_iter()
+                .map(|(key, value)| dern_mobile::ItemField {
+                    key: key.into(),
+                    value: value.into(),
+                    derived: false,
+                })
+                .collect(),
+                notes: None,
+            },
+        )
+        .await
+        .unwrap();
+    let fill = |domain: &str, package: &str, cert: &str| {
+        client.autofill_fill(
+            vault.clone(),
+            "GitHub".into(),
+            showing(domain, package, cert),
+            None,
+        )
+    };
+    let certs = || vec![cert.clone()];
+
+    // Out of the box the app's word counts for nothing.
+    assert_eq!(client.trusted_apps().await.unwrap(), []);
+    assert!(fill("github.com", BROWSER, &cert).await.is_err());
+
+    // A ticket for something else does not trust it.
+    let t = ticket(&client, &signer, ReauthScope::LoosenPolicy, false).await;
+    assert!(client.trust_app(BROWSER.into(), certs(), t).await.is_err());
+    assert!(
+        client
+            .trust_app(BROWSER.into(), certs(), forged())
+            .await
+            .is_err()
+    );
+    assert_eq!(client.trusted_apps().await.unwrap(), []);
+
+    // A refusal says why and leaves the ticket for another app.
+    let t = ticket(&client, &signer, ReauthScope::TrustApp, false).await;
+    for (package, certs) in [
+        ("com.android.chrome", certs()),
+        (BROWSER, vec![]),
+        (BROWSER, vec![cert.clone(), other.clone()]),
+    ] {
+        let error = client
+            .trust_app(package.into(), certs, t.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("cannot be trusted"), "{error}");
+    }
+    client.trust_app(BROWSER.into(), certs(), t).await.unwrap();
+    assert_eq!(
+        client.trusted_apps().await.unwrap(),
+        [dern_mobile::TrustedApp {
+            package_name: BROWSER.into(),
+            cert_sha256: cert.clone(),
+        }]
+    );
+    assert!(
+        client
+            .is_trusted_app(BROWSER.into(), certs())
+            .await
+            .unwrap()
+    );
+
+    // It now names its site, and gets only that site's login.
+    let filled = fill("github.com", BROWSER, &cert).await.unwrap();
+    assert_eq!(filled.password.as_deref(), Some("hunter2"));
+    assert_eq!(filled.confirmation, None);
+    assert!(fill("evil.example", BROWSER, &cert).await.is_err());
+    // Another app, or one that took the name with another certificate.
+    assert!(
+        fill("github.com", "com.example.other", &cert)
+            .await
+            .is_err()
+    );
+    assert!(fill("github.com", BROWSER, &other).await.is_err());
+    // A trusted browser is never always allowed one login, even when
+    // Android does not call it a browser.
+    let mut app_only = showing("", BROWSER, &cert);
+    app_only.web_domain = None;
+    assert!(
+        client
+            .pin_app_binding(vault.clone(), "GitHub".into(), app_only, false)
+            .await
+            .is_err()
+    );
+
+    // Sealed: it survives a lock, and reads and changes need the unlock.
+    client.lock().await;
+    assert!(client.trusted_apps().await.is_err());
+    assert!(client.untrust_app(BROWSER.into()).await.is_err());
+    client.unlock_from(key(), UnlockOrigin::App).await.unwrap();
+    assert!(fill("github.com", BROWSER, &cert).await.is_ok());
+
+    // Removing it takes effect at once and needs no ticket.
+    client.untrust_app(BROWSER.into()).await.unwrap();
+    assert_eq!(client.trusted_apps().await.unwrap(), []);
+    assert!(fill("github.com", BROWSER, &cert).await.is_err());
+}
