@@ -101,7 +101,7 @@ extensions: "adr.tartan.rawkode.academy": {
 let build = extensions."cuenv-build.tartan.rawkode.academy"
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.5.2"
+	version: "0.5.3"
 	settings: {}
 }
 
@@ -110,7 +110,7 @@ projects: extensions: "cuenv-build.tartan.rawkode.academy": build
 // Main, and the tags on it, are copied to GitHub after every push. A rebased main is copied too,
 // unless somebody else changed it on GitHub. The deploy key is in the repository's Settings.
 extensions: "mirrors.tartan.rawkode.academy": {
-	version: "0.1.0"
+	version: "0.1.3"
 	settings: mirrors: github: {
 		url:  "git@github.com:rawkode-academy/rawkode-academy.git"
 		push: "force-with-lease"
