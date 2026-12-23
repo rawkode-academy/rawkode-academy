@@ -28,6 +28,7 @@ mod package;
 mod runtime;
 mod sql;
 
+pub use crate::bindings::builds::{Pipeline as BuildPipeline, StartRequest as BuildStart};
 pub use crate::bindings::git::{
     ApproveRequest as GitApproval, Commit as GitCommit, CommitList as GitCommitList,
     CommitQuery as GitCommitQuery, FetchRequest as GitFetch, PushMode as GitPushMode,
@@ -43,14 +44,15 @@ pub use crate::held::{FALLBACK_PERMISSION, Held};
 pub use crate::host_state::{CallKind, Effect};
 pub use crate::migrations::apply_migrations;
 pub use crate::package::{
-    AccessPermission, COMPONENT_FILE, Egress, ExtensionPackage, GatePoint, GitPermission, Manifest,
-    ManifestLimits, PackageError, Permissions, Storage, StorageScope, Subscription,
+    AccessPermission, BuildPermission, COMPONENT_FILE, Egress, ExtensionPackage, GatePoint,
+    GitPermission, Manifest, ManifestLimits, PackageError, Permissions, Storage, StorageScope,
+    Subscription,
 };
 pub use crate::runtime::{
     CallEntry, CallEnvironment, CallLimits, CallOutcome, ExtensionComponent, ExtensionRuntime,
 };
 pub use crate::sql::{
-    GitAccess, SqlBackend, SqlRows, SqlValue, ToolCaller, check_statement,
+    BuildAccess, GitAccess, SqlBackend, SqlRows, SqlValue, ToolCaller, check_statement,
     validate_migration_script,
 };
 

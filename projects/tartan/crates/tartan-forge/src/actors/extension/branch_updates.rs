@@ -388,7 +388,7 @@ pub(super) fn requested_approval(
 }
 
 /// The person `viewer` is or acts for.
-fn principal(viewer: &Caller) -> String {
+pub(super) fn principal(viewer: &Caller) -> String {
     viewer
         .on_behalf_of
         .clone()
@@ -575,6 +575,9 @@ impl Extension {
             None => {
                 let ran = async {
                     let (spec, loaded) = self.installed(ctx).await?;
+                    if let RefRequest::Start(start) = &update {
+                        return self.start_build(ctx, &spec, start).await;
+                    }
                     let location = git_location(&ctx.client()?, &spec.repo_id).await?;
                     if let RefRequest::Push(push) = &update {
                         // The configuration may have changed since the call asked.
@@ -604,7 +607,9 @@ impl Extension {
                             updater.run(owner, name, update, rule).await
                         }
                         RefRequest::Tag(tag) => updater.tag(owner, name, tag).await,
-                        RefRequest::Push(_) => bail!("a push does not move refs here"),
+                        RefRequest::Push(_) | RefRequest::Start(_) => {
+                            bail!("it does not move refs here")
+                        }
                         RefRequest::Fetch(fetch) => updater.fetch(owner, name, fetch).await,
                         RefRequest::Approve(approval) => {
                             updater.approve(owner, name, approval).await
@@ -680,7 +685,7 @@ impl Extension {
                 (vec![change], &tag.principal, &tag.rights)
             }
             // It moves nothing in this repository.
-            RefRequest::Push(_) => return Ok(None),
+            RefRequest::Push(_) | RefRequest::Start(_) => return Ok(None),
             // Proposals are no branch or tag that another extension could guard.
             RefRequest::Fetch(_) | RefRequest::Approve(_) => return Ok(None),
         };
@@ -700,8 +705,8 @@ impl Extension {
         ask_ref_gates(&client, &repo, &gates, &ask).await
     }
 
-    /// Delivers `git.updated`, `git.tagged`, `git.pushed`, `git.fetched` or `git.approved` and
-    /// forgets the request in one transaction.
+    /// Delivers `git.updated`, `git.tagged`, `git.pushed`, `git.fetched`, `git.approved` or
+    /// `build.started` and forgets the request in one transaction.
     async fn tell(
         &self,
         ctx: &Ctx<Self>,
@@ -730,6 +735,7 @@ impl Extension {
                 self.tx_sql(ctx, tx.clone()),
             );
             env.git = self.git(ctx, &spec, &loaded, None);
+            env.builds = self.builds(ctx, &spec, &loaded, Starter::Nobody);
             let event = to_extension_event(&envelope, &spec);
             let called = loaded.component.on_event(env, &event).await?;
             if let Err(error) = called.result {

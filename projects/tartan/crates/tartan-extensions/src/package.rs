@@ -65,6 +65,9 @@ pub struct Permissions {
     /// What the extension may do with the repository's Git refs.
     #[serde(default)]
     pub git: BTreeSet<GitPermission>,
+    /// What the extension may do with the repository's CI.
+    #[serde(default)]
+    pub builds: BTreeSet<BuildPermission>,
 }
 
 /// A permission of the extension's own, declared in a manifest's `access`.
@@ -161,6 +164,16 @@ impl GatePoint {
             Self::CiStart => "ci.start",
         }
     }
+}
+
+/// One use of the `builds` import a manifest's `permissions.builds` allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildPermission {
+    /// List the pipelines.
+    Read,
+    /// Start one on the default branch.
+    Start,
 }
 
 /// One use of the `git` import a manifest's `permissions.git` allows.
@@ -561,6 +574,14 @@ impl Manifest {
                         ));
                     }
                 }
+                "tartan:ext/builds@0.2.0" => {
+                    if self.permissions.builds.is_empty() {
+                        return Err(PackageError::Manifest(
+                            "component imports tartan:ext/builds@0.2.0 without declaring permissions.builds"
+                                .to_owned(),
+                        ));
+                    }
+                }
                 other => {
                     return Err(PackageError::Manifest(format!(
                         "component imports interface {other:?} not permitted by manifest"
@@ -903,6 +924,18 @@ mod tests {
         )
         .expect("valid");
         assert!(with_git.check_imports(["tartan:ext/git@0.2.0"]).is_ok());
+        assert!(with_git.check_imports(["tartan:ext/builds@0.2.0"]).is_err());
+
+        let with_builds = Manifest::parse(
+            br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.2.0",
+                "storage":{"scope":"repo"},"permissions":{"builds":["read","start"]}}"#,
+        )
+        .expect("valid");
+        assert!(
+            with_builds
+                .check_imports(["tartan:ext/builds@0.2.0"])
+                .is_ok()
+        );
     }
 
     #[test]

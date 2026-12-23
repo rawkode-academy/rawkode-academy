@@ -108,6 +108,19 @@ pub struct CiApproval {
     pub principal: String,
 }
 
+/// A pipeline to start on the default branch, kept like a [`BranchUpdate`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunStartRequest {
+    /// The extension's name for it.
+    pub job: String,
+    /// The cuenv project.
+    pub project: String,
+    /// Its pipeline.
+    pub pipeline: String,
+    /// The account that asked, or `None` when a timer did.
+    pub principal: Option<String>,
+}
+
 impl CiApproval {
     /// The ref that CI runs once it points at the commit.
     pub fn checks(&self) -> String {
@@ -142,6 +155,8 @@ pub enum RefRequest {
     Fetch(RemoteFetch),
     /// Let CI run for what was copied.
     Approve(CiApproval),
+    /// Start a pipeline.
+    Start(RunStartRequest),
 }
 
 impl RefRequest {
@@ -153,10 +168,11 @@ impl RefRequest {
             Self::Push(push) => &push.job,
             Self::Fetch(fetch) => &fetch.job,
             Self::Approve(approval) => &approval.job,
+            Self::Start(start) => &start.job,
         }
     }
 
-    /// The full ref it is about, or the remote a push goes to.
+    /// The full ref it is about, the remote a push goes to, or the pipeline to start.
     pub fn target(&self) -> &str {
         match self {
             Self::Update(update) => &update.target,
@@ -164,6 +180,7 @@ impl RefRequest {
             Self::Push(push) => &push.url,
             Self::Fetch(fetch) => &fetch.target,
             Self::Approve(approval) => &approval.proposal,
+            Self::Start(start) => &start.pipeline,
         }
     }
 
@@ -175,6 +192,7 @@ impl RefRequest {
             Self::Push(_) => "git.pushed",
             Self::Fetch(_) => "git.fetched",
             Self::Approve(_) => "git.approved",
+            Self::Start(_) => "build.started",
         }
     }
 
@@ -194,6 +212,11 @@ impl RefRequest {
                 "source": approval.proposal,
                 "commit": approval.commit,
             }),
+            Self::Start(start) => json!({
+                "job": start.job,
+                "project": start.project,
+                "pipeline": start.pipeline,
+            }),
         };
         match outcome {
             BranchOutcome::Landed {
@@ -208,6 +231,10 @@ impl RefRequest {
             }
             BranchOutcome::Pushed(outcome) => data = outcome.event_data(self.job()),
             BranchOutcome::Tagged | BranchOutcome::Approved => data["ok"] = json!(true),
+            BranchOutcome::Started { run_id } => {
+                data["ok"] = json!(true);
+                data["runId"] = json!(run_id);
+            }
             BranchOutcome::Fetched { commit } => {
                 data["ok"] = json!(true);
                 data["commit"] = json!(commit);
@@ -246,6 +273,11 @@ pub enum BranchOutcome {
     },
     /// CI may run the commit.
     Approved,
+    /// The pipeline has a run.
+    Started {
+        /// Its id.
+        run_id: String,
+    },
     /// Nothing moved.
     Refused {
         /// Why.

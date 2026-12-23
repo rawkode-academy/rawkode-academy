@@ -39,6 +39,7 @@
 //! tools during `render` and `badges`).
 
 pub mod account;
+pub mod builds;
 pub mod calls;
 pub mod context;
 pub mod did;

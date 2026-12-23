@@ -353,6 +353,42 @@ interface git {
   push: func(request: push-request) -> result<_, error>;
 }
 
+// CI in the installation's repository. `permissions.builds` in the manifest names what it may do:
+// `read` for `pipelines`, `start` for `start`. A project's installation sees and starts only the
+// project's own.
+interface builds {
+  use types.{error};
+
+  // A pipeline that the forge runs, as the default branch's projects declare it.
+  record pipeline {
+    project: string,
+    name: string,
+    // The cron expressions of its `when.scheduled`: five fields, in UTC.
+    schedules: list<string>,
+    // Whether its `when` has `manual`, so that people may start it.
+    manual: bool,
+    environment: option<string>,
+  }
+
+  // Sorted by project and name. Not offered to gates.
+  pipelines: func() -> result<list<pipeline>, error>;
+
+  // `job` is as in `git.update-request`.
+  record start-request {
+    job: string,
+    project: string,
+    pipeline: string,
+  }
+
+  // Starts a pipeline on the default branch, at the commit the branch has then. Buffered like
+  // an effect. From a timer the pipeline must have a schedule. Otherwise it must be `manual`, and
+  // the call must act for a person who has the `write` right or the permission `builds.run`
+  // (`denied("write")` if not, and in events). The host then sends this installation
+  // `build.started`, at least once per job: {job, project, pipeline, ok: true, runId} or {job,
+  // project, pipeline, ok: false, code, message}, where `code` is `refused` or `failed`.
+  start: func(request: start-request) -> result<_, error>;
+}
+
 world extension {
   use types.{slot-context, event, error, json, gate-decision};
 
@@ -362,6 +398,7 @@ world extension {
   import effects;
   import calls;
   import git;
+  import builds;
 
   export init: func() -> result<_, error>;
   export on-event: func(e: event) -> result<_, error>;

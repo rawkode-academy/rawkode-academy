@@ -153,7 +153,7 @@ fn timed_out(sha: &str, data: &Value) -> bool {
 }
 
 /// A project of the repository, with its enabled installations.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectInfo {
     /// Its name.
     pub name: String,
@@ -187,6 +187,16 @@ pub struct ProjectInfo {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub ci_environments: BTreeMap<String, String>,
+    /// The cron expressions (UTC) of each of those pipelines that has any.
+    #[serde(
+        default,
+        rename = "ciSchedules",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub ci_schedules: BTreeMap<String, Vec<String>>,
+    /// Those of the pipelines that people may start.
+    #[serde(default, rename = "ciManual", skip_serializing_if = "Vec::is_empty")]
+    pub ci_manual: Vec<String>,
     /// The commit it was found at.
     pub sha: String,
     /// Open issues reported by enabled installations of this project.
@@ -242,13 +252,14 @@ pub(crate) async fn present<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<ProjectRef>> {
 
 /// Raised when discovery starts to read something it did not, so the next push reads it even if
 /// it changes no CUE.
-const DISCOVERY_VERSION: u32 = 2;
+const DISCOVERY_VERSION: u32 = 3;
 
 /// Include projects with no enabled extensions. Keep the enabled check in the join so
 /// disabling the last installation never removes a project from the switcher.
 const PROJECTS: &str =
     "SELECT p.name, p.root, p.sha, i.extension_id, i.installation_id, i.version, i.digest, p.display_name, p.group_name,
-        COALESCE(c.count, 0), p.image, p.ci_pipelines, p.ci_refs, i.revision, p.ci_environments
+        COALESCE(c.count, 0), p.image, p.ci_pipelines, p.ci_refs, i.revision, p.ci_environments,
+        p.ci_schedules, p.ci_manual
     FROM projects AS p LEFT JOIN installations AS i ON i.project = p.name AND i.enabled = 1
     LEFT JOIN _tartan_open_issues AS c ON c.child = i.installation_id
     WHERE p.present = 1";
@@ -276,6 +287,12 @@ fn project_rows(rows: &[Vec<rivetkit::ColumnValue>]) -> Result<Vec<ProjectInfo>>
                         .unwrap_or_default(),
                     ci_environments: optional_text(row, 14)?
                         .and_then(|named| serde_json::from_str(&named).ok())
+                        .unwrap_or_default(),
+                    ci_schedules: optional_text(row, 15)?
+                        .and_then(|crons| serde_json::from_str(&crons).ok())
+                        .unwrap_or_default(),
+                    ci_manual: optional_text(row, 16)?
+                        .and_then(|list| serde_json::from_str(&list).ok())
                         .unwrap_or_default(),
                     open_issues: 0,
                     installations: Vec::new(),
@@ -389,6 +406,9 @@ fn project_row(project: &tartan_config::Project) -> Value {
         "ci_refs": (!project.ci_refs.is_empty()).then(|| json!(project.ci_refs).to_string()),
         "ci_environments": (!project.ci_environments.is_empty())
             .then(|| json!(project.ci_environments).to_string()),
+        "ci_schedules": (!project.ci_schedules.is_empty())
+            .then(|| json!(project.ci_schedules).to_string()),
+        "ci_manual": (!project.ci_manual.is_empty()).then(|| json!(project.ci_manual).to_string()),
     })
 }
 
@@ -403,15 +423,16 @@ async fn store_projects(
     tx.execute(
         "INSERT INTO projects
            (name, root, sha, present, display_name, group_name, ci_pipelines, ci_refs,
-            ci_environments)
+            ci_environments, ci_schedules, ci_manual)
          SELECT value ->> 'name', value ->> 'root', ?1, 1, value ->> 'display_name',
                 value ->> 'group', value ->> 'ci_pipelines', value ->> 'ci_refs',
-                value ->> 'ci_environments'
+                value ->> 'ci_environments', value ->> 'ci_schedules', value ->> 'ci_manual'
          FROM json_each(?2) WHERE true
          ON CONFLICT (name) DO UPDATE SET root = excluded.root, sha = excluded.sha, present = 1,
            display_name = excluded.display_name, group_name = excluded.group_name,
            ci_pipelines = excluded.ci_pipelines, ci_refs = excluded.ci_refs,
-           ci_environments = excluded.ci_environments",
+           ci_environments = excluded.ci_environments, ci_schedules = excluded.ci_schedules,
+           ci_manual = excluded.ci_manual",
         Some(vec![
             param_text(sha),
             param_text(Value::Array(found).to_string()),
@@ -715,6 +736,8 @@ mod tests {
                 Text(r#"{"image":["refs/heads/main"]}"#.into()),
                 rivetkit::ColumnValue::Integer(3),
                 Text(r#"{"image":"production"}"#.into()),
+                Text(r#"{"image":["17 5 * * *"]}"#.into()),
+                Text(r#"["image"]"#.into()),
             ]
         };
         let mut empty = row("site", "");
@@ -732,6 +755,8 @@ mod tests {
         assert!(projects[1].ci_refs.is_empty());
         assert_eq!(projects[0].ci_environments["image"], "production");
         assert!(projects[1].ci_environments.is_empty());
+        assert_eq!(projects[0].ci_schedules["image"], ["17 5 * * *"]);
+        assert_eq!(projects[0].ci_manual, ["image"]);
         assert!(projects[1].image.is_none());
         assert_eq!(projects[0].open_issues, 5);
         assert_eq!(projects[1].open_issues, 0);

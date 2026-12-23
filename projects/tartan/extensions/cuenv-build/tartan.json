@@ -2,8 +2,8 @@
 	"schema": 1,
 	"id": "cuenv-build.tartan.rawkode.academy",
 	"name": "Cuenv Build",
-	"description": "Every cuenv CI run of the repository, queued, running, failed or passed: each attempt, why it failed, and the task graph cuenv ran with each task's state, cache result, time and output, live.",
-	"version": "0.6.1",
+	"description": "Every cuenv CI run of the repository, queued, running, failed or passed: each attempt, why it failed, and the task graph cuenv ran with each task's state, cache result, time and output, live. Starts pipelines on their schedule or when somebody asks.",
+	"version": "0.7.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
@@ -11,7 +11,8 @@
 		"scope": "repo",
 		"migrations": [
 			"migrations/0001_builds.sql",
-			"migrations/0002_attempt_streams.sql"
+			"migrations/0002_attempt_streams.sql",
+			"migrations/0003_pipelines.sql"
 		]
 	},
 	"subscribe": [
@@ -22,9 +23,17 @@
 		{
 			"event": "ci.attempt.events",
 			"history": true
+		},
+		{
+			"event": "projects.indexed"
 		}
 	],
-	"permissions": {},
+	"permissions": {
+		"builds": [
+			"read",
+			"start"
+		]
+	},
 	"contributes": {
 		"pages": [
 			{
@@ -32,6 +41,12 @@
 				"route": "",
 				"title": "Builds",
 				"render": "builds"
+			},
+			{
+				"id": "pipelines",
+				"route": "pipelines",
+				"title": "Pipelines",
+				"render": "pipelines"
 			},
 			{
 				"id": "build",
@@ -47,6 +62,15 @@
 				"page": "builds",
 				"icon": "workflow",
 				"badge": "active",
+				"right": "write",
+				"allow": [
+					"builds.read"
+				]
+			},
+			{
+				"slot": "repo.page",
+				"id": "pipelines-page",
+				"page": "pipelines",
 				"right": "write",
 				"allow": [
 					"builds.read"
@@ -221,6 +245,112 @@
 						"output"
 					]
 				}
+			},
+			{
+				"name": "pipelines",
+				"access": "write",
+				"allow": [
+					"builds.read"
+				],
+				"description": "List the pipelines the default branch declares: their schedules (cron, UTC) and when each runs next, whether people may start them, their environment, and how the last start went.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {}
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"pipelines": {
+							"type": "array",
+							"items": {
+								"type": "object"
+							}
+						}
+					},
+					"required": [
+						"pipelines"
+					]
+				}
+			},
+			{
+				"name": "start",
+				"access": "write",
+				"allow": [
+					"builds.run"
+				],
+				"description": "Start a pipeline on the default branch, at the commit it has now. Only one that `pipelines` lists as manual. `pipelines` then shows its run, or why there is none.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"project": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 128
+						},
+						"pipeline": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 128
+						}
+					},
+					"required": [
+						"pipeline"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"project": {
+							"type": "string"
+						},
+						"pipeline": {
+							"type": "string"
+						},
+						"started": {
+							"type": "boolean"
+						}
+					},
+					"required": [
+						"project",
+						"pipeline",
+						"started"
+					]
+				}
+			}
+		],
+		"actions": [
+			{
+				"id": "start",
+				"right": "write",
+				"allow": [
+					"builds.run"
+				],
+				"description": "Start a pipeline on the default branch, if its `when` has `manual`.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"project": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 128
+						},
+						"pipeline": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 128
+						}
+					},
+					"required": [
+						"project",
+						"pipeline"
+					]
+				},
+				"invalidates": [
+					"pipelines-page"
+				]
 			}
 		]
 	}

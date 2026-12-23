@@ -161,6 +161,15 @@ A push is queued only if the call succeeds. Its outcome reaches `on-event` once 
 
 [Pull requests](/pulls/), [Releases](/releases/) and [Mirrors](/mirrors/) are built on this import.
 
+## CI
+
+The `builds` import lists the pipelines that the default branch declares, and starts them there. The manifest asks for what it needs in `permissions.builds`:
+
+- `read` for `pipelines`: each pipeline's project, name, schedules, environment, and whether people may start it by hand.
+- `start` for `start`: from a timer, a pipeline that has a schedule. From a tool or an action, one whose `when` has `manual`, for a person with the `write` right or the `builds.run` permission. Never from an event, a gate or a page.
+
+The extension names a pipeline but no commit: the forge takes the one that the default branch has. It answers with `build.started`, which has the `job`, `project`, `pipeline` and `ok`, and then the `runId`, or a refusal `code` and `message`. A project's installation reaches only the project's own pipelines.
+
 ## Gates
 
 An extension can decide whether refs of its repository may move, and whether a CI run may start in an environment. It lists the gates in its manifest and answers through the `gate` export:

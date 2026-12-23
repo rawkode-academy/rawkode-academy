@@ -77,6 +77,17 @@ pub trait ToolCaller: Send + Sync {
     ) -> Result<Result<String, crate::ExtensionError>>;
 }
 
+/// Lists and starts the installation repository's pipelines for the `builds` import.
+#[async_trait]
+pub trait BuildAccess: Send + Sync {
+    /// The pipelines the forge runs, sorted by project and name; the project's own for a
+    /// project's installation.
+    async fn pipelines(&self) -> Result<Vec<crate::BuildPipeline>>;
+
+    /// Why this call may not start `project`'s pipelines, or `None` when it may.
+    fn start_refusal(&self, project: &str) -> Option<String>;
+}
+
 /// Reads and moves the installation repository's refs for the `git` import.
 #[async_trait]
 pub trait GitAccess: Send + Sync {

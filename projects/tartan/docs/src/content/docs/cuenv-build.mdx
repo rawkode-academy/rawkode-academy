@@ -1,6 +1,6 @@
 ---
 title: Cuenv Build
-description: See every CI run of a repository, queued, running, failed or passed, with each attempt, why it failed, and the tasks cuenv ran, live.
+description: See every CI run of a repository live, with each attempt and the tasks cuenv ran, and start pipelines on a schedule or by hand.
 sidebar:
   order: 9.6
 ---
@@ -23,7 +23,7 @@ A repository that is one project installs Cuenv Build on the repository. Its **B
 package tartan
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.6.0"
+	version: "0.7.0"
 	settings: {}
 }
 ```
@@ -38,7 +38,7 @@ package tartan
 let build = extensions."cuenv-build.tartan.rawkode.academy"
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.6.0"
+	version: "0.7.0"
 	settings: {}
 }
 
@@ -66,14 +66,25 @@ The extension subscribes to two events:
 
 The pages refresh when a new `ci.run.updated` or `ci.attempt.events` arrives, so a running build's tasks and output update as cuenv reports them.
 
+## Schedules and manual starts
+
+The **Pipelines** page, linked from **Builds**, lists the pipelines that the default branch declares, with their environment, when each runs next and how its last start went.
+
+- **Schedules.** A pipeline whose `when` has `scheduled` starts at those times. Each is a cron expression with five fields, in UTC, as in GitHub Actions: `*`, lists, ranges, steps and the names `JAN` to `DEC` and `SUN` to `SAT`. When both day fields are restricted, a day needs to match only one of them. A time that passes while the forge is down starts the pipeline once, when it is back. A time that comes round while the last scheduled run is still queued adds no second one.
+- **Manual starts.** A pipeline whose `when` has `manual` gets a **Run** button for whoever has the `builds.run` permission. Inputs that `manual` declares aren't supported yet.
+
+Both run the default branch at the commit it has at that moment, and run every task, since there is no earlier commit to compare with. Such a run is trusted like one that a push to that branch started: it can use an [environment](/environments/) and gets an [identity](/ci/). If you install Cuenv Build on a project and on its repository, a schedule still starts one run.
+
 ## Tools
 
-Members' agents can use three tools through [MCP](/agents/). None changes anything, but all need the `builds.read` permission:
+Members' agents can use five tools through [MCP](/agents/). `start` needs the `builds.run` permission, the others `builds.read`:
 
 | Tool | Input | Output |
 | --- | --- | --- |
 | `list` | optional `outcome` (`all`, `active`, `failed`, `passed`), `project`, `ref`, `sha`, `limit` (1 to 100), `before` | `builds`, newest first, and `nextBefore` for the next page |
 | `get` | `run_id` | `build`: the run and its attempts, newest first |
 | `tasks` | `run_id`, optional `task` and `lines` (1 to 2000, default 200) | `attempt`: the newest attempt's task graph, each task's state, cache result, time, exit code and error; `output`: the last `lines` of the named task's output, or of every failed task (the runner's own steps, such as `tartan:runner-log`, included) |
+| `pipelines` | none | `pipelines`: each one's schedules, next time, environment, whether people may start it, and its last start |
+| `start` | `pipeline`, and `project` unless it is installed on one | `project`, `pipeline` and `started`; `pipelines` then shows the run, or why there is none |
 
 Rerunning or cancelling a run still uses the [CI HTTP API](/ci/#http-api).

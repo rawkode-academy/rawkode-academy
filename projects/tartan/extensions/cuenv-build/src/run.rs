@@ -29,8 +29,21 @@ pub struct RunRecord {
     pub updated_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by: Option<String>,
+    /// `schedule` or `person`, when the forge started it on the default branch without a push.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     #[serde(flatten)]
     pub rest: tartan_ext::serde_json::Map<String, Value>,
+}
+
+impl RunRecord {
+    /// What started it: `push`, `schedule` or `manual`.
+    pub fn trigger(&self) -> &str {
+        match self.origin.as_deref() {
+            Some("schedule") => "schedule",
+            _ => &self.trigger_kind,
+        }
+    }
 }
 
 /// One attempt at a run (`CiAttemptView`, without its lease token).
@@ -216,8 +229,10 @@ impl Run {
             short_ref(&r.ref_name).to_owned(),
             r.head_sha.chars().take(7).collect(),
         ];
-        if r.trigger_kind == "manual" {
-            detail.push("dispatched".into());
+        match r.trigger() {
+            "schedule" => detail.push("scheduled".into()),
+            "manual" => detail.push("dispatched".into()),
+            _ => {}
         }
         if r.latest_attempt > 1 {
             detail.push(format!("attempt {}", r.latest_attempt));
@@ -245,7 +260,7 @@ impl Run {
             "pipeline": r.pipeline_name,
             "ref": r.ref_name,
             "sha": r.head_sha,
-            "trigger": r.trigger_kind,
+            "trigger": r.trigger(),
             "attempts": r.latest_attempt,
             "created_at_ms": r.created_at_ms,
             "updated_at_ms": r.updated_at_ms,

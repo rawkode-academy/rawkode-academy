@@ -177,6 +177,15 @@ ci: {
 
 A pipeline runs for every branch and tag unless its `when` names some: `when: branch: ["main"]` keeps a slow image build off every other branch, and `when: tag: "v*"` runs one for release tags only. Both take one glob or a list, where `*` stays within one part of the name and `**` crosses them. With `pullRequest: true` as well, the pipeline runs for every branch and for approved commits from other repositories. Name no branches on a pipeline that `main` [requires](/pulls/), or its check never arrives.
 
+A pipeline whose `when` has only `scheduled` or `manual` never runs for a push. [Cuenv Build](/cuenv-build/#schedules-and-manual-starts) starts it, always on the default branch and at the commit that branch has then:
+
+```cue
+pipelines: {
+	advisories: when: scheduled: "17 5 * * *"
+	release: when: manual: true
+}
+```
+
 A pipeline that names an `environment` also needs an extension that decides about it. See [Environments](/environments/).
 
 ## Images from CI
@@ -235,12 +244,12 @@ The answer is `{"token": "…", "expires_at_ms": …}`. The token is an ES256 JW
 | `ref`, `sha` | The full ref whose push started the run, such as `refs/heads/main`, and its commit |
 | `project`, `project_root`, `pipeline` | What the job runs |
 | `environment` | The [environment](/environments/) the run was let start in. Absent for a pipeline that names none |
-| `event`, `run_id`, `attempt_id` | `push`, and the run and attempt |
+| `event`, `run_id`, `attempt_id` | `push`, `schedule` or `manual`, and the run and attempt |
 
 The forge fills in every claim from its own record of the run. Nothing in the request but the audience reaches the token.
 
 - **Trust `repository_id` and `ref` together.** Every branch's jobs get a token too, and what a branch runs is up to whoever pushed it. A service that checks only the repository lets any branch in. The project and pipeline names come from the branch's own configuration, so they narrow what `main` may do but never vouch for a branch. `environment` does vouch for one: the default branch's rules decide who gets it.
-- **Who gets one.** Only a run that a push started, while its attempt is live and inside its deadline. A run of [untrusted work](/access/) gets none. Neither does a manual dispatch, because it names its own ref and commit.
+- **Who gets one.** Only a run that a push, a schedule or a [manual start](/cuenv-build/#schedules-and-manual-starts) began, while its attempt is live and inside its deadline. A run of [untrusted work](/access/) gets none. Neither does a dispatch through the [HTTP API](#http-api), because it names its own ref and commit.
 - **Audiences.** The forge refuses the audience it signs in to its runner provider with. The subject always starts with `repo:`, so it never equals a subject the forge uses for itself.
 - **The secret** is derived from the attempt's lease token, works for nothing else and ends with the attempt. It reaches the runner in its environment, never in a command line. Anything the job runs could read it, so treat the identity as belonging to the whole job, not to one task.
 

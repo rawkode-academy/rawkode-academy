@@ -4,6 +4,8 @@
 //! and delivers its history when the installation subscribes, so this keeps one row per run
 //! (the newest snapshot) and shows queued, running, failed and passed runs alike.
 
+mod cron;
+mod pipelines;
 mod run;
 mod stream;
 
@@ -296,7 +298,8 @@ fn builds_doc(ctx: &SlotContext, props: &Value) -> Result<Value, Error> {
         Some(("before", "nextBefore")),
     );
     list["empty"] = json!("No builds with this outcome.");
-    Ok(ui::stack(vec![bar, list]))
+    let pipelines = ui::row(vec![ui::link("Pipelines", "pipelines")]);
+    Ok(ui::stack(vec![pipelines, bar, list]))
 }
 
 /// One build: what ran, its attempts as a timeline with why each failed, and what cuenv
@@ -315,7 +318,8 @@ fn build_doc(ctx: &SlotContext, run_id: &str) -> Result<Value, Error> {
         ),
         None => ui::mono(&r.head_sha),
     };
-    let trigger = match (r.trigger_kind.as_str(), &r.requested_by) {
+    let trigger = match (r.trigger(), &r.requested_by) {
+        ("schedule", _) => ui::text("Schedule"),
         ("manual", Some(who)) => ui::row(vec![ui::text("Dispatched by"), ui::person(who)]),
         ("manual", None) => ui::text("Dispatched by hand"),
         _ => ui::text("Push"),
@@ -659,12 +663,36 @@ fn tasks_tool(input: &Value, project: Option<&str>) -> Result<Value, Error> {
 impl Extension for CuenvBuild {
     fn on_event(event: Event) -> Result<(), Error> {
         match event.kind.as_str() {
-            "ci.run.updated" => on_run_updated(&event),
+            "ci.run.updated" => {
+                on_run_updated(&event)?;
+                pipelines::keep_schedules()
+            }
             "ci.attempt.events" if event.source.starts_with(LEDGER) => {
                 stream::apply(&decode(parse_json(&event.data)?)?)
             }
+            "build.started" => pipelines::on_started(&event),
+            "projects.indexed" => pipelines::read_schedules(),
             _ => Ok(()),
         }
+    }
+
+    fn on_timer(key: String) -> Result<(), Error> {
+        match key.as_str() {
+            pipelines::TIMER => pipelines::on_timer(),
+            _ => Ok(()),
+        }
+    }
+
+    fn on_action(action: String, payload: Json, ctx: SlotContext) -> Result<Json, Error> {
+        if action != "start" {
+            return Err(Error::not_found(format!("action {action}")));
+        }
+        let (project, pipeline) = pipelines::start_for(&ctx, &parse_json(&payload)?)?;
+        Ok(ui::result::and(
+            ui::result::toast(Tone::Success, &format!("{project} / {pipeline} starts")),
+            ui::result::invalidate(&["pipelines-page"]),
+        )
+        .to_string())
     }
 
     fn call_tool(name: String, args: Json, ctx: SlotContext) -> Result<Json, Error> {
@@ -687,6 +715,11 @@ impl Extension for CuenvBuild {
                 json!({ "build": read(run_id, project.as_deref())? })
             }
             "tasks" => tasks_tool(&input, project.as_deref())?,
+            "pipelines" => pipelines::list()?,
+            "start" => {
+                let (project, pipeline) = pipelines::start_for(&ctx, &input)?;
+                json!({ "project": project, "pipeline": pipeline, "started": true })
+            }
             other => return Err(Error::not_found(format!("tool {other}"))),
         };
         Ok(response.to_string())
@@ -706,9 +739,14 @@ impl Extension for CuenvBuild {
                 (None, _) => builds_doc(&ctx, &props)?,
             },
             "change" => change_doc(&ctx)?,
+            "pipelines" => pipelines::page(&ctx)?,
             other => return Err(Error::not_found(format!("renderer {other}"))),
         };
-        Ok(ui::doc_refreshing(content, &["ci.run.updated", "ci.attempt.events"]).to_string())
+        Ok(ui::doc_refreshing(
+            content,
+            &["ci.run.updated", "ci.attempt.events", "build.started"],
+        )
+        .to_string())
     }
 
     fn badges(ctx: SlotContext) -> Result<Json, Error> {

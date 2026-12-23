@@ -42,6 +42,7 @@ modules: [
 	"tartan.rawkode.academy/cuenv-build@v0.5.3",
 	"tartan.rawkode.academy/cuenv-build@v0.6.0",
 	"tartan.rawkode.academy/cuenv-build@v0.6.1",
+	"tartan.rawkode.academy/cuenv-build@v0.7.0",
 	"tartan.rawkode.academy/pulls@v0.1.0",
 	"tartan.rawkode.academy/pulls@v0.2.0",
 	"tartan.rawkode.academy/pulls@v0.3.0",
@@ -136,6 +137,8 @@ ci: {
 			"index.crates.io:443",
 			"static.crates.io:443",
 			"static.rust-lang.org:443",
+			// The Android SDK and NDK in the dev shells of Dern and Sough.
+			"dl.google.com:443",
 			"registry.npmjs.org:443",
 			// Jobs read their secrets there, signed in with the identity the forge gives them.
 			"app.infisical.com:443",

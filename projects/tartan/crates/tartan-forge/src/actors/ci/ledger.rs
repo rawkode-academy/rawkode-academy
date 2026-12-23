@@ -20,7 +20,7 @@ use tartan_extensions::contributions::glob_matches;
 
 use crate::actors::ci::control::{AcquireCiSlot, ReleaseCiSlot, RenewCiSlot, SlotAcquireResult};
 use crate::actors::oci::{ListOciTagged, PromoteOciImage};
-use crate::actors::projects::{ListProjects, ProjectInfo};
+use crate::actors::projects::{ListProjects, ProjectInfo, ProjectQuery};
 use crate::actors::repo::RepoStatusQuery;
 use crate::actors::signing::CONFIG_BRANCH;
 use crate::actors::{CallerSpan, trace_actor_rpc};
@@ -107,6 +107,26 @@ impl Pipelines {
                 .get(*name)
                 .is_none_or(|globs| globs.iter().any(|glob| glob_matches(glob, ref_name)))
         })
+    }
+}
+
+/// The project whose `pipeline` may start for `origin`, or why it may not.
+fn startable(
+    found: Option<ProjectInfo>,
+    pipeline: &str,
+    origin: RunOrigin,
+) -> std::result::Result<ProjectInfo, &'static str> {
+    let project = found
+        .filter(|project| project.ci_pipelines.iter().any(|name| name == pipeline))
+        .ok_or("is not a pipeline that Tartan runs")?;
+    match origin {
+        RunOrigin::Schedule if !project.ci_schedules.contains_key(pipeline) => {
+            Err("has no schedule")
+        }
+        RunOrigin::Person if !project.ci_manual.iter().any(|name| name == pipeline) => {
+            Err("can't be started by hand: its `when` has no `manual`")
+        }
+        _ => Ok(project),
     }
 }
 
@@ -348,6 +368,42 @@ pub struct CiRunSummary {
     /// Principal that requested a manual run, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by: Option<String>,
+    /// What started it, for a run that [`StartCiRun`] made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<RunOrigin>,
+}
+
+/// What started a run of a declared pipeline on the default branch, other than a push.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOrigin {
+    /// The time that the pipeline's `when.scheduled` names.
+    Schedule,
+    /// A person, which the pipeline's `when.manual` lets them.
+    Person,
+}
+
+impl RunOrigin {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Schedule => "schedule",
+            Self::Person => "person",
+        }
+    }
+
+    fn parse(stored: &str) -> Option<Self> {
+        [Self::Schedule, Self::Person]
+            .into_iter()
+            .find(|origin| origin.as_str() == stored)
+    }
+}
+
+/// The name of the event that started a run, for the runner and its identity token.
+fn event_name(trigger_kind: &str, origin: Option<RunOrigin>) -> &str {
+    match origin {
+        Some(RunOrigin::Schedule) => "schedule",
+        _ => trigger_kind,
+    }
 }
 
 /// View of one CI attempt row.
@@ -504,6 +560,58 @@ impl Action for ManualDispatchCi {
     type Output = DispatchCiReply;
 
     const NAME: &'static str = "manualDispatchCi";
+}
+
+/// Starts a pipeline that the default branch declares, at the commit that branch has now. Unlike
+/// [`ManualDispatchCi`] the caller names no ref, commit or directory, so the run is trusted like
+/// one that a push to the branch started.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StartCiRun {
+    /// The request's name: a second one with it starts nothing.
+    pub key: String,
+    /// The cuenv project.
+    pub project: String,
+    /// Its pipeline.
+    pub pipeline: String,
+    /// The person who asked, or `None` for a schedule.
+    pub principal: Option<String>,
+}
+
+impl Action for StartCiRun {
+    type Output = StartCiReply;
+
+    const NAME: &'static str = "startCiRun";
+}
+
+/// Reply to [`StartCiRun`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartCiReply {
+    /// This run was created, or one that covers the request was there.
+    Started {
+        /// Its id.
+        run_id: String,
+    },
+    /// The pipeline can't be started this way.
+    Refused(String),
+}
+
+/// A run to create that no push started.
+struct NewRun {
+    dedupe_key: String,
+    project: String,
+    project_root: String,
+    pipeline: String,
+    ref_name: String,
+    head_sha: String,
+    base_sha: Option<String>,
+    no_base_reason: Option<String>,
+    policy_revision: String,
+    trust_tier: Option<String>,
+    deadline_secs: u64,
+    requested_by: Option<String>,
+    origin: Option<RunOrigin>,
+    schedule_reconcile: bool,
 }
 
 /// Reply to [`ManualDispatchCi`].
@@ -849,6 +957,7 @@ async fn manifest_annotations(digest: &str) -> Result<std::collections::BTreeMap
 
 type CiLedgerActions = (
     ManualDispatchCi,
+    StartCiRun,
     IngestRefUpdate,
     RerunCiRun,
     CancelCiRun,
@@ -898,6 +1007,7 @@ impl Actor for CiLedger {
         )
         .await?;
         add_column(ctx.sql(), "ci_attempts", "runner_log_read_at_ms", "INTEGER").await?;
+        add_column(ctx.sql(), "ci_runs", "origin", "TEXT").await?;
         for column in ["environment", "extra_hosts", "requested_by"] {
             add_column(ctx.sql(), "ci_attempts", column, "TEXT").await?;
         }
@@ -967,6 +1077,16 @@ struct ActiveAttemptRow {
     extra_hosts: BTreeSet<String>,
     /// Who asked for it, if it is not the run's first.
     requested_by: Option<String>,
+    /// What started the run, if [`StartCiRun`] made it.
+    origin: Option<RunOrigin>,
+}
+
+impl ActiveAttemptRow {
+    /// Whether the forge itself found the run's commit and directory. A manual dispatch names its
+    /// own, so they say nothing about what the ref holds.
+    fn is_declared(&self) -> bool {
+        self.trigger_kind == "push" || self.origin.is_some()
+    }
 }
 
 /// What an attempt starts with, from the extensions that decide about its environment. Empty for
@@ -1140,7 +1260,8 @@ impl CiLedger {
                 "SELECT run_id, repo_id, dedupe_key, trigger_kind, ref_name, host_seq, head_sha,
                         base_sha, no_base_reason, project_name, project_root, pipeline_name,
                         policy_revision, runner_image, cuenv_pin, trust_tier, deadline_secs,
-                        state, latest_attempt, created_at_ms, updated_at_ms, requested_by
+                        state, latest_attempt, created_at_ms, updated_at_ms, requested_by,
+                        origin
                  FROM ci_runs WHERE run_id = ?",
                 Some(vec![param_text(run_id)]),
             )
@@ -1239,7 +1360,7 @@ impl CiLedger {
                         r.project_name, r.project_root, r.pipeline_name,
                         r.runner_image, r.cuenv_pin, r.trust_tier, r.deadline_secs,
                         a.failure_reason, a.runner_result, a.events_seq, a.runner_log_read_at_ms,
-                        a.extra_hosts, a.requested_by
+                        a.extra_hosts, a.requested_by, r.origin
                  FROM ci_attempts a
                  JOIN ci_runs r ON r.run_id = a.run_id
                  WHERE a.state = ?
@@ -1278,9 +1399,252 @@ impl CiLedger {
                     .transpose()?
                     .unwrap_or_default(),
                 requested_by: optional_text(row, 24)?,
+                origin: optional_text(row, 25)?.and_then(|stored| RunOrigin::parse(&stored)),
             });
         }
         Ok(out)
+    }
+
+    /// Queues the first attempt of a run that no push started, unless its key has one.
+    async fn create_run(&self, ctx: &Ctx<Self>, run: NewRun) -> Result<DispatchCiReply> {
+        let NewRun {
+            dedupe_key,
+            project,
+            project_root,
+            pipeline,
+            ref_name,
+            head_sha,
+            base_sha,
+            no_base_reason,
+            policy_revision,
+            trust_tier,
+            deadline_secs,
+            requested_by,
+            origin,
+            schedule_reconcile,
+        } = run;
+        let unread = self.unread_mark(ctx, &ref_name).await?;
+        let runner_image = Self::configured_runner_image();
+        let cuenv_pin = Self::configured_cuenv_pin();
+        let repo_id = self.repo_id.clone();
+        let source = self.source();
+
+        let (reply, created_new) =
+                crate::sql::run_tx(ctx.sql(), "manual_dispatch_ci", move |tx| async move {
+                    let existing = tx
+                        .execute(
+                            "SELECT run_id FROM ci_runs WHERE dedupe_key = ?",
+                            Some(vec![param_text(dedupe_key.as_str())]),
+                        )
+                        .await?;
+                    if let Some(row) = existing.rows.first() {
+                        let existing_id = text(row, 0)?;
+                        let detail = Self::load_run_detail_tx(&tx, &existing_id)
+                            .await?
+                            .ok_or_else(|| anyhow!("missing existing run {existing_id}"))?;
+                        return Ok((DispatchCiReply::Existing(detail), false));
+                    }
+
+                    // A schedule that comes round while its last run still waits adds nothing.
+                    if origin == Some(RunOrigin::Schedule) {
+                        let waiting = tx
+                            .execute(
+                                "SELECT run_id FROM ci_runs
+                                 WHERE origin = 'schedule' AND state = 'queued'
+                                   AND project_name = ? AND pipeline_name = ?",
+                                Some(vec![
+                                    param_text(project.as_str()),
+                                    param_text(pipeline.as_str()),
+                                ]),
+                            )
+                            .await?;
+                        if let Some(row) = waiting.rows.first() {
+                            let waiting_id = text(row, 0)?;
+                            let detail = Self::load_run_detail_tx(&tx, &waiting_id)
+                                .await?
+                                .ok_or_else(|| anyhow!("missing waiting run {waiting_id}"))?;
+                            return Ok((DispatchCiReply::Existing(detail), false));
+                        }
+                    }
+
+                    let marked = match unread {
+                        RefMark::Set => true,
+                        RefMark::Clear => false,
+                        RefMark::Keep => is_marked(&tx, &ref_name).await?,
+                    };
+                    let own_tier = push_trust_tier(&ref_name, marked);
+                    let trust_tier = trust_tier
+                        .filter(|_| own_tier != UNTRUSTED_TIER)
+                        .unwrap_or_else(|| own_tier.to_owned());
+                    let now = now_ms();
+                    let run_id = format!("run_{}", ulid::Ulid::new().to_string().to_lowercase());
+                    let attempt_id =
+                        format!("att_{}", ulid::Ulid::new().to_string().to_lowercase());
+                    let lease_token = generate_lease_token()?;
+
+                    // Preserve monotonic ci_checks fencing: if a push has already established a
+                    // canonical ref tip (head_seq > 0), a manual dispatch for a different commit
+                    // MUST NOT regress or overwrite ci_checks!
+                    let existing_check = tx
+                        .execute(
+                            "SELECT head_seq, head_sha FROM ci_checks
+                             WHERE ref_name = ? AND project_name = ? AND pipeline_name = ?",
+                            Some(vec![
+                                param_text(ref_name.as_str()),
+                                param_text(project.as_str()),
+                                param_text(pipeline.as_str()),
+                            ]),
+                        )
+                        .await?;
+                    let (existing_seq, existing_sha) = match existing_check.rows.first() {
+                        Some(r) => (integer(r, 0)?, Some(text(r, 1)?)),
+                        None => (0, None),
+                    };
+                    let run_host_seq = if existing_sha.as_deref() == Some(head_sha.as_str()) {
+                        existing_seq
+                    } else {
+                        0
+                    };
+
+                    tx.execute(
+                        "INSERT INTO ci_runs (
+                            run_id, repo_id, dedupe_key, trigger_kind, ref_name, host_seq,
+                            head_sha, base_sha, no_base_reason, project_name, project_root,
+                            pipeline_name, policy_revision, runner_image, cuenv_pin,
+                            trust_tier, deadline_secs, state, latest_attempt,
+                            created_at_ms, updated_at_ms, requested_by, origin
+                         ) VALUES (?, ?, ?, 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 1, ?, ?, ?, ?)",
+                        Some(vec![
+                            param_text(run_id.as_str()),
+                            param_text(repo_id.as_str()),
+                            param_text(dedupe_key.as_str()),
+                            param_text(ref_name.as_str()),
+                            param_integer(run_host_seq),
+                            param_text(head_sha.as_str()),
+                            param_optional_text(base_sha.clone()),
+                            param_optional_text(no_base_reason.clone()),
+                            param_text(project.as_str()),
+                            param_text(project_root.as_str()),
+                            param_text(pipeline.as_str()),
+                            param_text(policy_revision.as_str()),
+                            param_text(runner_image.as_str()),
+                            param_text(cuenv_pin.as_str()),
+                            param_text(trust_tier.as_str()),
+                            param_integer(i64::try_from(deadline_secs)?),
+                            param_integer(now),
+                            param_integer(now),
+                            param_optional_text(requested_by.clone()),
+                            param_optional_text(origin.map(|origin| origin.as_str().to_owned())),
+                        ]),
+                    )
+                    .await?;
+
+                    tx.execute(
+                        "INSERT INTO ci_attempts (
+                            attempt_id, run_id, repo_id, attempt_number, state,
+                            lease_token, lease_expires_at_ms, created_at_ms, updated_at_ms
+                         ) VALUES (?, ?, ?, 1, 'queued', ?, 0, ?, ?)",
+                        Some(vec![
+                            param_text(attempt_id.as_str()),
+                            param_text(run_id.as_str()),
+                            param_text(repo_id.as_str()),
+                            param_text(lease_token.as_str()),
+                            param_integer(now),
+                            param_integer(now),
+                        ]),
+                    )
+                    .await?;
+
+                    let check_updated = tx
+                        .execute(
+                            "INSERT INTO ci_checks (
+                                ref_name, project_name, pipeline_name, repo_id, head_sha, head_seq,
+                                active_run_id, active_attempt_id, active_attempt_number, state,
+                                advisory, report_object_key, summary, updated_at_ms
+                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'queued', 1, NULL, NULL, ?)
+                             ON CONFLICT (ref_name, project_name, pipeline_name) DO UPDATE SET
+                                head_sha = excluded.head_sha,
+                                head_seq = MAX(ci_checks.head_seq, excluded.head_seq),
+                                active_run_id = excluded.active_run_id,
+                                active_attempt_id = excluded.active_attempt_id,
+                                active_attempt_number = excluded.active_attempt_number,
+                                state = excluded.state,
+                                advisory = 1,
+                                report_object_key = NULL,
+                                summary = NULL,
+                                updated_at_ms = excluded.updated_at_ms
+                             WHERE ci_checks.head_seq = 0 OR ci_checks.head_sha = excluded.head_sha",
+                            Some(vec![
+                                param_text(ref_name.as_str()),
+                                param_text(project.as_str()),
+                                param_text(pipeline.as_str()),
+                                param_text(repo_id.as_str()),
+                                param_text(head_sha.as_str()),
+                                param_integer(run_host_seq),
+                                param_text(run_id.as_str()),
+                                param_text(attempt_id.as_str()),
+                                param_integer(now),
+                            ]),
+                        )
+                        .await?;
+
+                    append(
+                        &tx,
+                        &source,
+                        "ci.run.created",
+                        json!({
+                            "run_id": run_id,
+                            "repo_id": repo_id,
+                            "trigger_kind": "manual",
+                            "ref_name": ref_name,
+                            "head_sha": head_sha,
+                            "project_name": project,
+                            "pipeline_name": pipeline,
+                            "requested_by": requested_by,
+                            "state": "queued",
+                        }),
+                    )
+                    .await?;
+
+                    if check_updated.changes == 1 {
+                        append(
+                            &tx,
+                            &source,
+                            "ci.check.updated",
+                            json!({
+                                "repo_id": repo_id,
+                                "ref_name": ref_name,
+                                "project_name": project,
+                                "pipeline_name": pipeline,
+                                "head_sha": head_sha,
+                                "run_id": run_id,
+                                "attempt_id": attempt_id,
+                                "state": "queued",
+                                "advisory": true,
+                            }),
+                        )
+                        .await?;
+                    }
+
+                    Self::append_run_snapshot(&tx, &source, &run_id).await?;
+                    let detail = Self::load_run_detail_tx(&tx, &run_id)
+                        .await?
+                        .ok_or_else(|| anyhow!("missing created run {run_id}"))?;
+                    Ok((DispatchCiReply::Created(detail), true))
+                })
+                .await?;
+
+        if created_new {
+            self.outbox.flush_later(ctx, SubscriberSource::Forge);
+            if schedule_reconcile
+                && services()
+                    .ok()
+                    .is_some_and(|s| s.ci_runner.name() != "disabled")
+            {
+                let _ = self.ensure_reconcile_at(ctx, now_ms()).await;
+            }
+        }
+        Ok(reply)
     }
 
     async fn ingest_push_run(
@@ -2429,7 +2793,7 @@ impl CiLedger {
         };
 
         for attempt in attempts {
-            if attempt.trigger_kind == "push"
+            if attempt.is_declared()
                 && let Some(native) = &native
                 && !native
                     .get(&attempt.project_name)
@@ -2599,10 +2963,9 @@ impl CiLedger {
                 "a run of untrusted work can't use {environment}"
             )));
         }
-        // A manual dispatch names its own ref and commit.
-        if attempt.trigger_kind != "push" {
+        if !attempt.is_declared() {
             return Ok(Cleared::Never(format!(
-                "only a run that a push started can use {environment}"
+                "a run that was dispatched by hand can't use {environment}"
             )));
         }
         let start = RunStart {
@@ -2763,7 +3126,7 @@ impl CiLedger {
             pipeline_name: attempt.pipeline_name.clone(),
             clone_url,
             ref_name: attempt.ref_name.clone(),
-            event: attempt.trigger_kind.clone(),
+            event: event_name(&attempt.trigger_kind, attempt.origin).to_owned(),
             head_sha: attempt.head_sha.clone(),
             base_sha: attempt.base_sha.clone(),
             no_base_reason: attempt.no_base_reason.clone(),
@@ -3635,212 +3998,105 @@ impl Handler<ManualDispatchCi> for CiLedger {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(DEFAULT_POLICY_REVISION)
                 .to_owned();
-            let unread = self.unread_mark(&ctx, &ref_name).await?;
-            let asked_tier = action
-                .trust_tier
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let runner_image = Self::configured_runner_image();
-            let cuenv_pin = Self::configured_cuenv_pin();
-            let repo_id = self.repo_id.clone();
-            let source = self.source();
-            let requested_by = action.requested_by.clone();
+            self.create_run(
+                &ctx,
+                NewRun {
+                    dedupe_key,
+                    project,
+                    project_root,
+                    pipeline,
+                    ref_name,
+                    head_sha,
+                    base_sha,
+                    no_base_reason,
+                    policy_revision,
+                    trust_tier: action
+                        .trust_tier
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    deadline_secs,
+                    requested_by: Some(action.requested_by),
+                    origin: None,
+                    schedule_reconcile: action.schedule_reconcile,
+                },
+            )
+            .await
+        })
+        .await
+    }
+}
 
-            let (reply, created_new) =
-                crate::sql::run_tx(ctx.sql(), "manual_dispatch_ci", move |tx| async move {
-                    let existing = tx
-                        .execute(
-                            "SELECT run_id FROM ci_runs WHERE dedupe_key = ?",
-                            Some(vec![param_text(dedupe_key.as_str())]),
-                        )
-                        .await?;
-                    if let Some(row) = existing.rows.first() {
-                        let existing_id = text(row, 0)?;
-                        let detail = Self::load_run_detail_tx(&tx, &existing_id)
-                            .await?
-                            .ok_or_else(|| anyhow!("missing existing run {existing_id}"))?;
-                        return Ok((DispatchCiReply::Existing(detail), false));
-                    }
-
-                    let marked = match unread {
-                        RefMark::Set => true,
-                        RefMark::Clear => false,
-                        RefMark::Keep => is_marked(&tx, &ref_name).await?,
-                    };
-                    let own_tier = push_trust_tier(&ref_name, marked);
-                    let trust_tier = asked_tier
-                        .filter(|_| own_tier != UNTRUSTED_TIER)
-                        .unwrap_or_else(|| own_tier.to_owned());
-                    let now = now_ms();
-                    let run_id = format!("run_{}", ulid::Ulid::new().to_string().to_lowercase());
-                    let attempt_id =
-                        format!("att_{}", ulid::Ulid::new().to_string().to_lowercase());
-                    let lease_token = generate_lease_token()?;
-
-                    // Preserve monotonic ci_checks fencing: if a push has already established a
-                    // canonical ref tip (head_seq > 0), a manual dispatch for a different commit
-                    // MUST NOT regress or overwrite ci_checks!
-                    let existing_check = tx
-                        .execute(
-                            "SELECT head_seq, head_sha FROM ci_checks
-                             WHERE ref_name = ? AND project_name = ? AND pipeline_name = ?",
-                            Some(vec![
-                                param_text(ref_name.as_str()),
-                                param_text(project.as_str()),
-                                param_text(pipeline.as_str()),
-                            ]),
-                        )
-                        .await?;
-                    let (existing_seq, existing_sha) = match existing_check.rows.first() {
-                        Some(r) => (integer(r, 0)?, Some(text(r, 1)?)),
-                        None => (0, None),
-                    };
-                    let run_host_seq = if existing_sha.as_deref() == Some(head_sha.as_str()) {
-                        existing_seq
-                    } else {
-                        0
-                    };
-
-                    tx.execute(
-                        "INSERT INTO ci_runs (
-                            run_id, repo_id, dedupe_key, trigger_kind, ref_name, host_seq,
-                            head_sha, base_sha, no_base_reason, project_name, project_root,
-                            pipeline_name, policy_revision, runner_image, cuenv_pin,
-                            trust_tier, deadline_secs, state, latest_attempt,
-                            created_at_ms, updated_at_ms, requested_by
-                         ) VALUES (?, ?, ?, 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 1, ?, ?, ?)",
-                        Some(vec![
-                            param_text(run_id.as_str()),
-                            param_text(repo_id.as_str()),
-                            param_text(dedupe_key.as_str()),
-                            param_text(ref_name.as_str()),
-                            param_integer(run_host_seq),
-                            param_text(head_sha.as_str()),
-                            param_optional_text(base_sha.clone()),
-                            param_optional_text(no_base_reason.clone()),
-                            param_text(project.as_str()),
-                            param_text(project_root.as_str()),
-                            param_text(pipeline.as_str()),
-                            param_text(policy_revision.as_str()),
-                            param_text(runner_image.as_str()),
-                            param_text(cuenv_pin.as_str()),
-                            param_text(trust_tier.as_str()),
-                            param_integer(i64::try_from(deadline_secs)?),
-                            param_integer(now),
-                            param_integer(now),
-                            param_optional_text(Some(requested_by.clone())),
-                        ]),
-                    )
-                    .await?;
-
-                    tx.execute(
-                        "INSERT INTO ci_attempts (
-                            attempt_id, run_id, repo_id, attempt_number, state,
-                            lease_token, lease_expires_at_ms, created_at_ms, updated_at_ms
-                         ) VALUES (?, ?, ?, 1, 'queued', ?, 0, ?, ?)",
-                        Some(vec![
-                            param_text(attempt_id.as_str()),
-                            param_text(run_id.as_str()),
-                            param_text(repo_id.as_str()),
-                            param_text(lease_token.as_str()),
-                            param_integer(now),
-                            param_integer(now),
-                        ]),
-                    )
-                    .await?;
-
-                    let check_updated = tx
-                        .execute(
-                            "INSERT INTO ci_checks (
-                                ref_name, project_name, pipeline_name, repo_id, head_sha, head_seq,
-                                active_run_id, active_attempt_id, active_attempt_number, state,
-                                advisory, report_object_key, summary, updated_at_ms
-                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'queued', 1, NULL, NULL, ?)
-                             ON CONFLICT (ref_name, project_name, pipeline_name) DO UPDATE SET
-                                head_sha = excluded.head_sha,
-                                head_seq = MAX(ci_checks.head_seq, excluded.head_seq),
-                                active_run_id = excluded.active_run_id,
-                                active_attempt_id = excluded.active_attempt_id,
-                                active_attempt_number = excluded.active_attempt_number,
-                                state = excluded.state,
-                                advisory = 1,
-                                report_object_key = NULL,
-                                summary = NULL,
-                                updated_at_ms = excluded.updated_at_ms
-                             WHERE ci_checks.head_seq = 0 OR ci_checks.head_sha = excluded.head_sha",
-                            Some(vec![
-                                param_text(ref_name.as_str()),
-                                param_text(project.as_str()),
-                                param_text(pipeline.as_str()),
-                                param_text(repo_id.as_str()),
-                                param_text(head_sha.as_str()),
-                                param_integer(run_host_seq),
-                                param_text(run_id.as_str()),
-                                param_text(attempt_id.as_str()),
-                                param_integer(now),
-                            ]),
-                        )
-                        .await?;
-
-                    append(
-                        &tx,
-                        &source,
-                        "ci.run.created",
-                        json!({
-                            "run_id": run_id,
-                            "repo_id": repo_id,
-                            "trigger_kind": "manual",
-                            "ref_name": ref_name,
-                            "head_sha": head_sha,
-                            "project_name": project,
-                            "pipeline_name": pipeline,
-                            "requested_by": requested_by,
-                            "state": "queued",
-                        }),
-                    )
-                    .await?;
-
-                    if check_updated.changes == 1 {
-                        append(
-                            &tx,
-                            &source,
-                            "ci.check.updated",
-                            json!({
-                                "repo_id": repo_id,
-                                "ref_name": ref_name,
-                                "project_name": project,
-                                "pipeline_name": pipeline,
-                                "head_sha": head_sha,
-                                "run_id": run_id,
-                                "attempt_id": attempt_id,
-                                "state": "queued",
-                                "advisory": true,
-                            }),
-                        )
-                        .await?;
-                    }
-
-                    Self::append_run_snapshot(&tx, &source, &run_id).await?;
-                    let detail = Self::load_run_detail_tx(&tx, &run_id)
-                        .await?
-                        .ok_or_else(|| anyhow!("missing created run {run_id}"))?;
-                    Ok((DispatchCiReply::Created(detail), true))
+impl Handler<StartCiRun> for CiLedger {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: StartCiRun) -> Result<StartCiReply> {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_ledger", StartCiRun::NAME, async move {
+            if !self.is_repo_allowed(&ctx, true).await? {
+                return Ok(StartCiReply::Refused(
+                    "CI does not run for this repository".into(),
+                ));
+            }
+            let repo = repo_handle(&ctx.client()?, &self.repo_id, self.pool(&ctx))?;
+            let found = repo
+                .send(ProjectQuery {
+                    name: action.project.clone(),
                 })
                 .await?;
-
-            if created_new {
-                self.outbox.flush_later(&ctx, SubscriberSource::Forge);
-                if action.schedule_reconcile
-                    && services()
-                        .ok()
-                        .is_some_and(|s| s.ci_runner.name() != "disabled")
-                {
-                    let _ = self.ensure_reconcile_at(&ctx, now_ms()).await;
+            let origin = match action.principal {
+                Some(_) => RunOrigin::Person,
+                None => RunOrigin::Schedule,
+            };
+            let project = match startable(found, &action.pipeline, origin) {
+                Ok(project) => project,
+                Err(reason) => {
+                    return Ok(StartCiReply::Refused(format!(
+                        "{}/{} {reason}",
+                        action.project, action.pipeline
+                    )));
+                }
+            };
+            let location = repo.send(RepoStatusQuery {}).await?.git_location;
+            let (owner, name) = location
+                .split_once('/')
+                .ok_or_else(|| anyhow!("the repository has no Git host location"))?;
+            let tip = services()?.resolve_ref(owner, name, CONFIG_BRANCH).await?;
+            let Some(head_sha) = tip.as_deref().and_then(normalize_sha) else {
+                return Ok(StartCiReply::Refused(
+                    "the default branch has no commit".into(),
+                ));
+            };
+            let created = self
+                .create_run(
+                    &ctx,
+                    NewRun {
+                        dedupe_key: format!("start:{}", action.key),
+                        project: project.name,
+                        project_root: project.root,
+                        pipeline: action.pipeline,
+                        ref_name: CONFIG_BRANCH.to_owned(),
+                        head_sha,
+                        base_sha: None,
+                        no_base_reason: Some(origin.as_str().to_owned()),
+                        policy_revision: DEFAULT_POLICY_REVISION.to_owned(),
+                        trust_tier: None,
+                        deadline_secs: Self::default_deadline_secs(),
+                        requested_by: action.principal,
+                        origin: Some(origin),
+                        schedule_reconcile: true,
+                    },
+                )
+                .await?;
+            match created {
+                DispatchCiReply::Created(detail) | DispatchCiReply::Existing(detail) => {
+                    Ok(StartCiReply::Started {
+                        run_id: detail.run.run_id,
+                    })
+                }
+                DispatchCiReply::Invalid(reason) | DispatchCiReply::Forbidden(reason) => {
+                    Ok(StartCiReply::Refused(reason))
                 }
             }
-            Ok(reply)
         })
         .await
     }
@@ -4074,7 +4330,8 @@ impl Handler<ListCiRuns> for CiLedger {
                     "SELECT run_id, repo_id, dedupe_key, trigger_kind, ref_name, host_seq, head_sha,
                             base_sha, no_base_reason, project_name, project_root, pipeline_name,
                             policy_revision, runner_image, cuenv_pin, trust_tier, deadline_secs,
-                            state, latest_attempt, created_at_ms, updated_at_ms, requested_by
+                            state, latest_attempt, created_at_ms, updated_at_ms, requested_by,
+                            origin
                      FROM ci_runs
                      WHERE (? IS NULL OR ref_name = ?)
                        AND (? IS NULL OR project_name = ?)
@@ -4166,7 +4423,7 @@ impl Handler<IdentifyAttempt> for CiLedger {
                     "SELECT a.lease_token, a.state, COALESCE(a.dispatched_at_ms, a.created_at_ms),
                             r.deadline_secs, r.trust_tier, r.trigger_kind, r.project_name,
                             r.project_root, r.pipeline_name, r.ref_name, r.head_sha, r.run_id,
-                            a.environment
+                            a.environment, r.origin
                      FROM ci_attempts a JOIN ci_runs r ON r.run_id = a.run_id
                      WHERE a.attempt_id = ? AND a.repo_id = ?",
                     Some(vec![
@@ -4194,12 +4451,14 @@ impl Handler<IdentifyAttempt> for CiLedger {
             }
             // A manual dispatch names its own ref, commit and project directory, so they say
             // nothing about what the ref holds.
-            let event = text(row, 5)?;
-            if event != "push" {
+            let trigger_kind = text(row, 5)?;
+            let origin = optional_text(row, 13)?.and_then(|stored| RunOrigin::parse(&stored));
+            if trigger_kind != "push" && origin.is_none() {
                 return Ok(IdentifyAttemptReply::Refused(
-                    "only a run that a push started gets an identity".into(),
+                    "a run that was dispatched by hand gets no identity".into(),
                 ));
             }
+            let event = event_name(&trigger_kind, origin).to_owned();
             let status = repo_handle(&ctx.client()?, &self.repo_id, self.pool(&ctx))?
                 .send(RepoStatusQuery {})
                 .await?;
@@ -4673,6 +4932,7 @@ fn row_to_run_summary(row: &[rivetkit::ColumnValue]) -> Result<CiRunSummary> {
         created_at_ms: integer(row, 19)?,
         updated_at_ms: integer(row, 20)?,
         requested_by: optional_text(row, 21)?,
+        origin: optional_text(row, 22)?.and_then(|stored| RunOrigin::parse(&stored)),
     })
 }
 

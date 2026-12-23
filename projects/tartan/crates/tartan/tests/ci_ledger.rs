@@ -1786,7 +1786,11 @@ async fn test_jobs_get_a_signed_identity(env: &CiTestEnv) {
     let attempt = manual.attempts[0].attempt_id.clone();
     let (status, body) = ask_identity(env, &attempt, &identity_secret(&attempt), audience).await;
     assert_eq!(status, 403, "{body}");
-    assert!(body["error"].as_str().is_some_and(|e| e.contains("push")));
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("dispatched"))
+    );
     assert!(
         env.fake
             .complete_attempt(&attempt, FakeScript::Pass { tasks: vec![] })

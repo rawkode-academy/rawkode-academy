@@ -147,6 +147,8 @@ TARTAN_MIRRORS_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/m
 export TARTAN_MIRRORS_PACKAGE
 TARTAN_ENVIRONMENTS_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/environments" "$root/.dev/packages/environments")"
 export TARTAN_ENVIRONMENTS_PACKAGE
+TARTAN_CUENV_BUILD_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/cuenv-build" "$root/.dev/packages/cuenv-build")"
+export TARTAN_CUENV_BUILD_PACKAGE
 TARTAN_FIXTURE_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/fixture" "$root/.dev/packages/fixture")"
 export TARTAN_FIXTURE_PACKAGE
 
@@ -181,6 +183,7 @@ cargo test -p tartan --features dev-identity --test subscriptions -- --include-i
 cargo test -p tartan --features dev-identity --test kanban -- --include-ignored
 cargo test -p tartan --features dev-identity --test projects -- --include-ignored
 cargo test -p tartan --features dev-identity --test environments -- --include-ignored
+cargo test -p tartan --features dev-identity --test schedules -- --include-ignored
 cargo test -p tartan --features dev-identity --test delivery -- --include-ignored
 cargo test -p tartan --features dev-identity --test many_projects -- --include-ignored
 

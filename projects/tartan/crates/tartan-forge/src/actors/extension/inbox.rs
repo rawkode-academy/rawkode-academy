@@ -563,6 +563,7 @@ impl Extension {
         let mut env =
             self.environment(spec, loaded, CallEntry::Event, self.tx_sql(ctx, tx.clone()));
         env.git = self.git(ctx, spec, loaded, None);
+        env.builds = self.builds(ctx, spec, loaded, Starter::Nobody);
         let outcome = match loaded.component.on_event(env, &event).await {
             Ok(CallOutcome {
                 result: Ok(()),

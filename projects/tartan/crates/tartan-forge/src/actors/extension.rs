@@ -2,6 +2,7 @@
 //! the host keeps its tables there under the `_tartan_` prefix, which the extension cannot reach.
 
 mod branch_updates;
+mod builds;
 mod gates;
 mod inbox;
 
@@ -44,6 +45,7 @@ use crate::{PullEvents, Pulled};
 
 pub use branch_updates::RunBranchUpdates;
 use branch_updates::{BRANCH_UPDATES_SCHEMA, CalledBy, GitGrant};
+use builds::Starter;
 
 /// The operation of installing a version of the extension or giving it a new configuration.
 const INIT: &str = "extension.init";
@@ -688,6 +690,7 @@ impl Extension {
             label: format!("{}@{}", spec.extension_id, self.id),
             caller: None,
             git: None,
+            builds: None,
         }
     }
 
@@ -805,6 +808,9 @@ impl Extension {
                     updates.push(RefRequest::Approve(branch_updates::requested_approval(
                         approval, viewer,
                     )?));
+                }
+                Effect::BuildStart(start) => {
+                    updates.push(RefRequest::Start(builds::requested_start(start, viewer)));
                 }
             }
         }
@@ -1093,6 +1099,7 @@ impl Extension {
                 call_stack,
             );
             env.git = self.git(&ctx, &spec, &loaded, None);
+            env.builds = self.builds(&ctx, &spec, &loaded, Starter::Nobody);
             let outcome = loaded
                 .component
                 .call_read_tool(env, &action.tool, &action.args.to_string(), &context)
@@ -1121,6 +1128,7 @@ impl Extension {
             held: &Held::new(&action.rights, manifest),
         };
         env.git = self.git(&ctx, &spec, &loaded, Some(&git_grant));
+        env.builds = self.builds(&ctx, &spec, &loaded, Starter::Person(&git_grant));
         let by = CalledBy {
             viewer: &action.viewer,
             rights: &action.rights,
@@ -1704,6 +1712,7 @@ impl Handler<Render> for Extension {
                 Vec::new(),
             );
             env.git = self.git(&ctx, &spec, &loaded, None);
+            env.builds = self.builds(&ctx, &spec, &loaded, Starter::Nobody);
             let outcome = loaded
                 .component
                 .render(env, &target.renderer, &context, &action.props.to_string())
@@ -1789,6 +1798,7 @@ impl Handler<Act> for Extension {
                 held: &held,
             };
             env.git = self.git(&ctx, &spec, &loaded, Some(&git_grant));
+            env.builds = self.builds(&ctx, &spec, &loaded, Starter::Person(&git_grant));
             let by = CalledBy {
                 viewer: &action.viewer,
                 rights: &action.rights,
@@ -1920,6 +1930,7 @@ impl Handler<Timer> for Extension {
                 self.tx_sql(&ctx, tx.clone()),
             );
             env.git = self.git(&ctx, &spec, &loaded, None);
+            env.builds = self.builds(&ctx, &spec, &loaded, Starter::Timer);
             let outcome = match loaded.component.on_timer(env, &action.key).await {
                 Ok(outcome) => outcome,
                 Err(error) => {

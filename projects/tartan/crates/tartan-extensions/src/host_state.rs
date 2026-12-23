@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use wasmtime::StoreLimits;
 
-use crate::bindings::{calls, effects, git, host, kv, sql, types};
-use crate::{GitAccess, SqlBackend, SqlRows, SqlValue, ToolCaller, check_statement};
+use crate::bindings::{builds, calls, effects, git, host, kv, sql, types};
+use crate::{BuildAccess, GitAccess, SqlBackend, SqlRows, SqlValue, ToolCaller, check_statement};
 
 /// Whether a call may change the installation's data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +49,8 @@ pub enum Effect {
     GitFetch(git::FetchRequest),
     /// Let CI run for a fetched commit, then deliver `git.approved`.
     GitApprove(git::ApproveRequest),
+    /// Start a pipeline on the default branch, then deliver `build.started`.
+    BuildStart(builds::StartRequest),
 }
 
 /// The largest buffer `host.random` returns.
@@ -108,6 +110,8 @@ pub(crate) struct HostState {
     pub(crate) caller: Option<Arc<dyn ToolCaller>>,
     /// Reads and moves the repository's refs; `None` where that is not offered.
     pub(crate) git: Option<Arc<dyn GitAccess>>,
+    /// Lists and starts pipelines; `None` where that is not offered.
+    pub(crate) builds: Option<Arc<dyn BuildAccess>>,
     kv_ready: bool,
 }
 
@@ -132,6 +136,7 @@ impl HostState {
             label,
             caller,
             git,
+            builds: None,
             kv_ready: false,
         }
     }
@@ -594,6 +599,18 @@ fn check_job(job: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What is wrong with a start, before anything runs. Whether there is such a pipeline is known
+/// when it starts.
+fn check_start(request: &builds::StartRequest) -> Result<(), String> {
+    check_job(&request.job)?;
+    for name in [&request.project, &request.pipeline] {
+        if name.is_empty() || name.len() > GIT_NAME_MAX_BYTES {
+            return Err(format!("{name:?} names no project or pipeline"));
+        }
+    }
+    Ok(())
+}
+
 /// What is wrong with a branch update, before anything runs.
 fn check_update(request: &git::UpdateRequest) -> Result<(), String> {
     check_job(&request.job)?;
@@ -788,6 +805,38 @@ impl HostState {
         self.effects_bytes += size;
         self.effects.push(effect);
         Ok(())
+    }
+}
+
+impl builds::Host for HostState {
+    async fn pipelines(&mut self) -> wasmtime::Result<Result<Vec<builds::Pipeline>, types::Error>> {
+        let Some(access) = self.builds.clone() else {
+            return Ok(Err(types::Error::Denied("grant".to_owned())));
+        };
+        Ok(access
+            .pipelines()
+            .await
+            .map_err(|error| types::Error::Unavailable(format!("{error:#}"))))
+    }
+
+    async fn start(
+        &mut self,
+        request: builds::StartRequest,
+    ) -> wasmtime::Result<Result<(), types::Error>> {
+        if self.read_only() {
+            return Ok(Err(types::Error::Denied("read-only".to_owned())));
+        }
+        let refusal = match &self.builds {
+            Some(access) => access.start_refusal(&request.project),
+            None => Some("grant".to_owned()),
+        };
+        if let Some(reason) = refusal {
+            return Ok(Err(types::Error::Denied(reason)));
+        }
+        if let Err(problem) = check_start(&request) {
+            return Ok(Err(types::Error::Invalid(problem)));
+        }
+        Ok(self.push_git(Effect::BuildStart(request), 3 * GIT_NAME_MAX_BYTES))
     }
 }
 

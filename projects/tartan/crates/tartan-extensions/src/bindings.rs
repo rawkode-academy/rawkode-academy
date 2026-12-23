@@ -10,4 +10,4 @@ wasmtime::component::bindgen!({
     exports: { default: async },
 });
 
-pub(crate) use self::tartan::ext::{calls, effects, git, host, kv, sql, types};
+pub(crate) use self::tartan::ext::{builds, calls, effects, git, host, kv, sql, types};

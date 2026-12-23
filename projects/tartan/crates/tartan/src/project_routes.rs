@@ -163,6 +163,8 @@ mod tests {
             ci_pipelines: vec![],
             ci_refs: Default::default(),
             ci_environments: Default::default(),
+            ci_schedules: Default::default(),
+            ci_manual: Default::default(),
             open_issues: 0,
             installations: vec![],
         }

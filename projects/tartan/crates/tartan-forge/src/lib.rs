@@ -49,8 +49,8 @@ pub use crate::actors::ci::{
     DispatchCiReply, GetCiAdmissions, GetCiRun, IdentifyAttempt, IdentifyAttemptReply,
     IngestRefUpdate, JobIdentity, ListCiChecks, ListCiRuns, ListCiSlots,
     MAX_RUNNER_EVENTS_BATCH_BYTES, ManualDispatchCi, ReconcileCi, ReconcileSummary,
-    RecordRunnerEvents, RecordRunnerResult, ReleaseCiSlot, RenewCiSlot, RerunCiRun,
-    SetCiAdmissions, SlotAcquireResult, UNTRUSTED_TIER, WakeFromRepo,
+    RecordRunnerEvents, RecordRunnerResult, ReleaseCiSlot, RenewCiSlot, RerunCiRun, RunOrigin,
+    SetCiAdmissions, SlotAcquireResult, StartCiReply, StartCiRun, UNTRUSTED_TIER, WakeFromRepo,
 };
 pub use crate::actors::extension::{
     Act, Apply, Badges, CallReply, CallTool, Caller, CallerKind, Disable, Extension,
@@ -94,7 +94,7 @@ pub use crate::actors::signing::{
 pub use crate::actors::subscriber::{Received, ReceivedEvent, Subscriber};
 pub use crate::branch_updates::{
     BranchOutcome, BranchStrategy, BranchUpdate, BranchUpdater, CiApproval, LandingRule,
-    NoBranchUpdates, PROPOSALS, RefRequest, RefusalCode, RemoteFetch, TagCreation,
+    NoBranchUpdates, PROPOSALS, RefRequest, RefusalCode, RemoteFetch, RunStartRequest, TagCreation,
     is_approved_proposal,
 };
 pub use crate::clients::TypedActorHandle;

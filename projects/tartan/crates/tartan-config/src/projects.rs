@@ -75,10 +75,60 @@ pub struct Project {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub ci_environments: BTreeMap<String, String>,
+    /// The cron expressions of those pipelines whose `when` has a `scheduled`.
+    #[serde(
+        default,
+        rename = "ciSchedules",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub ci_schedules: BTreeMap<String, Vec<String>>,
+    /// Those pipelines whose `when` has `manual`: people may start them.
+    #[serde(default, rename = "ciManual", skip_serializing_if = "Vec::is_empty")]
+    pub ci_manual: Vec<String>,
 }
 
 /// The cuenv CI provider that marks a pipeline the forge runs itself.
 const NATIVE_PROVIDER: &str = "tartan";
+
+/// The cron expressions of a pipeline's `when`.
+fn schedules(pipeline: &dyn rscue_core::ValueView) -> Vec<String> {
+    use rscue_core::{ValueView, ValueViewExt};
+    fn concrete(value: &dyn ValueView) -> &dyn ValueView {
+        value.default_view().unwrap_or(value)
+    }
+    let Some(scheduled) = pipeline
+        .lookup_field("when")
+        .map(concrete)
+        .and_then(|when| when.lookup_field("scheduled"))
+        .map(concrete)
+    else {
+        return Vec::new();
+    };
+    scheduled
+        .as_str()
+        .map(str::to_owned)
+        .into_iter()
+        .chain(
+            scheduled
+                .iter_list()
+                .filter_map(|item| concrete(item).as_str().map(str::to_owned)),
+        )
+        .collect()
+}
+
+/// Whether a pipeline's `when` has `manual`, plain or with inputs.
+fn manual(pipeline: &dyn rscue_core::ValueView) -> bool {
+    use rscue_core::{ValueKind, ValueView};
+    fn concrete(value: &dyn ValueView) -> &dyn ValueView {
+        value.default_view().unwrap_or(value)
+    }
+    pipeline
+        .lookup_field("when")
+        .map(concrete)
+        .and_then(|when| when.lookup_field("manual"))
+        .map(concrete)
+        .is_some_and(|value| value.as_bool() == Some(true) || value.kind() == ValueKind::Struct)
+}
 
 /// The refs a pipeline's `when` names, or `None` when it names none and so runs for all.
 fn trigger_refs(pipeline: &dyn rscue_core::ValueView) -> Option<Vec<String>> {
@@ -126,6 +176,8 @@ fn trigger_refs(pipeline: &dyn rscue_core::ValueView) -> Option<Vec<String>> {
 /// What a pipeline the forge runs says about its runs.
 struct NativePipeline {
     refs: Option<Vec<String>>,
+    schedules: Vec<String>,
+    manual: bool,
     environment: Option<String>,
 }
 
@@ -165,8 +217,13 @@ fn native_pipelines(project: &dyn rscue_core::ValueView) -> BTreeMap<String, Nat
         })
         .map(|(info, pipeline)| {
             let pipeline = concrete(pipeline);
+            let (schedules, manual) = (schedules(pipeline), manual(pipeline));
             let found = NativePipeline {
-                refs: trigger_refs(pipeline),
+                // One that names only other ways to start runs for no push.
+                refs: trigger_refs(pipeline)
+                    .or_else(|| (manual || !schedules.is_empty()).then(Vec::new)),
+                schedules,
+                manual,
                 environment: pipeline
                     .lookup_field("environment")
                     .map(concrete)
@@ -268,6 +325,16 @@ fn discover_blocking(
                         ci_refs: pipelines
                             .iter()
                             .filter_map(|(name, found)| Some((name.clone(), found.refs.clone()?)))
+                            .collect(),
+                        ci_schedules: pipelines
+                            .iter()
+                            .filter(|(_, found)| !found.schedules.is_empty())
+                            .map(|(name, found)| (name.clone(), found.schedules.clone()))
+                            .collect(),
+                        ci_manual: pipelines
+                            .iter()
+                            .filter(|(_, found)| found.manual)
+                            .map(|(name, _)| name.clone())
                             .collect(),
                         ci_environments: pipelines
                             .into_iter()
@@ -459,6 +526,8 @@ mod tests {
                         ),
                     ]),
                     ci_environments: BTreeMap::from([("image".into(), "production".into())]),
+                    ci_schedules: BTreeMap::new(),
+                    ci_manual: Vec::new(),
                 },
                 Project {
                     name: "web-site".into(),
@@ -468,6 +537,8 @@ mod tests {
                     ci_pipelines: vec!["default".into()],
                     ci_refs: BTreeMap::new(),
                     ci_environments: BTreeMap::new(),
+                    ci_schedules: BTreeMap::new(),
+                    ci_manual: Vec::new(),
                 },
             ]
         );
@@ -476,6 +547,57 @@ mod tests {
         assert!(problems.contains("\"Not Valid\""), "{problems}");
         assert!(problems.contains("a, b"), "{problems}");
         assert_eq!(found.problems.len(), 3, "{problems}");
+    }
+
+    #[tokio::test]
+    async fn schedules_and_manual_starts_are_found() {
+        let found = discover(files(&[(
+            "apps/chat/env.cue",
+            r#"package cuenv
+#Pipeline: {
+	providers?: [...string]
+	when?: {
+		branch?: string | [...string]
+		scheduled?: string | [...string]
+		manual?: bool | {[string]: string}
+	}
+}
+name: "chat"
+ci: providers: ["tartan"]
+ci: pipelines: [string]: #Pipeline
+ci: pipelines: {
+	nightly: when: scheduled: "17 5 * * *"
+	both: when: {
+		branch: "main"
+		scheduled: ["0 6 * * 1", "0 6 * * 4"]
+		manual: true
+	}
+	hand: when: manual: reason: "why"
+	push: when: branch: "main"
+}
+"#,
+        )]))
+        .await
+        .expect("discovers");
+        let project = &found.projects[0];
+        assert_eq!(
+            project.ci_schedules,
+            BTreeMap::from([
+                ("both".into(), vec!["0 6 * * 1".into(), "0 6 * * 4".into()]),
+                ("nightly".into(), vec!["17 5 * * *".into()]),
+            ])
+        );
+        assert_eq!(project.ci_manual, ["both", "hand"]);
+        // Without a branch, no push runs them.
+        assert_eq!(
+            project.ci_refs,
+            BTreeMap::from([
+                ("both".into(), vec!["refs/heads/main".into()]),
+                ("hand".into(), Vec::new()),
+                ("nightly".into(), Vec::new()),
+                ("push".into(), vec!["refs/heads/main".into()]),
+            ])
+        );
     }
 
     #[tokio::test]

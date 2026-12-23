@@ -13,5 +13,6 @@ pub use ledger::{
     CiRunMutationReply, CiRunSummary, DispatchCiReply, GetCiRun, IdentifyAttempt,
     IdentifyAttemptReply, IngestRefUpdate, JobIdentity, ListCiChecks, ListCiRuns,
     MAX_RUNNER_EVENTS_BATCH_BYTES, ManualDispatchCi, ReconcileCi, ReconcileSummary,
-    RecordRunnerEvents, RecordRunnerResult, RerunCiRun, UNTRUSTED_TIER, WakeFromRepo,
+    RecordRunnerEvents, RecordRunnerResult, RerunCiRun, RunOrigin, StartCiReply, StartCiRun,
+    UNTRUSTED_TIER, WakeFromRepo,
 };

@@ -51,7 +51,7 @@ Both the rules and the pipeline's `environment` are read from the default branch
 
 A newer push to the same branch replaces a run that still waits.
 
-Without this extension, or while it can't answer, a pipeline that names an environment waits. It never starts by default. A [manual dispatch](/ci/#http-api) can't use an environment, because it names its own ref and commit.
+Without this extension, or while it can't answer, a pipeline that names an environment waits. It never starts by default. A dispatch through the [HTTP API](/ci/#http-api) can't use an environment, because it names its own ref and commit. A schedule or a [manual start](/cuenv-build/#schedules-and-manual-starts) can: it runs what the default branch has.
 
 ## The Environments tab
 
