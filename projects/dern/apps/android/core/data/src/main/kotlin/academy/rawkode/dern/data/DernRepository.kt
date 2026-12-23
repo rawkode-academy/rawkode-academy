@@ -648,6 +648,10 @@ class DernRepository(
     suspend fun isSecretField(kind: String, key: String): Boolean =
         function(CallKind.Read) { it.isSecretField(kind, key) }
 
+    /** Whether a custom field of kind [fieldKind] is masked; Rust decides. */
+    suspend fun isSecretCustomField(kind: String, fieldKind: String): Boolean =
+        function(CallKind.Read) { it.isSecretCustomField(kind, fieldKind) }
+
     /**
      * Saves an item through the offline outbox: the write is queued locally
      * and published in the background. With [edited] it replaces the version

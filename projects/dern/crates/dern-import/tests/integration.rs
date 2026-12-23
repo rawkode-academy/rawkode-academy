@@ -864,6 +864,12 @@ Finance,1,login,Stripe,Billing,\"Team: Payments\",0,https://dashboard.stripe.com
         bw_csv_batch.vaults[0].items[0].plaintext.fields["password"],
         "stripe-pw"
     );
+    // The CSV does not say which custom fields Bitwarden hid.
+    let team = &bw_csv_batch.vaults[0].items[0].plaintext.sections[0].fields[0];
+    assert_eq!(
+        (team.label.as_str(), team.kind),
+        ("Team", CustomFieldKind::Concealed)
+    );
 }
 
 #[test]

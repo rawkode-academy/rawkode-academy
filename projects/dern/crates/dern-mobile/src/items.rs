@@ -952,7 +952,7 @@ impl FieldDeclarations {
 
 /// The changes from `a` to `b`. A field is secret when
 /// `field_secret(kind, key)` says so for either version's type; notes and
-/// every custom field are always secret, as `dern_session::fields` rules.
+/// every custom field are always secret.
 fn diff_view_items(
     a: &ItemPlaintext,
     b: &ItemPlaintext,
@@ -1060,8 +1060,8 @@ fn diff_sections(
     new_secs: &[CustomSection],
     diffs: &mut Vec<ItemVersionDiffEntry>,
 ) {
-    // Every custom field is an open value, secret whatever its kind or
-    // label (`dern_session::fields::FieldSpecification::Open`).
+    // A change to a custom field is masked whatever its kind: the kind may
+    // have changed between the versions, and an earlier one held a secret.
     let map_secs = |secs: &[CustomSection]| -> BTreeMap<String, (String, bool)> {
         let mut m = BTreeMap::new();
         for s in secs {
@@ -1598,6 +1598,18 @@ pub fn is_secret_field(kind: String, key: String) -> bool {
     )
 }
 
+/// Whether a custom field of kind `field_kind` (as in
+/// [`CustomFieldEntry::kind`]) on an item of type `kind` is masked until
+/// revealed. A kind this version does not know is.
+#[uniffi::export]
+#[must_use]
+#[allow(clippy::needless_pass_by_value)] // UniFFI passes String arguments by value.
+pub fn is_secret_custom_field(kind: String, field_kind: String) -> bool {
+    parse_custom_field_kind(&field_kind).map_or(true, |field| {
+        dern_session::fields::is_secret_custom_field(&kind, field)
+    })
+}
+
 /// The secret fields of `kind`, from its declared fields in `types` and
 /// the derived ones its CUE `sources` define.
 fn secret_fields_in<'a>(
@@ -1968,6 +1980,9 @@ mod tests {
         assert!(database.contains(&"url".to_owned()), "{database:?}");
         assert!(database.contains(&"password".to_owned()), "{database:?}");
         assert!(!database.contains(&"host".to_owned()), "{database:?}");
+        assert!(is_secret_custom_field("#Login".into(), "concealed".into()));
+        assert!(!is_secret_custom_field("#Login".into(), "date".into()));
+        assert!(is_secret_custom_field("#Login".into(), "later".into()));
         assert!(is_secret_field("#CreditCard".into(), "number".into()));
         assert!(is_secret_field("#Env".into(), "HOST".into()));
         assert!(is_secret_field("#Login".into(), "recoveryCodes".into()));

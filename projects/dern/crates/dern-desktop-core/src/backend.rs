@@ -3280,14 +3280,8 @@ impl DesktopBackend {
                     .fields
                     .iter()
                     .map(|f| {
-                        // Every custom field is secret, whatever its kind
-                        // or label: anyone who can edit the item chooses
-                        // both.
-                        let is_secret = fields::is_secret_field(
-                            cur.plaintext.kind.as_str(),
-                            &f.label,
-                            FieldSpecification::Open,
-                        );
+                        let is_secret =
+                            fields::is_secret_custom_field(cur.plaintext.kind.as_str(), f.kind);
                         CustomFieldDto {
                             label: f.label.clone(),
                             value: (!is_secret).then(|| f.value.clone()),

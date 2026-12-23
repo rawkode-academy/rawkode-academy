@@ -2353,7 +2353,8 @@ fn extract_csv_extra_fields(headers: &[String], row: &csv::StringRecord) -> Vec<
             (!v.is_empty()).then(|| CustomField {
                 label: h.clone(),
                 value: v.to_owned(),
-                kind: CustomFieldKind::Text,
+                // The CSV does not say which columns are secret.
+                kind: CustomFieldKind::Concealed,
             })
         })
         .collect()

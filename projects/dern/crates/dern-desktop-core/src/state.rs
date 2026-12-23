@@ -389,7 +389,8 @@ pub struct CustomFieldDto {
     pub masked_preview: Option<String>,
     /// Custom field display kind.
     pub kind: CustomFieldKind,
-    /// Whether this custom field is secret (`Concealed` or `Totp`).
+    /// Whether this custom field is masked, as
+    /// [`fields::is_secret_custom_field`] rules.
     pub secret: bool,
     /// Whether the field is non-empty.
     pub has_value: bool,

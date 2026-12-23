@@ -61,7 +61,7 @@ enum class EditorInput {
 /** A variable of an open type such as `#Env`. Its value is a secret, held apart. */
 data class EnvVariable(val id: Long, val key: String)
 
-/** A custom field. Its value is a secret (S16), held apart. */
+/** A custom field. Its value may be a secret (S16), so it is held apart. */
 data class EditorSectionField(val id: Long, val label: String, val kind: String)
 
 /** A custom section and its fields. */

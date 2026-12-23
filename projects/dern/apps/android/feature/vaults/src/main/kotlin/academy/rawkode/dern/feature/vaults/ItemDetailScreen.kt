@@ -554,16 +554,21 @@ private fun SectionView(item: ItemDetailView, section: DetailSection, state: Ite
         section.fields.forEach { field ->
             ValuePanel {
                 val totp = field.totpKey
-                if (totp != null) {
-                    TotpCodeView(field.label, state.totpCodes[totp], onCopy = { actions.copyTotp(totp) })
-                } else {
-                    // Every custom field is an open value: secret, whatever its kind.
-                    SecretValueText(
+                when {
+                    totp != null ->
+                        TotpCodeView(field.label, state.totpCodes[totp], onCopy = { actions.copyTotp(totp) })
+                    field.secret -> SecretValueText(
                         value = field.value,
                         revealKey = Triple(item.itemId, field.section, field.index),
                         onCopy = { actions.copySectionField(field) },
                         label = field.label,
                     )
+                    else -> LabelledValue(
+                        field.label,
+                        buttons = { CopyButton(onCopy = { actions.copySectionField(field) }) },
+                    ) {
+                        Text(field.value, style = MaterialTheme.typography.bodyLarge)
+                    }
                 }
             }
         }

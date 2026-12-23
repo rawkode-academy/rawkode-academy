@@ -522,7 +522,7 @@ private fun CustomFieldRow(section: EditorSection, field: EditorSectionField, ac
             label = ItemEditorTexts.FIELD_LABEL,
             modifier = Modifier.fillMaxWidth(),
         )
-        // Every custom value is an open value, secret by Rust's rules (S16).
+        // Typed as a secret whatever its kind, which the user can still change.
         SecretTextField(
             state = actions.secret(SecretSlot.SectionValue(field.id)),
             label = ItemEditorTexts.FIELD_VALUE,
