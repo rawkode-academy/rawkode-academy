@@ -2677,8 +2677,8 @@ async fn secret_field_rule_is_default_deny() {
     // What the key is for is named for this type alone.
     assert!(!field("service").secret && field("service").value.is_some());
 
-    // Every custom field is secret, whatever its kind: copying a text one
-    // is a concealed, timed copy.
+    // A custom field is masked unless its kind is descriptive, and copying
+    // any of them is a concealed, timed copy.
     rig.backend
         .switch_profile(&rig.personal_did)
         .await
@@ -2690,6 +2690,7 @@ async fn secret_field_rule_is_default_deny() {
         .expect("get GitHub");
     for section in &github.sections {
         for custom in &section.fields {
+            assert_eq!(custom.kind, CustomFieldKind::Concealed);
             assert!(custom.secret && custom.value.is_none(), "{}", custom.label);
         }
     }
@@ -2703,6 +2704,36 @@ async fn secret_field_rule_is_default_deny() {
         )
         .await
         .expect("copy custom field");
+    assert!(status.active);
+
+    let mut input = untouched(&github);
+    input.sections.push(PutSectionInput {
+        title: "Details".into(),
+        fields: [
+            ("Set up on", "2026-01-02", CustomFieldKind::Date),
+            ("Seat", "4B", CustomFieldKind::Text),
+            ("Console", "https://u:p@forge.example", CustomFieldKind::Url),
+        ]
+        .map(|(label, value, kind)| PutCustomFieldInput {
+            label: label.into(),
+            value: value.into(),
+            kind,
+            preserved_from: None,
+        })
+        .into(),
+    });
+    let saved = rig.backend.put_item(input).await.expect("save details");
+    let shown: Vec<Option<&str>> = saved.sections[1]
+        .fields
+        .iter()
+        .map(|field| field.value.as_deref())
+        .collect();
+    assert_eq!(shown, [Some("2026-01-02"), Some("4B"), None]);
+    let status = rig
+        .backend
+        .copy_item_field(&rig.personal_vault, &saved.item_id, "section:1:1", "Seat")
+        .await
+        .expect("copy a shown custom field");
     assert!(status.active);
 }
 

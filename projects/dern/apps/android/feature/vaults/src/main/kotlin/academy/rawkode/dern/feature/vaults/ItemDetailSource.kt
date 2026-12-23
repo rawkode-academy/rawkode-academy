@@ -35,6 +35,9 @@ interface ItemDetailSource {
     /** The keys of [item]'s fields that Rust calls secret (S16). */
     suspend fun secretKeys(item: ItemDetail): Set<String>
 
+    /** The kinds of [item]'s custom fields that Rust says to mask (S16). */
+    suspend fun secretCustomKinds(item: ItemDetail): Set<String>
+
     /** The current code of a TOTP secret, computed in Rust. */
     suspend fun totpNow(secret: String): TotpCode
 
@@ -91,6 +94,8 @@ class RepositoryItemDetailSource(private val repository: DernRepository) : ItemD
     override suspend fun itemTypes(vault: String): List<ItemTypeInfo> = repository.itemTypes(vault)
 
     override suspend fun secretKeys(item: ItemDetail): Set<String> = secrecy.secretKeys(item)
+
+    override suspend fun secretCustomKinds(item: ItemDetail): Set<String> = secrecy.secretCustomKinds(item)
 
     override suspend fun totpNow(secret: String): TotpCode = repository.totpNow(secret)
 

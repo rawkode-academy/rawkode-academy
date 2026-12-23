@@ -138,6 +138,8 @@ class FakeItemDetailSource(var detail: ItemDetail = loginDetail()) : ItemDetailS
     override suspend fun secretKeys(item: ItemDetail): Set<String> =
         item.fields.map { it.key }.filter { it.derived(item) || it !in publicKeys }.toSet()
 
+    override suspend fun secretCustomKinds(item: ItemDetail): Set<String> = setOf("concealed", "totp", "url", "reference")
+
     private fun String.derived(item: ItemDetail) = item.fields.first { it.key == this }.derived
 
     override suspend fun totpNow(secret: String): TotpCode {

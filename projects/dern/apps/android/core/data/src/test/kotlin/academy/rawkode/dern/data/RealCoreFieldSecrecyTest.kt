@@ -1,5 +1,7 @@
 package academy.rawkode.dern.data
 
+import academy.rawkode.dern.core.CustomFieldEntry
+import academy.rawkode.dern.core.CustomSectionEntry
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemField
 import java.io.File
@@ -58,6 +60,7 @@ class RealCoreFieldSecrecyTest {
     private val secrecy = FieldSecrecy(
         declaredSecretFields = { _, _ -> emptyList() },
         isSecretField = { kind, key -> BindingsFunctions.isSecretField(kind, key) },
+        isSecretCustomField = { kind, fieldKind -> BindingsFunctions.isSecretCustomField(kind, fieldKind) },
     )
 
     @Test
@@ -95,6 +98,7 @@ class RealCoreFieldSecrecyTest {
         val declaring = FieldSecrecy(
             declaredSecretFields = { _, kind -> if (kind == "#Custom") listOf("username") else emptyList() },
             isSecretField = { kind, key -> BindingsFunctions.isSecretField(kind, key) },
+            isSecretCustomField = { kind, fieldKind -> BindingsFunctions.isSecretCustomField(kind, fieldKind) },
         )
         val keys = runBlocking { declaring.secretKeys(item("#Custom", "username" to false)) }
         assertEquals(setOf("username"), keys)
@@ -105,6 +109,7 @@ class RealCoreFieldSecrecyTest {
         val unreadable = FieldSecrecy(
             declaredSecretFields = { _, _ -> throw DernFailure.Failed("offline") },
             isSecretField = { kind, key -> BindingsFunctions.isSecretField(kind, key) },
+            isSecretCustomField = { kind, fieldKind -> BindingsFunctions.isSecretCustomField(kind, fieldKind) },
         )
         val keys = runBlocking { unreadable.secretKeys(item("#Login", "username" to false, "url" to false)) }
         assertEquals(setOf("username", "url"), keys)
@@ -115,6 +120,7 @@ class RealCoreFieldSecrecyTest {
         val failing = FieldSecrecy(
             declaredSecretFields = { _, _ -> emptyList() },
             isSecretField = { _, _ -> throw DernFailure.Failed("no") },
+            isSecretCustomField = { kind, fieldKind -> BindingsFunctions.isSecretCustomField(kind, fieldKind) },
         )
         val keys = runBlocking { failing.secretKeys(item("#Login", "username" to false)) }
         assertEquals(setOf("username"), keys)
@@ -133,8 +139,22 @@ class RealCoreFieldSecrecyTest {
         val unreadable = FieldSecrecy(
             declaredSecretFields = { _, _ -> throw DernFailure.Failed("offline") },
             isSecretField = { kind, key -> BindingsFunctions.isSecretField(kind, key) },
+            isSecretCustomField = { kind, fieldKind -> BindingsFunctions.isSecretCustomField(kind, fieldKind) },
         )
         val keys = runBlocking { unreadable.secretKeys("vault", "#Login", listOf("username", "url")) }
         assertEquals(setOf("username", "url"), keys)
+    }
+
+    @Test
+    fun onlyDescriptiveCustomFieldsAreShown() {
+        val kinds = listOf("text", "date", "concealed", "totp", "url", "a kind from a later version")
+        val section = CustomSectionEntry("Extra", kinds.map { CustomFieldEntry("label", "value", it) })
+        val masked = runBlocking { secrecy.secretCustomKinds(item("#Login").copy(sections = listOf(section))) }
+        assertEquals(kinds.drop(2).toSet(), masked)
+        assertEquals(
+            "every custom field of an #Env item",
+            kinds.toSet(),
+            runBlocking { secrecy.secretCustomKinds(item("#Env").copy(sections = listOf(section))) },
+        )
     }
 }

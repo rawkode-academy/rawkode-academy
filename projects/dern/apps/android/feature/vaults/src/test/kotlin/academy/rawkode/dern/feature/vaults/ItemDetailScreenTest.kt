@@ -1,5 +1,7 @@
 package academy.rawkode.dern.feature.vaults
 
+import academy.rawkode.dern.core.CustomFieldEntry
+import academy.rawkode.dern.core.CustomSectionEntry
 import academy.rawkode.dern.core.SecretCopyKind
 import academy.rawkode.dern.ui.secure.LocalSessionActivity
 import academy.rawkode.dern.ui.secure.LocalWindowProtection
@@ -277,5 +279,26 @@ class ItemDetailScreenTest {
         val info = EditorInfo().also { field.onCreateInputConnection(it) }
         assertTrue(info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0)
         assertTrue(!field.isSaveEnabled)
+    }
+
+    @Test
+    fun aDescriptiveCustomFieldIsShown() {
+        fakes.source.detail = loginDetail().copy(
+            sections = listOf(
+                CustomSectionEntry(
+                    "Extra",
+                    listOf(
+                        CustomFieldEntry("Set up on", "2026-01-02", "date"),
+                        CustomFieldEntry("Recovery code", RECOVERY_CODE, "concealed"),
+                    ),
+                ),
+            ),
+        )
+        viewModel.reload()
+        compose.waitForIdle()
+
+        compose.onNodeWithText("2026-01-02").performScrollTo().assertExists()
+        assertNoSecretIsShown()
+        assertNothingIsSelectable()
     }
 }

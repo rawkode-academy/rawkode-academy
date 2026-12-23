@@ -53,8 +53,9 @@ data class DetailField(
 )
 
 /**
- * A custom field, at its position in its section. Every custom field is
- * an open value and secret (S16).
+ * A custom field, at its position in its section.
+ *
+ * @property secret Rust says to mask its kind (S16).
  */
 data class DetailSectionField(
     val section: Int,
@@ -63,6 +64,7 @@ data class DetailSectionField(
     val label: String,
     val value: String,
     val kind: String,
+    val secret: Boolean,
 ) {
     /** The key of its live TOTP code, when it holds a TOTP secret. */
     val totpKey: String?
@@ -581,6 +583,7 @@ class ItemDetailViewModel(
             emptyMap()
         }
         val secretKeys = source.secretKeys(detail)
+        val secretCustomKinds = source.secretCustomKinds(detail)
         val link = dependencies.contactCardLinks.load()
         val sshKey = if (detail.kind == SSH_KEY_KIND) {
             try {
@@ -594,7 +597,7 @@ class ItemDetailViewModel(
         } else {
             null
         }
-        return detail.view(tiers, secretKeys, link?.vault == vault && link.itemId == itemId, sshKey)
+        return detail.view(tiers, secretKeys, secretCustomKinds, link?.vault == vault && link.itemId == itemId, sshKey)
     }
 
     private suspend fun refreshCodes() {
@@ -675,6 +678,7 @@ class ItemDetailViewModel(
 private fun ItemDetail.view(
     tiers: Map<String, FieldTier>,
     secretKeys: Set<String>,
+    secretCustomKinds: Set<String>,
     defaultContactCard: Boolean,
     sshKey: SshKeyCheck?,
 ) =
@@ -705,7 +709,15 @@ private fun ItemDetail.view(
             DetailSection(
                 title = section.title,
                 fields = section.fields.mapIndexed { index, field ->
-                    DetailSectionField(sectionIndex, index, section.title, field.label, field.value, field.kind)
+                    DetailSectionField(
+                        section = sectionIndex,
+                        index = index,
+                        sectionTitle = section.title,
+                        label = field.label,
+                        value = field.value,
+                        kind = field.kind,
+                        secret = field.kind in secretCustomKinds,
+                    )
                 },
             )
         },

@@ -23,6 +23,9 @@ interface DernFunctions {
     /** Whether a field of [kind] is secret (Rust decides; unknown fields are secret). */
     fun isSecretField(kind: String, key: String): Boolean
 
+    /** Whether a custom field of kind [fieldKind] on an item of [kind] is masked (Rust decides; an unknown one is). */
+    fun isSecretCustomField(kind: String, fieldKind: String): Boolean
+
     /** The unencrypted header of a `.dern-backup`. */
     @Throws(DernException::class)
     fun inspectDernBackup(backupBytes: ByteArray): DernBackupHeaderInfo
@@ -47,6 +50,9 @@ object BindingsFunctions : DernFunctions {
 
     override fun isSecretField(kind: String, key: String): Boolean =
         academy.rawkode.dern.core.isSecretField(kind, key)
+
+    override fun isSecretCustomField(kind: String, fieldKind: String): Boolean =
+        academy.rawkode.dern.core.isSecretCustomField(kind, fieldKind)
 
     override fun inspectDernBackup(backupBytes: ByteArray): DernBackupHeaderInfo =
         academy.rawkode.dern.core.inspectDernBackup(backupBytes)
