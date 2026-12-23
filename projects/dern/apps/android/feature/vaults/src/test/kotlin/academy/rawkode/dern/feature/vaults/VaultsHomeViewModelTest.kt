@@ -1,10 +1,12 @@
 package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.VaultList
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -461,8 +463,8 @@ class VaultsHomeViewModelTest {
     fun anExpiredSignInIsReported() {
         val fakes = FakeVaults()
         val source = object : VaultsSource by fakes.source {
-            override fun observeVaults() = kotlinx.coroutines.flow.flow {
-                emit(academy.rawkode.dern.data.VaultList(fakes.source.cached, verified = false))
+            override fun observeVaults() = flow {
+                emit(VaultList(fakes.source.cached, verified = false))
                 throw DernFailure.SessionExpired("Sign in again")
             }
         }
@@ -471,5 +473,28 @@ class VaultsHomeViewModelTest {
         assertEquals(listOf("cached"), model.state.value.vaults.map { it.name })
         val failure = model.effects().filterIsInstance<VaultsEffect.Failure>().single().failure
         assertTrue(failure is DernFailure.SessionExpired)
+    }
+
+    @Test
+    fun aFailedCheckIsSaidAndTriedAgainWhenTheHomeComesBack() {
+        val fakes = FakeVaults()
+        var online = false
+        val source = object : VaultsSource by fakes.source {
+            override fun observeVaults() = flow {
+                emit(VaultList(fakes.source.cached, verified = false))
+                if (!online) throw DernFailure.Failed("no network")
+                emit(VaultList(fakes.source.verified, verified = true))
+            }
+        }
+        val model = VaultsHomeViewModel(fakes.dependencies(source))
+        model.onShown()
+        assertTrue(model.state.value.unchecked)
+        assertFalse(model.state.value.verified)
+
+        online = true
+        model.onShown()
+        assertFalse(model.state.value.unchecked)
+        assertTrue(model.state.value.verified)
+        assertEquals(listOf("verified"), model.state.value.vaults.map { it.name })
     }
 }

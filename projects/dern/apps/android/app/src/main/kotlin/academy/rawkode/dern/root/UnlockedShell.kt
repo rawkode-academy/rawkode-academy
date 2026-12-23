@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -49,6 +50,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
@@ -70,6 +72,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -88,6 +91,9 @@ const val LOCK_ACTION_LABEL = "Lock"
 
 /** The content description of the app bar's back button, shown above a tab's first screen. */
 const val BACK_ACTION_LABEL = "Back"
+
+/** The content description of the dot on a tab with something to fix. */
+const val URGENT_TAB_LABEL = "Something to fix"
 
 /** The session-expired banner's text. */
 const val SESSION_EXPIRED_TEXT = "Your sign-in expired. Sign in again to sync."
@@ -173,7 +179,9 @@ internal fun UnlockedShell(
                                 backStack = session.backStack,
                                 onBack = { session.leaveGuards.leave { session.back() } },
                                 entryDecorators = listOf(rememberSessionEntryDecorator(session)),
-                                entryProvider = { route -> NavEntry(route) { routeContent(it, session) } },
+                                entryProvider = { route ->
+                                    NavEntry(route, contentKey = route.contentKey) { routeContent(it, session) }
+                                },
                             )
                         }
                     }
@@ -205,6 +213,10 @@ private fun ShellTopBar(
     commands: ShellCommands,
 ) {
     val bar = bars.current
+    if (bar?.hidden == true) {
+        Spacer(Modifier.windowInsetsTopHeight(WindowInsets.statusBars))
+        return
+    }
     val first = session.backStack.size <= 1
     Row(
         modifier = Modifier
@@ -279,11 +291,10 @@ private fun ShellNavigationBar(session: SessionHolder) {
                         .background(if (selected) scheme.secondaryContainer else Color.Transparent),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        tab.icon,
-                        contentDescription = null,
+                    TabIcon(
+                        tab = tab,
+                        urgent = session.isUrgent(tab),
                         tint = if (selected) scheme.onSecondaryContainer else scheme.onSurfaceVariant,
-                        modifier = Modifier.size(22.dp),
                     )
                 }
                 Text(
@@ -294,6 +305,28 @@ private fun ShellNavigationBar(session: SessionHolder) {
                     maxLines = 1,
                 )
             }
+        }
+    }
+}
+
+/** Whether [tab] has something the user should see soon and is not looking at. */
+private fun SessionHolder.isUrgent(tab: DernTab): Boolean =
+    tab == DernTab.Watchtower && watchtowerUrgent && DernTab.of(backStack.firstOrNull()) != tab
+
+/** A tab's icon, with a dot on it when something in the tab is [urgent]. */
+@Composable
+private fun TabIcon(tab: DernTab, urgent: Boolean, tint: Color) {
+    Box {
+        Icon(tab.icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
+        if (urgent) {
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.error)
+                    .semantics { contentDescription = URGENT_TAB_LABEL },
+            )
         }
     }
 }
@@ -309,7 +342,7 @@ private fun ShellRail(session: SessionHolder) {
             NavigationRailItem(
                 selected = tab == current,
                 onClick = { session.leaveGuards.leave { session.selectTab(tab.route) } },
-                icon = { Icon(tab.icon, contentDescription = null) },
+                icon = { TabIcon(tab, urgent = session.isUrgent(tab), tint = LocalContentColor.current) },
                 label = { Text(tab.label) },
             )
         }

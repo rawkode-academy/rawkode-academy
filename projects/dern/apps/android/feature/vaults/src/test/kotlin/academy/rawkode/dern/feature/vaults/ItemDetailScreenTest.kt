@@ -239,11 +239,15 @@ class ItemDetailScreenTest {
                 ItemField("number", CARD_NUMBER, false),
                 ItemField("cvc", "737", false),
                 ItemField("holder", "Alice Example", false),
+                ItemField("pin", "8264", false),
             ),
         )
         viewModel.reload()
         compose.waitForIdle()
 
+        // The PIN is what a till asks for: it is not under "More", and it is masked.
+        compose.onNodeWithText("PIN").assertExists()
+        compose.onAllNodesWithText("8264").assertCountEquals(0)
         compose.onNodeWithText("•••• •••• •••• 1111").assertExists()
         compose.onAllNodesWithText(CARD_NUMBER).assertCountEquals(0)
         compose.onAllNodesWithText("737").assertCountEquals(0)

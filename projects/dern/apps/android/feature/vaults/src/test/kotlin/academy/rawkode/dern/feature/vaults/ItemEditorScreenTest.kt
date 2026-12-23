@@ -133,7 +133,7 @@ class ItemEditorScreenTest {
         val hints = fields.map { it.hint.toString() }
         // password, totp and recoveryEmail (secret by Rust's rules), the two
         // custom values (concealed and totp) and the notes.
-        assertEquals(listOf("Password", "One-time password", "Recovery email", "Value", "Value", "Notes"), hints)
+        assertEquals(listOf("Password", "One-time code", "Recovery email", "Value", "Value", "Notes"), hints)
         fields.forEach(::assertNoLearningAndNoSuggestions)
         for (secret in listOf(PASSWORD, TOTP_SECRET, RECOVERY_CODE, NOTES)) {
             assertFalse("$secret never reaches the semantics tree", semanticsText().contains(secret))
@@ -263,12 +263,12 @@ class ItemEditorScreenTest {
         assertEquals(ItemEditorTexts.PASSWORD_MADE, password.hint.toString())
         assertEquals(OFFERED_PASSWORD, password.text.toString())
         assertFalse(semanticsText().contains(OFFERED_PASSWORD))
-        compose.onNodeWithText("Strong").assertExists()
+        compose.onNodeWithText("Very strong").assertExists()
 
         compose.runOnUiThread { password.onCreateInputConnection(EditorInfo())!!.commitText("!", 1) }
         compose.waitForIdle()
         assertEquals("Password", password.hint.toString())
-        compose.onNodeWithText("Strong").assertDoesNotExist()
+        compose.onNodeWithText("Very strong").assertDoesNotExist()
     }
 
     @Test
@@ -282,7 +282,7 @@ class ItemEditorScreenTest {
         }
 
         assertEquals(
-            listOf(ItemEditorTexts.PASSWORD_MADE, "One-time password", "Value", "Notes"),
+            listOf(ItemEditorTexts.PASSWORD_MADE, "One-time code", "Value", "Notes"),
             secretEditTexts().map { it.hint.toString() },
         )
         secretEditTexts().forEach(::assertNoLearningAndNoSuggestions)

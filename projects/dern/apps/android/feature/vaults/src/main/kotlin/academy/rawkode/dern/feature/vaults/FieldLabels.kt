@@ -2,7 +2,7 @@ package academy.rawkode.dern.feature.vaults
 
 // Keys whose words, split at the capitals, would not read right.
 private val NamedFields = mapOf(
-    "totp" to "One-time password",
+    "totp" to "One-time code",
     "url" to "Website",
     "adminUrl" to "Admin address",
     "cvc" to "Security code",

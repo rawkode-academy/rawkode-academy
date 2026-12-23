@@ -880,6 +880,7 @@ class AutofillActivity : FragmentActivity() {
             fun renderList() {
                 titleView.text = chooserTitle(activeTab)
                 val onlyMatches = activeTab == ChooserTab.LOGINS && !searching
+                scaffold.showCancel(!onlyMatches)
                 searchInput.container.visibility = if (onlyMatches) View.GONE else View.VISIBLE
                 if (tabsCount > 1) {
                     tabsRow.removeAllViews()
@@ -953,7 +954,7 @@ class AutofillActivity : FragmentActivity() {
                                         colors = colors,
                                         title = e.name,
                                         subtitle = subtitle,
-                                        leading = itemAvatar(this, colors, e.name, onAccent = isSuggested),
+                                        leading = itemAvatar(this, colors, e.name),
                                         badgeText = if (!isMatch) "Mismatch" else null,
                                         suggested = isSuggested,
                                     ) {
@@ -969,13 +970,13 @@ class AutofillActivity : FragmentActivity() {
                             }
                         }
                         if (onlyMatches) {
-                            val search = outlinedButton(this, colors, "Search Dern", fullWidth = false) {
+                            val search = tonalButton(this, colors, "Search Dern", R.drawable.ic_sheet_search) {
                                 searching = true
                                 renderList()
                                 searchInput.editText.requestFocus()
                             }
                             val create = if (form.canCreateLogin) {
-                                outlinedButton(this, colors, getString(R.string.autofill_generate), fullWidth = false) {
+                                tonalButton(this, colors, getString(R.string.autofill_generate), R.drawable.ic_sheet_add) {
                                     lifecycleScope.launch { showGenerateAndSave() }
                                 }
                             } else {

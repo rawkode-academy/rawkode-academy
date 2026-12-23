@@ -273,7 +273,7 @@ fun editorFields(
 
 /** "Month and year" for `monthYear`. */
 fun customKindLabel(kind: String): String = when (kind) {
-    "totp" -> "One-time password"
+    "totp" -> "One-time code"
     "monthYear" -> "Month and year"
     "url" -> "URL"
     else -> fieldLabel(kind)

@@ -9,7 +9,7 @@ import org.junit.Test
 class ItemSearchTest {
     private val index = listOf(
         searchItem("GitHub", urls = listOf("https://github.com/login"), username = "Sam@example.com"),
-        searchItem("Bank of Example", kind = "#CreditCard", tags = listOf("finance")),
+        searchItem("Bank of Example", kind = "#CreditCard", tags = listOf("finance"), cardEnding = "4417"),
         searchItem("Archived bank", tags = listOf("finance"), archived = true),
         searchItem("Trashed bank", tags = listOf("finance"), trashed = true),
         searchItem("Home Wi-Fi", kind = "#WiFi"),
@@ -35,6 +35,12 @@ class ItemSearchTest {
     @Test
     fun aUserNameIsAHit() {
         assertEquals(listOf("GitHub"), names("sam@"))
+    }
+
+    @Test
+    fun theEndOfACardNumberIsAHit() {
+        assertEquals(listOf("Bank of Example"), names("4417"))
+        assertTrue("part of it says nothing", names("44").isEmpty())
     }
 
     @Test

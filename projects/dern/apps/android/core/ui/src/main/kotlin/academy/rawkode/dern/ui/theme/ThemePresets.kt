@@ -9,15 +9,15 @@ import androidx.compose.material3.ColorScheme
  */
 enum class ThemePresetId(val wireName: String, val label: String, val subtitle: String) {
     MaterialYou("materialYou", "Material You", "Dynamic wallpaper palette on Android 12+"),
+    Everforest("everforest", "Everforest", "Comfortable forest greens and warm earth tones"),
+    Gruvbox("gruvbox", "Gruvbox", "Retro groove warm contrast"),
+    Dracula("dracula", "Dracula", "Vibrant purple and cyan high-contrast theme"),
+    Solarized("solarized", "Solarized", "Precision low-glare daylight & midnight colours"),
     Dern("dern", "Dern", "Restrained emerald and slate"),
     Catppuccin("catppuccin", "Catppuccin", "Soothing pastel palette (Latte & Mocha/Macchiato/Frappé)"),
     RosePine("rosePine", "Rosé Pine", "All natural pine, faux fur and a bit of soho vibes"),
     Nord("nord", "Nord", "Arctic, north-bluish colour palette"),
     TokyoNight("tokyoNight", "Tokyo Night", "Clean Tokyo dusk lights (Day, Night, Storm)"),
-    Gruvbox("gruvbox", "Gruvbox", "Retro groove warm contrast"),
-    Dracula("dracula", "Dracula", "Vibrant purple and cyan high-contrast theme"),
-    Solarized("solarized", "Solarized", "Precision low-glare daylight & midnight colours"),
-    Everforest("everforest", "Everforest", "Comfortable forest greens and warm earth tones"),
     ;
 
     companion object {

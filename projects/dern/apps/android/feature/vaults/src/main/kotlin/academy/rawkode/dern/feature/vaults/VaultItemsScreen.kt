@@ -132,7 +132,7 @@ private fun ItemRowView(
         kind = row.kind,
         subtitle = itemSubtitle(
             row.kind,
-            row.username,
+            row.knownAs,
             null,
             row.vaultName,
             "Needs rotation".takeIf { row.needsRotation },

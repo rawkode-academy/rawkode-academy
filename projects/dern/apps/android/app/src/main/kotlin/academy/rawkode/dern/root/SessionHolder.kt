@@ -39,6 +39,11 @@ class SessionHolder(val epoch: Long, val did: String) : ViewModelStoreOwner {
      */
     var sessionExpired: Boolean by mutableStateOf(false)
 
+    /**
+     * The last Watchtower check found something to fix first: the tab says so.
+     */
+    var watchtowerUrgent: Boolean by mutableStateOf(false)
+
     /** True while signing in again runs. */
     var signingIn: Boolean by mutableStateOf(false)
 

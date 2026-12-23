@@ -18,6 +18,7 @@ import academy.rawkode.dern.ui.text.SecretValueText
 import academy.rawkode.dern.ui.text.TechnicalTextField
 import academy.rawkode.dern.ui.text.rememberSecretFieldState
 import academy.rawkode.dern.ui.text.rememberSecretReveal
+import academy.rawkode.dern.ui.text.timeAgo
 import academy.rawkode.dern.ui.theme.DernRadius
 import academy.rawkode.dern.ui.theme.mono
 import academy.rawkode.dern.ui.window.ConfirmDialog
@@ -25,7 +26,6 @@ import academy.rawkode.dern.ui.window.DernBottomSheet
 import academy.rawkode.dern.ui.window.DernDropdownMenu
 import academy.rawkode.dern.ui.window.LocalSnackbarHostState
 import academy.rawkode.dern.ui.window.MenuChoice
-import android.text.format.DateUtils
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -37,11 +37,13 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -52,6 +54,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -298,7 +301,7 @@ private fun OutputCard(state: GeneratorUiState, onEvent: (GeneratorEvent) -> Uni
             if (output != null && output.kind.isPassword) {
                 FilledTonalButton(
                     onClick = { onUseInLogin(output) },
-                    modifier = Modifier.weight(2f).heightIn(min = 48.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp),
                 ) {
                     ButtonIcon(DernIcons.Add)
@@ -555,21 +558,22 @@ private fun History(entries: List<HistoryEntry>, onEvent: (GeneratorEvent) -> Un
 }
 
 /** A value made earlier: masked, with a mask that does not give the length away, and when it was made. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HistoryRow(entry: HistoryEntry, onEvent: (GeneratorEvent) -> Unit) {
     val reveal = rememberSecretReveal(entry.id)
-    val made = remember(entry) {
-        DateUtils.getRelativeTimeSpanString(
-            entry.createdAt * 1_000,
-            System.currentTimeMillis(),
-            DateUtils.MINUTE_IN_MILLIS,
-        ).toString()
-    }
+    // A password is what is usually made here: only the others say what they are.
+    val made = listOfNotNull(entry.label.takeIf { it != GeneratorKind.Password.label }, timeAgo(entry.createdAt))
+        .joinToString(" · ")
     Row(
         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 16.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f)) {
+        FlowRow(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
             MaskedText(
                 value = entry.value,
                 reveal = reveal,
@@ -577,11 +581,7 @@ private fun HistoryRow(entry: HistoryEntry, onEvent: (GeneratorEvent) -> Unit) {
                 // A private key is recognised by its first lines.
                 maxLines = 4,
             )
-            Text(
-                "${entry.label} · $made",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Text(made, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         RevealButton(reveal)
         CopyButton(onCopy = { onEvent(GeneratorEvent.CopyHistoryEntry(entry.id)) })
@@ -591,6 +591,7 @@ private fun HistoryRow(entry: HistoryEntry, onEvent: (GeneratorEvent) -> Unit) {
 /** How many values made earlier show before "See all". */
 private const val RECENT = 3
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SliderRow(label: String, unit: String, value: Int, range: IntRange, onChange: (Int) -> Unit) {
     Column {
@@ -606,6 +607,16 @@ private fun SliderRow(label: String, unit: String, value: Int, range: IntRange, 
                 if (next != value) onChange(next)
             },
             valueRange = range.first.toFloat()..range.last.toFloat(),
+            thumb = { Box(Modifier.size(20.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary)) },
+            track = { state ->
+                SliderDefaults.Track(
+                    sliderState = state,
+                    modifier = Modifier.height(4.dp),
+                    colors = SliderDefaults.colors(inactiveTrackColor = MaterialTheme.colorScheme.outlineVariant),
+                    drawStopIndicator = null,
+                    thumbTrackGapSize = 0.dp,
+                )
+            },
             modifier = Modifier.semantics {
                 contentDescription = label
                 stateDescription = "$value $unit"
