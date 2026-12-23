@@ -14,11 +14,12 @@ import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.data.SystemContact
 import academy.rawkode.dern.data.VaultList
 import academy.rawkode.dern.security.SecretInput
+import academy.rawkode.dern.ui.navigation.ItemShelf
+import java.util.Collections
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
-import java.util.Collections
 
 fun vault(name: String, role: String = "owner", items: UInt = 0u) = VaultSummary(
     reference = "at:space/did:plc:owner/academy.rawkode.dern.vault/$name",
@@ -40,6 +41,7 @@ fun searchItem(
     trashed: Boolean = false,
     itemId: String = "id-$name",
     username: String? = null,
+    hasTotp: Boolean = false,
 ) = SearchItemSummary(
     vault = vault,
     itemId = itemId,
@@ -50,7 +52,7 @@ fun searchItem(
     favorite = favorite,
     archived = archived,
     trashed = trashed,
-    hasTotp = false,
+    hasTotp = hasTotp,
     updatedAt = 0u,
     username = username,
 )
@@ -110,7 +112,6 @@ class FakeVaultsSource(
 ) : VaultsSource {
     val calls: MutableList<String> = Collections.synchronizedList(mutableListOf())
     var verification: CompletableDeferred<Unit>? = null
-    var items: MutableMap<String, List<ItemSummary>> = mutableMapOf()
     var trashed: MutableMap<String, List<ItemSummary>> = mutableMapOf()
     var archived: MutableMap<String, List<ItemSummary>> = mutableMapOf()
     var pending: List<PendingWriteSummary> = emptyList()
@@ -150,9 +151,9 @@ class FakeVaultsSource(
         return index
     }
 
-    override suspend fun items(vault: String): List<ItemSummary> {
-        calls += "items"
-        return items[vault].orEmpty()
+    override suspend fun totpCode(vault: String, itemId: String): String {
+        calls += "totpCode"
+        return "482913"
     }
 
     override suspend fun archivedItems(vault: String): List<ItemSummary> {
@@ -276,7 +277,11 @@ class FakeVaults(
     val links: MemoryContactCardLinks = MemoryContactCardLinks(),
 ) {
     val lockEpoch = MutableStateFlow(0L)
-    val dependencies = VaultsDependencies(source, lockEpoch, picker, links)
+    val clipboard = RecordingClipboard()
+    val dependencies = dependencies(source)
+
+    /** The same dependencies, reading from [source] instead. */
+    fun dependencies(source: VaultsSource) = VaultsDependencies(source, lockEpoch, picker, links, clipboard)
 
     fun lock() {
         lockEpoch.value += 1
@@ -287,8 +292,8 @@ class FakeVaults(
 class RecordingNavigator : VaultsNavigator {
     val opened = mutableListOf<String>()
 
-    override fun openItems(vault: String?) {
-        opened += "items:$vault"
+    override fun openShelf(vault: String?, shelf: ItemShelf) {
+        opened += "$shelf:$vault"
     }
 
     override fun openItem(vault: String, itemId: String) {

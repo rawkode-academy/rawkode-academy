@@ -1,6 +1,7 @@
 package academy.rawkode.dern.feature.vaults
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -34,6 +35,18 @@ class ItemSearchTest {
     @Test
     fun aUserNameIsAHit() {
         assertEquals(listOf("GitHub"), names("sam@"))
+    }
+
+    @Test
+    fun aNameThatStartsWithTheQueryComesFirst() {
+        assertEquals(listOf("Bank of Example", "Archived bank"), names("bank"))
+    }
+
+    @Test
+    fun aHitShowsWhereItsNameMatched() {
+        assertEquals(3..5, ItemSearch.match("GitHub", "HUB"))
+        assertNull("it matched elsewhere", ItemSearch.match("GitHub", "sam@"))
+        assertNull(ItemSearch.match("GitHub", " "))
     }
 
     @Test

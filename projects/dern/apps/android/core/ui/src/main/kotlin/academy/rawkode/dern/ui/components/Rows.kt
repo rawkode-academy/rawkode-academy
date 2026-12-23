@@ -38,6 +38,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -120,7 +122,8 @@ fun GroupPanel(
  * a [title], what explains it, and something at its end: [trailing] for what
  * is only looked at, [action] for buttons, whose own margins line up with it.
  * [onClick] makes the whole row the target; [destructive] colours it as a
- * dangerous action. A [plain] row lies on the screen itself, not on a panel.
+ * dangerous action, and [titleMatch] is the part of the title a search
+ * found. A [plain] row lies on the screen itself, not on a panel.
  */
 @Composable
 fun DernRow(
@@ -134,6 +137,7 @@ fun DernRow(
     selected: Boolean = false,
     titleMaxLines: Int = 1,
     subtitleMaxLines: Int = 2,
+    titleMatch: IntRange? = null,
     onClick: (() -> Unit)? = null,
     leading: (@Composable () -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
@@ -152,6 +156,7 @@ fun DernRow(
             trailing ?: action,
             below,
             selected,
+            titleMatch,
         )
     }
 }
@@ -298,6 +303,7 @@ private fun RowBody(
     trailing: (@Composable () -> Unit)?,
     below: (@Composable ColumnScope.() -> Unit)?,
     selected: Boolean = false,
+    titleMatch: IntRange? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
     Row(
@@ -308,7 +314,12 @@ private fun RowBody(
         leading?.invoke()
         Column(Modifier.weight(1f)) {
             Text(
-                title,
+                buildAnnotatedString {
+                    append(title)
+                    if (titleMatch != null) {
+                        addStyle(SpanStyle(color = scheme.primary), titleMatch.first, titleMatch.last + 1)
+                    }
+                },
                 style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
                 color = when {
                     destructive -> scheme.error

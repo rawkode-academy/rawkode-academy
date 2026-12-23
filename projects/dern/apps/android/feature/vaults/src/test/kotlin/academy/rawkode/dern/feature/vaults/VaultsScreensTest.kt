@@ -1,10 +1,11 @@
 package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.ui.navigation.ItemShelf
+import academy.rawkode.dern.ui.text.CLOSE_SEARCH_LABEL
+import academy.rawkode.dern.ui.window.LocalSnackbarHostState
 import android.Manifest
 import android.app.Application
-import androidx.test.core.app.ApplicationProvider
-import academy.rawkode.dern.ui.window.LocalSnackbarHostState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.SnackbarHost
@@ -14,6 +15,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasSetTextAction
@@ -22,13 +24,14 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
@@ -67,9 +70,9 @@ class VaultsScreensTest {
         return { model!! }
     }
 
-    /** Scrolls the home list until [text] is composed: the vaults sit below the favourites and the contact card. */
-    private fun scrollHomeTo(text: String) {
-        compose.onNodeWithTag(VaultsHomeTexts.HOME_LIST_TAG).performScrollToNode(hasText(text))
+    /** Opens the menu behind the title, which lists the vaults. */
+    private fun openVaults() {
+        compose.onNodeWithText(VaultsHomeTexts.ALL_VAULTS).performClick()
     }
 
     @Composable
@@ -91,14 +94,13 @@ class VaultsScreensTest {
 
         showHome(fakes)
 
-        scrollHomeTo("cached")
+        openVaults()
         compose.onNodeWithText("cached").assertExists()
         compose.onNodeWithText(VaultsHomeTexts.CHECKING).assertExists()
         assertTrue("vaults() is still running", fakes.source.count("vaults") == 1 && !slow.isCompleted)
 
         slow.complete(Unit)
         compose.waitForIdle()
-        scrollHomeTo("verified")
         compose.onNodeWithText("verified").assertExists()
         compose.onNodeWithText("cached").assertDoesNotExist()
         compose.onNodeWithText(VaultsHomeTexts.CHECKING).assertDoesNotExist()
@@ -192,8 +194,7 @@ class VaultsScreensTest {
     @Test
     fun creatingAVaultFromTheMenu() {
         val fakes = FakeVaults()
-        val navigator = RecordingNavigator()
-        val model = showHome(fakes, navigator)
+        val model = showHome(fakes)
 
         compose.onNodeWithContentDescription(VaultsHomeTexts.VAULT_ACTIONS).performClick()
         compose.onNode(hasText(VaultsHomeTexts.CREATE_VAULT) and hasAnyAncestor(isPopup())).assertExists()
@@ -205,7 +206,7 @@ class VaultsScreensTest {
         compose.waitForIdle()
         compose.onNodeWithText(VaultDialogTexts.PERSONAL_LABEL).assertDoesNotExist()
         assertEquals(1, fakes.source.count("createVault"))
-        assertTrue("a phone opens the new vault's items", navigator.opened.any { it.startsWith("items:") && it.endsWith("/Work") })
+        assertEquals("the new vault is shown", vault("Work").reference, model().state.value.vault)
     }
 
     @Test
@@ -232,33 +233,88 @@ class VaultsScreensTest {
         compose.onNodeWithText("Sync now").assertDoesNotExist()
     }
 
+    private fun twoVaults() = FakeVaults(
+        FakeVaultsSource(
+            verified = listOf(vault("personal"), vault("work")),
+            index = listOf(
+                searchItem("GitHub", username = "sam@example.com"),
+                searchItem("Office door", vault = vault("work").reference),
+            ),
+        ),
+    )
+
     @Test
-    fun aVaultOpensItsItemsOnAPhone() {
-        val fakes = FakeVaults()
+    fun theTitleChoosesTheVault() {
+        val navigator = RecordingNavigator()
+        showHome(twoVaults(), navigator)
+        compose.onNodeWithText("GitHub").assertExists()
+
+        openVaults()
+        compose.onNode(hasText("work") and hasAnyAncestor(isPopup())).performClick()
+
+        compose.onNodeWithText("Office door").assertExists()
+        compose.onNodeWithText("GitHub").assertDoesNotExist()
+        assertTrue("nothing is pushed", navigator.opened.isEmpty())
+    }
+
+    @Test
+    fun aRowCopiesItsPasswordWithoutOpening() {
+        val fakes = twoVaults()
         val navigator = RecordingNavigator()
         showHome(fakes, navigator)
+        compose.onNodeWithText("sam@example.com").assertExists()
 
-        scrollHomeTo("verified")
-        compose.onNodeWithText("verified").performClick()
+        compose.onNodeWithContentDescription("Copy password for GitHub").performClick()
+        compose.waitForIdle()
 
-        assertEquals(listOf("items:${vault("verified").reference}"), navigator.opened)
+        assertEquals(listOf("field:password"), fakes.clipboard.copies)
+        assertTrue(navigator.opened.isEmpty())
+
+        compose.onNodeWithText("GitHub").performClick()
+        assertEquals(listOf("item:id-GitHub"), navigator.opened)
+    }
+
+    @Test
+    fun theFilterLeadsToTypesTheArchiveAndTrash() {
+        val navigator = RecordingNavigator()
+        showHome(twoVaults(), navigator)
+
+        for (shelf in ItemShelf.entries) {
+            compose.onNodeWithContentDescription(VaultsHomeTexts.FILTER).performClick()
+            compose.onNode(hasText(shelf.label) and hasAnyAncestor(isPopup())).performClick()
+        }
+
+        assertEquals(listOf("Archived:null", "Trash:null"), navigator.opened)
+    }
+
+    @Test
+    fun theSearchOpensFromTheBottomAndOffersEveryCopyOfTheBestMatch() {
+        val fakes = twoVaults()
+        showHome(fakes)
+
+        compose.onNodeWithText(VaultsHomeTexts.search(2)).performClick()
+        compose.onNode(hasSetTextAction()).performTextInput("git")
+        compose.onNodeWithContentDescription("Copy username for GitHub").performClick()
+        compose.waitForIdle()
+
+        assertEquals(listOf("public:sam@example.com"), fakes.clipboard.copies)
+
+        compose.onNodeWithContentDescription(CLOSE_SEARCH_LABEL).performClick()
+        compose.onNodeWithTag(VaultsHomeTexts.HOME_LIST_TAG).assertExists()
     }
 
     @Test
     @Config(qualifiers = "w1000dp-h800dp")
-    fun aWideScreenShowsTheItemsBesideTheHome() {
-        val fakes = FakeVaults()
-        fakes.source.cached = listOf(vault("verified"))
-        fakes.source.items[vault("verified").reference] = listOf(itemSummary("Shown beside"))
+    fun aWideScreenShowsTheVaultsBesideTheirItems() {
         val navigator = RecordingNavigator()
-        showHome(fakes, navigator)
+        showHome(twoVaults(), navigator)
 
-        compose.onNodeWithText(VaultsHomeTexts.SELECT_LIST).assertExists()
-        compose.onNodeWithText("verified").performClick()
+        compose.onNode(hasText("work") and hasAnyAncestor(hasTestTag(VaultsHomeTexts.VAULT_PANE_TAG))).performClick()
         compose.waitForIdle()
 
         assertTrue("nothing is pushed", navigator.opened.isEmpty())
-        compose.onNodeWithText("Shown beside").assertExists()
+        compose.onNodeWithText("Office door").assertExists()
+        compose.onNodeWithText("GitHub").assertDoesNotExist()
     }
 
     @Test
@@ -267,12 +323,9 @@ class VaultsScreensTest {
         val reference = vault("verified").reference
         fakes.source.cached = listOf(vault("verified"))
         fakes.source.trashed[reference] = listOf(itemSummary("Gone", trashed = true))
-        var model: VaultItemsViewModel? = null
         compose.setContent {
-            model = viewModel(factory = VaultItemsViewModel.factory(fakes.dependencies, reference))
-            VaultItemsRoute(reference, fakes.dependencies, RecordingNavigator())
+            VaultItemsRoute(reference, ItemShelf.Trash, fakes.dependencies, RecordingNavigator())
         }
-        compose.runOnIdle { model!!.setFilter(ItemFilter.Trash) }
 
         compose.onNodeWithText(VaultItemsTexts.DELETE_PERMANENTLY).performClick()
 
@@ -290,7 +343,7 @@ class VaultsScreensTest {
     fun aLockEmptiesTheScreen() {
         val fakes = FakeVaults(FakeVaultsSource(index = listOf(searchItem("Pinned", favorite = true))))
         val model = showHome(fakes)
-        compose.onNodeWithText("Pinned").assertExists()
+        compose.onAllNodesWithText("Pinned").assertCountEquals(2)
 
         fakes.lock()
         compose.waitForIdle()

@@ -236,7 +236,6 @@ dependencies {
     implementation(libs.androidx.activity.compose)
     // The sign-in launcher's Custom Tabs.
     implementation(libs.androidx.browser)
-    implementation(libs.androidx.compose.material3.adaptive.navigation.suite)
     implementation(libs.androidx.fragment.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)

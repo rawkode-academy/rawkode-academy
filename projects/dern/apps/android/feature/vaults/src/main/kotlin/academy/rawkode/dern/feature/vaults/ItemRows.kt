@@ -1,19 +1,12 @@
 package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.ui.components.DernRow
-import academy.rawkode.dern.ui.components.groupShape
-import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.icons.ItemIcon
 import academy.rawkode.dern.ui.icons.itemKindLabel
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.size
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.unit.dp
 
 /** Loads an item's website icon, `null` while website icons are off. */
 internal typealias WebsiteIconLoader = suspend (vault: String, itemId: String) -> ImageBitmap?
@@ -46,18 +39,19 @@ internal fun ItemListRow(
     subtitle: String,
     websiteIcon: WebsiteIconLoader?,
     modifier: Modifier = Modifier,
-    shape: Shape = groupShape(0, 1),
-    favorite: Boolean = false,
+    match: IntRange? = null,
     onClick: (() -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
     action: (@Composable () -> Unit)? = null,
     below: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     DernRow(
         title = name,
+        titleMatch = match,
         subtitle = subtitle,
         subtitleMaxLines = 1,
         modifier = modifier,
-        shape = shape,
+        plain = true,
         onClick = onClick,
         leading = {
             ItemIcon(
@@ -67,19 +61,8 @@ internal fun ItemListRow(
                 loadIcon = websiteIcon?.let { load -> { load(vault, itemId) } },
             )
         },
+        trailing = trailing,
         action = action,
-        trailing = if (favorite) {
-            {
-                Icon(
-                    DernIcons.Star,
-                    contentDescription = "Favourite",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-        } else {
-            null
-        },
         below = below,
     )
 }

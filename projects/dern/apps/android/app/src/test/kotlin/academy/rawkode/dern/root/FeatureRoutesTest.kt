@@ -6,11 +6,13 @@ import academy.rawkode.dern.core.ItemSummary
 import academy.rawkode.dern.core.PendingWriteSummary
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SearchItemSummary
+import academy.rawkode.dern.core.SecretCopyKind
 import academy.rawkode.dern.core.VaultItemSummary
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.data.ContactPicker
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.EditedItem
+import academy.rawkode.dern.data.SensitiveClipboard
 import academy.rawkode.dern.data.VaultList
 import academy.rawkode.dern.feature.vaults.ContactCardLink
 import academy.rawkode.dern.feature.vaults.ContactCardLinkStore
@@ -19,16 +21,16 @@ import academy.rawkode.dern.feature.vaults.VaultsHomeTexts
 import academy.rawkode.dern.feature.vaults.VaultsHomeViewModel
 import academy.rawkode.dern.feature.vaults.VaultsSource
 import academy.rawkode.dern.ui.navigation.DernRoute
+import academy.rawkode.dern.ui.navigation.ItemShelf
 import academy.rawkode.dern.ui.secure.SessionActivity
-import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.compose.ui.test.onNodeWithContentDescription
-import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToNode
-import androidx.compose.ui.test.hasText
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
@@ -61,7 +63,7 @@ class FeatureRoutesTest {
         override suspend fun searchIndex() = listOf(
             SearchItemSummary(personal.reference, "id", "Pinned login", "#Login", emptyList(), emptyList(), true, false, false, false, 0u),
         )
-        override suspend fun items(vault: String) = emptyList<ItemSummary>()
+        override suspend fun totpCode(vault: String, itemId: String): String = throw DernFailure.Failed("no")
         override suspend fun archivedItems(vault: String) = emptyList<ItemSummary>()
         override suspend fun trashedItems(vault: String) = emptyList<ItemSummary>()
         override suspend fun allArchivedItems() = emptyList<VaultItemSummary>()
@@ -86,6 +88,14 @@ class FeatureRoutesTest {
                 override fun load(): ContactCardLink? = null
                 override fun save(link: ContactCardLink) = Unit
             },
+            clipboard = object : SensitiveClipboard {
+                override val expiry = MutableStateFlow<Long?>(null)
+                override suspend fun copyField(vault: String, item: String, field: String) = error("not called")
+                override suspend fun copySecret(kind: SecretCopyKind, value: String) = error("not called")
+                override suspend fun copyPublic(value: String) = error("not called")
+                override suspend fun clearNow() = error("not called")
+                override suspend fun refresh() = error("not called")
+            },
         )
     }
 
@@ -107,20 +117,21 @@ class FeatureRoutesTest {
     fun theVaultsTabShowsTheVaultsHome() {
         show(SessionHolder(0, "did:plc:me"))
 
-        compose.onNodeWithText("Pinned login").assertExists()
+        // Once among the favourites, once in the list.
+        compose.onAllNodesWithText("Pinned login").assertCountEquals(2)
         compose.onNodeWithContentDescription(VaultsHomeTexts.VAULT_ACTIONS).assertExists()
     }
 
     @Test
-    fun aVaultOpensItsListOnTheSessionBackStack() {
+    fun theArchiveOpensOnTheSessionBackStack() {
         val session = SessionHolder(0, "did:plc:me")
         show(session)
 
-        compose.onNodeWithTag(VaultsHomeTexts.HOME_LIST_TAG).performScrollToNode(hasText("Personal"))
-        compose.onNodeWithText("Personal").performClick()
+        compose.onNodeWithContentDescription(VaultsHomeTexts.FILTER).performClick()
+        compose.onNodeWithText(ItemShelf.Archived.label).performClick()
         compose.waitForIdle()
 
-        assertEquals(listOf(DernRoute.Vaults, DernRoute.VaultItems(personal.reference)), session.backStack.toList())
+        assertEquals(listOf(DernRoute.Vaults, DernRoute.VaultItems(null, ItemShelf.Archived)), session.backStack.toList())
         compose.onNodeWithContentDescription(BACK_ACTION_LABEL).performClick()
         compose.waitForIdle()
         assertEquals(listOf<DernRoute>(DernRoute.Vaults), session.backStack.toList())
@@ -150,7 +161,7 @@ class FeatureRoutesTest {
         val session = SessionHolder(0, "did:plc:me")
         val navigator = SessionVaultsNavigator(session)
 
-        navigator.openItems(null)
+        navigator.openShelf(null, ItemShelf.Trash)
         navigator.openItem(personal.reference, "id")
         navigator.newItem(personal.reference)
         navigator.openImport()
@@ -159,7 +170,7 @@ class FeatureRoutesTest {
         assertEquals(
             listOf(
                 DernRoute.Vaults,
-                DernRoute.VaultItems(null),
+                DernRoute.VaultItems(null, ItemShelf.Trash),
                 DernRoute.Item(personal.reference, "id"),
                 DernRoute.NewItem(personal.reference),
                 DernRoute.Import,
@@ -223,7 +234,7 @@ class FeatureRoutesTest {
     fun theItemNavigatorEditsByRouteKeyAndLeavesOnlyItsOwnEntry() {
         val session = SessionHolder(0, "did:plc:me")
         val item = DernRoute.Item(personal.reference, "id")
-        session.open(DernRoute.VaultItems(personal.reference))
+        session.open(DernRoute.VaultItems(personal.reference, ItemShelf.Archived))
         session.open(item)
         val navigator = SessionItemDetailNavigator(session, item)
 
@@ -235,7 +246,7 @@ class FeatureRoutesTest {
 
         session.back()
         navigator.close()
-        assertEquals(listOf(DernRoute.Vaults, DernRoute.VaultItems(personal.reference)), session.backStack.toList())
+        assertEquals(listOf(DernRoute.Vaults, DernRoute.VaultItems(personal.reference, ItemShelf.Archived)), session.backStack.toList())
 
         navigator.onSessionExpired()
         assertTrue(session.sessionExpired)

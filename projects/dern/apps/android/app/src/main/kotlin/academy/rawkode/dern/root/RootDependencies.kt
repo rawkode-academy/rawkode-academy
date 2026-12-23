@@ -2,24 +2,26 @@ package academy.rawkode.dern.root
 
 import academy.rawkode.dern.adapters.ActivityHost
 import academy.rawkode.dern.core.DeviceStatus
+import academy.rawkode.dern.core.TotpCode
+import academy.rawkode.dern.data.ItemReference
 import academy.rawkode.dern.data.LockController
-import academy.rawkode.dern.feature.devices.DevicesDependencies
-import academy.rawkode.dern.feature.passkeys.PasskeysService
 import academy.rawkode.dern.data.SensitiveClipboard
+import academy.rawkode.dern.data.SessionActivity
 import academy.rawkode.dern.data.SignInState
 import academy.rawkode.dern.data.WatchtowerAudits
-import academy.rawkode.dern.onboarding.OnboardingService
+import academy.rawkode.dern.feature.devices.DevicesDependencies
+import academy.rawkode.dern.feature.generator.GeneratorDependencies
 import academy.rawkode.dern.feature.lock.UnlockSource
+import academy.rawkode.dern.feature.passkeys.PasskeysService
 import academy.rawkode.dern.feature.vaults.ItemDetailDependencies
 import academy.rawkode.dern.feature.vaults.ItemEditorDependencies
 import academy.rawkode.dern.feature.vaults.VaultsDependencies
-import academy.rawkode.dern.feature.generator.GeneratorDependencies
-import academy.rawkode.dern.settings.SettingsDependencies
+import academy.rawkode.dern.onboarding.OnboardingService
 import academy.rawkode.dern.purge.PurgeService
 import academy.rawkode.dern.recovery.RecoveryShares
-import academy.rawkode.dern.ui.theme.DernAppearance
-import academy.rawkode.dern.data.SessionActivity
+import academy.rawkode.dern.settings.SettingsDependencies
 import academy.rawkode.dern.transfer.TransferDependencies
+import academy.rawkode.dern.ui.theme.DernAppearance
 import android.content.Context
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -117,8 +119,12 @@ interface RootDependencies {
     val appearance: StateFlow<DernAppearance>?
         get() = null
 
-    /** The copy API, whose countdown the unlocked shell shows; `null` hides the banner. */
+    /** The copy API, whose countdown the unlocked shell shows; `null` hides the panel. */
     val sensitiveClipboard: SensitiveClipboard?
+        get() = null
+
+    /** An item's current one-time code, offered after its password was copied. */
+    val totpCode: (suspend (ItemReference) -> TotpCode)?
         get() = null
 
     /** What the onboarding graph needs; `null` shows a placeholder, as the root's tests do. */
