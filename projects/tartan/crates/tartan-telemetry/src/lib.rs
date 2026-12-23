@@ -318,7 +318,7 @@ fn build_tracer_provider(
             OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => {
                 let mut exp = SpanExporter::builder()
                     .with_http()
-                    .with_http_client(export::client(gzip_from_env())?)
+                    .with_http_client(export::client(gzip_from_env(), export::TIMEOUT)?)
                     .with_protocol(http_protocol(config.otlp_protocol));
                 if let Some(endpoint) = &config.otlp_endpoint {
                     exp = exp.with_endpoint(endpoint.clone());
@@ -347,7 +347,7 @@ fn build_meter_provider(config: &TelemetryConfig, resource: Resource) -> Result<
             OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => {
                 let mut exp = MetricExporter::builder()
                     .with_http()
-                    .with_http_client(export::client(gzip_from_env())?)
+                    .with_http_client(export::client(gzip_from_env(), export::TIMEOUT)?)
                     .with_protocol(http_protocol(config.otlp_protocol))
                     .with_temporality(temporality_from_env());
                 if let Some(endpoint) = &config.otlp_endpoint {

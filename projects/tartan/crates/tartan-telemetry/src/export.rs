@@ -13,6 +13,9 @@ use http::header::{AUTHORIZATION, CONTENT_ENCODING, HeaderValue};
 use http::uri::Scheme;
 use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 
+/// How long one export may take.
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
+
 static BEARER: RwLock<Option<HeaderValue>> = RwLock::new(None);
 
 /// Sets the token metrics and traces are exported with from now on, over `https` only. Call it
@@ -32,11 +35,14 @@ struct ExportClient {
 }
 
 /// The client for one exporter. It blocks, as the SDK's own export threads expect.
-pub(crate) fn client(gzip: bool) -> Result<impl HttpClient + 'static> {
+pub(crate) fn client(gzip: bool, timeout: Duration) -> Result<impl HttpClient + 'static> {
     // A blocking client cannot be made on a thread that runs async code.
-    let inner = std::thread::spawn(|| {
+    let inner = std::thread::spawn(move || {
         reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(10))
+            .timeout(timeout)
+            // A timed-out request closes an HTTP/1.1 connection, and the next one opens another.
+            // HTTP/2 would keep using a dead one until the kernel gives up on it, 15 minutes later.
+            .http1_only()
             .build()
     })
     .join()
@@ -105,6 +111,41 @@ mod tests {
         };
         assert!(sent("https://telemetry.example.com/v1/metrics"));
         assert!(!sent("http://collector:4318/v1/metrics"));
+    }
+
+    #[test]
+    fn a_dead_connection_is_replaced_after_one_timeout() {
+        use std::io::{BufRead as _, BufReader};
+        use std::net::TcpListener;
+        use std::task::{Context, Poll, Waker};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+        let uri = format!("http://{}/", listener.local_addr().expect("address"));
+        let server = std::thread::spawn(move || {
+            // The first connection never answers; the second does.
+            let (silent, _) = listener.accept().expect("first connection");
+            let (mut answering, _) = listener.accept().expect("second connection");
+            let mut lines = BufReader::new(answering.try_clone().expect("clone")).lines();
+            while lines
+                .next()
+                .is_some_and(|line| line.is_ok_and(|line| !line.is_empty()))
+            {}
+            answering
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .expect("answer");
+            silent
+        });
+        let client = client(false, Duration::from_millis(200)).expect("client");
+        // The client blocks, so its future is ready the first time it is polled.
+        let send = || match std::pin::pin!(client.send_bytes(request(&uri)))
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(result) => result,
+            Poll::Pending => panic!("the client did not block"),
+        };
+        assert!(send().is_err());
+        assert_eq!(send().expect("answered").status(), 200);
+        server.join().expect("server");
     }
 
     #[test]
