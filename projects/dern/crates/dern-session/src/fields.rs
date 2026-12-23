@@ -2,8 +2,8 @@
 //!
 //! The classification defaults to secret: a field is shown in clear and
 //! copied as public only when its key is on a short allowlist of
-//! descriptive keys and nothing else says it is secret. A field the type
-//! marks secret, a derived field (which can interpolate secrets, such as
+//! descriptive keys, for every type or for its own type, and nothing else
+//! says it is secret. A field the type marks secret, a derived field (which can interpolate secrets, such as
 //! `#Database.url`), every value of an open type such as `#Env` and every
 //! custom field are secret whatever their key. A passkey's private key is
 //! never revealed at all.
@@ -30,6 +30,85 @@ pub const PASSKEY_PRIVATE_KEY_FIELD: &str = "privateKey";
 pub const NON_SECRET_KEYS: [&str; 18] = [
     "username", "email", "user", "url", "website", "host", "hostname", "port", "database", "name",
     "tags", "favorite", "archived", "kind", "holder", "expiry", "rpid", "rpname",
+];
+
+/// Fields that describe an item of one type, such as the name on an
+/// `#Identity`, and would be secret in another. Compared exactly, because a
+/// core type declares its fields in one spelling. Numbers, codes, keys and
+/// dates of birth stay off the list, and so does every `#MedicalRecord`
+/// field and every `adminUrl`, which can hold a password.
+const NON_SECRET_FIELDS: [(&str, &[&str]); 15] = [
+    (SSO_LOGIN_KIND, &[SSO_PROVIDER_FIELD]),
+    ("#ApiKey", &["service"]),
+    (
+        "#BankAccount",
+        &[
+            "bankName",
+            "accountHolder",
+            "accountType",
+            "swiftBic",
+            "branchPhone",
+        ],
+    ),
+    ("#CryptoWallet", &["walletName", "network"]),
+    ("#Database", &["scheme"]),
+    (
+        "#Document",
+        &["title", "category", "issued", "expires", "issuer"],
+    ),
+    (
+        "#DrivingLicence",
+        &["surname", "givenNames", "country", "expires", "categories"],
+    ),
+    (
+        "#Identity",
+        &[
+            "firstName",
+            "middleName",
+            "lastName",
+            "phone",
+            "company",
+            "jobTitle",
+            "street",
+            "city",
+            "region",
+            "postalCode",
+            "country",
+        ],
+    ),
+    (
+        "#Membership",
+        &[
+            "organization",
+            "memberName",
+            "since",
+            "expires",
+            "telephone",
+        ],
+    ),
+    (PASSKEY_KIND, &["userName", "userDisplayName"]),
+    (
+        "#Passport",
+        &["surname", "givenNames", "country", "issued", "expires"],
+    ),
+    ("#Server", &["hostingProvider"]),
+    (
+        "#SoftwareLicense",
+        &[
+            "product",
+            "version",
+            "registeredTo",
+            "company",
+            "purchaseDate",
+            "expires",
+            "publisher",
+        ],
+    ),
+    ("#SshKey", &["publicKey"]),
+    (
+        "#WirelessRouter",
+        &["ssid", "security", "adminUsername", "stationName"],
+    ),
 ];
 
 /// What the item's type says about a field.
@@ -61,9 +140,17 @@ pub fn is_secret_field(kind: &str, key: &str, specification: FieldSpecification)
         | FieldSpecification::Declared { secret: true, .. }
         | FieldSpecification::Declared { derived: true, .. } => true,
         FieldSpecification::Declared { .. } | FieldSpecification::Unknown => {
-            !(is_non_secret_key(key) || kind == SSO_LOGIN_KIND && key == SSO_PROVIDER_FIELD)
+            !(is_non_secret_key(key) || is_non_secret_field(kind, key))
         }
     }
+}
+
+/// Whether `key` describes an item of type `kind`: see
+/// [`NON_SECRET_FIELDS`].
+fn is_non_secret_field(kind: &str, key: &str) -> bool {
+    NON_SECRET_FIELDS
+        .iter()
+        .any(|(allowed, keys)| *allowed == kind && keys.contains(&key))
 }
 
 /// Whether `key` is on the allowlist of descriptive keys.
@@ -148,6 +235,57 @@ mod tests {
             FieldSpecification::Open
         ));
         assert!(is_secret_field("#MedicalRecord", "provider", PLAIN));
+    }
+
+    #[test]
+    fn descriptive_fields_are_public_only_on_their_own_type() {
+        for (kind, key) in [
+            ("#Identity", "firstName"),
+            ("#Identity", "street"),
+            ("#BankAccount", "bankName"),
+            ("#Passport", "surname"),
+            ("#SshKey", "publicKey"),
+            ("#Database", "scheme"),
+        ] {
+            assert!(!is_secret_field(kind, key, PLAIN), "{kind}.{key}");
+            assert!(!is_secret_field(kind, key, UNKNOWN), "{kind}.{key}");
+            assert!(is_secret_field("#Custom", key, PLAIN), "#Custom.{key}");
+            assert!(
+                is_secret_field(kind, key, FieldSpecification::Open),
+                "{kind}.{key} in an open part"
+            );
+            for (secret, derived) in [(true, false), (false, true)] {
+                assert!(
+                    is_secret_field(kind, key, FieldSpecification::Declared { secret, derived }),
+                    "{kind}.{key} secret={secret} derived={derived}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn identifying_numbers_and_health_details_stay_secret() {
+        for (kind, key) in [
+            ("#Identity", "birthDate"),
+            ("#Passport", "dateOfBirth"),
+            ("#BankAccount", "routingNumber"),
+            ("#BankAccount", "sortCode"),
+            ("#BankAccount", "pin"),
+            ("#CryptoWallet", "address"),
+            ("#Membership", "memberId"),
+            ("#Document", "reference"),
+            ("#Passkey", "credentialId"),
+            ("#Passkey", "userHandle"),
+            ("#Server", "adminUrl"),
+            ("#WirelessRouter", "adminUrl"),
+            ("#WirelessRouter", "password"),
+            ("#MedicalRecord", "patientName"),
+            ("#MedicalRecord", "bloodType"),
+            ("#MedicalRecord", "providerPhone"),
+        ] {
+            assert!(is_secret_field(kind, key, PLAIN), "{kind}.{key}");
+            assert!(is_secret_field(kind, key, UNKNOWN), "{kind}.{key}");
+        }
     }
 
     #[test]

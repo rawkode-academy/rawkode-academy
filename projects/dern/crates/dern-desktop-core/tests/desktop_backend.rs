@@ -2645,20 +2645,18 @@ async fn secret_field_rule_is_default_deny() {
             .unwrap_or_else(|| panic!("field {key}"))
             .clone()
     };
-    for key in ["user", "host", "port", "name"] {
+    for key in ["user", "host", "port", "name", "scheme"] {
         let shown = field(key);
         assert!(
             !shown.secret && shown.value.is_some(),
             "{key} should be shown"
         );
     }
-    for key in ["password", "scheme"] {
-        let masked = field(key);
-        assert!(
-            masked.secret && masked.value.is_none(),
-            "{key} should be masked"
-        );
-    }
+    let masked = field("password");
+    assert!(
+        masked.secret && masked.value.is_none(),
+        "password should be masked"
+    );
 
     // A key the shared allowlist does not name is secret, whatever its type.
     rig.backend
@@ -2671,13 +2669,13 @@ async fn secret_field_rule_is_default_deny() {
         .get_item(&vaults[0].vault, "WorkApiToken")
         .await
         .expect("get WorkApiToken");
-    for key in ["key", "service"] {
-        let masked = token.fields.iter().find(|f| f.key == key).expect("field");
-        assert!(
-            masked.secret && masked.value.is_none(),
-            "{key} should be masked"
-        );
-    }
+    let field = |key: &str| token.fields.iter().find(|f| f.key == key).expect("field");
+    assert!(
+        field("key").secret && field("key").value.is_none(),
+        "key should be masked"
+    );
+    // What the key is for is named for this type alone.
+    assert!(!field("service").secret && field("service").value.is_some());
 
     // Every custom field is secret, whatever its kind: copying a text one
     // is a concealed, timed copy.

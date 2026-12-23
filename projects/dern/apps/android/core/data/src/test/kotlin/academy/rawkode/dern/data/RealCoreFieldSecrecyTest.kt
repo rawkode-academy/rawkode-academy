@@ -2,6 +2,7 @@ package academy.rawkode.dern.data
 
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemField
+import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -10,7 +11,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import java.io.File
 
 /**
  * Field secrecy (S16) against the real core: [FieldSecrecy] asks the host
@@ -125,8 +125,7 @@ class RealCoreFieldSecrecyTest {
         val keys = runBlocking {
             secrecy.secretKeys("vault", "#SshKey", listOf("privateKey", "publicKey", "passphrase", "username"))
         }
-        // publicKey is not on Rust's short list of descriptive keys: it is typed as a secret.
-        assertEquals(setOf("privateKey", "publicKey", "passphrase"), keys)
+        assertEquals(setOf("privateKey", "passphrase"), keys)
     }
 
     @Test
