@@ -664,6 +664,11 @@ class AutofillActivity : FragmentActivity() {
     private fun addTargetBanner(container: LinearLayout) {
         val colors = scaffold.colors
         if (form.webDomain.isNullOrBlank() && form.packageName == null) return
+        if (form.trustedBrowser && form.webScheme == "https" && !form.webDomain.isNullOrBlank()) {
+            // Nothing to be wary of: the site alone says where this goes.
+            container.addView(subtitleText(this, colors, form.webDomain))
+            return
+        }
         val originBox = infoCard(this, colors)
         if (!form.webDomain.isNullOrBlank()) {
             val scheme = form.webScheme ?: "unknown"
@@ -846,6 +851,8 @@ class AutofillActivity : FragmentActivity() {
         }
         var activeTab = defaultTab
         var query = ""
+        // With a login that fits, the others wait behind "Search Dern".
+        var searching = matches.isEmpty()
 
         scaffold.setError(null)
         scaffold.showContent { container ->
@@ -868,8 +875,12 @@ class AutofillActivity : FragmentActivity() {
                 setPadding(0, dp(this@AutofillActivity, 4), 0, 0)
             }
 
+            lateinit var searchInput: InputFieldHandle
+
             fun renderList() {
                 titleView.text = chooserTitle(activeTab)
+                val onlyMatches = activeTab == ChooserTab.LOGINS && !searching
+                searchInput.container.visibility = if (onlyMatches) View.GONE else View.VISIBLE
                 if (tabsCount > 1) {
                     tabsRow.removeAllViews()
                     if (form.hasLogin) {
@@ -907,9 +918,11 @@ class AutofillActivity : FragmentActivity() {
                 val q = query.trim().lowercase()
                 when (activeTab) {
                     ChooserTab.LOGINS -> {
-                        if (form.canCreateLogin) listContainer.addView(newLoginButton())
+                        if (form.canCreateLogin && !onlyMatches) listContainer.addView(newLoginButton())
                         val matchedSet = matches.map { it.vault + "\n" + it.name }.toSet()
-                        val shown = if (q.isEmpty()) {
+                        val shown = if (onlyMatches) {
+                            matches
+                        } else if (q.isEmpty()) {
                             matches + (all - matches.toSet())
                         } else {
                             all.filter { e ->
@@ -941,6 +954,7 @@ class AutofillActivity : FragmentActivity() {
                                         subtitle = subtitle,
                                         leading = itemAvatar(this, colors, e.name),
                                         badgeText = if (!isMatch) "Mismatch" else null,
+                                        suggested = onlyMatches && e === shown.first(),
                                     ) {
                                         if (isMatch) {
                                             openPicked(PickedTarget(e.vault, e.name, KIND_LOGIN))
@@ -949,6 +963,22 @@ class AutofillActivity : FragmentActivity() {
                                                 showChooser(all, matches, cards, identities)
                                             }
                                         }
+                                    },
+                                )
+                            }
+                        }
+                        if (onlyMatches) {
+                            listContainer.addView(
+                                outlinedButton(this, colors, "Search Dern") {
+                                    searching = true
+                                    renderList()
+                                    searchInput.editText.requestFocus()
+                                },
+                            )
+                            if (form.canCreateLogin) {
+                                listContainer.addView(
+                                    outlinedButton(this, colors, getString(R.string.autofill_generate)) {
+                                        lifecycleScope.launch { showGenerateAndSave() }
                                     },
                                 )
                             }
@@ -1024,11 +1054,11 @@ class AutofillActivity : FragmentActivity() {
                 }
             }
 
-            val searchInput = labeledInput(
+            searchInput = labeledInput(
                 context = this,
                 colors = colors,
                 label = "Search",
-                hint = "Search",
+                hint = "Search Dern",
                 onChanged = {
                     query = it
                     renderList()
@@ -1311,7 +1341,7 @@ class AutofillActivity : FragmentActivity() {
         tab == ChooserTab.CARDS -> "Choose a payment card"
         tab == ChooserTab.IDENTITIES -> "Choose an identity"
         form.isOtpOnly -> "Choose a one-time code"
-        else -> "Choose a login"
+        else -> "Sign in with Dern"
     }
 
     private fun afterUnlock(
