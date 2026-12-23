@@ -1167,7 +1167,7 @@ mod tests {
             backup
                 .warnings
                 .iter()
-                .any(|w| w.contains("the copy on this device")),
+                .any(|w| w.starts_with("Personal: offline, using cached copy")),
             "{:?}",
             backup.warnings
         );

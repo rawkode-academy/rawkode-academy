@@ -402,11 +402,20 @@ async fn dpop_form(
             transient_retries += 1;
             continue;
         }
-        return Err(Error::NotAuthorized(format!(
+        let reason = format!(
             "{url}: {} {}",
             sanitize_detail(body["error"].as_str().unwrap_or(res.status.as_str())),
             sanitize_detail(body["error_description"].as_str().unwrap_or_default())
-        )));
+        );
+        // Only an OAuth error is the server's answer about the grant. A server
+        // in trouble, or a page some other network put in its place, is not.
+        return Err(
+            if res.status.is_client_error() && !retriable && body["error"].is_string() {
+                Error::NotAuthorized(reason)
+            } else {
+                Error::port("oauth", reason)
+            },
+        );
     }
 }
 
@@ -1038,10 +1047,12 @@ impl OAuthAuth {
             false,
         )
         .await
-        .map_err(|e| {
-            Error::NotAuthorized(format!(
-                "{e}; the OAuth session has ended, sign in again with `dern login`"
-            ))
+        .map_err(|e| match e {
+            Error::NotAuthorized(reason) => Error::NotAuthorized(format!(
+                "{reason}; the OAuth session has ended, sign in again with `dern login`"
+            )),
+            // Not reached, or not answered: the grant may still be good.
+            e => e,
         })?;
         let (access, refresh, expires_at) =
             accept_tokens(&res, &guard.grant.did, &self.expected_scope)?;
@@ -1973,6 +1984,62 @@ mod tests {
             }
         });
         api_port
+    }
+
+    /// What a refresh fails with when the token endpoint answers `response`,
+    /// or cannot be reached.
+    async fn failed_refresh(response: Option<&'static str>) -> Error {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        match response {
+            Some(response) => {
+                tokio::spawn(async move {
+                    while let Ok((mut s, _)) = listener.accept().await {
+                        let mut buf = [0u8; 4096];
+                        let _ = s.read(&mut buf).await;
+                        let _ = s.write_all(response.as_bytes()).await;
+                    }
+                });
+            }
+            None => drop(listener),
+        }
+        let grant = OAuthGrant {
+            did: DID_A.into(),
+            pds: "http://localhost:9".into(),
+            issuer: format!("http://localhost:{port}"),
+            token_endpoint: format!("http://localhost:{port}/token"),
+            revocation_endpoint: None,
+            client_id: client_id("http://127.0.0.1:9999/callback", &scope()),
+            dpop_key: DpopKey::generate().secret().to_string(),
+            refresh_token: "rt-0".into(),
+            access_token: None,
+            expires_at: None,
+        };
+        let auth = OAuthAuth::new(grant, None, None, true).unwrap();
+        let err = auth
+            .refresh(&Xrpc::new().with_insecure_local(true))
+            .await
+            .unwrap_err();
+        assert_eq!(auth.grant().await.refresh_token, "rt-0");
+        err
+    }
+
+    #[tokio::test]
+    async fn only_an_oauth_error_ends_the_session() {
+        const REFUSED: &str = "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: 25\r\nconnection: close\r\n\r\n{\"error\":\"invalid_grant\"}";
+        const BROKEN: &str =
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        const PORTAL: &str = "HTTP/1.1 403 Forbidden\r\ncontent-type: text/html\r\ncontent-length: 5\r\nconnection: close\r\n\r\nLogin";
+
+        let ended = failed_refresh(Some(REFUSED)).await;
+        assert!(
+            matches!(&ended, Error::NotAuthorized(d) if d.contains("OAuth session has ended")),
+            "{ended}"
+        );
+        for response in [None, Some(BROKEN), Some(PORTAL)] {
+            let kept = failed_refresh(response).await;
+            assert!(matches!(kept, Error::Port { .. }), "{response:?}: {kept}");
+        }
     }
 
     #[tokio::test]
