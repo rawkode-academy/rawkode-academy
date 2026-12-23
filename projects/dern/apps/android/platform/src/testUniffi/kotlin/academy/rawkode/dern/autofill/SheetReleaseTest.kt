@@ -3,8 +3,13 @@ package academy.rawkode.dern.autofill
 import android.app.Activity
 import android.app.Application
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageInfo
+import android.content.pm.Signature
+import android.content.pm.SigningInfo
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
@@ -44,11 +49,15 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
+import org.robolectric.shadow.api.Shadow
 import java.io.File
 import java.util.Collections
 
 private const val VAULT = "at://did:plc:example/academy.rawkode.dern.vault/self"
 private const val REFUSAL = "not filled: the item is not saved for this target"
+
+/** One app the sheet asked Rust to always allow. */
+data class Allowed(val item: String, val target: AutofillTarget, val opensAnyWebsite: Boolean)
 
 /** One release the sheet asked Rust for. */
 data class Release(val call: String, val target: AutofillTarget?, val confirmation: OverrideConfirmation?)
@@ -64,6 +73,9 @@ class FakeReleaseClient : DernClient(NoHandle) {
     var fill: FillCredential? = null
     var onTotpCode: () -> TotpCode = { throw DernException.Failed("Dern is locked") }
     var choices: List<FillFieldChoice> = emptyList()
+    val allowed: MutableList<Allowed> = Collections.synchronizedList(mutableListOf())
+    var refuseToAllow = false
+    var savedLogins: List<LoginEntry> = emptyList()
     var clearedClipboard = 0
 
     override suspend fun status(): DeviceStatus = DeviceStatus.UNLOCKED
@@ -88,7 +100,12 @@ class FakeReleaseClient : DernClient(NoHandle) {
         ),
     )
 
-    override suspend fun logins(): List<LoginEntry> = emptyList()
+    override suspend fun logins(): List<LoginEntry> = savedLogins
+
+    override suspend fun pinAppBinding(vault: String, item: String, target: AutofillTarget, opensAnyWebsite: Boolean) {
+        if (refuseToAllow) throw DernException.Failed("the vault is read-only")
+        allowed += Allowed(item, target, opensAnyWebsite)
+    }
 
     override suspend fun totpEntries(): List<TotpEntry> = emptyList()
 
@@ -317,6 +334,119 @@ class SheetReleaseTest {
 
         assertFalse(shadowOf(activity).resultCode == Activity.RESULT_OK)
         assertTrue(client.copies.isEmpty())
+    }
+
+    /** Installs [packageName] with a signing certificate, as a browser if it [opensAnyWebsite]. */
+    private fun install(packageName: String, opensAnyWebsite: Boolean = false) {
+        val signer = Shadow.newInstanceOf(SigningInfo::class.java)
+        shadowOf(signer).setSignatures(arrayOf(Signature("0a0b")))
+        val packages = shadowOf(app.packageManager)
+        packages.installPackage(
+            PackageInfo().apply {
+                this.packageName = packageName
+                signingInfo = signer
+            },
+        )
+        if (opensAnyWebsite) {
+            val activity = ComponentName(packageName, "$packageName.Main")
+            packages.addActivityIfNotPresent(activity)
+            packages.addIntentFilterForActivity(
+                activity,
+                IntentFilter(Intent.ACTION_VIEW).apply {
+                    addCategory(Intent.CATEGORY_DEFAULT)
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    addDataScheme("https")
+                },
+            )
+        }
+    }
+
+    /** The question asked before GitHub, which does not fit it, fills [packageName]. */
+    private fun confirmGitHub(packageName: String): Activity {
+        client.savedLogins =
+            listOf(LoginEntry(VAULT, "Personal", "GitHub", "alice", "https://github.com", emptyList()))
+        val form = form(webDomain = null, packageName = packageName)
+        return launch(
+            AutofillActivity::class.java,
+            AutofillActivity.confirmAppIntent(app, form, VAULT, "GitHub"),
+        ).get()
+    }
+
+    @Test
+    fun allowingAnAppOnceSavesNothing() {
+        install("com.example.chat")
+        client.fill = login(null)
+        val activity = confirmGitHub("com.example.chat")
+        assertTrue(client.releases.isEmpty())
+
+        click(activity, ALLOW_ONCE)
+
+        assertTrue(client.allowed.isEmpty())
+        assertEquals(OverrideConfirmation.MANUAL_FILL, client.releases.single().confirmation)
+        assertEquals(Activity.RESULT_OK, shadowOf(activity).resultCode)
+    }
+
+    @Test
+    fun alwaysAllowingAnAppSavesItWithItsCertificateThenFills() {
+        install("com.example.chat")
+        client.fill = login(null)
+        val activity = confirmGitHub("com.example.chat")
+
+        click(activity, ALWAYS_ALLOW)
+
+        val allowed = client.allowed.single()
+        assertEquals("GitHub", allowed.item)
+        assertEquals("com.example.chat", allowed.target.appPackage)
+        assertEquals(TrustedBrowsers.apkCertSha256s(app, "com.example.chat"), allowed.target.appCertSha256s)
+        assertEquals(1, allowed.target.appCertSha256s.size)
+        assertFalse(allowed.opensAnyWebsite)
+        assertEquals("autofillFill", client.releases.single().call)
+        assertEquals(Activity.RESULT_OK, shadowOf(activity).resultCode)
+    }
+
+    @Test
+    fun anAppThatCannotBeSavedFillsNothingUntilItIsAllowedOnce() {
+        install("com.example.chat")
+        client.fill = login(null)
+        client.refuseToAllow = true
+        val activity = confirmGitHub("com.example.chat")
+
+        click(activity, ALWAYS_ALLOW)
+
+        assertTrue(shows(activity, "the vault is read-only"))
+        assertTrue(client.releases.isEmpty())
+        click(activity, ALLOW_ONCE)
+        assertEquals(1, client.releases.size)
+    }
+
+    @Test
+    fun aBrowserOrAnAppWithNoCertificateIsOnlyAllowedOnce() {
+        install("com.example.browser", opensAnyWebsite = true)
+        val browser = confirmGitHub("com.example.browser")
+        assertFalse(shows(browser, ALWAYS_ALLOW))
+        assertTrue(shows(browser, BROWSER_NOT_ALLOWED_NOTE))
+        assertTrue(shows(browser, "Fill anyway"))
+
+        val unknown = confirmGitHub("com.example.missing")
+        assertFalse(shows(unknown, ALWAYS_ALLOW))
+        assertTrue(shows(unknown, "Fill anyway"))
+    }
+
+    @Test
+    fun aHandPickedFieldCanAlwaysAllowTheAppToo() {
+        install("com.example.chat")
+        client.choices = listOf(FillFieldChoice("field:password", "password", "••••", true))
+        val form = form(webDomain = null, packageName = "com.example.chat", passwordIds = emptyList())
+            .copy(manualIds = listOf(autofillId()))
+        val activity = launch(AutofillActivity::class.java, AutofillActivity.chooseIntent(app, form)).get()
+
+        click(activity, "GitHub")
+        click(activity, "password")
+        assertTrue(client.releases.isEmpty())
+        click(activity, ALWAYS_ALLOW)
+
+        assertEquals("com.example.chat", client.allowed.single().target.appPackage)
+        assertEquals("autofillFillField", client.releases.single().call)
     }
 
     private fun processText(readOnly: Boolean): ActivityController<ProcessTextActivity> = launch(

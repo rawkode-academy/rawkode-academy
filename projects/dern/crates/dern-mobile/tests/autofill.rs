@@ -370,41 +370,12 @@ async fn an_unpinned_app_login_needs_a_confirmation_then_a_pin() {
             .autofill_fill(vault.clone(), "Bank app".into(), bank.clone(), None)
             .await,
     );
-    // Pinning another login to the app, or with no valid certificate, is
-    // refused.
-    assert!(
-        client
-            .pin_app_binding(
-                vault.clone(),
-                "GitHub".into(),
-                "com.example.bank".into(),
-                BANK_CERT.into()
-            )
-            .await
-            .is_err()
-    );
-    assert!(
-        client
-            .pin_app_binding(
-                vault.clone(),
-                "Bank app".into(),
-                "com.example.bank".into(),
-                "not a digest".into()
-            )
-            .await
-            .is_err()
-    );
     client
-        .pin_app_binding(
-            vault.clone(),
-            "Bank app".into(),
-            "com.example.bank".into(),
-            BANK_CERT.into(),
-        )
+        .pin_app_binding(vault.clone(), "Bank app".into(), bank.clone(), false)
         .await
         .unwrap();
     let fill = client
-        .autofill_fill(vault.clone(), "Bank app".into(), bank, None)
+        .autofill_fill(vault.clone(), "Bank app".into(), bank.clone(), None)
         .await
         .unwrap();
     assert_eq!(fill.password.as_deref(), Some(PASSWORD));
@@ -423,14 +394,137 @@ async fn an_unpinned_app_login_needs_a_confirmation_then_a_pin() {
     );
     // Pinning again is a no-op.
     client
-        .pin_app_binding(
-            vault,
-            "Bank app".into(),
-            "com.example.bank".into(),
-            BANK_CERT.into(),
+        .pin_app_binding(vault, "Bank app".into(), bank, false)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_always_allowed_app_gets_that_login_until_it_is_removed() {
+    let (_dir, client, vault) = unlocked().await;
+    let chat = app("com.example.chat", BANK_CERT);
+    let fill = |item: &str, target: AutofillTarget| {
+        client.autofill_fill(vault.clone(), item.into(), target, None)
+    };
+    not_filled(fill("GitHub", chat.clone()).await);
+
+    client
+        .pin_app_binding(vault.clone(), "GitHub".into(), chat.clone(), false)
+        .await
+        .unwrap();
+    let filled = fill("GitHub", chat.clone()).await.unwrap();
+    assert_eq!(filled.password.as_deref(), Some(PASSWORD));
+    assert_eq!(filled.confirmation, None);
+    assert_eq!(client.autofill_overrides().await.unwrap(), []);
+
+    // The website still fits, a lookalike and another app do not, and no
+    // other login was opened to the app.
+    fill("GitHub", page("github.com", "https")).await.unwrap();
+    not_filled(fill("GitHub", app("com.example.chat", OTHER_CERT)).await);
+    not_filled(fill("GitHub", app("com.example.other", BANK_CERT)).await);
+    not_filled(fill("Example", chat.clone()).await);
+
+    // The rest of the item is kept, and a second yes adds nothing.
+    client
+        .pin_app_binding(vault.clone(), "GitHub".into(), chat.clone(), false)
+        .await
+        .unwrap();
+    let detail = client.item(vault.clone(), "GitHub".into()).await.unwrap();
+    assert_eq!(detail.notes.as_deref(), Some("recovery codes: 1234"));
+    assert_eq!(detail.sections.len(), 1);
+    let allowed: Vec<_> = detail
+        .urls
+        .iter()
+        .filter(|b| b.url.starts_with("androidapp://"))
+        .collect();
+    assert_eq!(allowed.len(), 1);
+    assert_eq!(allowed[0].label.as_deref(), Some("com.example.chat"));
+
+    // Removing the address, as the item editor does, takes it back.
+    let urls = detail
+        .urls
+        .iter()
+        .filter(|b| !b.url.starts_with("androidapp://"))
+        .cloned()
+        .collect();
+    client
+        .queue_offline_write(
+            vault.clone(),
+            Some(detail.item_id.clone()),
+            Some(detail.version),
+            "save".into(),
+            Some(dern_mobile::RichItemInput {
+                name: detail.name.clone(),
+                kind: detail.kind.clone(),
+                fields: detail
+                    .fields
+                    .iter()
+                    .filter(|f| !f.derived)
+                    .cloned()
+                    .collect(),
+                notes: detail.notes.clone(),
+                tags: detail.tags.clone(),
+                favorite: detail.favorite,
+                archived: detail.archived,
+                urls,
+                sections: detail.sections.clone(),
+            }),
         )
         .await
         .unwrap();
+    not_filled(fill("GitHub", chat).await);
+}
+
+#[tokio::test]
+async fn a_browser_a_page_or_an_unverified_app_is_never_always_allowed() {
+    let (_dir, client, vault) = unlocked().await;
+    let no_certificate = AutofillTarget {
+        app_cert_sha256s: vec![],
+        ..app("com.example.chat", BANK_CERT)
+    };
+    for (target, opens_any_website) in [
+        // A page in a trusted browser, that browser with no page named, one
+        // that is not what it says, and a browser Dern does not know.
+        (page("evil.example", "https"), false),
+        (
+            AutofillTarget {
+                web_domain: None,
+                ..page("evil.example", "https")
+            },
+            false,
+        ),
+        (app("com.android.chrome", OTHER_CERT), false),
+        (app("com.example.browser", BANK_CERT), true),
+        (no_certificate, false),
+        (app("com.example.chat", "not a digest"), false),
+    ] {
+        client
+            .pin_app_binding(
+                vault.clone(),
+                "GitHub".into(),
+                target.clone(),
+                opens_any_website,
+            )
+            .await
+            .expect_err(&format!("{target:?} was allowed"));
+    }
+    // A card names no target, so there is nothing to pin.
+    client
+        .pin_app_binding(
+            vault.clone(),
+            "Visa".into(),
+            app("com.example.chat", BANK_CERT),
+            false,
+        )
+        .await
+        .unwrap_err();
+    let detail = client.item(vault, "GitHub".into()).await.unwrap();
+    assert!(
+        detail
+            .urls
+            .iter()
+            .all(|b| !b.url.starts_with("androidapp://"))
+    );
 }
 
 #[tokio::test]

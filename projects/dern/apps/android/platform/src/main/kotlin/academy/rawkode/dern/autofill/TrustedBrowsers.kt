@@ -1,7 +1,9 @@
 package academy.rawkode.dern.autofill
 
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import java.security.MessageDigest
 
@@ -164,6 +166,29 @@ object TrustedBrowsers {
         if (allowedCerts.isEmpty()) return false
         val activeCerts = apkCertSha256s(context, pkg, singleSignerOnly = true)
         return activeCerts.size == 1 && activeCerts[0] in allowedCerts
+    }
+
+    /**
+     * Whether [packageName] opens any website: it answers a web link that
+     * names no host, which an app that only opens its own links does not.
+     * Rust never lets a login be always allowed for one ([ALLOWLIST] or not),
+     * since that would pass the login to every site it shows.
+     */
+    fun opensAnyWebsite(context: Context, packageName: String?): Boolean {
+        val pkg = packageName?.takeIf { it.isNotBlank() } ?: return false
+        val link = Intent(Intent.ACTION_VIEW, Uri.fromParts("https", "", null))
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+            .setPackage(pkg)
+        val handlers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.queryIntentActivities(
+                link,
+                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.queryIntentActivities(link, PackageManager.MATCH_ALL)
+        }
+        return handlers.isNotEmpty()
     }
 
     /**

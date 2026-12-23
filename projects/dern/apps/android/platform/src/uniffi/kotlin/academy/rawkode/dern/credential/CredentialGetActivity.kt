@@ -31,6 +31,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import academy.rawkode.dern.DernApplication
 import academy.rawkode.dern.autofill.LoginIndex
 import academy.rawkode.dern.autofill.SheetScaffold
+import academy.rawkode.dern.autofill.TrustedBrowsers
 import academy.rawkode.dern.autofill.dp
 import academy.rawkode.dern.autofill.hardenSheetWindow
 import academy.rawkode.dern.autofill.infoCard
@@ -386,7 +387,12 @@ class CredentialGetActivity : FragmentActivity() {
                         appConfirmed = true
                         lifecycleScope.launch {
                             try {
-                                client.pinAppBinding(vault, itemName, callerPackage, callerCert)
+                                client.pinAppBinding(
+                                    vault,
+                                    itemName,
+                                    target,
+                                    TrustedBrowsers.opensAnyWebsite(this@CredentialGetActivity, callerPackage),
+                                )
                                 app.runtime.scheduleSync()
                                 LoginIndex.clear()
                             } catch (e: CancellationException) {

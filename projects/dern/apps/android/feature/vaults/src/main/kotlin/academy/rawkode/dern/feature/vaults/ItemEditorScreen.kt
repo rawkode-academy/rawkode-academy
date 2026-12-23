@@ -583,9 +583,10 @@ private fun UrlBindings(state: ItemEditorUiState, actions: ItemEditorActions) {
     SectionTitle(ItemEditorTexts.URLS)
     DernGroup {
         state.urls.forEachIndexed { index, binding ->
+            val app = namedApp(binding.url)
             DernRow(
-                title = binding.url,
-                subtitle = matchModeLabel(binding.mode),
+                title = app?.packageName ?: binding.url,
+                subtitle = app?.note(binding.mode) ?: matchModeLabel(binding.mode),
                 action = {
                     IconButton(onClick = { actions.removeUrl(index) }) {
                         Icon(DernIcons.Close, contentDescription = ItemEditorTexts.REMOVE_URL)

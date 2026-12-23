@@ -14,7 +14,9 @@
 //!   `androidapp://<package>` pinned with `?sha256=<64-hex>` or
 //!   `#sha256=<64-hex>`. A package name is never mapped to a website, and an
 //!   unpinned binding never matches: it is offered only behind a
-//!   confirmation that pins it.
+//!   confirmation that pins it. The user can also always allow an app a
+//!   login does not fit ([`app_pin`]), which adds such a pinned binding to
+//!   that login; a browser is never allowed this way.
 //!
 //! [`release_allowed`] applies the same rules when a secret is about to be
 //! filled, so the release check and the list the user saw cannot diverge.
@@ -23,6 +25,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub use dern_core::item::UrlMatchMode;
 use url::{Host, Url};
+
+use crate::browsers::trusted_browser;
 
 /// The scheme that names an Android app in a `url` field.
 pub const APP_SCHEME: &str = "androidapp://";
@@ -101,6 +105,52 @@ pub fn login_matches_unpinned_app(
             .primary
             .is_some_and(|url| app_matches(package, &certs, url));
     (primary || bound) && !pinned
+}
+
+/// Why an app cannot be always allowed to receive a login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinRefusal {
+    /// The target is a web page, or names no valid app package.
+    NotAnApp,
+    /// Dern cannot see the app's signing certificate, so it could not tell
+    /// the app from another that reuses its package name.
+    NoCertificate,
+    /// The app is a browser: allowing it would allow every site it shows.
+    Browser,
+}
+
+impl std::fmt::Display for PinRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotAnApp => "only an app can be always allowed",
+            Self::NoCertificate => "the app's signing certificate is not known",
+            Self::Browser => "a browser can show any website, so it cannot be always allowed",
+        })
+    }
+}
+
+impl std::error::Error for PinRefusal {}
+
+/// The binding that always allows the app `target` to receive a login:
+/// `androidapp://<package>?sha256=<cert>`, which [`login_matches`] then
+/// accepts for that app and for no other that reuses the package name.
+///
+/// A browser is refused, since the binding would let every site it shows
+/// have the login: any package on the trusted-browser table, whatever its
+/// certificate, and any app the platform reports as one
+/// (`opens_any_website`).
+pub fn app_pin(target: &AutofillTarget, opens_any_website: bool) -> Result<String, PinRefusal> {
+    let AutofillTarget::App { package, certs } = target else {
+        return Err(PinRefusal::NotAnApp);
+    };
+    if !is_valid_app_package(package) {
+        return Err(PinRefusal::NotAnApp);
+    }
+    if opens_any_website || trusted_browser(package).is_some() {
+        return Err(PinRefusal::Browser);
+    }
+    let cert = certs.first().ok_or(PinRefusal::NoCertificate)?;
+    Ok(format!("{APP_SCHEME}{package}?sha256={cert}"))
 }
 
 /// Where a new login is saved from.
@@ -714,6 +764,87 @@ mod tests {
             &[CERT_A.to_owned()],
             &pinned
         ));
+    }
+
+    #[test]
+    fn an_app_pin_fits_only_that_app_and_leaves_the_website_as_it_was() {
+        let certs = vec![CERT_A.to_uppercase()];
+        let app = |package: &str, certs: &[String]| {
+            AutofillTarget::from_request(None, None, Some(package), certs).unwrap()
+        };
+        let bank = app("com.example.bank", &certs);
+        let pin = app_pin(&bank, false).unwrap();
+        assert_eq!(
+            pin,
+            format!("androidapp://com.example.bank?sha256={CERT_A}")
+        );
+
+        let bindings = [UrlBinding {
+            url: &pin,
+            mode: Some(UrlMatchMode::Exact),
+        }];
+        let login = LoginUrls {
+            primary: Some("https://bank.example"),
+            bindings: &bindings,
+        };
+        assert_eq!(release_allowed(&login, Some(&bank), None), Ok(()));
+        assert!(login_matches(&web("bank.example"), &login));
+        for lookalike in [
+            app("com.example.bank", &["ab".repeat(32)]),
+            app("com.example.bank", &[]),
+            app("com.example.bank.evil", &certs),
+            app("com.example.other", &certs),
+        ] {
+            assert_eq!(
+                release_allowed(&login, Some(&lookalike), None),
+                Err(Refusal::ConfirmationRequired),
+                "{lookalike:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_browser_a_page_or_an_app_with_no_certificate_is_never_pinned() {
+        let certs = vec![CERT_A.to_owned()];
+        let app = |package: &str, certs: &[String]| {
+            AutofillTarget::from_request(None, None, Some(package), certs).unwrap()
+        };
+        assert_eq!(
+            app_pin(&web("bank.example"), false),
+            Err(PinRefusal::NotAnApp)
+        );
+        for package in [
+            "com.example.bank?sha256=00",
+            "com.example/bank",
+            "..",
+            "a b",
+        ] {
+            assert_eq!(
+                app_pin(&app(package, &certs), false),
+                Err(PinRefusal::NotAnApp),
+                "{package}"
+            );
+        }
+        for bad in [vec![], vec!["not a digest".to_owned()]] {
+            assert_eq!(
+                app_pin(&app("com.example.bank", &bad), false),
+                Err(PinRefusal::NoCertificate)
+            );
+        }
+        // On the table by name, whoever signed it, or a browser the
+        // platform reports.
+        let other = vec!["ab".repeat(32)];
+        for (package, certs, reported) in [
+            ("com.android.chrome", &certs, false),
+            ("com.android.chrome", &other, false),
+            ("com.example.browser", &certs, true),
+        ] {
+            assert_eq!(
+                app_pin(&app(package, certs), reported),
+                Err(PinRefusal::Browser),
+                "{package}"
+            );
+        }
     }
 
     #[test]

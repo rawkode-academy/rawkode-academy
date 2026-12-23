@@ -630,6 +630,13 @@ On checkout forms, select a saved card or an identity for contact details.
 For an unrecognised text field, use Android’s **Autofill** action and pick
 the exact field to fill after choosing or creating an item.
 
+When a login is saved for a website and an app asks for it, Dern warns you and
+offers **Allow once** or **Always allow this app**. Always allowing adds that
+app, by its name and signing certificate, to that login only. It syncs with the
+login, so it also applies on your other devices and to the members of a shared
+vault. The app is listed under **Websites and apps** on the login; remove it by
+editing the login. Browsers can only be allowed once.
+
 When you join a shared vault on Android, compare the owner's fingerprint or
 choose **Compare a code instead**. Dern then exchanges a six-digit code with
 the owner, who runs `dern contacts verify` naming your account; join only if

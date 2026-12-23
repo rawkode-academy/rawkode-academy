@@ -35,6 +35,19 @@ class FieldLabelsTest {
     }
 
     @Test
+    fun anAcceptedAppIsNamedByItsPackageAndSignature() {
+        val signature = "f0fd6c5b" + "0".repeat(56)
+        val allowed = namedApp("androidapp://com.example.chat?sha256=$signature")!!
+
+        assertEquals(NamedApp("com.example.chat", "f0fd6c5b"), allowed)
+        assertEquals("Always allowed · signature f0fd6c5b", allowed.note("exact"))
+        assertEquals("Never fill", allowed.note("never"))
+        assertEquals(NamedApp("com.example.chat", null), namedApp("androidapp://com.example.chat"))
+        assertEquals("Asks before filling this app", namedApp("androidapp://com.example.chat")!!.note("exact"))
+        assertNull(namedApp("https://example.com?sha256=$signature"))
+    }
+
+    @Test
     fun aSiteNameNeverCarriesCredentialsOrAPath() {
         assertEquals("example.com", siteName(listOf("https://www.example.com/login?next=1")))
         assertEquals("example.com:8443", siteName(listOf("https://user:secret@example.com:8443/")))

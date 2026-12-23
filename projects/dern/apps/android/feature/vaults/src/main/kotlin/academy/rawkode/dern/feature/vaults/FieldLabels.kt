@@ -67,6 +67,34 @@ internal fun orderedFields(fields: List<DetailField>, declared: List<String>): L
 /** What a URL's match [mode] means, or `null` for the usual one, which needs no words. */
 internal fun matchModeNote(mode: String): String? = if (mode == URL_MATCH_MODES.first()) null else matchModeLabel(mode)
 
+private const val ANDROID_APP_SCHEME = "androidapp://"
+private val CertificatePin = Regex("[?#&]sha256=([0-9a-f]{64})", RegexOption.IGNORE_CASE)
+
+/**
+ * An app an item names. [signature] is the start of the signing certificate
+ * it is pinned to; without one Dern asks before it fills the app.
+ */
+internal data class NamedApp(val packageName: String, val signature: String?)
+
+/** The app [url] names, or `null` when it is a web address. */
+internal fun namedApp(url: String): NamedApp? {
+    if (!url.startsWith(ANDROID_APP_SCHEME)) return null
+    val rest = url.removePrefix(ANDROID_APP_SCHEME)
+    return NamedApp(
+        packageName = rest.takeWhile { it != '?' && it != '#' },
+        signature = CertificatePin.find(rest)?.groupValues?.get(1)?.take(SHOWN_SIGNATURE)?.lowercase(),
+    )
+}
+
+private const val SHOWN_SIGNATURE = 8
+
+/** What an app's binding with the match [mode] lets it do. */
+internal fun NamedApp.note(mode: String): String = when {
+    mode == "never" -> matchModeLabel(mode)
+    signature == null -> "Asks before filling this app"
+    else -> "Always allowed · signature $signature"
+}
+
 /** What a URL's match [mode] is called on screen. */
 internal fun matchModeLabel(mode: String): String = when (mode) {
     "domain" -> "Whole website"

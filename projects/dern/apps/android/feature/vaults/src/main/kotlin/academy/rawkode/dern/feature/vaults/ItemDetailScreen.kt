@@ -701,14 +701,16 @@ private fun Websites(urls: List<UrlBindingEntry>, actions: ItemDetailActions) {
     if (listed.isEmpty()) return
     DernGroup(title = ItemDetailTexts.URLS) {
         listed.forEach { url ->
-            val app = url.url.startsWith(ANDROID_APP_SCHEME)
+            val app = namedApp(url.url)
+            val address = app?.packageName ?: url.url.shownAddress()
+            val title = url.label?.takeIf { it.isNotBlank() } ?: address
             DernRow(
-                title = url.label?.takeIf { it.isNotBlank() } ?: url.url.shownAddress(),
+                title = title,
                 subtitle = listOfNotNull(
-                    url.url.shownAddress().takeIf { !url.label.isNullOrBlank() },
-                    matchModeNote(url.mode),
+                    address.takeIf { it != title },
+                    if (app != null) app.note(url.mode) else matchModeNote(url.mode),
                 ).joinToString(" · ").ifEmpty { null },
-                leading = { RowIcon(if (app) DernIcons.PhoneLock else DernIcons.Web) },
+                leading = { RowIcon(if (app != null) DernIcons.PhoneLock else DernIcons.Web) },
                 action = { CopyButton(onCopy = { actions.copyUrl(url) }, label = ItemDetailTexts.COPY_ADDRESS) },
             )
         }
@@ -730,10 +732,8 @@ private fun rememberOpenAddress(): (String) -> Unit {
     }
 }
 
-private const val ANDROID_APP_SCHEME = "androidapp://"
-
 /** The address without what every address has. An `http` one keeps its scheme: it is worth noticing. */
-private fun String.shownAddress(): String = removePrefix("https://").removePrefix(ANDROID_APP_SCHEME).removeSuffix("/")
+private fun String.shownAddress(): String = removePrefix("https://").removeSuffix("/")
 
 @Composable
 private fun SectionView(item: ItemDetailView, section: DetailSection, state: ItemDetailUiState, actions: ItemDetailActions) {

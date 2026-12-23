@@ -525,6 +525,10 @@ fn now_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+fn cannot_allow(refusal: rules::PinRefusal) -> DernError {
+    DernError::new(refusal.to_string())
+}
+
 fn refused(refusal: Refusal) -> DernError {
     DernError::new(format!("not filled: {refusal}"))
 }
@@ -646,50 +650,44 @@ impl DernClient {
             .of_account(&did))
     }
 
-    /// Pins the login `item` in `vault` to the app `package` signed by
-    /// `cert_sha256`, after the user confirmed filling it there: adds an
-    /// `androidapp://<package>?sha256=<cert>` binding, so the login then
-    /// fits that app and no other that reuses the package name. Only a
-    /// login that names the app through an unpinned binding can be pinned;
-    /// one already pinned to it is left as it is. The write is queued like
-    /// any offline edit.
+    /// Always allows the app `target` to receive the login `item` in
+    /// `vault`, after the user chose that for the app in front of them:
+    /// adds an `androidapp://<package>?sha256=<cert>` binding to the login,
+    /// so it then fits that app and no other that reuses the package name.
+    /// The binding is part of the item: it syncs to the account's devices
+    /// and to the vault's members, and removing it from the item's
+    /// addresses takes the permission back. A login already pinned to the
+    /// app is left as it is.
+    ///
+    /// Refused for a page, for an app whose certificate is unknown, for a
+    /// card or an identity (they name no target), and for a browser, which
+    /// would pass the login to any site: one on the trusted-browser table,
+    /// or one the platform reports with `opens_any_website`. The write is
+    /// queued like any offline edit.
     pub async fn pin_app_binding(
         &self,
         vault: String,
         item: String,
-        package: String,
-        cert_sha256: String,
+        target: AutofillTarget,
+        opens_any_website: bool,
     ) -> Result<()> {
-        let package = package.trim().to_owned();
-        let pin = rules::save_target(None, None, Some(&package), Some(&cert_sha256)).url;
-        if package.is_empty() || pin.is_empty() {
-            return Err(DernError::new(
-                "pinning needs the app's package and a SHA-256 certificate digest",
-            ));
-        }
+        let targets = target.targets();
+        let [app] = targets.as_slice() else {
+            return Err(cannot_allow(rules::PinRefusal::NotAnApp));
+        };
+        let pin = rules::app_pin(app, opens_any_website).map_err(cannot_allow)?;
         let detail = self.item_detail(&vault, &item).await?;
-        let certificates = [cert_sha256];
-        let target = Target::from_request(None, None, Some(&package), &certificates);
-        if with_item_urls(&detail, |login| {
-            target
-                .as_ref()
-                .is_some_and(|target| rules::login_matches(target, login))
-        }) {
-            return Ok(());
+        if class_of(&detail.kind) != Class::Login {
+            return Err(DernError::new(format!("{} is not a login", detail.name)));
         }
-        if !with_item_urls(&detail, |login| {
-            rules::login_matches_unpinned_app(&package, &certificates, login)
-        }) {
-            return Err(DernError::new(format!(
-                "{} is not saved for {package}",
-                detail.name
-            )));
+        if with_item_urls(&detail, |login| rules::login_matches(app, login)) {
+            return Ok(());
         }
         let mut urls = detail.urls.clone();
         urls.push(UrlBindingEntry {
             url: pin,
             mode: "exact".into(),
-            label: Some(package),
+            label: Some(app.display()),
         });
         let input = RichItemInput {
             name: detail.name.clone(),

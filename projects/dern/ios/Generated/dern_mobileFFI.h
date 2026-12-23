@@ -690,7 +690,7 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_autofill_update_login(uint64_t 
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PIN_APP_BINDING
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_PIN_APP_BINDING
-uint64_t uniffi_dern_mobile_fn_method_dernclient_pin_app_binding(uint64_t ptr, RustBuffer vault, RustBuffer item, RustBuffer package, RustBuffer cert_sha256
+uint64_t uniffi_dern_mobile_fn_method_dernclient_pin_app_binding(uint64_t ptr, RustBuffer vault, RustBuffer item, RustBuffer target, int8_t opens_any_website
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_TOTP_CODE
