@@ -20,9 +20,14 @@ import kotlinx.coroutines.CancellationException
 class FieldSecrecy(
     private val declaredSecretFields: suspend (vault: String, kind: String) -> List<String>,
     private val isSecretField: suspend (kind: String, key: String) -> Boolean,
+    private val isSecretCustomField: suspend (kind: String, fieldKind: String) -> Boolean,
 ) {
     /** Over the repository's Rust calls. */
-    constructor(repository: DernRepository) : this(repository::secretFields, repository::isSecretField)
+    constructor(repository: DernRepository) : this(
+        repository::secretFields,
+        repository::isSecretField,
+        repository::isSecretCustomField,
+    )
 
     /** The keys of [item]'s fields that are secret. */
     suspend fun secretKeys(item: ItemDetail): Set<String> {
@@ -47,9 +52,16 @@ class FieldSecrecy(
         return keys.filterTo(LinkedHashSet()) { it in declared || ruledSecret(kind, it) }
     }
 
+    /** The kinds of [item]'s custom fields, such as `concealed`, whose values are masked. */
+    suspend fun secretCustomKinds(item: ItemDetail): Set<String> =
+        item.sections.flatMap { it.fields }.mapTo(LinkedHashSet()) { it.kind }
+            .filterTo(LinkedHashSet()) { fieldKind -> orSecret { isSecretCustomField(item.kind, fieldKind) } }
+
     /** Rust's rule for [key]; a field Rust cannot answer for is secret. */
-    private suspend fun ruledSecret(kind: String, key: String): Boolean = try {
-        isSecretField(kind, key)
+    private suspend fun ruledSecret(kind: String, key: String): Boolean = orSecret { isSecretField(kind, key) }
+
+    private suspend fun orSecret(rule: suspend () -> Boolean): Boolean = try {
+        rule()
     } catch (e: CancellationException) {
         throw e
     } catch (_: DernFailure) {

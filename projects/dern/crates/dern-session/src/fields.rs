@@ -3,10 +3,16 @@
 //! The classification defaults to secret: a field is shown in clear and
 //! copied as public only when its key is on a short allowlist of
 //! descriptive keys, for every type or for its own type, and nothing else
-//! says it is secret. A field the type marks secret, a derived field (which can interpolate secrets, such as
-//! `#Database.url`), every value of an open type such as `#Env` and every
-//! custom field are secret whatever their key. A passkey's private key is
-//! never revealed at all.
+//! says it is secret. A field the type marks secret, a derived field (which
+//! can interpolate secrets, such as `#Database.url`) and every value of an
+//! open type such as `#Env` are secret whatever their key. A passkey's
+//! private key is never revealed at all.
+//!
+//! A custom field is shown in clear only when its own kind is descriptive,
+//! such as text or a date: see [`is_secret_custom_field`]. Its label is
+//! never asked, and it is always copied as a secret.
+
+use dern_core::item::CustomFieldKind;
 
 /// The item type that holds environment variables, every value of which is
 /// secret.
@@ -142,6 +148,30 @@ pub fn is_secret_field(kind: &str, key: &str, specification: FieldSpecification)
         FieldSpecification::Declared { .. } | FieldSpecification::Unknown => {
             !(is_non_secret_key(key) || is_non_secret_field(kind, key))
         }
+    }
+}
+
+/// Whether a custom field of kind `field` on an item of type `kind` is
+/// masked until revealed. Whoever can edit the item chooses the kind, so a
+/// plain kind says the field was not marked secret, not that it holds none:
+/// copying one still goes through [`FieldSpecification::Open`], as a secret.
+/// A web address can hold a password, so it stays masked.
+#[must_use]
+pub fn is_secret_custom_field(kind: &str, field: CustomFieldKind) -> bool {
+    if kind == ENV_KIND {
+        return true;
+    }
+    match field {
+        CustomFieldKind::Text
+        | CustomFieldKind::Email
+        | CustomFieldKind::Date
+        | CustomFieldKind::MonthYear
+        | CustomFieldKind::Phone
+        | CustomFieldKind::Address => false,
+        CustomFieldKind::Concealed
+        | CustomFieldKind::Totp
+        | CustomFieldKind::Url
+        | CustomFieldKind::Reference => true,
     }
 }
 
@@ -319,6 +349,29 @@ mod tests {
             "username",
             FieldSpecification::Open
         ));
+    }
+
+    #[test]
+    fn only_descriptive_custom_fields_are_shown() {
+        for field in [
+            CustomFieldKind::Text,
+            CustomFieldKind::Email,
+            CustomFieldKind::Date,
+            CustomFieldKind::MonthYear,
+            CustomFieldKind::Phone,
+            CustomFieldKind::Address,
+        ] {
+            assert!(!is_secret_custom_field("#Login", field), "{field:?}");
+            assert!(is_secret_custom_field("#Env", field), "#Env {field:?}");
+        }
+        for field in [
+            CustomFieldKind::Concealed,
+            CustomFieldKind::Totp,
+            CustomFieldKind::Url,
+            CustomFieldKind::Reference,
+        ] {
+            assert!(is_secret_custom_field("#Login", field), "{field:?}");
+        }
     }
 
     #[test]

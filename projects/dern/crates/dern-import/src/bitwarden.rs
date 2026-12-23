@@ -693,7 +693,7 @@ fn apply_bw_identity(
         (
             "License Number",
             ident.license_number.as_deref(),
-            CustomFieldKind::Text,
+            CustomFieldKind::Concealed,
         ),
     ] {
         if let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) {
@@ -842,7 +842,8 @@ pub fn import_bitwarden_csv(csv_data: &str) -> Result<ImportBatch> {
                         cf.push(CustomField {
                             label: label.to_owned(),
                             value: val.to_owned(),
-                            kind: CustomFieldKind::Text,
+                            // The CSV does not say which fields were hidden.
+                            kind: CustomFieldKind::Concealed,
                         });
                     }
                 }
