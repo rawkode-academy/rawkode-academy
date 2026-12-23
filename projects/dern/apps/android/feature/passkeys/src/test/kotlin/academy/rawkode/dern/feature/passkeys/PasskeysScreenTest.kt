@@ -26,6 +26,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
@@ -139,7 +140,7 @@ class PasskeysScreenTest {
     }
 
     private fun openExportReauthentication() {
-        compose.onNodeWithTag(PasskeysTags.EXPORT).performClick()
+        clickRow(PasskeysTags.EXPORT)
         compose.onNodeWithText(EXPORT_CONSEQUENCES.first()).assertExists()
         compose.onNodeWithText("Continue").assertIsNotEnabled()
         compose.onNodeWithText(RISK_ACKNOWLEDGEMENT_LABEL).performClick()
@@ -147,9 +148,14 @@ class PasskeysScreenTest {
         awaitDialog("asked to re-authenticate the export") { it is PasskeysDialog.ReauthenticateExport }
     }
 
+    private fun clickRow(tag: String) {
+        compose.onNodeWithTag(PasskeysTags.LIST).performScrollToNode(hasTestTag(tag))
+        compose.onNodeWithTag(tag).performClick()
+    }
+
     @Test
     fun theExportCannotContinueUntilTheRiskBoxIsTicked() {
-        compose.onNodeWithTag(PasskeysTags.EXPORT).performClick()
+        clickRow(PasskeysTags.EXPORT)
         compose.onNodeWithText("Continue").assertIsNotEnabled().performClick()
         compose.waitForIdle()
 
@@ -213,7 +219,7 @@ class PasskeysScreenTest {
 
     @Test
     fun thePasteFieldIsAMultiLineSecretFieldTheKeyboardCannotLearn() {
-        compose.onNodeWithTag(PasskeysTags.IMPORT).performClick()
+        clickRow(PasskeysTags.IMPORT)
         compose.onNodeWithText("Import passkeys").assertExists()
 
         val field = secretField()

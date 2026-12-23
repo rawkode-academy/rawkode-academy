@@ -12,11 +12,12 @@ import academy.rawkode.dern.core.SshKeyCheck
 import academy.rawkode.dern.core.TotpCode
 import academy.rawkode.dern.data.ContactPicker
 import academy.rawkode.dern.data.DernRepository
-import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.data.DocumentIo
+import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.data.FieldSecrecy
 import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.SensitiveClipboard
+import androidx.compose.ui.graphics.ImageBitmap
 
 /**
  * What the item detail reads and changes: a narrow view of
@@ -155,6 +156,7 @@ class RepositoryItemDetailSource(private val repository: DernRepository) : ItemD
  *   and an attachment download is abandoned (its document deleted).
  * @property contactPicker the system contact picker, for "Sync from system contact".
  * @property contactCardLinks where the default contact card is kept.
+ * @property websiteIcon the item's website icon, `null` while icons are off.
  */
 class ItemDetailDependencies(
     val source: ItemDetailSource,
@@ -163,6 +165,7 @@ class ItemDetailDependencies(
     val lock: LockController,
     val contactPicker: ContactPicker,
     val contactCardLinks: ContactCardLinkStore,
+    val websiteIcon: (suspend (vault: String, itemId: String) -> ImageBitmap?)? = null,
 )
 
 /** Where the item detail leads. Route keys only. */

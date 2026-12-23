@@ -2,6 +2,12 @@ package academy.rawkode.dern.settings
 
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.data.LockController
+import academy.rawkode.dern.ui.components.ChoiceRow
+import academy.rawkode.dern.ui.components.DernGroup
+import academy.rawkode.dern.ui.components.SectionHeader
+import academy.rawkode.dern.ui.components.SwitchRow
+import academy.rawkode.dern.ui.icons.DernIcons
+import academy.rawkode.dern.ui.icons.ItemIcon
 import academy.rawkode.dern.ui.theme.DernAppearance
 import academy.rawkode.dern.ui.theme.DernTheme
 import academy.rawkode.dern.ui.theme.DernThemeMode
@@ -9,25 +15,27 @@ import academy.rawkode.dern.ui.theme.DernThemePresets
 import academy.rawkode.dern.ui.theme.ThemePresetId
 import academy.rawkode.dern.ui.window.LocalSnackbarHostState
 import android.os.Build
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Switch
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -35,8 +43,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -169,14 +177,15 @@ fun AppearanceScreen(dependencies: SettingsDependencies) {
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         Section("Colour mode") {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (mode in DernThemeMode.entries) {
-                    FilterChip(
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                DernThemeMode.entries.forEachIndexed { index, mode ->
+                    SegmentedButton(
                         selected = appearance.mode == mode,
                         onClick = { viewModel.setMode(mode) },
+                        shape = SegmentedButtonDefaults.itemShape(index, DernThemeMode.entries.size),
                         label = { Text(mode.label) },
                     )
                 }
@@ -184,22 +193,19 @@ fun AppearanceScreen(dependencies: SettingsDependencies) {
         }
 
         Section("Theme") {
-            Column {
+            DernGroup {
                 for (preset in ThemePresetId.entries) {
                     val subtitle = if (preset == ThemePresetId.MaterialYou && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
                         "Needs Android 12 or later: uses the Dern palette here"
                     } else {
                         preset.subtitle
                     }
-                    ListItem(
-                        modifier = Modifier.selectable(
-                            selected = appearance.preset == preset,
-                            role = Role.RadioButton,
-                            onClick = { viewModel.setPreset(preset) },
-                        ),
-                        leadingContent = { RadioButton(selected = appearance.preset == preset, onClick = null) },
-                        headlineContent = { Text(preset.label) },
-                        supportingContent = { Text(subtitle) },
+                    ChoiceRow(
+                        title = preset.label,
+                        subtitle = subtitle,
+                        selected = appearance.preset == preset,
+                        onSelect = { viewModel.setPreset(preset) },
+                        trailing = { PresetSwatch(DernAppearance(mode = appearance.mode, preset = preset)) },
                     )
                 }
             }
@@ -221,31 +227,36 @@ fun AppearanceScreen(dependencies: SettingsDependencies) {
             }
         }
 
-        Section("Icons and logos") {
+        Section("Icons") {
             val enabled = state.websiteIcons
-            ListItem(
-                modifier = Modifier
-                    .testTag(AppearanceTags.WEBSITE_ICONS)
-                    .toggleable(
-                        value = enabled == true,
-                        enabled = enabled != null && !state.savingWebsiteIcons,
-                        role = Role.Switch,
-                        onValueChange = viewModel::setWebsiteIcons,
-                    ),
-                headlineContent = { Text("Website icons") },
-                supportingContent = { Text(WEBSITE_ICONS_DISCLOSURE) },
-                trailingContent = {
-                    Switch(
-                        checked = enabled == true,
-                        onCheckedChange = null,
-                        enabled = enabled != null && !state.savingWebsiteIcons,
-                    )
-                },
-            )
+            DernGroup {
+                SwitchRow(
+                    title = "Website icons",
+                    subtitle = WEBSITE_ICONS_DISCLOSURE,
+                    checked = enabled == true,
+                    enabled = enabled != null && !state.savingWebsiteIcons,
+                    onCheckedChange = viewModel::setWebsiteIcons,
+                    icon = DernIcons.Web,
+                    modifier = Modifier.testTag(AppearanceTags.WEBSITE_ICONS),
+                )
+            }
         }
 
-        Section("Live preview") {
+        Section("Preview") {
             LivePreview(appearance)
+        }
+    }
+}
+
+/** The main colours of [appearance], in its own theme. */
+@Composable
+private fun PresetSwatch(appearance: DernAppearance) {
+    DernTheme(appearance) {
+        val scheme = MaterialTheme.colorScheme
+        Row(horizontalArrangement = Arrangement.spacedBy((-6).dp)) {
+            for (color in listOf(scheme.primary, scheme.secondaryContainer, scheme.tertiary)) {
+                Box(Modifier.size(20.dp).clip(CircleShape).background(color))
+            }
         }
     }
 }
@@ -256,8 +267,13 @@ private fun LivePreview(appearance: DernAppearance) {
     DernTheme(appearance) {
         Card(Modifier.fillMaxWidth().testTag(AppearanceTags.PREVIEW)) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Example login", style = MaterialTheme.typography.titleMedium)
-                Text("someone@example.com", style = MaterialTheme.typography.bodyMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    ItemIcon("Example login")
+                    Column {
+                        Text("Example login", style = MaterialTheme.typography.titleMedium)
+                        Text("someone@example.com", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Button(onClick = {}) { Text("Open") }
                     AssistChip(onClick = {}, label = { Text("Strong") })
@@ -269,8 +285,8 @@ private fun LivePreview(appearance: DernAppearance) {
 
 @Composable
 internal fun Section(title: String, content: @Composable () -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        SectionHeader(title)
         content()
     }
 }

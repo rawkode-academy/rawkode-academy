@@ -1,21 +1,27 @@
 package academy.rawkode.dern.feature.vaults
 
+import academy.rawkode.dern.ui.components.DernRow
+import academy.rawkode.dern.ui.components.GroupGap
+import academy.rawkode.dern.ui.components.GroupPanel
+import academy.rawkode.dern.ui.components.SectionHeader
+import academy.rawkode.dern.ui.components.groupShape
+import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.text.DernTextField
 import academy.rawkode.dern.ui.text.SecretTextField
 import academy.rawkode.dern.ui.text.rememberSecretFieldState
 import academy.rawkode.dern.ui.window.ConfirmDialog
 import academy.rawkode.dern.ui.window.DernBottomSheet
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -26,8 +32,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import java.time.Instant
@@ -86,21 +92,24 @@ object ItemSheetTexts {
 internal fun ItemHistorySheet(history: HistoryState, actions: ItemDetailActions) {
     DernBottomSheet(onDismissRequest = actions::closeHistory) {
         Column(Modifier.padding(horizontal = 16.dp).testTag(ItemSheetTexts.HISTORY_TAG)) {
-            Text(ItemSheetTexts.HISTORY_TITLE, style = MaterialTheme.typography.titleLarge)
+            Text(ItemSheetTexts.HISTORY_TITLE, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 12.dp))
             if (history.loading) LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 8.dp))
             if (!history.loading && history.versions.isEmpty()) {
                 Text(ItemSheetTexts.NO_HISTORY, modifier = Modifier.padding(vertical = 8.dp))
             }
-            LazyColumn {
-                items(history.versions, key = { it.version.toString() }) { version ->
+            LazyColumn(
+                contentPadding = PaddingValues(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(GroupGap),
+            ) {
+                itemsIndexed(history.versions, key = { _, it -> it.version.toString() }) { index, version ->
                     VersionRow(
                         version = version,
+                        shape = groupShape(index, history.versions.size),
                         current = version == history.versions.firstOrNull(),
                         expanded = history.expanded == version.version,
                         diff = history.diffs[version.version],
                         actions = actions,
                     )
-                    HorizontalDivider()
                 }
             }
         }
@@ -119,32 +128,36 @@ internal fun ItemHistorySheet(history: HistoryState, actions: ItemDetailActions)
 @Composable
 private fun VersionRow(
     version: HistoryVersion,
+    shape: Shape,
     current: Boolean,
     expanded: Boolean,
     diff: List<DiffRow>?,
     actions: ItemDetailActions,
 ) {
-    Column(Modifier.fillMaxWidth().clickable { actions.toggleVersion(version) }.padding(vertical = 8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(ItemSheetTexts.versionTitle(version), style = MaterialTheme.typography.bodyLarge)
+    DernRow(
+        title = ItemSheetTexts.versionTitle(version),
+        subtitle = listOfNotNull(
+            ItemSheetTexts.date(version.updatedAt),
+            ItemSheetTexts.CURRENT.takeIf { current },
+        ).joinToString(" · "),
+        shape = shape,
+        onClick = { actions.toggleVersion(version) },
+        action = if (current) {
+            null
+        } else {
+            { TextButton(onClick = { actions.requestRestore(version) }) { Text(ItemSheetTexts.RESTORE) } }
+        },
+    )
+    if (!expanded) return
+    GroupPanel {
+        when {
+            version.previous == null -> Text(ItemSheetTexts.FIRST_VERSION, style = MaterialTheme.typography.bodyMedium)
+            diff == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
+            else -> diff.forEach { row ->
                 Text(
-                    listOfNotNull(
-                        ItemSheetTexts.date(version.updatedAt),
-                        ItemSheetTexts.CURRENT.takeIf { current },
-                    ).joinToString(" · "),
-                    style = MaterialTheme.typography.labelSmall,
+                    "${fieldLabel(row.key)}: ${ItemSheetTexts.change(row)}",
+                    style = MaterialTheme.typography.bodyMedium,
                 )
-            }
-            if (!current) TextButton(onClick = { actions.requestRestore(version) }) { Text(ItemSheetTexts.RESTORE) }
-        }
-        if (expanded) {
-            when {
-                version.previous == null -> Text(ItemSheetTexts.FIRST_VERSION, style = MaterialTheme.typography.bodySmall)
-                diff == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                else -> diff.forEach { row ->
-                    Text("${row.key}: ${ItemSheetTexts.change(row)}", style = MaterialTheme.typography.bodySmall)
-                }
             }
         }
     }
@@ -162,14 +175,15 @@ internal fun AddAttachmentSheet(actions: ItemDetailActions) {
     val contents = rememberSecretFieldState()
     DernBottomSheet(onDismissRequest = actions::closeAddAttachment) {
         Column(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(ItemSheetTexts.ADD_TITLE, style = MaterialTheme.typography.titleLarge)
             Button(onClick = actions::attachFile, modifier = Modifier.fillMaxWidth()) {
-                Text(ItemSheetTexts.CHOOSE_FILE)
+                Icon(DernIcons.Attachment, contentDescription = null, modifier = Modifier.size(18.dp))
+                Text(ItemSheetTexts.CHOOSE_FILE, modifier = Modifier.padding(start = 8.dp))
             }
-            Heading(ItemSheetTexts.OR_TEXT)
+            SectionHeader(ItemSheetTexts.OR_TEXT)
             DernTextField(
                 value = filename,
                 onValueChange = { filename = it },

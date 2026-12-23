@@ -1,27 +1,35 @@
 package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.data.DernFailure
-import academy.rawkode.dern.ui.icons.ItemIcon
+import academy.rawkode.dern.ui.components.EmptyState
+import academy.rawkode.dern.ui.components.GroupGap
+import academy.rawkode.dern.ui.components.ScreenBar
+import academy.rawkode.dern.ui.components.SectionHeader
+import academy.rawkode.dern.ui.components.groupShape
+import academy.rawkode.dern.ui.icons.DernIcons
+import academy.rawkode.dern.ui.icons.monogram
 import academy.rawkode.dern.ui.window.ConfirmDialog
 import academy.rawkode.dern.ui.window.LocalSnackbarHostState
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -29,12 +37,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.flow.Flow
@@ -101,58 +110,45 @@ fun VaultItemsScreen(
     onConfirmPurge: () -> Unit,
     onDismissPurge: () -> Unit,
     modifier: Modifier = Modifier,
-    websiteIcon: (suspend (vault: String, itemId: String) -> ImageBitmap?)? = null,
+    websiteIcon: WebsiteIconLoader? = null,
 ) {
-    Column(modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                state.title,
-                style = MaterialTheme.typography.titleLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            if (state.vault != null && state.canAddItems) {
-                TextButton(onClick = onNewItem) {
-                    Icon(Icons.Filled.Add, contentDescription = null)
-                    Text(VaultItemsTexts.NEW_ITEM)
+    Box(modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize()) {
+            ScreenBar(state.title)
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ItemFilter.entries.forEach { filter ->
+                    FilterChip(
+                        selected = state.filter == filter,
+                        onClick = { onFilter(filter) },
+                        label = { Text(filter.label) },
+                        leadingIcon = {
+                            Icon(
+                                filter.icon,
+                                contentDescription = null,
+                                modifier = Modifier.size(FilterChipDefaults.IconSize),
+                            )
+                        },
+                    )
                 }
             }
-        }
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            ItemFilter.entries.forEach { filter ->
-                FilterChip(
-                    selected = state.filter == filter,
-                    onClick = { onFilter(filter) },
-                    label = { Text(filter.label) },
-                )
+            Box(Modifier.fillMaxWidth().height(4.dp)) {
+                if (state.loading || state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             }
+            if (!state.loading && state.rows.isEmpty()) {
+                EmptyState(icon = state.filter.icon, title = VaultItemsTexts.EMPTY, text = state.filter.emptyText)
+            }
+            ItemList(state, onOpen, onRestore, onRequestPurge, websiteIcon)
         }
-        if (state.loading || state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (!state.loading && state.rows.isEmpty()) {
-            Text(
-                VaultItemsTexts.EMPTY,
-                style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.padding(16.dp),
+        if (state.vault != null && state.canAddItems) {
+            ExtendedFloatingActionButton(
+                onClick = onNewItem,
+                icon = { Icon(DernIcons.Add, contentDescription = null) },
+                text = { Text(VaultItemsTexts.NEW_ITEM) },
+                modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
             )
-        }
-        LazyColumn(Modifier.fillMaxSize().testTag(VaultItemsTexts.LIST_TAG)) {
-            items(state.rows, key = { "${it.vault}\u0000${it.itemId}" }) { row ->
-                ItemRowView(
-                    row = row,
-                    busy = state.busy,
-                    onOpen = onOpen,
-                    onRestore = onRestore,
-                    onRequestPurge = onRequestPurge,
-                    websiteIcon = websiteIcon,
-                )
-            }
         }
     }
     state.purgeCandidate?.let { row ->
@@ -167,50 +163,91 @@ fun VaultItemsScreen(
     }
 }
 
+/** From this many rows, a list is split up by first letter. */
+private const val LETTER_HEADERS_FROM = 12
+
+@Composable
+private fun ItemList(
+    state: VaultItemsUiState,
+    onOpen: (ItemRow) -> Unit,
+    onRestore: (ItemRow) -> Unit,
+    onRequestPurge: (ItemRow) -> Unit,
+    websiteIcon: WebsiteIconLoader?,
+) {
+    val sections = remember(state.rows) {
+        if (state.rows.size < LETTER_HEADERS_FROM) {
+            listOf(null to state.rows)
+        } else {
+            state.rows.groupBy { row -> monogram(row.name).takeIf { it.first().isLetter() } ?: "#" }.toList()
+        }
+    }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().testTag(VaultItemsTexts.LIST_TAG),
+        // Room for the New item button under the last row.
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
+        verticalArrangement = Arrangement.spacedBy(GroupGap),
+    ) {
+        for ((letter, rows) in sections) {
+            if (letter != null) {
+                item(key = "letter\u0000$letter") { SectionHeader(letter, Modifier.padding(top = 8.dp)) }
+            }
+            itemsIndexed(rows, key = { _, it -> "${it.vault}\u0000${it.itemId}" }) { index, row ->
+                ItemRowView(row, groupShape(index, rows.size), state.busy, onOpen, onRestore, onRequestPurge, websiteIcon)
+            }
+        }
+    }
+}
+
 @Composable
 private fun ItemRowView(
     row: ItemRow,
+    shape: Shape,
     busy: Boolean,
     onOpen: (ItemRow) -> Unit,
     onRestore: (ItemRow) -> Unit,
     onRequestPurge: (ItemRow) -> Unit,
-    websiteIcon: (suspend (vault: String, itemId: String) -> ImageBitmap?)?,
+    websiteIcon: WebsiteIconLoader?,
 ) {
-    val details = listOfNotNull(
-        row.kind.removePrefix("#"),
-        row.vaultName,
-        "Needs rotation".takeIf { row.needsRotation },
-    ).joinToString(" · ")
-    ListItem(
-        modifier = if (row.trashed) Modifier else Modifier.clickable { onOpen(row) },
-        leadingContent = {
-            ItemIcon(
-                title = row.name,
-                iconKey = row.vault to row.itemId,
-                loadIcon = websiteIcon?.let { load -> { load(row.vault, row.itemId) } },
-            )
-        },
-        headlineContent = { Text(row.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        supportingContent = {
-            Column {
-                Text(details, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (row.trashed) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = { onRestore(row) }, enabled = !busy) { Text(VaultItemsTexts.RESTORE) }
-                        TextButton(onClick = { onRequestPurge(row) }, enabled = !busy) {
-                            Text(VaultItemsTexts.DELETE_PERMANENTLY, color = MaterialTheme.colorScheme.error)
-                        }
+    ItemListRow(
+        vault = row.vault,
+        itemId = row.itemId,
+        name = row.name,
+        kind = row.kind,
+        subtitle = itemSubtitle(row.kind, row.site, row.vaultName, "Needs rotation".takeIf { row.needsRotation }),
+        websiteIcon = websiteIcon,
+        shape = shape,
+        favorite = row.favorite && !row.trashed,
+        onClick = if (row.trashed) null else ({ onOpen(row) }),
+        below = if (row.trashed) {
+            {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { onRestore(row) }, enabled = !busy) { Text(VaultItemsTexts.RESTORE) }
+                    TextButton(onClick = { onRequestPurge(row) }, enabled = !busy) {
+                        Text(VaultItemsTexts.DELETE_PERMANENTLY, color = MaterialTheme.colorScheme.error)
                     }
                 }
             }
-        },
-        trailingContent = if (row.favorite && !row.trashed) {
-            { Icon(Icons.Filled.Star, contentDescription = "Favourite") }
         } else {
             null
         },
     )
 }
+
+private val ItemFilter.icon: ImageVector
+    get() = when (this) {
+        ItemFilter.Active -> DernIcons.AllItems
+        ItemFilter.Favourites -> DernIcons.Star
+        ItemFilter.Archived -> DernIcons.Archive
+        ItemFilter.Trash -> DernIcons.Delete
+    }
+
+private val ItemFilter.emptyText: String
+    get() = when (this) {
+        ItemFilter.Active -> "Items you add show up here."
+        ItemFilter.Favourites -> "Star an item to find it here."
+        ItemFilter.Archived -> "Archive an item to keep it without seeing it every day."
+        ItemFilter.Trash -> "Items you delete wait here until you delete them for good."
+    }
 
 /**
  * Shows [effect]'s messages and failures in the shell's snackbar host and

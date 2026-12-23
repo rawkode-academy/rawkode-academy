@@ -1,7 +1,9 @@
 package academy.rawkode.dern.watchtower
 
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -32,20 +34,26 @@ class WatchtowerScreenTest {
         compose.onNodeWithTag(WatchtowerTags.SCREEN).performScrollToNode(hasText(text))
     }
 
+    /** The part of the list with [tag], scrolled to. */
+    private fun option(tag: String): SemanticsNodeInteraction {
+        compose.onNodeWithTag(WatchtowerTags.SCREEN).performScrollToNode(hasTestTag(tag))
+        return compose.onNodeWithTag(tag)
+    }
+
     @Test
     fun theBreachCheckIsOffByDefaultAndShowsWhatItSends() {
         val audits = FakeWatchtowerAudits(emptyList())
         show(audits)
 
-        compose.onNodeWithTag(WatchtowerTags.BREACH_CHECK).assertIsOff()
+        option(WatchtowerTags.BREACH_CHECK).assertIsOff()
         compose.onNodeWithText(BREACH_CHECK_DISCLOSURE).assertExists()
         assertEquals(true, BREACH_CHECK_DISCLOSURE.contains("first 5 characters"))
         assertEquals(true, BREACH_CHECK_DISCLOSURE.contains("IP address"))
 
-        compose.onNodeWithTag(WatchtowerTags.BREACH_CHECK).performClick()
+        option(WatchtowerTags.BREACH_CHECK).performClick()
         compose.waitForIdle()
 
-        compose.onNodeWithTag(WatchtowerTags.BREACH_CHECK).assertIsOn()
+        option(WatchtowerTags.BREACH_CHECK).assertIsOn()
         assertEquals(true, audits.storedChoice)
     }
 
@@ -54,7 +62,7 @@ class WatchtowerScreenTest {
         val audits = FakeWatchtowerAudits(emptyList()).apply { storedChoice = true }
         show(audits)
 
-        compose.onNodeWithTag(WatchtowerTags.BREACH_CHECK).assertIsOn()
+        option(WatchtowerTags.BREACH_CHECK).assertIsOn()
     }
 
     @Test
@@ -62,21 +70,21 @@ class WatchtowerScreenTest {
         val audits = FakeWatchtowerAudits(emptyList())
         show(audits)
 
-        compose.onNodeWithTag(WatchtowerTags.INCLUDE_ARCHIVED).performClick()
-        compose.onNodeWithTag(WatchtowerTags.RUN).performClick()
+        option(WatchtowerTags.INCLUDE_ARCHIVED).performClick()
+        option(WatchtowerTags.RUN).performClick()
         compose.waitForIdle()
 
         assertEquals("run:includeArchived=true", audits.calls.last())
-        compose.onNodeWithTag(WatchtowerTags.SCORE).assertExists()
+        option(WatchtowerTags.SCORE).assertExists()
     }
 
     @Test
     fun openItemHandsOverTheFindingsItem() {
         val audits = FakeWatchtowerAudits(listOf(finding("weak"), finding("session", item = null)))
         show(audits)
-        compose.onNodeWithTag(WatchtowerTags.RUN).performClick()
+        option(WatchtowerTags.RUN).performClick()
         compose.waitForIdle()
-        scrollTo("Weak password weak")
+        scrollTo("Open item")
 
         compose.onNodeWithText("Open item").performClick()
 
@@ -87,7 +95,7 @@ class WatchtowerScreenTest {
     fun dismissingReRunsTheAuditAndRestoreBringsItBack() {
         val audits = FakeWatchtowerAudits(listOf(finding("weak")))
         show(audits)
-        compose.onNodeWithTag(WatchtowerTags.RUN).performClick()
+        option(WatchtowerTags.RUN).performClick()
         compose.waitForIdle()
         scrollTo("Dismiss")
         audits.calls.clear()

@@ -2,25 +2,24 @@ package academy.rawkode.dern.root
 
 import academy.rawkode.dern.data.DernFailure
 import academy.rawkode.dern.settings.AccountSecurityScreen
-import academy.rawkode.dern.signin.PendingSignInCard
 import academy.rawkode.dern.settings.AppearanceScreen
 import academy.rawkode.dern.settings.SettingsDependencies
 import academy.rawkode.dern.settings.SettingsHubScreen
+import academy.rawkode.dern.settings.SettingsPane
+import academy.rawkode.dern.signin.PendingSignInCard
+import academy.rawkode.dern.ui.components.LocalShellBars
+import academy.rawkode.dern.ui.components.ScreenBar
+import academy.rawkode.dern.ui.components.ShellBars
+import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.navigation.DernRoute
 import academy.rawkode.dern.ui.navigation.DernTab
 import academy.rawkode.dern.ui.navigation.LocalLeaveGuards
 import academy.rawkode.dern.ui.window.LocalSnackbarHostState
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -42,12 +41,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.NavEntry
 import androidx.navigation3.ui.NavDisplay
-import androidx.compose.foundation.layout.Row
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -73,8 +72,9 @@ data class ShellActions(
 
 /**
  * The unlocked app's frame: the tabs (a bottom bar on phones, a rail on
- * wide screens), the app bar with Back, "Sync N" and Refresh (over [sync],
- * on every tab) and Lock, the [banner] slot (the
+ * wide screens), the app bar with Back, the title and actions of the screen
+ * shown ([ScreenBar]), "Sync N" and, on a tab's first screen, Refresh (both
+ * over [sync]) and Lock, the [banner] slot (the
  * clipboard countdown), the session-expired banner, the [pendingSignIn]
  * slot, the snackbar host, and the session back stack drawn by
  * [routeContent].
@@ -116,6 +116,7 @@ internal fun UnlockedShell(
             session.notice = null
         }
     }
+    val bars = remember(session) { ShellBars() }
     val currentTab = DernTab.of(session.backStack.firstOrNull())
     NavigationSuiteScaffold(
         modifier = Modifier.testTag(RootTags.UNLOCKED),
@@ -133,18 +134,27 @@ internal fun UnlockedShell(
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = { Text(currentTab?.label ?: "Dern") },
+                    title = {
+                        Text(
+                            bars.current?.title ?: session.backStack.lastOrNull()?.title.orEmpty(),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
                     navigationIcon = {
                         if (session.backStack.size > 1) {
                             IconButton(onClick = { session.leaveGuards.leave { session.back() } }) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = BACK_ACTION_LABEL)
+                                Icon(DernIcons.Back, contentDescription = BACK_ACTION_LABEL)
                             }
                         }
                     },
                     actions = {
-                        if (syncModel != null) ShellSyncActions(syncModel)
-                        IconButton(onClick = onLock) {
-                            Icon(Icons.Filled.Lock, contentDescription = LOCK_ACTION_LABEL)
+                        bars.current?.actions?.invoke(this)
+                        if (bars.current?.task != true) {
+                            if (syncModel != null) ShellSyncActions(syncModel, refresh = session.backStack.size <= 1)
+                            IconButton(onClick = onLock) {
+                                Icon(DernIcons.Lock, contentDescription = LOCK_ACTION_LABEL)
+                            }
                         }
                     },
                 )
@@ -160,6 +170,7 @@ internal fun UnlockedShell(
                 CompositionLocalProvider(
                     LocalSnackbarHostState provides snackbars,
                     LocalLeaveGuards provides session.leaveGuards,
+                    LocalShellBars provides bars,
                 ) {
                     NavDisplay(
                         backStack = session.backStack,
@@ -231,12 +242,22 @@ internal fun SessionRouteScreen(
     }
 }
 
+/** The app bar's title until the screen gives its own with [ScreenBar]. */
+private val DernRoute.title: String
+    get() = DernTab.of(this)?.label ?: SettingsPane.of(this)?.title ?: when (this) {
+        DernRoute.Import -> "Import"
+        DernRoute.Backup -> "Encrypted backup"
+        DernRoute.PlaintextExport -> "Unencrypted export"
+        DernRoute.PdsPurge -> "Delete Dern data"
+        else -> ""
+    }
+
 private val DernTab.icon: ImageVector
     get() = when (this) {
-        DernTab.Vaults -> Icons.Filled.Home
-        DernTab.Watchtower -> Icons.Filled.Warning
-        DernTab.Generator -> Icons.Filled.Build
-        DernTab.Settings -> Icons.Filled.Settings
+        DernTab.Vaults -> DernIcons.Home
+        DernTab.Watchtower -> DernIcons.Shield
+        DernTab.Generator -> DernIcons.Password
+        DernTab.Settings -> DernIcons.Settings
     }
 
 /**

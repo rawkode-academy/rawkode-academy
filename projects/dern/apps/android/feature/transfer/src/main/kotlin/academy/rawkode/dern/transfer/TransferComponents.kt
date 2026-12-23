@@ -1,20 +1,25 @@
 package academy.rawkode.dern.transfer
 
 import academy.rawkode.dern.security.SecretInput
+import academy.rawkode.dern.ui.components.Callout
+import academy.rawkode.dern.ui.components.CalloutTone
+import academy.rawkode.dern.ui.components.DernGroup
+import academy.rawkode.dern.ui.components.GroupPanel
+import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.reauthentication.ReauthenticationDialog
 import academy.rawkode.dern.ui.window.DernDropdownMenu
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -43,7 +48,7 @@ internal fun TransferPage(modifier: Modifier = Modifier, content: @Composable Co
     )
 }
 
-/** A titled card with [content]. */
+/** A titled panel with [content]. */
 @Composable
 internal fun TransferSection(
     title: String,
@@ -51,18 +56,23 @@ internal fun TransferSection(
     description: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Card(modifier = modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            if (description != null) {
-                Text(description, style = MaterialTheme.typography.bodyMedium)
+    DernGroup(modifier, title = title) {
+        GroupPanel(contentPadding = PaddingValues(16.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (description != null) {
+                    Text(
+                        description,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                content()
             }
-            content()
         }
     }
 }
 
-/** A coloured card with a message: an error, a warning or a result. */
+/** A message: an error, a warning or a result. */
 @Composable
 internal fun TransferNotice(
     text: String,
@@ -70,25 +80,20 @@ internal fun TransferNotice(
     tone: NoticeTone = NoticeTone.Information,
     onDismiss: (() -> Unit)? = null,
 ) {
-    val colors = when (tone) {
-        NoticeTone.Error -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
-        NoticeTone.Warning -> MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
-        NoticeTone.Information -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
-    }
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = colors.first, contentColor = colors.second),
-    ) {
-        Column(Modifier.padding(12.dp)) {
-            Text(text, style = MaterialTheme.typography.bodyMedium)
-            if (onDismiss != null) {
-                TextButton(onClick = onDismiss) { Text("Dismiss", color = colors.second) }
-            }
-        }
-    }
+    Callout(
+        text,
+        modifier,
+        tone = if (tone == NoticeTone.Error) CalloutTone.Danger else CalloutTone.Neutral,
+        icon = when (tone) {
+            NoticeTone.Error -> DernIcons.Error
+            NoticeTone.Warning -> DernIcons.Warning
+            NoticeTone.Information -> DernIcons.Info
+        },
+        action = onDismiss?.let { dismiss -> { TextButton(onClick = dismiss) { Text("Dismiss") } } },
+    )
 }
 
-/** How a [TransferNotice] is coloured. */
+/** What a [TransferNotice] is about. */
 internal enum class NoticeTone { Error, Warning, Information }
 
 /**
@@ -117,6 +122,7 @@ internal fun <T> ChoiceSelector(
                     .semantics { contentDescription = "$label: ${optionLabel(selected)}" },
             ) {
                 Text(optionLabel(selected), modifier = Modifier.weight(1f))
+                Icon(DernIcons.ExpandMore, contentDescription = null)
             }
             DernDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                 for (option in options) {

@@ -1,29 +1,33 @@
 package academy.rawkode.dern.settings
 
 import academy.rawkode.dern.data.LockController
+import academy.rawkode.dern.ui.components.DernGroup
+import academy.rawkode.dern.ui.components.DernRow
+import academy.rawkode.dern.ui.components.RowChevron
+import academy.rawkode.dern.ui.components.RowIcon
+import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.navigation.DernRoute
-import androidx.compose.foundation.clickable
+import academy.rawkode.dern.ui.theme.DernSpacing
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Badge
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -43,12 +47,12 @@ import kotlinx.coroutines.launch
 
 /** A pane of the settings hub, and the route that shows it. */
 enum class SettingsPane(val route: DernRoute, val title: String, val subtitle: String) {
-    Appearance(DernRoute.Appearance, "Appearance & Theme", "Colour mode, theme and website icons"),
-    AccountSecurity(DernRoute.AccountSecurity, "Account & Security", "Lock timeout, autofill and account reset"),
-    Passkeys(DernRoute.Passkeys, "Passkeys", "Post-quantum ML-DSA and WebAuthn credentials"),
-    ImportBackup(DernRoute.ImportBackup, "Import & Backup", "1Password, Bitwarden, KeePass and .dern-backup"),
-    DevicesSync(DernRoute.DevicesSync, "Devices & Sync", "Enrolled devices, pairing, outbox and members"),
-    RecoveryShares(DernRoute.RecoveryShares, "Recovery shares", "Split a secret into M-of-N shares and recover it"),
+    Appearance(DernRoute.Appearance, "Appearance", "Theme, colours and website icons"),
+    AccountSecurity(DernRoute.AccountSecurity, "Account & security", "Auto-lock, unlocking and autofill"),
+    Passkeys(DernRoute.Passkeys, "Passkeys", "The passkeys Dern signs you in with"),
+    ImportBackup(DernRoute.ImportBackup, "Import & backup", "Move items in, or save a copy"),
+    DevicesSync(DernRoute.DevicesSync, "Devices & sync", "Your devices, pending changes and members"),
+    RecoveryShares(DernRoute.RecoveryShares, "Recovery shares", "Split a secret between people you trust"),
     // Travel Mode is not built (D4).
     ;
 
@@ -167,6 +171,23 @@ fun SettingsHubScreen(
     }
 }
 
+/** The hub's groups, in the order they are listed. */
+private val HubGroups = listOf(
+    "App" to listOf(SettingsPane.Appearance),
+    "Security" to listOf(SettingsPane.AccountSecurity, SettingsPane.Passkeys, SettingsPane.RecoveryShares),
+    "Your data" to listOf(SettingsPane.DevicesSync, SettingsPane.ImportBackup),
+)
+
+private val SettingsPane.icon: ImageVector
+    get() = when (this) {
+        SettingsPane.Appearance -> DernIcons.Palette
+        SettingsPane.AccountSecurity -> DernIcons.ManageAccounts
+        SettingsPane.Passkeys -> DernIcons.Fingerprint
+        SettingsPane.ImportBackup -> DernIcons.ImportExport
+        SettingsPane.DevicesSync -> DernIcons.Devices
+        SettingsPane.RecoveryShares -> DernIcons.Split
+    }
+
 @Composable
 private fun SettingsHubList(
     state: SettingsHubUiState,
@@ -177,33 +198,40 @@ private fun SettingsHubList(
     Column(
         modifier = modifier
             .verticalScroll(rememberScrollState())
-            .testTag(SettingsHubTags.LIST),
+            .testTag(SettingsHubTags.LIST)
+            .padding(DernSpacing.Medium),
+        verticalArrangement = Arrangement.spacedBy(DernSpacing.Medium),
     ) {
-        SettingsPane.entries.forEachIndexed { index, pane ->
-            if (index > 0) HorizontalDivider()
-            val subtitle = when (pane) {
-                SettingsPane.AccountSecurity -> state.accountLabel ?: pane.subtitle
-                else -> pane.subtitle
+        for ((title, panes) in HubGroups) {
+            DernGroup(title = title) {
+                for (pane in panes) {
+                    val badge = when (pane) {
+                        SettingsPane.Passkeys -> state.passkeyCount?.takeIf { it > 0 }
+                        SettingsPane.DevicesSync -> state.pendingSyncCount?.takeIf { it > 0 }
+                        else -> null
+                    }
+                    DernRow(
+                        title = pane.title,
+                        subtitle = state.accountLabel.takeIf { pane == SettingsPane.AccountSecurity } ?: pane.subtitle,
+                        modifier = Modifier.semantics { selected = pane == highlighted },
+                        selected = pane == highlighted,
+                        onClick = { onPick(pane) },
+                        leading = { RowIcon(pane.icon) },
+                        trailing = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (badge != null) {
+                                    Text(
+                                        badge.toString(),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                RowChevron()
+                            }
+                        },
+                    )
+                }
             }
-            val badge = when (pane) {
-                SettingsPane.Passkeys -> state.passkeyCount?.takeIf { it > 0 }
-                SettingsPane.DevicesSync -> state.pendingSyncCount?.takeIf { it > 0 }
-                else -> null
-            }
-            ListItem(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .semantics { selected = pane == highlighted }
-                    .clickable { onPick(pane) },
-                headlineContent = { Text(pane.title) },
-                supportingContent = { Text(subtitle) },
-                trailingContent = badge?.let { count -> { Badge { Text(count.toString()) } } },
-                colors = if (pane == highlighted) {
-                    ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
-                } else {
-                    ListItemDefaults.colors()
-                },
-            )
         }
     }
 }

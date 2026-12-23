@@ -51,6 +51,9 @@ enum class EditorInput {
     /** An identifier such as a user name: no autocorrect, no capitals. */
     Technical,
 
+    /** A telephone number. */
+    Phone,
+
     /** A port number. */
     Number,
 }
@@ -226,12 +229,6 @@ fun editorFields(
     return declared + extra
 }
 
-/** "Admin password" for `adminPassword`, "Url" for `url`. */
-fun fieldLabel(key: String): String {
-    val words = key.replace(Regex("([a-z0-9])([A-Z])"), "$1 $2").replace('_', ' ').trim()
-    return words.lowercase().replaceFirstChar { it.uppercase() }
-}
-
 /** "Month and year" for `monthYear`. */
 fun customKindLabel(kind: String): String = when (kind) {
     "totp" -> "One-time password"
@@ -245,7 +242,8 @@ internal fun inputFor(key: String): EditorInput = when (key.lowercase()) {
     "url", "website", "adminurl", "host", "hostname", "rpid" -> EditorInput.Url
     "email" -> EditorInput.Email
     "port" -> EditorInput.Number
-    "username", "user", "database" -> EditorInput.Technical
+    "phone", "telephone", "branchphone" -> EditorInput.Phone
+    "username", "user", "database", "adminusername", "ssid", "swiftbic", "publickey", "network" -> EditorInput.Technical
     else -> EditorInput.Text
 }
 

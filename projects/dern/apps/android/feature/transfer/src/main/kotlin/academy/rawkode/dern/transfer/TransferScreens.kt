@@ -2,26 +2,25 @@ package academy.rawkode.dern.transfer
 
 import academy.rawkode.dern.core.ImportDuplicatePolicy
 import academy.rawkode.dern.core.ImportSourceFormat
+import academy.rawkode.dern.ui.components.DernGroup
+import academy.rawkode.dern.ui.components.DernRow
+import academy.rawkode.dern.ui.components.RowChevron
+import academy.rawkode.dern.ui.components.RowIcon
+import academy.rawkode.dern.ui.components.SwitchRow
+import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.navigation.DernRoute
 import academy.rawkode.dern.ui.reauthentication.RiskAcknowledgementDialog
 import academy.rawkode.dern.ui.text.SecretTextField
 import academy.rawkode.dern.ui.text.rememberSecretFieldState
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -29,8 +28,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -71,30 +70,36 @@ fun TransferRoute(route: DernRoute, dependencies: TransferDependencies, onOpen: 
 /** Import & Backup: the three screens, each with what it does. */
 @Composable
 fun TransferHubScreen(onOpen: (DernRoute) -> Unit) {
-    Column(Modifier.fillMaxSize()) {
-        TransferHubEntry(
-            title = "Import",
-            description = "From 1Password, Bitwarden, KeePass, a browser, a .env or JSON file, passkeys or a backup.",
-        ) { onOpen(DernRoute.Import) }
-        HorizontalDivider()
-        TransferHubEntry(
-            title = "Encrypted backup",
-            description = "Save a password-protected .dern-backup to a file, or restore one.",
-        ) { onOpen(DernRoute.Backup) }
-        HorizontalDivider()
-        TransferHubEntry(
-            title = "Export passwords",
-            description = "Save every item, unencrypted, as CSV or JSON. Needs re-authentication.",
-        ) { onOpen(DernRoute.PlaintextExport) }
+    TransferPage {
+        DernGroup {
+            TransferHubEntry(
+                icon = DernIcons.Download,
+                title = "Import",
+                description = "From 1Password, Bitwarden, KeePass, a browser, a .env or JSON file, passkeys or a backup.",
+            ) { onOpen(DernRoute.Import) }
+            TransferHubEntry(
+                icon = DernIcons.Lock,
+                title = "Encrypted backup",
+                description = "Save a password-protected .dern-backup to a file, or restore one.",
+            ) { onOpen(DernRoute.Backup) }
+            TransferHubEntry(
+                icon = DernIcons.Upload,
+                title = "Export passwords",
+                description = "Save every item, unencrypted, as CSV or JSON. Needs re-authentication.",
+            ) { onOpen(DernRoute.PlaintextExport) }
+        }
     }
 }
 
 @Composable
-private fun TransferHubEntry(title: String, description: String, onClick: () -> Unit) {
-    ListItem(
-        headlineContent = { Text(title) },
-        supportingContent = { Text(description) },
-        modifier = Modifier.clickable(onClick = onClick),
+private fun TransferHubEntry(icon: ImageVector, title: String, description: String, onClick: () -> Unit) {
+    DernRow(
+        title = title,
+        subtitle = description,
+        subtitleMaxLines = 4,
+        onClick = onClick,
+        leading = { RowIcon(icon) },
+        trailing = { RowChevron() },
     )
 }
 
@@ -374,29 +379,15 @@ fun PlaintextExportScreen(viewModel: PlaintextExportViewModel) {
                 }
             }
             if (state.format == PlaintextFormat.Csv) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag(TransferTags.EXACT_CSV)
-                        .toggleable(
-                            value = state.exactCsv,
-                            enabled = !state.busy,
-                            role = Role.Switch,
-                            onValueChange = viewModel::setExactCsv,
-                        )
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Exact CSV values", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            "Only for moving to another password manager. Off, cells a spreadsheet " +
-                                "would run as formulas are made safe.",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                    Switch(checked = state.exactCsv, onCheckedChange = null, enabled = !state.busy)
-                }
+                SwitchRow(
+                    title = "Exact CSV values",
+                    checked = state.exactCsv,
+                    onCheckedChange = viewModel::setExactCsv,
+                    modifier = Modifier.testTag(TransferTags.EXACT_CSV),
+                    subtitle = "Only for moving to another password manager. Off, cells a spreadsheet " +
+                        "would run as formulas are made safe.",
+                    enabled = !state.busy,
+                )
             }
             Button(
                 onClick = viewModel::requestExport,

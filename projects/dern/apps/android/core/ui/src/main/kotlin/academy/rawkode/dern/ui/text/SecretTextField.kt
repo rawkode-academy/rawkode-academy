@@ -1,20 +1,24 @@
 package academy.rawkode.dern.ui.text
 
 import academy.rawkode.dern.security.SecretInput
+import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.secure.LocalSessionActivity
 import academy.rawkode.dern.ui.secure.LocalWindowProtection
+import academy.rawkode.dern.ui.theme.DernRadius
+import android.graphics.Typeface
 import android.util.TypedValue
 import android.view.ViewGroup
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedCard
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -25,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -138,6 +143,9 @@ class SecretFieldState(private val keepWhileHidden: Boolean = false) {
     }
 }
 
+/** The content description of the button that shows what is typed. */
+const val SHOW_LABEL = "Show"
+
 /** A [SecretFieldState] for this composition. Deliberately not saveable. */
 @Composable
 fun rememberSecretFieldState(): SecretFieldState = remember { SecretFieldState() }
@@ -182,8 +190,11 @@ fun SecretTextField(
                 null
             } else {
                 {
-                    TextButton(onClick = { revealed = !revealed }, enabled = enabled) {
-                        Text(if (revealed) "Hide" else "Show")
+                    IconButton(onClick = { revealed = !revealed }, enabled = enabled) {
+                        Icon(
+                            if (revealed) DernIcons.VisibilityOff else DernIcons.Visibility,
+                            contentDescription = if (revealed) HIDE_LABEL else SHOW_LABEL,
+                        )
                     }
                 }
             },
@@ -210,11 +221,14 @@ internal fun SecretEditText(
     onCreated: (DernSecretEditText) -> Unit,
     onReleased: (DernSecretEditText) -> Unit,
     modifier: Modifier = Modifier,
+    showHint: Boolean = false,
     update: (DernSecretEditText) -> Unit = {},
 ) {
     val activity = LocalSessionActivity.current
     val textColor = MaterialTheme.colorScheme.onSurface.toArgb()
-    val hintColor = MaterialTheme.colorScheme.onSurfaceVariant.toArgb()
+    // Every field keeps its hint for accessibility services; it is drawn only
+    // where no label above the field already says the same.
+    val hintColor = if (showHint) MaterialTheme.colorScheme.onSurfaceVariant.toArgb() else android.graphics.Color.TRANSPARENT
     val textSize = MaterialTheme.typography.bodyLarge.fontSize.value
     AndroidView(
         modifier = modifier.fillMaxWidth(),
@@ -225,12 +239,18 @@ internal fun SecretEditText(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                 )
                 background = null
+                // The frame around the field has the margins and the height.
+                setPadding(0, 0, 0, 0)
+                minHeight = 0
+                minimumHeight = 0
                 onCreated(this)
             }
         },
         onRelease = onReleased,
         update = { field ->
             field.mode = mode
+            // The input type for text the keyboard may not learn also sets a monospace face.
+            if (showHint) field.typeface = Typeface.DEFAULT
             field.sessionActivity = activity
             field.isEnabled = enabled
             field.hint = hint
@@ -253,23 +273,24 @@ internal fun SecretEditTextFrame(
 ) {
     val colors = MaterialTheme.colorScheme
     Column(modifier) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelLarge,
-            color = if (isError) colors.error else colors.onSurfaceVariant,
-            modifier = Modifier.padding(bottom = 4.dp),
-        )
-        OutlinedCard(
-            colors = CardDefaults.outlinedCardColors(containerColor = colors.surfaceContainerLowest),
-            border = BorderStroke(1.dp, if (isError) colors.error else colors.outline),
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 56.dp)
+                .clip(RoundedCornerShape(DernRadius.Medium))
+                .background(colors.surfaceContainerHighest)
+                .padding(start = 16.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) { field() }
-                trailing?.invoke()
+            Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isError) colors.error else colors.onSurfaceVariant,
+                )
+                field()
             }
+            trailing?.invoke()
         }
         if (supportingText != null) {
             Text(
