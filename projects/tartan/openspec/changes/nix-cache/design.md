@@ -16,7 +16,7 @@ An object's address has its digest. A document is stored only if there is none a
 A description's hash and size are compared with what the gateway measured while the archive arrived, unpacked. Memory and size limits apply before anything is stored. The facts are stored before the object, so an object that can be read always has them.
 
 ### D6 One key per installation, behind a trait
-`Signer` has two calls, `public_key` and `sign`, so the key can live in a cloud key service that never gives it out. The forge's own keys are for development. A deployed forge has no signer until a key service is configured. Nix signs the whole reference list, up to 14 KB in nixpkgs, so the service's message limit has to be tested first.
+`Signer` has two calls, `public_key` and `sign`, so the key can live in a cloud key service that never gives it out. The forge's own keys are for development. A deployed forge has no signer until a key service is configured. Nix signs the whole reference list, up to 14 KB in nixpkgs, so a service must sign messages of 16 KB.
 
 ### D7 Redirects
 Downloads of objects are 307 redirects to links into the bucket. A miss is a 307 to `cache.nixos.org`, so a push skips what is public already.

@@ -1,0 +1,64 @@
+---
+title: Nix cache
+description: Keep the packages a repository builds in Tartan, signed, so that Nix fetches them instead of building them again.
+sidebar:
+  order: 9.49
+---
+
+Nix cache (`nix-cache.tartan.rawkode.academy`) makes a repository a [Nix binary cache](https://nix.dev/manual/nix/latest/package-management/binary-cache-substituter). Any Nix client can use it as it is: `nix copy` pushes packages to it and `nix build` fetches them. Each repository has its own cache and its own signing key.
+
+## Install it
+
+```cue
+package tartan
+
+extensions: "nix-cache.tartan.rawkode.academy": version: "0.1.0"
+```
+
+The cache is then at `https://<forge>/-/nix/<repository>`, and its public key at `/public-key` below that. The operator must publish the module, list it in the forge's `modules`, and give the forge a key service to sign with. Without one the forge refuses to store packages. A forge in development signs with keys it keeps itself.
+
+It cannot be installed on a [project](/projects/).
+
+## Fetch from it
+
+Add the cache and the key to `nix.conf`:
+
+```ini
+extra-substituters = https://code.example.com/-/nix/acme/web
+extra-trusted-public-keys = code.example.com/acme/web-1:…
+```
+
+A public repository's cache needs no login. For a private one, put a [Tartan access token](/tokens/) in the file that `netrc-file` names:
+
+```text
+machine code.example.com
+login tartan
+password tartan_pat_…
+```
+
+The five-minute tokens that `tt` gives Git work as the password too, each for the one repository it was made for.
+
+A package that isn't in the cache is looked up at `cache.nixos.org`.
+
+## Push to it
+
+With the same netrc, and a token of someone who may push to the repository or has the `nix-cache.push` permission:
+
+```sh
+nix copy --to "https://code.example.com/-/nix/acme/web?compression=zstd" ./result
+```
+
+Nix sends the package and everything it needs, except what is already here or at `cache.nixos.org`. `xz`, the default compression, and `none` work too.
+
+The forge checks each package's archive against the hash and size its description gives, and signs the description itself, so no machine that pushes needs a signing key. It can't check that a package really is what its source builds. So give push access only to people and builds you trust, and never to builds of pull requests.
+
+A package that is stored stays as it is. Pushing another build of the same store path changes nothing.
+
+An archive may be at most 5 GB, and 20 GB unpacked.
+
+## Things to know
+
+- Nix remembers what it pushed. A machine that pushes a package and later deletes it from its own store may refuse to fetch it back with "lacks a signature by a trusted key", because it remembers the description without the forge's signature. Delete `~/.cache/nix/binary-cache-v*.sqlite*` there.
+- A repository keeps its key and the key's name when it moves.
+- Build logs, file listings and realisations of content-addressed derivations are not kept.
+- Nothing is deleted yet: the cache grows with every package pushed.

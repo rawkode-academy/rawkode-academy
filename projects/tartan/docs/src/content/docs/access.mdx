@@ -71,6 +71,7 @@ To name a person in another way, give an [identity reference](/identity/#owners-
 | `releases.publish` | write and publish releases |
 | `environments.approve` | approve and reject runs that wait for an [environment](/environments/) |
 | `mirrors.manage` | see mirrors and make their deploy keys |
+| `nix-cache.push` | store packages in the [Nix cache](/nix-cache/); `branches.push` and `tags.push` allow it too |
 | `*` | do everything in the repository |
 
 `pulls.*` stands for every permission of one extension. An extension that declares none has `<extension>.write`, such as `kanban.write`, for everything that changes it. [Extensions](/extensions/#permissions) says how to declare them.

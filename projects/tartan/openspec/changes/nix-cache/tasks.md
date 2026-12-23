@@ -14,12 +14,12 @@
 ## 3. Signing in a deployment
 
 - [ ] 3.1 Test that the key service signs 16 KB messages with Ed25519
-- [ ] 3.2 `Signer` on it, with workload identity, and its block in `forge.cue`
+- [ ] 3.2 `Signer` on it, with the forge's service account, and its block in `forge.cue`
 
 ## 4. Use
 
-- [ ] 4.1 cuenv: push from builds of listed branches only
-- [ ] 4.2 Clean-up and a storage limit per repository
+- [ ] 4.1 Push from builds of listed branches only, with the job's token
+- [ ] 4.2 A size limit per repository: the oldest first, never what a kept package needs
 - [ ] 4.3 Page with the address, the key and what is stored
 
 ## 5. Docs

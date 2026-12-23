@@ -47,7 +47,7 @@ if runs checks; then
 	cargo clippy --all-targets "${features[@]}" -- -D warnings
 
 	# The extensions' own checks and tests.
-	for extension in issues kanban openspec adr reviews delivery cuenv-build pulls releases mirrors environments; do
+	for extension in issues kanban openspec adr reviews delivery cuenv-build pulls releases mirrors nix-cache environments; do
 		(cd "$root/extensions/$extension" && cargo fmt --check && cargo clippy --quiet --all-targets -- -D warnings && cargo test --quiet)
 	done
 
@@ -75,7 +75,7 @@ runs suites || exit 0
 
 : "${REGISTRY_BIN:?set REGISTRY_BIN to a CNCF distribution registry binary}"
 : "${WALGIT_BIN:?set WALGIT_BIN to a walgit binary for the git tests}"
-for tool in jq rustfs rclone git; do
+for tool in jq rustfs rclone git nix; do
 	command -v "$tool" >/dev/null || { echo "$tool is not on PATH" >&2; exit 1; }
 done
 CUE_BIN="${CUE_BIN:-cue}"
@@ -145,6 +145,8 @@ TARTAN_RELEASES_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/
 export TARTAN_RELEASES_PACKAGE
 TARTAN_MIRRORS_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/mirrors" "$root/.dev/packages/mirrors")"
 export TARTAN_MIRRORS_PACKAGE
+TARTAN_NIX_CACHE_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/nix-cache" "$root/.dev/packages/nix-cache")"
+export TARTAN_NIX_CACHE_PACKAGE
 TARTAN_ENVIRONMENTS_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/environments" "$root/.dev/packages/environments")"
 export TARTAN_ENVIRONMENTS_PACKAGE
 TARTAN_CUENV_BUILD_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/cuenv-build" "$root/.dev/packages/cuenv-build")"
@@ -187,6 +189,7 @@ cargo test -p tartan --features dev-identity --test environments -- --include-ig
 cargo test -p tartan --features dev-identity --test schedules -- --include-ignored
 cargo test -p tartan --features dev-identity --test delivery -- --include-ignored
 cargo test -p tartan --features dev-identity --test many_projects -- --include-ignored
+cargo test -p tartan --features dev-identity --test nix_cache -- --include-ignored
 
 # The full stack: RustFS, walgit, the git CLI and, for signing, `tt` against tartan-devnet.
 cargo test -p tartan --features dev-identity --test git -- --include-ignored

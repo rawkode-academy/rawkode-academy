@@ -1,0 +1,116 @@
+{
+	"schema": 1,
+	"id": "nix-cache.tartan.rawkode.academy",
+	"name": "Nix cache",
+	"description": "Keep the packages a repository builds, for Nix to fetch instead of building them again.",
+	"version": "0.1.0",
+	"api": "tartan:ext@0.2.0",
+	"runtime": "wasm",
+	"requires": [],
+	"storage": {
+		"scope": "repo",
+		"migrations": []
+	},
+	"subscribe": [],
+	"permissions": {},
+	"access": {
+		"push": {
+			"description": "Store packages in the cache"
+		}
+	},
+	"files": {
+		"prefix": "nix",
+		"key": "public-key",
+		"fallback": "https://cache.nixos.org",
+		"allow": [
+			"push"
+		],
+		"static": {
+			"nix-cache-info": {
+				"content_type": "text/x-nix-cache-info",
+				"body": "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 30\n"
+			}
+		},
+		"objects": [
+			{
+				"path": "nar/{sha256.nix32}.nar.zst",
+				"content_type": "application/zstd",
+				"unpack": "zstd",
+				"max_bytes": 5000000000,
+				"max_unpacked_bytes": 21474836480
+			},
+			{
+				"path": "nar/{sha256.nix32}.nar.xz",
+				"content_type": "application/x-xz",
+				"unpack": "xz",
+				"max_bytes": 5000000000,
+				"max_unpacked_bytes": 21474836480
+			},
+			{
+				"path": "nar/{sha256.nix32}.nar",
+				"content_type": "application/x-nix-nar",
+				"unpack": "none",
+				"max_bytes": 5000000000,
+				"max_unpacked_bytes": 21474836480
+			}
+		],
+		"documents": [
+			{
+				"path": "{name}.narinfo",
+				"content_type": "text/x-nix-narinfo",
+				"max_bytes": 262144,
+				"object": "(?m)^URL: (\\S+)$",
+				"tool": "describe"
+			}
+		]
+	},
+	"contributes": {
+		"tools": [
+			{
+				"name": "describe",
+				"access": "read",
+				"description": "Check a package's `.narinfo` against what the forge measured of its archive, and write the one the cache serves. The forge calls this when a package is pushed; it stores nothing itself.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"name": {
+							"type": "string",
+							"description": "The hash the store path starts with."
+						},
+						"document": {
+							"type": "string",
+							"description": "The `.narinfo` as Nix sent it."
+						},
+						"object": {
+							"type": "object",
+							"description": "The archive's address and its measured size and SHA-256, packed and unpacked."
+						}
+					},
+					"required": [
+						"name",
+						"document",
+						"object"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"document": {
+							"type": "string",
+							"description": "The `.narinfo` to store, with `{signature}` where the signature goes."
+						},
+						"sign": {
+							"type": "string",
+							"description": "The text to sign."
+						}
+					},
+					"required": [
+						"document",
+						"sign"
+					]
+				}
+			}
+		]
+	}
+}

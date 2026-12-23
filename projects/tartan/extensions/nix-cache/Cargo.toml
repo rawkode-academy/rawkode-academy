@@ -1,0 +1,31 @@
+[package]
+name = "nix-cache"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Nix cache: keeps the packages a repository builds, for Nix to fetch"
+publish = false
+
+# Built for wasm32-unknown-unknown by scripts/build-extension.sh, outside the host workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+tartan-ext = { path = "../../sdk/rust/tartan-ext" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lints.rust]
+# wit-bindgen export! expands unsafe FFI glue inside tartan_ext::export!.
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "warn"

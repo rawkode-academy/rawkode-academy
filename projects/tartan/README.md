@@ -100,6 +100,7 @@ hook in walgit. Group and repository membership are still pending.
 | `extensions/pulls` (`pulls.tartan.rawkode.academy`) | a repository | [pull requests](docs/src/content/docs/pulls.mdx): propose a branch, follow its pushes and land it by rebase, squash or fast-forward |
 | `extensions/releases` (`releases.tartan.rawkode.academy`) | a repository or a project | [releases](docs/src/content/docs/releases.mdx): a version, notes written from its commits, a Git tag and the files that go with it |
 | `extensions/mirrors` (`mirrors.tartan.rawkode.academy`) | a repository | [mirrors](docs/src/content/docs/mirrors.mdx): copies the branches you name, `main` by default, to other Git hosts after every push |
+| `extensions/nix-cache` (`nix-cache.tartan.rawkode.academy`) | a repository | [a Nix binary cache](docs/src/content/docs/nix-cache.mdx): keeps the packages the repository builds, signed, for Nix to fetch |
 | `extensions/fixture` (`tartan.fixture`) | a repository | test extension for event delivery |
 
 ### Goal 3: the web frontend
