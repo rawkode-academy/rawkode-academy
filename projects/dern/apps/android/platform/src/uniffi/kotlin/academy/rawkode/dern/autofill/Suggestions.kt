@@ -37,11 +37,8 @@ import java.util.regex.Pattern
  * keyboard can show them (Android 11 and later, with Gboard and others),
  * and a dropdown under the field everywhere else.
  *
- * No password, card number, or identity detail leaves Dern until the user
+ * No secret, card number, or identity detail leaves Dern until the user
  * explicitly taps a suggestion and authenticates through [AutofillActivity].
- * The one exception is a one-time code: while Dern is unlocked, a field that
- * asks only for one shows the current digits in the keyboard, for the items
- * saved for that site or app. They are shown, never filled, until the tap.
  */
 class Suggestions(
     private val context: Context,
@@ -83,8 +80,6 @@ class Suggestions(
      * Dern is unlocked: authenticated suggestions for matching logins, OTPs,
      * cards, and identities (strictly scoped to their respective field IDs),
      * manual-fill launcher, generate-and-save option, and Dern's chooser chip.
-     * [codes] holds the current one-time codes to show in the keyboard, by
-     * the vault and name of their item.
      */
     fun unlocked(
         matches: List<LoginEntry>,
@@ -92,7 +87,6 @@ class Suggestions(
         identities: List<IdentityEntry> = emptyList(),
         totpMatches: List<TotpEntry> = emptyList(),
         totpKeys: Set<Pair<String, String>> = emptySet(),
-        codes: Map<Pair<String, String>, String> = emptyMap(),
         canGenerate: Boolean,
         unverifiedAppMatches: List<LoginEntry> = emptyList(),
     ): FillResponse {
@@ -146,7 +140,6 @@ class Suggestions(
                         subtitle = subtitle,
                         auth = pending(context, intent),
                         ids = otpTargetIds,
-                        chipText = codes[entry.vault to entry.name]?.let { otpChipText(entry.name, it, subtitle) },
                         startIconRes = R.drawable.ic_autofill_totp,
                     ),
                 )
@@ -290,14 +283,9 @@ class Suggestions(
         @DrawableRes startIconRes: Int = R.drawable.ic_autofill_key,
         @DrawableRes endIconRes: Int? = null,
         tooltipText: String? = null,
-        chipText: ChipText? = null,
     ): Dataset {
         val menu = menu(title, subtitle)
-        val chip = if (chipText == null) {
-            chip(title, subtitle, pinned, startIconRes, endIconRes)
-        } else {
-            chip(chipText.title, chipText.subtitle, pinned, startIconRes, endIconRes, chipText.description)
-        }
+        val chip = chip(title, subtitle, pinned, startIconRes, endIconRes)
         val tooltip = if (chip != null && tooltipText != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             tooltipS(tooltipText, startIconRes)
         } else {
@@ -373,10 +361,9 @@ class Suggestions(
         pinned: Boolean,
         @DrawableRes startIconRes: Int = R.drawable.ic_autofill_key,
         @DrawableRes endIconRes: Int? = null,
-        description: String = listOfNotNull(title, subtitle).joinToString(", "),
     ): InlinePresentation? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        return chipR(title, subtitle, pinned, startIconRes, endIconRes, description)
+        return chipR(title, subtitle, pinned, startIconRes, endIconRes)
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -396,7 +383,6 @@ class Suggestions(
         pinned: Boolean,
         @DrawableRes startIconRes: Int,
         @DrawableRes endIconRes: Int?,
-        description: String,
     ): InlinePresentation? {
         val request = keyboard ?: return null
         val specs = request.inlinePresentationSpecs
@@ -405,7 +391,7 @@ class Suggestions(
         val spec: InlinePresentationSpec = specs[slots.index.coerceAtMost(specs.size - 1)]
         if (UiVersions.INLINE_UI_VERSION_1 !in UiVersions.getVersions(spec.style)) return null
         val content = InlineSuggestionUi.newContentBuilder(attributionPendingIntent())
-            .setContentDescription(description)
+            .setContentDescription(listOfNotNull(title, subtitle).joinToString(", "))
             .setStartIcon(Icon.createWithResource(context, startIconRes))
         if (!pinned && endIconRes != null) {
             content.setEndIcon(Icon.createWithResource(context, endIconRes))
@@ -471,18 +457,3 @@ class Suggestions(
         }
     }
 }
-
-/** A keyboard suggestion's words, and what a screen reader says for it. */
-internal class ChipText(val title: String, val subtitle: String, val description: String)
-
-/**
- * The keyboard suggestion for the one-time [code] of the item [name]: the
- * digits in two groups over the item's name. Accessibility services get
- * [detail] ("One-time code · alice") and never the digits.
- */
-internal fun otpChipText(name: String, code: String, detail: String) =
-    ChipText(title = groupedCode(code), subtitle = name, description = "$name, $detail")
-
-/** "482 913" for `482913`; a code of an odd length stays whole. */
-internal fun groupedCode(code: String): String =
-    if (code.length >= 6 && code.length % 2 == 0) code.chunked(code.length / 2).joinToString(" ") else code
