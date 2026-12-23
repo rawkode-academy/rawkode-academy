@@ -7,6 +7,7 @@ import academy.rawkode.dern.data.WatchtowerAudits
 import academy.rawkode.dern.ui.navigation.DernRoute
 import academy.rawkode.dern.ui.secure.SessionActivity
 import academy.rawkode.dern.watchtower.WatchtowerTags
+import academy.rawkode.dern.watchtower.WatchtowerTexts
 import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -104,8 +105,8 @@ class WatchtowerRouteTest {
         compose.runOnIdle { session.selectTab(DernRoute.Watchtower) }
         compose.onNodeWithTag(WatchtowerTags.RUN).performClick()
         compose.waitForIdle()
-        compose.onNodeWithTag(WatchtowerTags.SCREEN).performScrollToNode(hasText("Open item"))
-        compose.onNodeWithText("Open item").performClick()
+        compose.onNodeWithTag(WatchtowerTags.SCREEN).performScrollToNode(hasText(WatchtowerTexts.CHANGE))
+        compose.onNodeWithText(WatchtowerTexts.CHANGE).performClick()
         compose.waitForIdle()
 
         assertEquals(listOf(DernRoute.Watchtower, DernRoute.Item(VAULT, "bank")), session.backStack.toList())

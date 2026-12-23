@@ -147,26 +147,28 @@ fun GeneratorScreen(
     var checking by remember { mutableStateOf(false) }
     val current by rememberUpdatedState(state)
     val lock by rememberUpdatedState(LocalShellCommands.current?.lock)
-    ScreenBar(GeneratorTexts.TITLE) {
-        GeneratorMenu(
-            canClear = current.history.isNotEmpty(),
-            onEvent = onEvent,
-            onCheck = { checking = true },
-            onClear = { confirmingClear = true },
-            onLock = lock,
-        )
-    }
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(bottom = 24.dp)
-            .widthIn(max = 720.dp),
-    ) {
-        KindChips(state.settings, onEvent)
-        OutputCard(state, onEvent, onUseInLogin)
-        Options(state.settings, onEvent)
-        History(state.history, onEvent)
+    Column(modifier.fillMaxSize()) {
+        ScreenBar(GeneratorTexts.TITLE) {
+            GeneratorMenu(
+                canClear = current.history.isNotEmpty(),
+                onEvent = onEvent,
+                onCheck = { checking = true },
+                onClear = { confirmingClear = true },
+                onLock = lock,
+            )
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 24.dp)
+                .widthIn(max = 720.dp),
+        ) {
+            KindChips(state.settings, onEvent)
+            OutputCard(state, onEvent, onUseInLogin)
+            Options(state.settings, onEvent)
+            History(state.history, onEvent)
+        }
     }
     if (checking) {
         CheckerSheet(
