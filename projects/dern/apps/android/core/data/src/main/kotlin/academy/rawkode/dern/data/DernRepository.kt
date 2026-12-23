@@ -1071,8 +1071,7 @@ class DernRepository(
      * The item's current one-time code. Its TOTP secret never leaves Rust,
      * and a code that arrives after a lock is dropped.
      */
-    suspend fun totpCode(vault: String, item: String): TotpCode =
-        call(CallKind.Secret) { it.totpCode(vault, item) }
+    suspend fun totpCode(vault: String, item: String): TotpCode = call(CallKind.Secret) { it.totpCode(vault, item) }
 
     // ── Clipboard (Rust owns the policy and the deadline) ───────────────────
 
