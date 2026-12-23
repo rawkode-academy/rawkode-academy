@@ -664,9 +664,10 @@ class AutofillActivity : FragmentActivity() {
     private fun addTargetBanner(container: LinearLayout) {
         val colors = scaffold.colors
         if (form.webDomain.isNullOrBlank() && form.packageName == null) return
-        if (form.trustedBrowser && form.webScheme == "https" && !form.webDomain.isNullOrBlank()) {
+        val site = form.webDomain
+        if (form.trustedBrowser && form.webScheme == "https" && !site.isNullOrBlank()) {
             // Nothing to be wary of: the site alone says where this goes.
-            container.addView(subtitleText(this, colors, form.webDomain))
+            container.addView(subtitleText(this, colors, site))
             return
         }
         val originBox = infoCard(this, colors)
