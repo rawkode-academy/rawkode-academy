@@ -4,7 +4,9 @@ import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.secure.LocalSessionActivity
 import academy.rawkode.dern.ui.theme.DernRadius
 import academy.rawkode.dern.ui.theme.LocalDernMetrics
+import android.os.Build
 import android.view.View
+import android.view.WindowInsets
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.heightIn
@@ -22,9 +24,11 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldColors
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
@@ -190,6 +194,9 @@ fun DernSearchField(
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
+    val window = LocalView.current
+    // The keyboard was opened for this field: without it, it would cover what comes next.
+    DisposableEffect(window) { onDispose { window.hideKeyboard() } }
     Surface(modifier = modifier, shape = CircleShape, color = colors.surfaceContainerHigh) {
         Row(
             modifier = Modifier.heightIn(min = 52.dp).padding(horizontal = 2.dp),
@@ -230,6 +237,15 @@ fun DernSearchField(
 private fun View.focusWithKeyboard() = post {
     if (requestFocus()) {
         context.getSystemService(InputMethodManager::class.java)?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+    }
+}
+
+/** Closes the keyboard of the window this view is in, whichever view it was opened for. */
+private fun View.hideKeyboard() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        windowInsetsController?.hide(WindowInsets.Type.ime())
+    } else {
+        context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(windowToken, 0)
     }
 }
 

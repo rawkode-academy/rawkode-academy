@@ -1,6 +1,7 @@
 package academy.rawkode.dern.feature.vaults
 
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.VaultList
 import academy.rawkode.dern.ui.navigation.ItemShelf
 import academy.rawkode.dern.ui.text.CLOSE_SEARCH_LABEL
 import academy.rawkode.dern.ui.text.DernSecretEditText
@@ -20,6 +21,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasSetTextAction
@@ -29,6 +31,7 @@ import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -38,6 +41,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.flow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -62,12 +66,16 @@ class VaultsScreensTest {
     }
 
     /** The home, under a snackbar host like the shell's; returns its ViewModel. */
-    private fun showHome(fakes: FakeVaults, navigator: VaultsNavigator = RecordingNavigator()): () -> VaultsHomeViewModel {
+    private fun showHome(
+        fakes: FakeVaults,
+        navigator: VaultsNavigator = RecordingNavigator(),
+        dependencies: VaultsDependencies = fakes.dependencies,
+    ): () -> VaultsHomeViewModel {
         var model: VaultsHomeViewModel? = null
         compose.setContent {
             WithSnackbars {
-                model = viewModel(factory = VaultsHomeViewModel.factory(fakes.dependencies))
-                VaultsHomeRoute(fakes.dependencies, navigator)
+                model = viewModel(factory = VaultsHomeViewModel.factory(dependencies))
+                VaultsHomeRoute(dependencies, navigator)
             }
         }
         compose.waitForIdle()
@@ -120,6 +128,26 @@ class VaultsScreensTest {
         compose.onNodeWithText("verified").assertExists()
         compose.onNodeWithText("cached").assertDoesNotExist()
         compose.onNodeWithText(VaultsHomeTexts.CHECKING).assertDoesNotExist()
+    }
+
+    @Test
+    fun theHomeOpensAtItsFavouritesHoweverLateTheyCome() {
+        val index = List(40) { searchItem("Item ${it + 10}", favorite = it < 3) }
+        val fakes = FakeVaults(FakeVaultsSource(index = index))
+        val slow = CompletableDeferred<Unit>()
+        val source = object : VaultsSource by fakes.source {
+            override fun observeVaults() = flow {
+                slow.await()
+                emit(VaultList(fakes.source.verified, verified = true))
+            }
+        }
+        showHome(fakes, dependencies = fakes.dependencies(source))
+        slow.complete(Unit)
+        compose.waitForIdle()
+
+        // The first one is in the strip of favourites and in the list under it.
+        compose.onAllNodesWithText("Item 10").assertCountEquals(2)
+        compose.onAllNodesWithText("Item 10").onFirst().assertIsDisplayed()
     }
 
     @Test

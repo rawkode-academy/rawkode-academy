@@ -8,6 +8,7 @@ import academy.rawkode.dern.ui.components.DernRow
 import academy.rawkode.dern.ui.components.SectionHeader
 import academy.rawkode.dern.ui.components.SegmentedChoice
 import academy.rawkode.dern.ui.components.SwitchRow
+import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.icons.ItemIcon
 import academy.rawkode.dern.ui.theme.DernAppearance
 import academy.rawkode.dern.ui.theme.DernRadius
@@ -39,6 +40,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -352,15 +354,28 @@ private fun LivePreview(appearance: DernAppearance) {
                 subtitle = "sam@example.com",
                 plain = true,
                 leading = { ItemIcon("Harbour Cloud") },
+                trailing = { PreviewCopy() },
             )
             DernRow(
                 title = "Everyday card",
-                subtitle = "Payment card",
+                subtitle = "Ends 4417",
                 plain = true,
                 leading = { ItemIcon("Everyday card", kind = "#CreditCard") },
+                trailing = { PreviewCopy() },
             )
         }
     }
+}
+
+/** The copy button of a row, as a picture: the preview has nothing to copy. */
+@Composable
+private fun PreviewCopy() {
+    Icon(
+        DernIcons.Copy,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(end = 9.dp).size(22.dp),
+    )
 }
 
 @Composable

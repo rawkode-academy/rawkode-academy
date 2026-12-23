@@ -24,7 +24,7 @@ sealed interface QuickCopy {
 private fun quickFields(kind: String): List<QuickCopy.Field> = when (kind) {
     "#Login", "#Database", "#WirelessRouter" -> listOf(QuickCopy.Field("password", "Password"))
     "#CreditCard" -> listOf(
-        QuickCopy.Field("number", "Card number"),
+        QuickCopy.Field("number", "Number"),
         QuickCopy.Field("expiry", "Expiry"),
         QuickCopy.Field("cvc", "CVC"),
     )

@@ -37,7 +37,7 @@ data class ItemRow(
     val trashed: Boolean,
     val needsRotation: Boolean,
     val deletedAt: Long?,
-    val username: String? = null,
+    val knownAs: String? = null,
 )
 
 /**
@@ -197,5 +197,5 @@ private fun ItemSummary.row(vault: String, vaultName: String?) = ItemRow(
     trashed = trashed,
     needsRotation = needsRotation,
     deletedAt = deletedAt?.toLong(),
-    username = username,
+    knownAs = knownAs,
 )

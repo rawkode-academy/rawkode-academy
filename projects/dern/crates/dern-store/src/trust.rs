@@ -4472,6 +4472,7 @@ mod tests {
             trashed: matches!(flags.state, IndexState::Trashed),
             has_totp: flags.has_totp,
             username: Some(format!("user-{i:04}@example.internal")),
+            card_ending: None,
             updated_at: 1_700_000_000 + u64::try_from(i).unwrap(),
         }
     }

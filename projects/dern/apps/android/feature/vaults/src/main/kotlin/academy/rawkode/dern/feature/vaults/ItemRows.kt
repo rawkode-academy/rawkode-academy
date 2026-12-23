@@ -1,5 +1,7 @@
 package academy.rawkode.dern.feature.vaults
 
+import academy.rawkode.dern.core.ItemSummary
+import academy.rawkode.dern.core.SearchItemSummary
 import academy.rawkode.dern.ui.components.DernRow
 import academy.rawkode.dern.ui.icons.ItemIcon
 import academy.rawkode.dern.ui.icons.itemKindLabel
@@ -25,9 +27,19 @@ internal fun siteName(urls: List<String>): String? = urls.firstNotNullOfOrNull {
         .ifEmpty { null }
 }
 
-/** The line under an item's name: who it signs in as, else its site or its kind, then [details]. */
-internal fun itemSubtitle(kind: String, username: String?, site: String?, vararg details: String?): String =
-    (listOf(username ?: site ?: itemKindLabel(kind)) + details.filterNotNull()).joinToString(" · ")
+/** What a list calls an item by: who it signs in as, or how its card number ends. */
+internal val SearchItemSummary.knownAs: String?
+    get() = username ?: cardEnding?.let(::cardName)
+
+/** [SearchItemSummary.knownAs] for an item of one vault's list. */
+internal val ItemSummary.knownAs: String?
+    get() = username ?: cardEnding?.let(::cardName)
+
+private fun cardName(ending: String) = "Ends $ending"
+
+/** The line under an item's name: what it is [known] as, else its site or its kind, then [details]. */
+internal fun itemSubtitle(kind: String, known: String?, site: String?, vararg details: String?): String =
+    (listOf(known ?: site ?: itemKindLabel(kind)) + details.filterNotNull()).joinToString(" · ")
 
 /** An item in a list: its icon, its name and what tells it apart from the others. */
 @Composable

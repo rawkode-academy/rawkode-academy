@@ -77,6 +77,7 @@ internal fun FeatureRouteScreen(
             audits = watchtower,
             lock = dependencies.lockController,
             onOpenItem = { vault, item -> session.open(DernRoute.Item(vault, item)) },
+            onUrgent = { session.watchtowerUrgent = it },
         )
         generator != null && route == DernRoute.Generator -> GeneratorRoute(
             dependencies = generator,

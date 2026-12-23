@@ -51,7 +51,8 @@ fun StrengthBar(level: String, modifier: Modifier = Modifier) {
 }
 
 /** The word for a strength [level]. */
-fun strengthLabel(level: String): String = level.replaceFirstChar { it.uppercase() }
+fun strengthLabel(level: String): String =
+    if (level == "strong") "Very strong" else level.replaceFirstChar { it.uppercase() }
 
 /** The colour of a strength [level]. */
 @Composable
@@ -61,7 +62,7 @@ fun strengthColor(level: String): Color {
         "weak" -> colors.danger
         "fair" -> colors.warning
         "good" -> colors.info
-        else -> colors.success
+        else -> MaterialTheme.colorScheme.primary
     }
 }
 

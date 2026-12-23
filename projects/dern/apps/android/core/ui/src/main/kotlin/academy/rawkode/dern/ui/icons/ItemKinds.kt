@@ -47,6 +47,16 @@ fun itemKindLabel(kind: String): String = when (kind) {
         .replaceFirstChar { it.uppercase() }
 }
 
+/** What the items of [kind] are called together, on a filter: "Bank accounts", but "Cards". */
+fun itemKindFilterLabel(kind: String): String = when (kind) {
+    "#Note" -> "Notes"
+    "#CreditCard" -> "Cards"
+    "#WirelessRouter" -> "Wi-Fi"
+    "#Identity" -> "Identities"
+    "#Env" -> itemKindLabel(kind)
+    else -> itemKindLabel(kind) + "s"
+}
+
 /** The built-in kinds, in the order their tile colours are given out. */
 internal val ITEM_KINDS = listOf(
     "#Login",

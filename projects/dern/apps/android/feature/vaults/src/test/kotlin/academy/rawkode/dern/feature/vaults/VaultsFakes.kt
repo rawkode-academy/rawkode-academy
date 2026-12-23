@@ -42,6 +42,7 @@ fun searchItem(
     itemId: String = "id-$name",
     username: String? = null,
     hasTotp: Boolean = false,
+    cardEnding: String? = null,
 ) = SearchItemSummary(
     vault = vault,
     itemId = itemId,
@@ -55,6 +56,7 @@ fun searchItem(
     hasTotp = hasTotp,
     updatedAt = 0u,
     username = username,
+    cardEnding = cardEnding,
 )
 
 fun itemSummary(

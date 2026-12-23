@@ -11080,6 +11080,10 @@ public struct ItemSummary: Equatable, Hashable {
      * secret.
      */
     public var username: String?
+    /**
+     * The last four digits of a payment card's number.
+     */
+    public var cardEnding: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -11123,7 +11127,10 @@ public struct ItemSummary: Equatable, Hashable {
         /**
          * The name the item signs in with, when its type has one that is not
          * secret.
-         */username: String? = nil) {
+         */username: String? = nil, 
+        /**
+         * The last four digits of a payment card's number.
+         */cardEnding: String? = nil) {
         self.itemId = itemId
         self.name = name
         self.kind = kind
@@ -11137,6 +11144,7 @@ public struct ItemSummary: Equatable, Hashable {
         self.updatedAt = updatedAt
         self.deletedAt = deletedAt
         self.username = username
+        self.cardEnding = cardEnding
     }
 
     
@@ -11167,7 +11175,8 @@ public struct FfiConverterTypeItemSummary: FfiConverterRustBuffer {
                 hasPasskey: FfiConverterBool.read(from: &buf), 
                 updatedAt: FfiConverterUInt64.read(from: &buf), 
                 deletedAt: FfiConverterOptionUInt64.read(from: &buf), 
-                username: FfiConverterOptionString.read(from: &buf)
+                username: FfiConverterOptionString.read(from: &buf), 
+                cardEnding: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -11185,6 +11194,7 @@ public struct FfiConverterTypeItemSummary: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.updatedAt, into: &buf)
         FfiConverterOptionUInt64.write(value.deletedAt, into: &buf)
         FfiConverterOptionString.write(value.username, into: &buf)
+        FfiConverterOptionString.write(value.cardEnding, into: &buf)
     }
 }
 
@@ -14290,6 +14300,10 @@ public struct SearchItemSummary: Equatable, Hashable {
      * secret.
      */
     public var username: String?
+    /**
+     * The last four digits of a payment card's number.
+     */
+    public var cardEnding: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -14330,7 +14344,10 @@ public struct SearchItemSummary: Equatable, Hashable {
         /**
          * The name the item signs in with, when its type has one that is not
          * secret.
-         */username: String? = nil) {
+         */username: String? = nil, 
+        /**
+         * The last four digits of a payment card's number.
+         */cardEnding: String? = nil) {
         self.vault = vault
         self.itemId = itemId
         self.name = name
@@ -14343,6 +14360,7 @@ public struct SearchItemSummary: Equatable, Hashable {
         self.hasTotp = hasTotp
         self.updatedAt = updatedAt
         self.username = username
+        self.cardEnding = cardEnding
     }
 
     
@@ -14372,7 +14390,8 @@ public struct FfiConverterTypeSearchItemSummary: FfiConverterRustBuffer {
                 trashed: FfiConverterBool.read(from: &buf), 
                 hasTotp: FfiConverterBool.read(from: &buf), 
                 updatedAt: FfiConverterUInt64.read(from: &buf), 
-                username: FfiConverterOptionString.read(from: &buf)
+                username: FfiConverterOptionString.read(from: &buf), 
+                cardEnding: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -14389,6 +14408,7 @@ public struct FfiConverterTypeSearchItemSummary: FfiConverterRustBuffer {
         FfiConverterBool.write(value.hasTotp, into: &buf)
         FfiConverterUInt64.write(value.updatedAt, into: &buf)
         FfiConverterOptionString.write(value.username, into: &buf)
+        FfiConverterOptionString.write(value.cardEnding, into: &buf)
     }
 }
 
@@ -15717,6 +15737,11 @@ public struct WatchtowerFindingInfo: Equatable, Hashable {
      */
     public var itemKind: String?
     /**
+     * The name the item signs in with, when its type has one that is not
+     * secret.
+     */
+    public var username: String?
+    /**
      * Account DID subject, if member/session scoped.
      */
     public var subjectDid: String?
@@ -15782,6 +15807,10 @@ public struct WatchtowerFindingInfo: Equatable, Hashable {
          * Item type, if item scoped.
          */itemKind: String?, 
         /**
+         * The name the item signs in with, when its type has one that is not
+         * secret.
+         */username: String? = nil, 
+        /**
          * Account DID subject, if member/session scoped.
          */subjectDid: String?, 
         /**
@@ -15813,6 +15842,7 @@ public struct WatchtowerFindingInfo: Equatable, Hashable {
         self.itemId = itemId
         self.itemName = itemName
         self.itemKind = itemKind
+        self.username = username
         self.subjectDid = subjectDid
         self.serviceDomain = serviceDomain
         self.documentationUrl = documentationUrl
@@ -15849,6 +15879,7 @@ public struct FfiConverterTypeWatchtowerFindingInfo: FfiConverterRustBuffer {
                 itemId: FfiConverterOptionString.read(from: &buf), 
                 itemName: FfiConverterOptionString.read(from: &buf), 
                 itemKind: FfiConverterOptionString.read(from: &buf), 
+                username: FfiConverterOptionString.read(from: &buf), 
                 subjectDid: FfiConverterOptionString.read(from: &buf), 
                 serviceDomain: FfiConverterOptionString.read(from: &buf), 
                 documentationUrl: FfiConverterOptionString.read(from: &buf), 
@@ -15871,6 +15902,7 @@ public struct FfiConverterTypeWatchtowerFindingInfo: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.itemId, into: &buf)
         FfiConverterOptionString.write(value.itemName, into: &buf)
         FfiConverterOptionString.write(value.itemKind, into: &buf)
+        FfiConverterOptionString.write(value.username, into: &buf)
         FfiConverterOptionString.write(value.subjectDid, into: &buf)
         FfiConverterOptionString.write(value.serviceDomain, into: &buf)
         FfiConverterOptionString.write(value.documentationUrl, into: &buf)

@@ -62,6 +62,7 @@ sealed interface OwnerCode {
  * @property vaults the vaults, cached first, then verified.
  * @property loaded a vault list arrived, cached or verified.
  * @property verified the list was verified against the PDS.
+ * @property unchecked the last verification failed, so [vaults] may be out of date.
  * @property vault the vault whose items are listed, or `null` for every vault.
  * @property kind the only type listed, or `null` for every type.
  * @property kinds the types there are items of, the most common first.
@@ -80,6 +81,7 @@ data class VaultsHomeUiState(
     val vaults: List<VaultSummary> = emptyList(),
     val loaded: Boolean = false,
     val verified: Boolean = false,
+    val unchecked: Boolean = false,
     val vault: String? = null,
     val kind: String? = null,
     val kinds: List<String> = emptyList(),
@@ -145,7 +147,7 @@ class VaultsHomeViewModel(
         viewModelScope.launch {
             lockEpoch.collect { epoch -> if (epoch != openedEpoch) dropEverything() }
         }
-        observing = viewModelScope.launch { observe() }
+        watchVaults()
     }
 
     /** The screen is shown again (back from an item): re-read what may have changed. */
@@ -154,7 +156,15 @@ class VaultsHomeViewModel(
             shown = true
             return
         }
-        launchGuarded { reloadDerived() }
+        // A failed verification ended the watch: this is the time to try again.
+        if (mutableState.value.unchecked) watchVaults() else launchGuarded { reloadDerived() }
+    }
+
+    private fun watchVaults() {
+        if (locked) return
+        observing?.cancel()
+        mutableState.update { it.copy(unchecked = false) }
+        observing = viewModelScope.launch { observe() }
     }
 
     /** Filters the search index; never calls Rust. */
@@ -395,15 +405,16 @@ class VaultsHomeViewModel(
             // The cached list stays; the verification failed (offline, or
             // the sign-in expired).
             if (!locked && lockEpoch.value == openedEpoch) {
-                mutableState.update { it.copy(loaded = true) }
-                fail(e)
+                mutableState.update { it.copy(loaded = true, unchecked = true) }
+                // [VaultsHomeUiState.unchecked] says as much for as long as it is true.
+                if (e !is DernFailure.Unreachable) fail(e)
             }
         }
     }
 
     private suspend fun reloadVaults() {
         val vaults = guarded(lockEpoch, ::fail) { source.vaults() }?.getOrNull()
-        if (vaults != null) mutableState.update { it.copy(vaults = vaults, loaded = true, verified = true) }
+        if (vaults != null) mutableState.update { it.copy(vaults = vaults, loaded = true, verified = true, unchecked = false) }
         reloadDerived()
     }
 

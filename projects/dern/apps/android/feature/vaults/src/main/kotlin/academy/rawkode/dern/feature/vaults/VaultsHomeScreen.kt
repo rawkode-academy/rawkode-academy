@@ -12,6 +12,7 @@ import academy.rawkode.dern.ui.components.ScreenTitle
 import academy.rawkode.dern.ui.components.SectionHeader
 import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.icons.ItemIcon
+import academy.rawkode.dern.ui.icons.itemKindFilterLabel
 import academy.rawkode.dern.ui.icons.itemKindIcon
 import academy.rawkode.dern.ui.icons.itemKindLabel
 import academy.rawkode.dern.ui.navigation.ItemShelf
@@ -98,6 +99,7 @@ object VaultsHomeTexts {
     const val NO_ITEMS = "Nothing here yet"
     const val NO_HITS = "No items match."
     const val CHECKING = "Showing saved vaults. Checking for changes…"
+    const val UNCHECKED = "Showing saved vaults. Dern could not check for changes."
     const val SEARCH_RESULTS_TAG = "vaults-search-results"
     const val HOME_LIST_TAG = "vaults-home-list"
     const val VAULT_PANE_TAG = "vaults-vault-pane"
@@ -234,6 +236,7 @@ fun VaultsHomeScreen(
         ScreenBar(
             title = state.vaultName,
             titleContent = if (wide) null else ({ VaultSwitcher(current, currentActions) }),
+            hidden = state.searching && !wide,
         ) {
             FilterMenu(current, currentActions)
             VaultActionsMenu(current, currentActions)
@@ -261,26 +264,35 @@ private val VaultsHomeUiState.vaultName: String
 
 @Composable
 private fun ColumnScope.ItemsPane(state: VaultsHomeUiState, actions: VaultsHomeActions, websiteIcon: WebsiteIconLoader?) {
-    BusyBar(state.busy || !state.loaded || !state.verified)
+    BusyBar(state.busy || !state.loaded || !state.verified && !state.unchecked)
+    val notices = listOfNotNull(
+        when {
+            !state.loaded || state.verified -> null
+            state.unchecked -> VaultsHomeTexts.UNCHECKED
+            else -> VaultsHomeTexts.CHECKING
+        },
+        VaultsHomeTexts.pending(state.pendingWrites).takeIf { state.pendingWrites > 0 },
+    )
+    if (notices.isNotEmpty()) {
+        Column(Modifier.padding(horizontal = 16.dp).padding(top = 4.dp, bottom = 6.dp)) {
+            for (notice in notices) {
+                Text(
+                    notice,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
     LazyColumn(
         modifier = Modifier.weight(1f).fillMaxWidth().testTag(VaultsHomeTexts.HOME_LIST_TAG),
         contentPadding = PaddingValues(bottom = 12.dp),
     ) {
-        val notices = listOfNotNull(
-            VaultsHomeTexts.CHECKING.takeIf { state.loaded && !state.verified },
-            VaultsHomeTexts.pending(state.pendingWrites).takeIf { state.pendingWrites > 0 },
-        )
-        items(notices, key = { it }) { notice ->
-            Text(
-                notice,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
-            )
-        }
         when {
-            state.loaded && state.vaults.isEmpty() -> item { NoVaults(actions) }
-            state.loaded && state.items.isEmpty() && state.kind == null -> item { NoItems(actions) }
+            // The list keeps its first row in place: a heading here would hide what is read above it.
+            !state.loaded -> Unit
+            state.vaults.isEmpty() -> item { NoVaults(actions) }
+            state.items.isEmpty() && state.kind == null -> item { NoItems(actions) }
             else -> {
                 if (state.favourites.isNotEmpty() && state.kind == null) {
                     item(key = "favourites") { Favourites(state.favourites, websiteIcon, actions.onOpenItem) }
@@ -366,7 +378,7 @@ private fun HomeItemRow(
         itemId = item.itemId,
         name = item.name,
         kind = item.kind,
-        subtitle = itemSubtitle(item.kind, item.username, siteName(item.urls), "Archived".takeIf { item.archived }),
+        subtitle = itemSubtitle(item.kind, item.knownAs, siteName(item.urls), "Archived".takeIf { item.archived }),
         websiteIcon = websiteIcon,
         match = ItemSearch.match(item.name, query),
         onClick = { actions.onOpenItem(item) },
@@ -458,7 +470,7 @@ private fun ColumnScope.SearchPane(state: VaultsHomeUiState, actions: VaultsHome
     ) {
         items(listOf<String?>(null) + state.kinds, key = { it.orEmpty() }) { kind ->
             DernChip(
-                label = kind?.let(::itemKindLabel) ?: VaultsHomeTexts.ANY_TYPE,
+                label = kind?.let(::itemKindFilterLabel) ?: VaultsHomeTexts.ANY_TYPE,
                 selected = state.kind == kind,
                 onClick = { actions.onShowKind(kind) },
             )
@@ -493,7 +505,7 @@ private fun BestMatch(
             itemId = item.itemId,
             name = item.name,
             kind = item.kind,
-            subtitle = itemSubtitle(item.kind, item.username, siteName(item.urls), "Archived".takeIf { item.archived }),
+            subtitle = itemSubtitle(item.kind, item.knownAs, siteName(item.urls), "Archived".takeIf { item.archived }),
             websiteIcon = websiteIcon,
             match = ItemSearch.match(item.name, query),
             onClick = { actions.onOpenItem(item) },

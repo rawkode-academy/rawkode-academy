@@ -5,10 +5,12 @@ import academy.rawkode.dern.core.FieldTier
 import academy.rawkode.dern.core.GeneratedSecretInfo
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemTypeInfo
+import academy.rawkode.dern.core.PendingWriteSummary
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.SshKeyAlgorithm
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.data.DernFailure
+import academy.rawkode.dern.data.DocumentIo
 import academy.rawkode.dern.data.EditedItem
 import academy.rawkode.dern.feature.vaults.FieldGeneration
 import academy.rawkode.dern.feature.vaults.FieldGenerator
@@ -22,6 +24,7 @@ import academy.rawkode.dern.ui.navigation.DernRoute
 import academy.rawkode.dern.ui.secure.SessionActivity
 import android.Manifest
 import android.app.Application
+import android.net.Uri
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -72,9 +75,25 @@ class ItemEditorRouteTest {
         override suspend fun secretKeys(vault: String, kind: String, keys: Collection<String>) =
             keys.filterTo(LinkedHashSet()) { it != "username" }
 
-        override suspend fun save(vault: String, edited: EditedItem?, input: RichItemInput) {
+        override suspend fun save(vault: String, edited: EditedItem?, input: RichItemInput): PendingWriteSummary {
             saves += input
+            return PendingWriteSummary("write", vault, "Personal", "item", input.name, "upsert", null, 0uL, null)
         }
+
+        override suspend fun publish(write: PendingWriteSummary) = error("no files here")
+
+        override suspend fun attach(write: PendingWriteSummary, filename: String, mimeType: String, data: ByteArray) =
+            error("no files here")
+    }
+
+    private object NoDocuments : DocumentIo {
+        override suspend fun pickForCreate(name: String, mimeType: String, localOnly: Boolean) = error("unused")
+
+        override suspend fun write(uri: Uri, bytes: ByteArray) = error("unused")
+
+        override suspend fun delete(uri: Uri) = error("unused")
+
+        override suspend fun pickForOpen(mimeTypes: List<String>) = error("unused")
     }
 
     private object NoGenerator : ItemSecretGenerator {
@@ -90,7 +109,7 @@ class ItemEditorRouteTest {
 
     private val source = OneTypeSource()
     private val dependencies = FakeRootDependencies().apply {
-        itemEditor = ItemEditorDependencies(source, NoGenerator, MutableStateFlow(0L))
+        itemEditor = ItemEditorDependencies(source, NoGenerator, NoDocuments, MutableStateFlow(0L))
     }
 
     private fun show(session: SessionHolder) {

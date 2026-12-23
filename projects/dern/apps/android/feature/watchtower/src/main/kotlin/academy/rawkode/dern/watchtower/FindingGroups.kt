@@ -81,9 +81,9 @@ private fun numberWord(count: Int): String =
 internal fun findingDetail(finding: WatchtowerFindingInfo): String = when {
     finding.itemName == null -> finding.detail
     finding.category in DetailedCategories -> finding.detail
-    else -> finding.vaultName ?: finding.detail
+    else -> finding.username ?: finding.vaultName ?: finding.detail
 }
 
-private val DetailedCategories = setOf("weakPassword", "insecureUrl", "expiredDocument", "expiringDocument")
+private val DetailedCategories = setOf("insecureUrl", "expiredDocument", "expiringDocument")
 
 private const val REUSED = "reusedPassword"

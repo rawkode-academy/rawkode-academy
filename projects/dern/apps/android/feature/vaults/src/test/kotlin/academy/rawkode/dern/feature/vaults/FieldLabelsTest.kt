@@ -10,7 +10,7 @@ class FieldLabelsTest {
     @Test
     fun aKeyReadsAsWords() {
         assertEquals("First name", fieldLabel("firstName"))
-        assertEquals("One-time password", fieldLabel("totp"))
+        assertEquals("One-time code", fieldLabel("totp"))
         assertEquals("IBAN", fieldLabel("iban"))
         assertEquals("first name", fieldLabelInSentence("firstName"))
         assertEquals("IBAN", fieldLabelInSentence("iban"))
@@ -61,6 +61,8 @@ class FieldLabelsTest {
         assertEquals("sam@example.com", itemSubtitle("#Login", "sam@example.com", "example.com"))
         assertEquals("example.com · Work", itemSubtitle("#Login", null, "example.com", "Work", null))
         assertEquals("Payment card", itemSubtitle("#CreditCard", null, null))
+        val card = searchItem("Everyday card", kind = "#CreditCard", cardEnding = "4417")
+        assertEquals("Ends 4417", itemSubtitle(card.kind, card.knownAs, null))
     }
 
     private fun field(key: String) =

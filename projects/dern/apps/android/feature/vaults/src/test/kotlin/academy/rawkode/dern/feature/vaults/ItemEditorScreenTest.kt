@@ -21,6 +21,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -133,7 +135,7 @@ class ItemEditorScreenTest {
         val hints = fields.map { it.hint.toString() }
         // password, totp and recoveryEmail (secret by Rust's rules), the two
         // custom values (concealed and totp) and the notes.
-        assertEquals(listOf("Password", "One-time password", "Recovery email", "Value", "Value", "Notes"), hints)
+        assertEquals(listOf("Password", "One-time code", "Recovery email", "Value", "Value", "Notes"), hints)
         fields.forEach(::assertNoLearningAndNoSuggestions)
         for (secret in listOf(PASSWORD, TOTP_SECRET, RECOVERY_CODE, NOTES)) {
             assertFalse("$secret never reaches the semantics tree", semanticsText().contains(secret))
@@ -263,12 +265,12 @@ class ItemEditorScreenTest {
         assertEquals(ItemEditorTexts.PASSWORD_MADE, password.hint.toString())
         assertEquals(OFFERED_PASSWORD, password.text.toString())
         assertFalse(semanticsText().contains(OFFERED_PASSWORD))
-        compose.onNodeWithText("Strong").assertExists()
+        compose.onNodeWithText("Very strong").assertExists()
 
         compose.runOnUiThread { password.onCreateInputConnection(EditorInfo())!!.commitText("!", 1) }
         compose.waitForIdle()
         assertEquals("Password", password.hint.toString())
-        compose.onNodeWithText("Strong").assertDoesNotExist()
+        compose.onNodeWithText("Very strong").assertDoesNotExist()
     }
 
     @Test
@@ -282,11 +284,12 @@ class ItemEditorScreenTest {
         }
 
         assertEquals(
-            listOf(ItemEditorTexts.PASSWORD_MADE, "One-time password", "Value", "Notes"),
+            listOf(ItemEditorTexts.PASSWORD_MADE, "One-time code", "Value", "Notes"),
             secretEditTexts().map { it.hint.toString() },
         )
         secretEditTexts().forEach(::assertNoLearningAndNoSuggestions)
-        compose.onNodeWithText(ItemEditorTexts.ADD_TOTP).assertDoesNotExist()
+        // The field is called what its tile was: only the tile can be tapped.
+        compose.onNode(hasText(ItemEditorTexts.ADD_TOTP) and hasClickAction()).assertDoesNotExist()
     }
 
     @Test

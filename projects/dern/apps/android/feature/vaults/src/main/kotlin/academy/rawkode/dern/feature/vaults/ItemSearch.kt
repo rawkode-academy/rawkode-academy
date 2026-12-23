@@ -6,7 +6,7 @@ import java.util.Locale
 /**
  * The quick search, in memory: an item matches when every word of the
  * query appears, ignoring case, in its name, its type, a tag, a URL or its
- * user name. The index is read from Rust once (`searchItems("")`) and after
+ * user name, or is the end of its card number. The index is read from Rust once (`searchItems("")`) and after
  * each change, so typing never calls Rust. Items in Trash are never hits;
  * archived ones are.
  * A name that starts with what was typed comes before one that only holds
@@ -43,5 +43,6 @@ object ItemSearch {
             kind.lowercase(Locale.ROOT).contains(word) ||
             tags.any { it.lowercase(Locale.ROOT).contains(word) } ||
             urls.any { it.lowercase(Locale.ROOT).contains(word) } ||
-            username?.lowercase(Locale.ROOT)?.contains(word) == true
+            username?.lowercase(Locale.ROOT)?.contains(word) == true ||
+            cardEnding == word
 }

@@ -29,8 +29,8 @@ class DernThemeTest {
     fun everyPresetFromTheFlutterAppIsPortedWithItsStoredNames() {
         assertEquals(ThemePresetId.entries.toSet(), DernThemePresets.all.map { it.id }.toSet())
         val wireNames = listOf(
-            "materialYou", "dern", "catppuccin", "rosePine", "nord",
-            "tokyoNight", "gruvbox", "dracula", "solarized", "everforest",
+            "materialYou", "everforest", "gruvbox", "dracula", "solarized",
+            "dern", "catppuccin", "rosePine", "nord", "tokyoNight",
         )
         assertEquals(wireNames, ThemePresetId.entries.map { it.wireName })
         for (preset in ThemePresetId.entries) {

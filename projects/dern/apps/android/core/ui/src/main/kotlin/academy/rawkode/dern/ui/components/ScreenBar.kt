@@ -36,6 +36,7 @@ class ScreenBarContent internal constructor(
     val task: Boolean,
     titleContent: (@Composable () -> Unit)?,
     actions: (@Composable RowScope.() -> Unit)?,
+    hidden: Boolean,
 ) {
     /** The screen's title. */
     var title: String by mutableStateOf(title)
@@ -47,6 +48,10 @@ class ScreenBarContent internal constructor(
 
     /** The screen's actions. */
     var actions: (@Composable RowScope.() -> Unit)? by mutableStateOf(actions)
+        internal set
+
+    /** Whether the screen needs the bar's room for now, as a search does. */
+    var hidden: Boolean by mutableStateOf(hidden)
         internal set
 }
 
@@ -99,17 +104,20 @@ val LocalShellCommands = compositionLocalOf<ShellCommands?> { null }
  * The app bar draws [actions] outside the caller's composition, so only a
  * snapshot state read inside them draws them again: hand them what changes
  * through `rememberUpdatedState`. The same goes for [titleContent], drawn in
- * place of [title]. A [task] is finished or left with its own actions.
+ * place of [title]. A [task] is finished or left with its own actions. While
+ * [hidden] there is no bar.
  */
 @Composable
 fun ScreenBar(
     title: String,
     task: Boolean = false,
     titleContent: (@Composable () -> Unit)? = null,
+    hidden: Boolean = false,
     actions: (@Composable RowScope.() -> Unit)? = null,
 ) {
     val bars = LocalShellBars.current
     if (bars == null) {
+        if (hidden) return
         Row(
             modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
                 .padding(start = DernSpacing.Medium, end = DernSpacing.ExtraExtraSmall),
@@ -120,11 +128,12 @@ fun ScreenBar(
         }
         return
     }
-    val entry = remember(bars, task) { ScreenBarContent(title, task, titleContent, actions) }
+    val entry = remember(bars, task) { ScreenBarContent(title, task, titleContent, actions, hidden) }
     SideEffect {
         entry.title = title
         entry.titleContent = titleContent
         entry.actions = actions
+        entry.hidden = hidden
     }
     DisposableEffect(bars, entry) {
         bars.add(entry)

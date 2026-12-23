@@ -99,6 +99,10 @@ pub struct WatchtowerFindingInfo {
     pub item_name: Option<String>,
     /// Item type, if item scoped.
     pub item_kind: Option<String>,
+    /// The name the item signs in with, when its type has one that is not
+    /// secret.
+    #[uniffi(default = None)]
+    pub username: Option<String>,
     /// Account DID subject, if member/session scoped.
     pub subject_did: Option<String>,
     /// Matched domain for 2FA/passkey/URL findings.
@@ -525,15 +529,14 @@ impl DernClient {
         })
         .map_err(|e| DernError::new(e.to_string()))?;
 
-        let report = wt
-            .audit(&WatchtowerInput {
-                vaults: vault_inputs,
-                oauth_sessions,
-                dismissals,
-                now: SystemClock.now(),
-            })
-            .await;
-        Ok(map_report(report))
+        let input = WatchtowerInput {
+            vaults: vault_inputs,
+            oauth_sessions,
+            dismissals,
+            now: SystemClock.now(),
+        };
+        let report = wt.audit(&input).await;
+        Ok(map_report(report, &input.vaults))
     }
 
     /// Runs `req`, recording the value in generator history when asked.
@@ -691,8 +694,20 @@ fn severity_str(s: WatchtowerSeverity) -> &'static str {
     }
 }
 
-fn map_finding(f: WatchtowerFinding) -> WatchtowerFindingInfo {
+/// The username of the item `f` is about, from the vaults that were audited.
+fn finding_username(f: &WatchtowerFinding, vaults: &[VaultAuditInput]) -> Option<String> {
+    let vault = f.vault.as_ref()?;
+    let item = vaults
+        .iter()
+        .find(|v| v.vault == *vault)?
+        .items
+        .get(f.item_id.as_ref()?)?;
+    item.username().map(str::to_owned)
+}
+
+fn map_finding(f: WatchtowerFinding, vaults: &[VaultAuditInput]) -> WatchtowerFindingInfo {
     WatchtowerFindingInfo {
+        username: finding_username(&f, vaults),
         dismissal_id: f.dismissal_id,
         category: category_str(f.category).to_owned(),
         severity: severity_str(f.severity).to_owned(),
@@ -723,7 +738,13 @@ fn map_finding(f: WatchtowerFinding) -> WatchtowerFindingInfo {
     }
 }
 
-fn map_report(r: WatchtowerReport) -> WatchtowerReportInfo {
+fn map_report(r: WatchtowerReport, vaults: &[VaultAuditInput]) -> WatchtowerReportInfo {
+    let map = |findings: Vec<WatchtowerFinding>| {
+        findings
+            .into_iter()
+            .map(|f| map_finding(f, vaults))
+            .collect()
+    };
     WatchtowerReportInfo {
         audited_at: r.audited_at,
         summary: WatchtowerSummaryInfo {
@@ -745,8 +766,8 @@ fn map_report(r: WatchtowerReport) -> WatchtowerReportInfo {
             expiring_oauth_sessions: to_u32(r.summary.expiring_oauth_sessions),
             dismissed_count: to_u32(r.summary.dismissed_count),
         },
-        findings: r.findings.into_iter().map(map_finding).collect(),
-        dismissed_findings: r.dismissed_findings.into_iter().map(map_finding).collect(),
+        findings: map(r.findings),
+        dismissed_findings: map(r.dismissed_findings),
         warnings: r.warnings,
     }
 }
@@ -1072,6 +1093,20 @@ mod tests {
         assert_eq!(report.summary.missing_two_factor, 1);
         assert_eq!(report.summary.expired_or_expiring_documents, 1);
         assert!(report.summary.overall_score < 100);
+        let finding = |category: &str| {
+            let mut all = report.findings.iter();
+            all.find(|f| f.category == category).unwrap()
+        };
+        assert_eq!(
+            finding("weakPassword").username.as_deref(),
+            Some("alice@example.com")
+        );
+        assert_eq!(finding("expiredDocument").username, None);
+
+        // The card's list entry shows how its number ends and no more.
+        let items = client.items(vref.to_string()).await.unwrap();
+        let card = items.iter().find(|i| i.kind == "#CreditCard").unwrap();
+        assert_eq!(card.card_ending.as_deref(), Some("4242"));
 
         // Generate secret with encrypted history persistence and clear.
         let generated = client

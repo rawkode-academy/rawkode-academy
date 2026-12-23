@@ -13,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -122,6 +123,26 @@ class WatchtowerRouteTest {
         compose.runOnIdle { session.end() }
         compose.onNodeWithTag(WatchtowerTags.SCREEN).assertDoesNotExist()
         assertEquals(emptyList<DernRoute>(), session.backStack.toList())
+    }
+
+    @Test
+    fun theReportStaysWhileAnotherTabIsOpenAndItsTabSaysSo() {
+        val session = SessionHolder(0, "did:plc:first")
+        val audits = OneFindingAudits()
+        show(session, audits)
+        compose.runOnIdle { session.selectTab(DernRoute.Watchtower) }
+        compose.onNodeWithContentDescription(URGENT_TAB_LABEL, useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithTag(WatchtowerTags.RUN).performClick()
+        compose.waitForIdle()
+
+        compose.runOnIdle { session.selectTab(DernRoute.Settings) }
+        compose.onNodeWithTag(WatchtowerTags.SCREEN).assertDoesNotExist()
+        compose.onNodeWithContentDescription(URGENT_TAB_LABEL, useUnmergedTree = true).assertExists()
+
+        compose.runOnIdle { session.selectTab(DernRoute.Watchtower) }
+        compose.onNodeWithTag(WatchtowerTags.SCORE).assertExists()
+        compose.onNodeWithContentDescription(URGENT_TAB_LABEL, useUnmergedTree = true).assertDoesNotExist()
+        assertEquals(listOf("breachCheckEnabled", "run"), audits.calls)
     }
 
     @Test

@@ -16,12 +16,12 @@ import academy.rawkode.dern.ui.components.SectionHeader
 import academy.rawkode.dern.ui.components.SwitchRow
 import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.icons.ItemIcon
+import academy.rawkode.dern.ui.text.timeAgo
 import academy.rawkode.dern.ui.theme.DernRadius
 import academy.rawkode.dern.ui.theme.LocalDernMetrics
 import academy.rawkode.dern.ui.window.DernBottomSheet
 import academy.rawkode.dern.ui.window.DernDropdownMenu
 import academy.rawkode.dern.ui.window.MenuChoice
-import android.text.format.DateUtils
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -49,6 +49,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -123,16 +124,22 @@ object WatchtowerTexts {
 /**
  * The Watchtower route: its view model lives in the route's session-scoped
  * store, so a lock or a popped route clears it. [onOpenItem] pushes the
- * item's detail route onto the session back stack.
+ * item's detail route onto the session back stack; [onUrgent] says whether
+ * the last check found something to fix first.
  */
 @Composable
 fun WatchtowerRoute(
     audits: WatchtowerAudits,
     lock: LockController,
+    onUrgent: (Boolean) -> Unit = {},
     onOpenItem: (vault: String, item: String) -> Unit,
 ) {
     val viewModel: WatchtowerViewModel = viewModel(factory = WatchtowerViewModel.factory(audits, lock))
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val currentOnUrgent by rememberUpdatedState(onUrgent)
+    LaunchedEffect(state.report) {
+        state.report?.let { report -> currentOnUrgent(groupFindings(report.findings).any { it.urgent }) }
+    }
     WatchtowerScreen(state = state, onEvent = viewModel::onEvent, onOpenItem = onOpenItem)
 }
 
@@ -335,13 +342,7 @@ private fun ChecksSheet(state: WatchtowerUiState, onEvent: (WatchtowerEvent) -> 
 private fun Summary(report: WatchtowerReportInfo, breachCheckEnabled: Boolean) {
     val score = report.summary.overallScore.toInt()
     val urgent = groupFindings(report.findings).filter { it.urgent }.sumOf { it.findings.size }
-    val checked = remember(report) {
-        DateUtils.getRelativeTimeSpanString(
-            report.auditedAt.toLong() * 1_000,
-            System.currentTimeMillis(),
-            DateUtils.MINUTE_IN_MILLIS,
-        ).toString()
-    }
+    val checked = timeAgo(report.auditedAt.toLong())
     val scheme = MaterialTheme.colorScheme
     Column(
         modifier = Modifier
@@ -372,7 +373,7 @@ private fun Summary(report: WatchtowerReportInfo, breachCheckEnabled: Boolean) {
                 .clearAndSetSemantics { contentDescription = "Score $score out of 100" },
         )
         Text(
-            "Checked ${report.summary.totalItemsAudited} items · $checked",
+            "Checked ${report.summary.totalItemsAudited} items $checked",
             style = MaterialTheme.typography.bodyMedium,
             color = scheme.onSurfaceVariant,
         )

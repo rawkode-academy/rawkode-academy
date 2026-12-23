@@ -218,11 +218,13 @@ class AppContainer internal constructor(
     /**
      * The item editor: field secrecy from Rust, "Generate" and the one-step
      * SSH keypair (Ed25519 or ML-DSA-44 + Ed25519) in Rust with the saved
-     * generator options, and saves queued in the offline outbox.
+     * generator options, saves queued in the offline outbox, and files
+     * picked through the Storage Access Framework.
      */
     override val itemEditor = ItemEditorDependencies(
         source = RepositoryItemEditorSource(repository),
         generator = SavedSettingsItemSecretGenerator(repository, PreferencesGeneratorDefaults(preferences)),
+        documents = documentIo,
         lockEpoch = lockController.lockEpoch,
     )
 

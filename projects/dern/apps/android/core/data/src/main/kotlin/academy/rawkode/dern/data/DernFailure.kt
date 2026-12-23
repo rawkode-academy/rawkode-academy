@@ -21,6 +21,9 @@ sealed class DernFailure(val userMessage: String) : Exception(userMessage) {
      */
     class SessionExpired(userMessage: String) : DernFailure(userMessage)
 
+    /** The request never reached the server: no connection, or the server is down. */
+    class Unreachable : DernFailure(UNREACHABLE_TEXT)
+
     /** The operation failed; [userMessage] is Rust's message, capped in length. */
     class Failed(userMessage: String) : DernFailure(userMessage)
 
@@ -36,6 +39,7 @@ sealed class DernFailure(val userMessage: String) : Exception(userMessage) {
         const val MAXIMUM_MESSAGE_LENGTH = 300
 
         internal const val LOCKED_TEXT = "Dern is locked."
+        internal const val UNREACHABLE_TEXT = "Dern could not reach the server. Check your connection and try again."
         internal const val GENERIC_TEXT = "Something went wrong. Try again."
         internal const val IMPORT_TEXT =
             "The data could not be imported. Check the file, its format and its password."
@@ -57,6 +61,9 @@ enum class ErrorRedaction {
 /** Rust's message for a call that needs an unlocked client while locked. */
 private const val RUST_LOCKED_REASON = "Dern is locked"
 
+/** How Rust's HTTP client words a request that got no answer; what follows is only an address. */
+private const val UNREACHABLE = "error sending request"
+
 private val recordNumberPattern =
     Regex("""\b(?:record|item|row|entry|line)\s*#?\s*(\d{1,9})\b""", RegexOption.IGNORE_CASE)
 
@@ -72,6 +79,8 @@ internal fun Throwable.toFailure(redaction: ErrorRedaction): DernFailure {
         is DernException.Failed -> when {
             reason == RUST_LOCKED_REASON -> DernFailure.Locked()
             redaction == ErrorRedaction.Import -> DernFailure.ImportFailed(recordNumber(reason))
+            UNREACHABLE in reason && reason.startsWith("network error: ") ->
+                DernFailure.Unreachable()
             else -> DernFailure.Failed(capped(reason))
         }
         is PasskeyOperationException -> DernFailure.Failed(capped(description))

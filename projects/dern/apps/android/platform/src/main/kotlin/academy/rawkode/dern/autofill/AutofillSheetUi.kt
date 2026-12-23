@@ -10,8 +10,11 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.text.Editable
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextWatcher
 import android.text.method.PasswordTransformationMethod
+import android.text.style.ImageSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -26,6 +29,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.annotation.DrawableRes
 import androidx.annotation.RequiresApi
 import androidx.core.content.res.ResourcesCompat
 import androidx.core.view.ViewCompat
@@ -76,6 +80,8 @@ private class SheetPalette(
     val onPrimary: Int,
     val primaryContainer: Int,
     val onPrimaryContainer: Int,
+    val secondaryContainer: Int,
+    val onSecondaryContainer: Int,
     val onSurface: Int,
     val onSurfaceVariant: Int,
     val outline: Int,
@@ -93,6 +99,8 @@ private fun systemPalette(context: Context, night: Boolean): SheetPalette {
         onPrimary = pick(android.R.color.system_accent1_0, android.R.color.system_accent1_800),
         primaryContainer = pick(android.R.color.system_accent1_100, android.R.color.system_accent1_700),
         onPrimaryContainer = pick(android.R.color.system_accent1_900, android.R.color.system_accent1_100),
+        secondaryContainer = pick(android.R.color.system_accent2_100, android.R.color.system_accent2_700),
+        onSecondaryContainer = pick(android.R.color.system_accent2_900, android.R.color.system_accent2_100),
         onSurface = pick(android.R.color.system_neutral1_900, android.R.color.system_neutral1_100),
         onSurfaceVariant = pick(android.R.color.system_neutral2_700, android.R.color.system_neutral2_200),
         outline = pick(android.R.color.system_neutral2_200, android.R.color.system_neutral2_700),
@@ -109,6 +117,8 @@ private fun dernPalette(night: Boolean): SheetPalette = if (night) {
         onPrimary = 0xFF00382C.toInt(),
         primaryContainer = 0xFF005141.toInt(),
         onPrimaryContainer = 0xFFA0F2D6.toInt(),
+        secondaryContainer = 0xFF334B43.toInt(),
+        onSecondaryContainer = 0xFFCDE8DD.toInt(),
         onSurface = 0xFFDEE4E1.toInt(),
         onSurfaceVariant = 0xFFBFC9C4.toInt(),
         outline = 0xFF3F4945.toInt(),
@@ -122,6 +132,8 @@ private fun dernPalette(night: Boolean): SheetPalette = if (night) {
         onPrimary = 0xFFFFFFFF.toInt(),
         primaryContainer = 0xFFA0F2D6.toInt(),
         onPrimaryContainer = 0xFF002019.toInt(),
+        secondaryContainer = 0xFFCDE8DD.toInt(),
+        onSecondaryContainer = 0xFF082019.toInt(),
         onSurface = 0xFF171D1B.toInt(),
         onSurfaceVariant = 0xFF3F4945.toInt(),
         outline = 0xFFBFC9C4.toInt(),
@@ -142,6 +154,8 @@ internal class SheetColors(context: Context) {
     val onPrimary: Int = palette.onPrimary
     val primaryContainer: Int = palette.primaryContainer
     val onPrimaryContainer: Int = palette.onPrimaryContainer
+    val secondaryContainer: Int = palette.secondaryContainer
+    val onSecondaryContainer: Int = palette.onSecondaryContainer
     val onSurface: Int = palette.onSurface
     val onSurfaceVariant: Int = palette.onSurfaceVariant
     val outline: Int = palette.outline
@@ -196,6 +210,11 @@ internal class SheetScaffold(
         visibility = View.GONE
         setPadding(0, 0, 0, dp(activity, 8))
     }
+    private val cancelRow = LinearLayout(activity).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.END
+        setPadding(0, dp(activity, 8), 0, 0)
+    }
     private val sheet = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
         isClickable = true
@@ -219,10 +238,12 @@ internal class SheetScaffold(
         root.markAccessibilityDataSensitive()
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val bars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime(),
-            )
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val keyboard = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            v.setPadding(bars.left, bars.top, bars.right, keyboard)
+            // The sheet reaches the edge of the screen, and its content stays above the gesture bar.
+            val gestures = (bars.bottom - keyboard).coerceAtLeast(0)
+            sheet.setPadding(sheet.paddingLeft, sheet.paddingTop, sheet.paddingRight, dp(activity, 16) + gestures)
             insets
         }
 
@@ -262,11 +283,6 @@ internal class SheetScaffold(
             ),
         )
 
-        val cancelRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-            setPadding(0, dp(activity, 8), 0, 0)
-        }
         cancelRow.addView(
             textButton(activity, colors, "Cancel") { onCancel() },
             // The word, not its button's margin, ends where the rows above it do.
@@ -292,6 +308,11 @@ internal class SheetScaffold(
         setQuiet(true)
     }
 
+    /** Whether Cancel stands under the sheet. Back and a tap beside the sheet leave it either way. */
+    fun showCancel(shown: Boolean) {
+        cancelRow.visibility = if (shown) View.VISIBLE else View.GONE
+    }
+
     fun setQuiet(quiet: Boolean) {
         if (quiet) {
             root.setBackgroundColor(Color.TRANSPARENT)
@@ -314,6 +335,7 @@ internal class SheetScaffold(
 
     fun showLoading(message: String? = null) {
         setQuiet(false)
+        showCancel(true)
         content.removeAllViews()
         val box = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -334,6 +356,7 @@ internal class SheetScaffold(
 
     fun showContent(build: (LinearLayout) -> Unit) {
         setQuiet(false)
+        showCancel(true)
         content.removeAllViews()
         build(content)
     }
@@ -383,20 +406,14 @@ internal fun infoCard(context: Context, colors: SheetColors, isError: Boolean = 
 /** How round an avatar is, as in the app: a share of its size. */
 private const val AVATAR_CORNER = 0.3f
 
-/**
- * The tile of the item called [name]. [onAccent] turns its colours around, to
- * stand out from a row that is itself on the accent colour.
- */
+/** The tile of the item called [name], in the colours the app gives it. */
 internal fun itemAvatar(
     context: Context,
     colors: SheetColors,
     name: String,
     sizeDp: Int = 40,
-    onAccent: Boolean = false,
 ): TextView {
-    val (container, content) = colors.tile(name)
-    val bg = if (onAccent) content else container
-    val fg = if (onAccent) container else content
+    val (bg, fg) = colors.tile(name)
     val sizePx = dp(context, sizeDp)
     return sheetText(context).apply {
         text = monogram(name)
@@ -470,6 +487,40 @@ internal fun outlinedButton(
             bottomMargin = dp(context, 4)
         }
     }
+    setOnClickListener { onClick() }
+}
+
+/** A quieter choice than the filled button's, told apart by its [icon]. */
+internal fun tonalButton(
+    context: Context,
+    colors: SheetColors,
+    label: String,
+    @DrawableRes icon: Int,
+    onClick: () -> Unit,
+): Button = Button(context).apply {
+    typeface = sheetTypeface(context, bold = true)
+    isAllCaps = false
+    setTextColor(colors.onSecondaryContainer)
+    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+    background = GradientDrawable().apply {
+        setColor(colors.secondaryContainer)
+        cornerRadius = dp(context, 24).toFloat()
+    }
+    // Flat, as Material's tonal button is.
+    stateListAnimator = null
+    minimumHeight = dp(context, 48)
+    val size = dp(context, 18)
+    val glyph = context.getDrawable(icon)?.mutate()?.apply {
+        setTint(colors.onSecondaryContainer)
+        setBounds(0, 0, size, size)
+    }
+    val centred = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ImageSpan.ALIGN_CENTER else ImageSpan.ALIGN_BASELINE
+    // In the text, not at the edge of the button: the two are centred together.
+    text = SpannableStringBuilder("  $label").apply {
+        if (glyph != null) setSpan(ImageSpan(glyph, centred), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+    contentDescription = label
+    setPadding(dp(context, 12), dp(context, 10), dp(context, 12), dp(context, 10))
     setOnClickListener { onClick() }
 }
 

@@ -79,6 +79,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -113,7 +114,7 @@ object ItemDetailTexts {
     const val SAVE_TO_FILE = "Save to file"
     const val DELETE = "Delete"
     const val COPY_CODE = "Copy code"
-    const val INVALID_TOTP = "This one-time password secret is not valid."
+    const val INVALID_TOTP = "The secret this code is made from is not valid."
     const val SET_DEFAULT_CONTACT_CARD = "Use as my contact card"
     const val DEFAULT_CONTACT_CARD = "This is your contact card"
     const val SYNC_FROM_CONTACT = "Update from contacts"
@@ -261,11 +262,12 @@ fun ItemDetailScreen(
                 .padding(start = 12.dp, end = 12.dp, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            ItemHeading(item, websiteIcon)
+            val face = CardFields.of(item)
+            // A card carries its own name.
+            if (face != null) CardFace(item, face, actions) else ItemHeading(item, websiteIcon)
+            if (item.tags.isNotEmpty()) Tags(item.tags)
             if (item.needsRotation) Callout(ItemDetailTexts.ROTATION_WARNING, tone = CalloutTone.Danger)
             if (item.unusableSshKey) UnusableSshKeyWarning(state.busy, actions)
-            val face = CardFields.of(item)
-            if (face != null) CardFace(item, face, actions)
             ItemFields(item, face, state, actions)
             item.sections.filterNot { isInternalSection(it.title) }
                 .forEach { section -> SectionView(item, section, state, actions) }
@@ -323,7 +325,7 @@ fun ItemDetailScreen(
     if (state.addingAttachment) AddAttachmentSheet(actions)
 }
 
-/** What the item is: its icon, its name, its kind and its tags. */
+/** What the item is: its icon, its name and its kind. */
 @Composable
 private fun ItemHeading(
     item: ItemDetailView,
@@ -350,23 +352,29 @@ private fun ItemHeading(
                 modifier = Modifier.semantics { heading() },
             )
             Text(
-                listOfNotNull(
-                    item.vaultName?.let { "${itemKindLabel(item.kind)} in $it" } ?: itemKindLabel(item.kind),
-                    "Archived".takeIf { item.archived },
-                ).joinToString(" · "),
+                item.kindAndVault,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
-    if (item.tags.isNotEmpty()) {
-        FlowRow(
-            modifier = Modifier.padding(horizontal = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            item.tags.forEach { tag -> Tag(tag) }
-        }
+}
+
+/** "Login in Personal", and whether it is archived. */
+private val ItemDetailView.kindAndVault: String
+    get() = listOfNotNull(
+        vaultName?.let { "${itemKindLabel(kind)} in $it" } ?: itemKindLabel(kind),
+        "Archived".takeIf { archived },
+    ).joinToString(" · ")
+
+@Composable
+private fun Tags(tags: List<String>) {
+    FlowRow(
+        modifier = Modifier.padding(horizontal = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        tags.forEach { tag -> Tag(tag) }
     }
 }
 
@@ -453,7 +461,7 @@ private fun UnusableSshKeyWarning(busy: Boolean, actions: ItemDetailActions) {
  * The item's own fields: the ones it is opened for, its websites, then
  * [ItemDetailTexts.MORE_FIELDS] with the less common ones and the notes. A
  * secondary field in clear, such as the city of an address, is not worth
- * looking for further down.
+ * looking for further down, nor is a card's PIN: at a till it is what is needed.
  */
 @Composable
 private fun ItemFields(
@@ -468,7 +476,7 @@ private fun ItemFields(
         it.value.isNotEmpty() && (it.secret || it.value !in bound) && face?.holds(it) != true
     }
     val (extra, shown) = fields.partition {
-        it.tier == FieldTier.TERTIARY || it.tier == FieldTier.SECONDARY && it.secret
+        it.tier == FieldTier.TERTIARY || it.tier == FieldTier.SECONDARY && it.secret && face == null
     }
     if (shown.isNotEmpty()) {
         DernGroup { Divided(shown) { FieldView(item, it, state, actions) } }
@@ -497,7 +505,13 @@ private fun <T> Divided(fields: List<T>, each: @Composable (T) -> Unit) {
 }
 
 /** What a payment card has printed on it. */
-private class CardFields(val number: DetailField, val expiry: DetailField?, val cvc: DetailField?) {
+private class CardFields(
+    val number: DetailField,
+    val expiry: DetailField?,
+    val cvc: DetailField?,
+    val holder: DetailField?,
+) {
+    /** Whether the face is where [field] is read and copied. The holder is on it too, but copied below. */
     fun holds(field: DetailField) = field === number || field === expiry || field === cvc
 
     companion object {
@@ -505,7 +519,7 @@ private class CardFields(val number: DetailField, val expiry: DetailField?, val 
         fun of(item: ItemDetailView): CardFields? {
             if (item.kind != CARD_KIND) return null
             fun field(key: String) = item.fields.firstOrNull { it.key == key && it.value.isNotEmpty() }
-            return CardFields(field("number") ?: return null, field("expiry"), field("cvc"))
+            return CardFields(field("number") ?: return null, field("expiry"), field("cvc"), field("holder"))
         }
     }
 }
@@ -536,13 +550,21 @@ private fun CardFace(item: ItemDetailView, card: CardFields, actions: ItemDetail
             modifier = Modifier.fillMaxWidth()
                 .clip(RoundedCornerShape(DernRadius.Panel))
                 .background(scheme.primaryContainer)
-                .padding(start = 20.dp, end = 8.dp, top = 8.dp, bottom = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(28.dp),
+                .padding(start = 20.dp, end = 8.dp, top = 14.dp, bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(30.dp),
         ) {
             CompositionLocalProvider(LocalContentColor provides scheme.onPrimaryContainer) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(DernIcons.CreditCard, contentDescription = null)
-                    Spacer(Modifier.weight(1f))
+                Row(verticalAlignment = Alignment.Top) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            item.name,
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                        Text(item.kindAndVault, style = MaterialTheme.typography.bodyMedium)
+                    }
                     RevealButton(reveal, tint = scheme.onPrimaryContainer)
                 }
                 MaskedText(
@@ -552,6 +574,7 @@ private fun CardFace(item: ItemDetailView, card: CardFields, actions: ItemDetail
                     style = MaterialTheme.typography.titleLarge,
                     mask = "$CARD_DOTS $CARD_DOTS $CARD_DOTS ${ending ?: CARD_DOTS}",
                 )
+                CardFoot(card)
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -559,6 +582,25 @@ private fun CardFace(item: ItemDetailView, card: CardFields, actions: ItemDetail
             card.expiry?.let { CardPart("Expiry", it, reveal, CARD_DOTS, actions) }
             card.cvc?.let { CardPart("CVC", it, reveal, "•••", actions) }
         }
+    }
+}
+
+/** Who the card belongs to and until when, printed along its bottom; a secret one is left to the rows below. */
+@Composable
+private fun CardFoot(card: CardFields) {
+    val holder = card.holder?.takeUnless { it.secret }?.value
+    val expiry = card.expiry?.takeUnless { it.secret }?.value
+    if (holder == null && expiry == null) return
+    // Both are said again below, where they can be copied.
+    Row(Modifier.padding(end = 12.dp).clearAndSetSemantics {}, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(
+            holder.orEmpty(),
+            style = MaterialTheme.typography.bodyMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (expiry != null) Text(expiry, style = MaterialTheme.typography.bodyMedium)
     }
 }
 
@@ -643,7 +685,6 @@ private fun TotpCodeView(label: String, code: TotpDisplay?, onCopy: () -> Unit) 
             else -> Text(
                 code.code.chunked(3).joinToString(" "),
                 style = MaterialTheme.typography.titleLarge.mono(),
-                color = MaterialTheme.colorScheme.primary,
             )
         }
     }

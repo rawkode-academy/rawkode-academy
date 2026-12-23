@@ -1,6 +1,8 @@
 package academy.rawkode.dern.feature.vaults
 
+import academy.rawkode.dern.core.AttachmentSummary
 import academy.rawkode.dern.core.DernClientInterface
+import academy.rawkode.dern.core.OutboxFlushSummary
 import academy.rawkode.dern.core.PendingWriteSummary
 import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.data.AutofillCaches
@@ -12,13 +14,15 @@ import academy.rawkode.dern.data.PendingApprovals
 import academy.rawkode.dern.data.RecoveryCeremonies
 import academy.rawkode.dern.data.SignInLauncher
 import academy.rawkode.dern.data.SyncScheduler
+import java.lang.reflect.Proxy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.lang.reflect.Proxy
 
 /**
  * The editor's save over the real [DernRepository]: it is one
@@ -27,6 +31,8 @@ import java.lang.reflect.Proxy
  */
 class RepositoryItemEditorSourceTest {
     private val events = mutableListOf<String>()
+    private val write = PendingWriteSummary("write", VAULT, "Personal", "forge", "Forge", "save", null, 0uL, null)
+    private var waiting = emptyList<PendingWriteSummary>()
 
     private val client = Proxy.newProxyInstance(
         DernClientInterface::class.java.classLoader,
@@ -34,9 +40,19 @@ class RepositoryItemEditorSourceTest {
     ) { _, method, arguments ->
         val name = method.name.substringBefore('-')
         events += name
-        check(name == "queueOfflineWrite") { "unexpected client call $name" }
-        events += "opKind=${arguments[3]} itemId=${arguments[1]} version=${arguments[2]}"
-        PendingWriteSummary("write", VAULT, "Personal", "forge", "Forge", "save", null, 0uL, null)
+        when (name) {
+            "queueOfflineWrite" -> {
+                events += "opKind=${arguments[3]} itemId=${arguments[1]} version=${arguments[2]}"
+                write
+            }
+            "flushOutbox" -> OutboxFlushSummary(0u, 0u, 0u, emptyList(), emptyList())
+            "pendingWrites" -> waiting
+            "uploadAttachment" -> {
+                events += "item=${arguments[1]} file=${arguments[2]}"
+                AttachmentSummary("blob", "codes.txt", "text/plain", 1uL)
+            }
+            else -> error("unexpected client call $name")
+        }
     } as DernClientInterface
 
     private val repository = DernRepository(
@@ -86,5 +102,21 @@ class RepositoryItemEditorSourceTest {
         runBlocking { RepositoryItemEditorSource(repository).save(VAULT, null, input) }
 
         assertEquals("opKind=save itemId=null version=null", events[1])
+    }
+
+    @Test
+    fun aWriteIsPublishedOnlyOnceItLeftTheOutbox() {
+        val source = RepositoryItemEditorSource(repository)
+
+        assertTrue(runBlocking { source.publish(write) })
+        waiting = listOf(write)
+        assertFalse("offline, or in conflict", runBlocking { source.publish(write) })
+    }
+
+    @Test
+    fun aFileGoesToTheItemThatWasSaved() {
+        runBlocking { RepositoryItemEditorSource(repository).attach(write, "codes.txt", "text/plain", byteArrayOf(1)) }
+
+        assertTrue("item=forge file=codes.txt" in events)
     }
 }
