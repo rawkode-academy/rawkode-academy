@@ -46,7 +46,7 @@ Long work is an operation with named steps. Each operation is a span and a point
 | `projects.apply` | the projects' part of that, in steps only | `read_cue`, `load_tree`, `discover`, `evaluate`, `install` |
 | `extension.install` | changing one installation; `change` is `installed`, `upgraded`, `configured` or `uninstalled` | `init`, `subscribe`, `record`, `disable`, `unsubscribe` |
 | `extension.init` | the installation's own part of that, in steps only | `wait_for_calls`, `read_installation`, `load_package`, `begin_transaction`, `migrate`, `call_init`, `stage_effects`, `commit`, `finish_effects` |
-| `mirror.sync` | bringing one repository's mirrors in step | `fetch`, `list_remote`, `push` |
+| `remote.push` | pushing one repository to one other Git host, for an extension such as Mirrors | `wait_for_repository`, `wait_for_slot`, `fetch`, `list_remote`, `push` |
 
 To find the slowest step of registering an extension:
 
@@ -84,7 +84,7 @@ The user agent itself is on each request's span, as `user_agent.original`. The w
 | `tartan.extension.cache.requests`, `tartan.extension.component.size` | whether a compiled extension was in memory, and the size of those compiled |
 | `tartan.outbox.delivery.lag`, `tartan.outbox.retries` | events on their way between actors |
 | `tartan.ci.queue.duration`, `tartan.ci.dispatch.duration`, `tartan.ci.slots.in_use`, `tartan.ci.attempt.duration`, `tartan.ci.attempt.outcomes`, `tartan.ci.sweeper.reaped` | native CI |
-| `tartan.mirror.results`, `tartan.mirror.queue.wait` | push mirrors, by the state each attempt left them in |
+| `tartan.remote_push.results` | pushes to other Git hosts, by what came of them: `pushed`, `partly_refused` or why nothing was pushed |
 | `tartan.jetstream.lag`, `tartan.jetstream.events` | how far behind Jetstream the forge is |
 | `tartan.git_cache.duration`, `tartan.git_cache.ops`, `tartan.proof_cache.requests` | caches |
 | `tartan.mcp.requests`, `tartan.mcp.duration`, `tartan.oci.requests`, `tartan.identity.auth` | MCP, the registry and sign-in |

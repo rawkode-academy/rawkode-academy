@@ -10,9 +10,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use serde::Serialize;
 use ssh_key::{LineEnding, PrivateKey};
-use tartan_config::mirrors::known_hosts_name;
+use tartan_config::remotes::known_hosts_name;
 use tartan_forge::{git_host_forwarding_token, git_host_url};
 use zeroize::Zeroizing;
 
@@ -22,7 +21,7 @@ use crate::import::git::{command, git_bin, reason, run};
 /// <https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints>,
 /// <https://docs.gitlab.com/user/gitlab_com/#ssh-known_hosts-entries>,
 /// <https://bitbucket.org/site/ssh> and <https://docs.codeberg.org/security/ssh-fingerprint/>.
-pub const KNOWN_HOSTS: &[&str] = &[
+pub(crate) const KNOWN_HOSTS: &[&str] = &[
     "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
     "github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=",
     "github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=",
@@ -76,7 +75,7 @@ const PUSH_BATCH_REFS: usize = 200;
 const PUSH_BATCH_BYTES: usize = 64 * 1024;
 
 /// Most of the mirror's `remote:` lines kept per run, and the longest each may be.
-pub const REMOTE_LINES: usize = 40;
+const REMOTE_LINES: usize = 40;
 
 const REMOTE_LINE_CHARS: usize = 400;
 
@@ -84,22 +83,18 @@ const REMOTE_LINE_CHARS: usize = 400;
 const SINGLE_PUSHES: usize = 100;
 
 /// A ref a mirror refused.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rejected {
     /// The ref's full name.
-    #[serde(rename = "ref")]
     pub name: String,
     /// What kind of refusal it was.
     pub code: RejectCode,
-    /// When the mirror refused it, in milliseconds since the epoch.
-    pub at_ms: u64,
     /// Git's reason, such as `non-fast-forward` or `stale info`.
     pub reason: String,
 }
 
 /// Why a mirror refused a ref.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RejectCode {
     /// The mirror has commits the repository lacks (`fetch first`).
     FetchFirst,
@@ -163,15 +158,6 @@ pub(crate) fn included(branches: &[String], name: &str) -> bool {
     })
 }
 
-/// What a forced push does with refs the repository lacks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Prune {
-    /// They stay on the remote.
-    Keep,
-    /// They are deleted.
-    Delete,
-}
-
 /// What to push to one mirror: `--force-with-lease` options and refspecs.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Plan {
@@ -216,20 +202,6 @@ impl Plan {
         }
     }
 
-    /// Overwrites the remote's branches and tags, and with `prune` deletes the others.
-    pub(crate) fn forced(prune: Prune) -> Self {
-        Self {
-            options: match prune {
-                Prune::Keep => Vec::new(),
-                Prune::Delete => vec!["--prune".into()],
-            },
-            refspecs: vec![
-                "+refs/heads/*:refs/heads/*".into(),
-                "+refs/tags/*:refs/tags/*".into(),
-            ],
-        }
-    }
-
     /// The ref a one-refspec plan pushes to.
     fn target(&self) -> Option<String> {
         match self.refspecs.as_slice() {
@@ -251,15 +223,14 @@ impl Plan {
         if self.refspecs.is_empty() {
             return Vec::new();
         }
-        if self.options.iter().any(|opt| opt == "--prune")
-            || (self.refspecs.len() <= PUSH_BATCH_REFS
-                && self
-                    .options
-                    .iter()
-                    .chain(&self.refspecs)
-                    .map(|s| s.len() + 1)
-                    .sum::<usize>()
-                    <= PUSH_BATCH_BYTES)
+        if self.refspecs.len() <= PUSH_BATCH_REFS
+            && self
+                .options
+                .iter()
+                .chain(&self.refspecs)
+                .map(|s| s.len() + 1)
+                .sum::<usize>()
+                <= PUSH_BATCH_BYTES
         {
             return vec![Plan {
                 options: self.options.clone(),
@@ -379,7 +350,6 @@ fn porcelain(stdout: &str) -> Pushed {
             "!" => pushed.rejected.push(Rejected {
                 name: to.to_owned(),
                 code: RejectCode::of(summary),
-                at_ms: 0,
                 reason: summary
                     .trim_start_matches("[rejected]")
                     .trim_start_matches("[remote rejected]")
@@ -441,7 +411,7 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
-/// The gateway's bare copy of one repository.
+/// The forge's bare copy of one repository.
 pub(crate) struct Copy {
     dir: PathBuf,
 }
@@ -735,7 +705,7 @@ fn declined_singly(plan: &Plan, pushed: &Pushed) -> Vec<Plan> {
         .filter(|r| r.code == RejectCode::Declined)
         .map(|r| r.name.as_str())
         .collect();
-    if declined.len() < 2 || plan.options.iter().any(|opt| opt == "--prune") {
+    if declined.len() < 2 {
         return Vec::new();
     }
     plan.refspecs
@@ -832,25 +802,21 @@ mod tests {
                 Rejected {
                     name: "refs/heads/dev".into(),
                     code: RejectCode::NonFastForward,
-                    at_ms: 0,
                     reason: "non-fast-forward".into()
                 },
                 Rejected {
                     name: "refs/heads/x".into(),
                     code: RejectCode::StaleLease,
-                    at_ms: 0,
                     reason: "stale info".into()
                 },
                 Rejected {
                     name: "refs/heads/y".into(),
                     code: RejectCode::FetchFirst,
-                    at_ms: 0,
                     reason: "fetch first".into()
                 },
                 Rejected {
                     name: "refs/heads/z".into(),
                     code: RejectCode::Declined,
-                    at_ms: 0,
                     reason: "push declined due to repository rule violations".into()
                 },
             ]

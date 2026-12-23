@@ -683,8 +683,6 @@ pub fn tree_class(method: &Method, target: Option<&TreeTarget>, rights: Rights) 
     let limited = rights.read && !rights.write;
     match target.map(|target| &target.resource) {
         Some(Resource::Recheck(_)) => RouteClass::Recheck,
-        // Mirror status and deploy keys are repository administration.
-        Some(Resource::Mirrors | Resource::MirrorKey(_)) => RouteClass::Admin,
         // Moving an issue closes it and opens another: a write, as Issues' own tools check.
         Some(Resource::MoveIssue(_)) if !is_get => RouteClass::Write,
         // Manual CI dispatch, rerun, and cancel require writer rights on the repository.
@@ -1111,34 +1109,6 @@ mod tests {
         assert_eq!(
             class(&get, "/-/api/tree/acme/app/-/ci/checks"),
             RouteClass::Read
-        );
-        assert_eq!(
-            class(&get, "/-/api/tree/acme/app/-/mirrors"),
-            RouteClass::Admin
-        );
-        assert_eq!(
-            tree_class(&get, at("/-/api/tree/acme/app/-/mirrors").as_ref(), reader),
-            RouteClass::Admin
-        );
-        assert_eq!(
-            class(&post, "/-/api/tree/acme/app/-/mirrors/github/key"),
-            RouteClass::Admin
-        );
-        assert_eq!(
-            tree_class(
-                &post,
-                at("/-/api/tree/acme/app/-/mirrors/github/key").as_ref(),
-                reader
-            ),
-            RouteClass::Admin
-        );
-        assert_eq!(
-            tree_class(
-                &get,
-                at("/-/api/tree/acme/app/-/mirrors/github/key").as_ref(),
-                reader
-            ),
-            RouteClass::Admin
         );
     }
 

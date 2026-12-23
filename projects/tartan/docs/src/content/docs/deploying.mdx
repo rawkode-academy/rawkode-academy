@@ -115,7 +115,7 @@ A name must contain `bot`, `crawl`, `spider` or `agent`, so that it can't match 
 
 ### Push mirrors
 
-[Push mirrors](/configuration/#push-mirrors) and the [Mirrors](/mirrors/) extension push over SSH with a key the forge makes for each mirror, so a deployment needs no credentials for them. The forge trusts the published host keys of GitHub, GitLab, Bitbucket and Codeberg; list the `known_hosts` lines of any other host repositories may mirror to. An extension may push to a host on a private network only if it is listed here:
+The [Mirrors](/mirrors/) extension pushes over SSH with a key the forge makes for each mirror, so a deployment needs no credentials for them. The forge trusts the published host keys of GitHub, GitLab, Bitbucket and Codeberg; list the `known_hosts` lines of any other host the deployment trusts, or let each mirror give its own `host_key`. An extension may push to a host on a private network only if it is listed here:
 
 ```cue
 mirrors: known_hosts: [
@@ -123,7 +123,7 @@ mirrors: known_hosts: [
 ]
 ```
 
-The private keys are kept by the forge's secret store, behind the `SecretStore` trait (`crates/tartan/src/secrets.rs`). The deployment's `forge.cue` can keep them in AWS Secrets Manager, Google Cloud Secret Manager or Infisical instead, signed in with OIDC workload identity (see [Secrets](/secrets/)). Its built-in store keeps them as objects under `secrets/` in the forge's object store; set `TARTAN_SECRETS_KEY` to 32 random bytes in base64 (`openssl rand -base64 32`) to seal them with XChaCha20-Poly1305, so a copy of the bucket alone does not reveal them. Without it the forge refuses to start outside development (a public `https://` URL and no `TARTAN_DEV_IDENTITY`) unless `TARTAN_ALLOW_UNSEALED_SECRETS=1` opts in to storing them unsealed, in which case it warns when it starts. Once the key is set, a secret stored unsealed is refused, so set the key before the forge keeps any secret, or move existing ones first. Keep the key safe: sealed secrets do not open without it, and losing it means adding new deploy keys. The gateway keeps a bare copy of each mirrored repository in `$TARTAN_STATE_DIR/mirrors`; `TARTAN_MIRROR_INTERVAL_SECS` (default 600) sets how often every repository is caught up. The runtime image needs `ssh` (`openssh-client`).
+The private keys are kept by the forge's secret store, behind the `SecretStore` trait (`crates/tartan/src/secrets.rs`). The deployment's `forge.cue` can keep them in AWS Secrets Manager, Google Cloud Secret Manager or Infisical instead, signed in with OIDC workload identity (see [Secrets](/secrets/)). Its built-in store keeps them as objects under `secrets/` in the forge's object store; set `TARTAN_SECRETS_KEY` to 32 random bytes in base64 (`openssl rand -base64 32`) to seal them with XChaCha20-Poly1305, so a copy of the bucket alone does not reveal them. Without it the forge refuses to start outside development (a public `https://` URL and no `TARTAN_DEV_IDENTITY`) unless `TARTAN_ALLOW_UNSEALED_SECRETS=1` opts in to storing them unsealed, in which case it warns when it starts. Once the key is set, a secret stored unsealed is refused, so set the key before the forge keeps any secret, or move existing ones first. Keep the key safe: sealed secrets do not open without it, and losing it means adding new deploy keys. The forge keeps a bare copy of each mirrored repository in `$TARTAN_STATE_DIR/remotes`. Earlier versions kept theirs in `$TARTAN_STATE_DIR/mirrors`, which can be deleted. The runtime image needs `ssh` (`openssh-client`).
 
 ## Identity and sign-in
 

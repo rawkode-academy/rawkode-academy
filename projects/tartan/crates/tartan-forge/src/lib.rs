@@ -73,7 +73,7 @@ pub use crate::actors::oci::{
 pub use crate::actors::projects::{ListProjects, ProjectInfo, ProjectQuery};
 pub use crate::actors::repo::{
     DeleteRepo, RecordRefEvents, RefreshMain, RefreshOutcome, Repo, RepoImage, RepoImageQuery,
-    RepoMirrorsQuery, RepoStatus, RepoStatusQuery,
+    RepoStatus, RepoStatusQuery,
 };
 pub use crate::actors::revisions::{ChangeRevisions, Revision, is_change_id};
 pub use crate::actors::signing::{

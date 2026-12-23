@@ -34,8 +34,8 @@
 //! `participate`, such as opening an issue or commenting (default `"owners"`: nobody else). All
 //! three change only when the forge restarts with a new configuration.
 //!
-//! `mirrors: known_hosts` lists SSH host keys, as `known_hosts` lines, that repositories' push
-//! mirrors may push to besides GitHub's, which the forge knows.
+//! `mirrors: known_hosts` lists SSH host keys, as `known_hosts` lines, that extensions such as
+//! Mirrors may push to besides the public forges', which the forge knows.
 //!
 //! The package is evaluated natively, with no registry: it is the operator's file, not a
 //! repository's, and imports nothing but CUE's standard library. CUE's evaluator in the forge
@@ -88,7 +88,7 @@ pub struct Deployment {
     pub participants: Readers,
     /// Optional native CI deployment settings (`ci:` block).
     pub ci: Option<CiDeploymentConfig>,
-    /// SSH host keys, as `known_hosts` lines, push mirrors may push to besides GitHub's.
+    /// SSH host keys, as `known_hosts` lines, extensions may push to besides the public forges'.
     pub mirror_known_hosts: Vec<String>,
     /// Where the forge keeps the secrets it makes (`secrets:`): a cloud backend, or `None` for
     /// the forge's own object store (`kind: "local"`, the default).

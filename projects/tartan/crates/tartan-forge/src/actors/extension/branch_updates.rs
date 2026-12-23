@@ -11,7 +11,7 @@ use crate::branch_updates::{
 use crate::clients::existing_repo_handle;
 use crate::ref_gates::{GateRefs, RefChange, RefVia, ask_ref_gates, ref_gates};
 use crate::remotes::{KeyOwner, PushMode, RemotePush};
-use tartan_config::mirrors::{known_hosts_name, valid_url};
+use tartan_config::remotes::{known_hosts_name, valid_url};
 use tartan_extensions::{
     GitAccess, GitApproval, GitCommit, GitCommitList, GitCommitQuery, GitFetch, GitPermission,
     GitPush, GitPushMode, GitStrategy, GitTag, GitUpdate, Manifest,
@@ -240,7 +240,6 @@ fn deploy_key_refusal(manifest: &Manifest, grant: Option<&GitGrant<'_>>) -> Opti
 fn key_owner(spec: &InstallationSpec) -> KeyOwner {
     KeyOwner {
         installation_id: spec.installation_id.clone(),
-        extension_id: spec.extension_id.clone(),
         repo_id: spec.repo_id.clone(),
     }
 }

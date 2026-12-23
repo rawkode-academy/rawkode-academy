@@ -105,10 +105,8 @@ pub struct TartanMetrics {
     pub ci_dispatch_duration: Histogram<f64>,
     /// CI runner slots held when one was last asked for (`tartan.ci.slots.in_use`).
     pub ci_slots_in_use: Gauge<u64>,
-    /// Push mirror attempts by the state they left the mirror in (`tartan.mirror.results`).
-    pub mirror_results: Counter<u64>,
-    /// Time push mirror syncs waited for a slot (`tartan.mirror.queue.wait`).
-    pub mirror_queue_wait: Histogram<f64>,
+    /// Pushes to other Git hosts by what came of them (`tartan.remote_push.results`).
+    pub remote_push_results: Counter<u64>,
     /// Age of the newest Jetstream event received (`tartan.jetstream.lag`).
     pub jetstream_lag: Gauge<f64>,
     /// Time blocking work waited for a thread (`tartan.runtime.blocking.wait`).
@@ -299,15 +297,9 @@ impl TartanMetrics {
                 .u64_gauge("tartan.ci.slots.in_use")
                 .with_description("CI runner slots held when one was last asked for")
                 .build(),
-            mirror_results: meter
-                .u64_counter("tartan.mirror.results")
-                .with_description("Push mirror attempts by the state they left the mirror in")
-                .build(),
-            mirror_queue_wait: meter
-                .f64_histogram("tartan.mirror.queue.wait")
-                .with_description("Time push mirror syncs waited for a slot")
-                .with_unit("s")
-                .with_boundaries(SECONDS.to_vec())
+            remote_push_results: meter
+                .u64_counter("tartan.remote_push.results")
+                .with_description("Pushes to other Git hosts by what came of them")
                 .build(),
             jetstream_lag: meter
                 .f64_gauge("tartan.jetstream.lag")
@@ -557,9 +549,10 @@ impl TartanMetrics {
         );
     }
 
-    /// Records an attempt to mirror a repository that left the mirror in `state`.
-    pub fn record_mirror_result(&self, state: &'static str) {
-        self.mirror_results.add(1, &[KeyValue::new("state", state)]);
+    /// Records a push to another Git host: `pushed`, `partly_refused`, or why it reached no ref.
+    pub fn record_remote_push(&self, result: String) {
+        self.remote_push_results
+            .add(1, &[KeyValue::new("result", result)]);
     }
 
     /// Records an OCI registry request.
@@ -650,7 +643,7 @@ mod tests {
         m.record_extension_lock_wait("act", Duration::from_millis(2));
         m.record_object_store("get", "packages", "ok", Duration::from_millis(20));
         m.record_object_store_io("read", "packages", 1024);
-        m.record_mirror_result("synced");
+        m.record_remote_push("pushed".to_owned());
 
         provider.force_flush().expect("flush metrics");
         let finished = exporter.get_finished_metrics().expect("read metrics");
@@ -685,7 +678,7 @@ mod tests {
             "tartan.extension.lock.wait",
             "tartan.object_store.duration",
             "tartan.object_store.io",
-            "tartan.mirror.results",
+            "tartan.remote_push.results",
         ] {
             assert!(
                 names.iter().any(|n| n == expected),

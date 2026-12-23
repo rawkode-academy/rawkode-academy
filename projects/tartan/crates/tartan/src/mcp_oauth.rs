@@ -1494,8 +1494,6 @@ mod tests {
             .expect("enable mcp");
         let store: Arc<dyn object_store::ObjectStore> =
             Arc::new(object_store::memory::InMemory::new());
-        let secrets: Arc<dyn crate::secrets::SecretStore> =
-            Arc::new(crate::secrets::ObjectSecrets::new(store.clone(), None).expect("secrets"));
         GatewayState {
             client: Client::new(ClientConfig::new("http://127.0.0.1:1")),
             access: Arc::new(access),
@@ -1504,11 +1502,6 @@ mod tests {
             tree: Arc::default(),
             web_dir: None,
             imports: Arc::default(),
-            mirrors: Arc::new(crate::mirror::Mirrors::new(
-                secrets,
-                vec![],
-                std::env::temp_dir(),
-            )),
             ci_self_issuer: None,
             refused_crawlers: std::sync::Arc::default(),
         }

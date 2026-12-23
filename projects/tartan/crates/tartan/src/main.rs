@@ -24,10 +24,9 @@
 //! | `TARTAN_S3_ENDPOINT`, `TARTAN_S3_BUCKET` | the object store for the registry and extension packages |
 //! | `TARTAN_S3_ACCESS_KEY`, `TARTAN_S3_SECRET_KEY` | its credentials |
 //! | `TARTAN_S3_REGION` | optional, default `us-east-1` |
-//! | `TARTAN_SECRETS_KEY` | optional: 32 bytes, base64, sealing the secrets the forge keeps in the object store, such as push mirrors' SSH keys |
+//! | `TARTAN_SECRETS_KEY` | optional: 32 bytes, base64, sealing the secrets the forge keeps in the object store, such as deploy keys |
 //! | `TARTAN_SECRETS_MIGRATE_UNSEALED` | optional: `1` re-seals legacy unsealed secrets in place on read when `TARTAN_SECRETS_KEY` is set |
 //! | `TARTAN_ALLOW_UNSEALED_SECRETS` | optional: `1` allows unsealed local secrets outside development when `TARTAN_SECRETS_KEY` is unset |
-//! | `TARTAN_MIRROR_INTERVAL_SECS` | optional: how often every repository's mirrors are caught up, default 600 |
 //! | `RIVET_ENDPOINT`, `RIVET_TOKEN`, `RIVET_NAMESPACE`, `RIVET_POOL` | the Rivet engine and the pool this process serves |
 //! | `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL` | optional OpenTelemetry service identity and OTLP exporter configuration |
 //! | `TARTAN_LOG_FORMAT` | optional log format (`pretty` or `json`) |
@@ -217,7 +216,7 @@ async fn main() -> Result<()> {
         state_dir: settings.state_dir.clone(),
         branch_updater: Arc::new(GitBranchUpdater::new(&settings.state_dir)),
         remotes: Arc::new(GitRemotes::new(
-            secrets.clone(),
+            secrets,
             deployment.mirror_known_hosts.clone(),
             &settings.state_dir,
         )),
@@ -288,14 +287,6 @@ async fn main() -> Result<()> {
         tree: Arc::default(),
         web_dir: settings.web_dir.as_deref().map(Arc::from),
         imports: Arc::new(tartan::import::Imports::default().with_shutdown(shutdown.clone())),
-        mirrors: Arc::new(
-            tartan::mirror::Mirrors::new(
-                secrets,
-                deployment.mirror_known_hosts.clone(),
-                settings.state_dir.join("mirrors"),
-            )
-            .with_shutdown(shutdown.clone()),
-        ),
         ci_self_issuer: ci_runtime.self_issuer_public.clone(),
         refused_crawlers: deployment.refused_crawlers.clone().into(),
     };
@@ -311,7 +302,6 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let mirror_task = tartan::mirror::Mirrors::start(state.clone(), shutdown.clone());
     // Jetstream turns identity, account and signature-record events into re-checks (design
     // D10); an empty TARTAN_JETSTREAM_URL disables it, leaving the 6-hourly sweep.
     let jetstream_task = match &settings.jetstream_url {
@@ -386,7 +376,6 @@ async fn main() -> Result<()> {
     gateway.await.context("gateway")?;
     shutdown.cancel();
     owner_log.abort();
-    let _ = mirror_task.await;
     if let Some(jetstream) = jetstream_task {
         let _ = jetstream.await;
     }
@@ -452,7 +441,7 @@ fn build_local_secrets(
             )));
         }
         tracing::warn!(
-            "{} is not set, so the secrets the forge keeps (push mirror keys) are stored unsealed",
+            "{} is not set, so the secrets the forge keeps (deploy keys) are stored unsealed",
             tartan::secrets::KEY_VARIABLE
         );
     } else if secrets.migrates_unsealed() {

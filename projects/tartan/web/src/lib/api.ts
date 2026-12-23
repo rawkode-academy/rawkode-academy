@@ -36,7 +36,6 @@ import type {
 	ProjectImpact,
 	InstalledTool,
 	Me,
-	MirrorStatus,
 	NewToken,
 	OrgStatus,
 	OrgSummary,
@@ -517,18 +516,6 @@ export const createClient = (options: ClientOptions) => {
 			request<RefSignature[]>("GET", `${repoPath(org, repo)}/signatures`, undefined, signal),
 		configStatus: (org: string, repo: string, signal?: AbortSignal) =>
 			request<ConfigStatus>("GET", `${repoPath(org, repo)}/config/status`, undefined, signal),
-		/** The repository's push mirrors, their deploy keys and how each last went. */
-		mirrors: (org: string, repo: string, signal?: AbortSignal) =>
-			request<MirrorStatus[]>("GET", `${repoPath(org, repo)}/mirrors`, undefined, signal),
-		/** Provisions (or returns the existing) SSH deploy key for a configured push mirror. */
-		provisionMirrorKey: (org: string, repo: string, name: string) =>
-			request<MirrorStatus>(
-				"POST",
-				`${repoPath(org, repo)}/mirrors/${segment(name)}/key`,
-				undefined,
-				undefined,
-				"admin",
-			),
 		/** A node by its path: a group with its children, or a repository. */
 		node: (path: string, signal?: AbortSignal) =>
 			request<TreeNode>(

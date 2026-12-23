@@ -1,14 +1,12 @@
 <script setup lang="ts">
 /**
- * A repository's settings, for forge owners: what its extensions show in `settings.repo`, and the
- * forge's own mirrors, unless the Mirrors extension took them over. Everything is configured in
- * the repository's `tartan.cue`.
+ * A repository's settings, for forge owners: what its extensions show in `settings.repo`.
+ * Everything is configured in the repository's `tartan.cue`.
  */
 import { computed } from "vue";
 import { css } from "styled-system/css";
-import { Alert, Button, Skeleton } from "../components/ds/index.ts";
+import { Alert, Button, EmptyState, Skeleton } from "../components/ds/index.ts";
 import ExtSlot from "../components/ext/ExtSlot.vue";
-import RepoMirrors from "../components/RepoMirrors.vue";
 import SettingsSection from "../components/settings/SettingsSection.vue";
 import { account, hasRight } from "../lib/account.ts";
 import { inSlot } from "../lib/contributions.ts";
@@ -19,7 +17,6 @@ const { org, repo, contributions } = useRepo();
 const checkingAccess = computed(() => account.status === "unknown" || account.status === "loading");
 const canAdmin = computed(() => hasRight("admin"));
 const contributed = computed(() => inSlot(contributions.value, "settings.repo"));
-const ownMirrors = computed(() => contributed.value.every((c) => c.extension !== "mirrors.tartan.rawkode.academy"));
 
 const styles = { root: css({ maxW: "6xl" }) };
 </script>
@@ -33,7 +30,7 @@ const styles = { root: css({ maxW: "6xl" }) };
 			title="Repository settings are for owners only"
 			data-testid="repo-settings-restricted"
 		>
-			Mirror status and deploy keys are restricted to forge owners.
+			What extensions show here, such as deploy keys, is restricted to forge owners.
 			<template #actions>
 				<Button size="sm" variant="outline" :to="repoLocation(org, repo)">Back to repository</Button>
 			</template>
@@ -47,14 +44,12 @@ const styles = { root: css({ maxW: "6xl" }) };
 			>
 				<ExtSlot :org="org" :repo="repo" slot="settings.repo" />
 			</SettingsSection>
-			<SettingsSection
-				v-if="ownMirrors"
-				id="mirrors"
-				title="Mirrors"
-				description="Where Tartan pushes every branch and tag of this repository, and the deploy key each one needs."
-			>
-				<RepoMirrors :org="org" :repo="repo" />
-			</SettingsSection>
+			<EmptyState
+				v-else
+				icon="settings"
+				title="Nothing to set here"
+				description="A repository is configured in its tartan.cue. Extensions that need something from its owners, such as Mirrors, show it here."
+			/>
 		</template>
 	</div>
 </template>

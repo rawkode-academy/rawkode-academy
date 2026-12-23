@@ -466,35 +466,6 @@ export interface ConfigStatus {
 	config_commit?: string | null;
 }
 
-/**
- * `GET …/mirrors`: a push mirror from the repository's `tartan.cue`, with the deploy key the
- * forge made for it and how its last push went.
- */
-export interface MirrorStatus {
-	name: string;
-	url: string;
-	/** The deploy key to add to the mirror with write access, as an `authorized_keys` line. */
-	public_key: string;
-	force: boolean;
-	prune: boolean;
-	state: "pending" | "synced" | "diverged" | "blocked" | "failed" | "unconfigured";
-	/** When the last run finished. */
-	at_ms?: number;
-	/** When every branch and tag was last the repository's. */
-	synced_ms?: number;
-	updated: number;
-	rejected?: {
-		ref: string;
-		code: "fetch_first" | "non_fast_forward" | "stale_lease" | "declined" | "other";
-		/** When the mirror refused it. */
-		at_ms: number;
-		reason: string;
-	}[];
-	/** What the mirror said during the last run (Git's `remote:` lines). */
-	remote?: string[];
-	detail?: string;
-}
-
 /** One step of an import, in order: `repository`, `code`, `configuration`, `issues`. */
 export interface ImportStep {
 	id: "repository" | "code" | "configuration" | "issues";

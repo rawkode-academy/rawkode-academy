@@ -286,7 +286,6 @@ async fn m1_ci_ledger_end_to_end() {
         imports: Default::default(),
         ci_self_issuer: None,
         refused_crawlers: std::sync::Arc::default(),
-        mirrors: Default::default(),
     };
     common::serve(listener, router(state));
 

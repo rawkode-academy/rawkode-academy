@@ -14,10 +14,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use tartan_atproto::fetch::is_public;
-use tartan_config::mirrors::known_hosts_name;
+use tartan_config::remotes::known_hosts_name;
 use tartan_forge::{
     KeyOwner, PushMode, PushOutcome, PushReport, RefusalCode, RefusedRef, RemotePush, Remotes,
 };
+use tartan_telemetry::{Operation, step, wait};
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
@@ -29,8 +30,8 @@ use crate::secrets::SecretStore;
 
 /// Repositories pushed at once.
 const PARALLEL: usize = 2;
-/// The extension that takes over the deploy keys of the mirrors built into the forge.
-const MIRRORS: &str = "mirrors.tartan.rawkode.academy";
+/// The operation of pushing one repository to one remote.
+const PUSH: &str = "remote.push";
 
 /// Private keys by name.
 type Keys = BTreeMap<String, Zeroizing<String>>;
@@ -83,6 +84,18 @@ fn failed(error: &anyhow::Error) -> PushOutcome {
         },
         message,
     )
+}
+
+/// What came of a push, as its metric names it.
+fn result_of(outcome: &PushOutcome) -> String {
+    match outcome {
+        PushOutcome::Pushed(report) if report.refused.is_empty() => "pushed".to_owned(),
+        PushOutcome::Pushed(_) => "partly_refused".to_owned(),
+        PushOutcome::Refused { code, .. } => serde_json::to_value(code).map_or_else(
+            |_| String::new(),
+            |code| code.as_str().unwrap_or_default().to_owned(),
+        ),
+    }
 }
 
 fn report(pushed: Pushed, refs: &BTreeMap<String, String>) -> PushReport {
@@ -156,35 +169,9 @@ impl GitRemotes {
         self.secrets.put(&secret_of(installation_id), &stored).await
     }
 
-    /// The private key `name`: the installation's, or that of the built-in mirror it replaces.
+    /// The private key `name`.
     async fn private_key(&self, owner: &KeyOwner, name: &str) -> Result<Option<Zeroizing<String>>> {
-        if let Some(key) = self.read_keys(&owner.installation_id).await?.remove(name) {
-            return Ok(Some(key));
-        }
-        if owner.extension_id != MIRRORS {
-            return Ok(None);
-        }
-        let built_in = format!("mirrors/{}/{name}", owner.repo_id);
-        let Some(key) = self.secrets.get(&built_in).await? else {
-            return Ok(None);
-        };
-        let key = std::str::from_utf8(&key).context("the mirror key is not text")?;
-        Ok(Some(Zeroizing::new(key.to_owned())))
-    }
-
-    /// The private key `name`, kept as the installation's own from now on.
-    async fn own_key(&self, owner: &KeyOwner, name: &str) -> Result<Option<Zeroizing<String>>> {
-        let _changing = self.keys.lock().await;
-        let mut keys = self.read_keys(&owner.installation_id).await?;
-        if let Some(key) = keys.get(name) {
-            return Ok(Some(key.clone()));
-        }
-        let Some(key) = self.private_key(owner, name).await? else {
-            return Ok(None);
-        };
-        keys.insert(name.to_owned(), key.clone());
-        self.write_keys(&owner.installation_id, &keys).await?;
-        Ok(Some(key))
+        Ok(self.read_keys(&owner.installation_id).await?.remove(name))
     }
 
     fn lock(&self, repo_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -256,9 +243,6 @@ impl Remotes for GitRemotes {
     }
 
     async fn make_deploy_key(&self, owner: &KeyOwner, name: &str) -> Result<String> {
-        if let Some(key) = self.own_key(owner, name).await? {
-            return public_key(&key);
-        }
         let _changing = self.keys.lock().await;
         let mut keys = self.read_keys(&owner.installation_id).await?;
         if !keys.contains_key(name) {
@@ -273,15 +257,37 @@ impl Remotes for GitRemotes {
         self.secrets.delete(&secret_of(installation_id)).await
     }
 
-    #[tracing::instrument(name = "remotes.push", skip_all,
-        fields(repo_id = %owner.repo_id, url = %push.url, mode = ?push.mode))]
     async fn push(
         &self,
         location: &str,
         owner: &KeyOwner,
         push: &RemotePush,
     ) -> Result<PushOutcome> {
-        let Some(key) = self.own_key(owner, &push.deploy_key).await? else {
+        let span = tracing::info_span!(
+            "remote.push",
+            repo_id = %owner.repo_id,
+            url = %push.url,
+            mode = ?push.mode,
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+            error.message = tracing::field::Empty,
+        );
+        let outcome = Operation::new(PUSH, span)
+            .run(self.push_once(location, owner, push))
+            .await?;
+        tartan_telemetry::metrics().record_remote_push(result_of(&outcome));
+        Ok(outcome)
+    }
+}
+
+impl GitRemotes {
+    async fn push_once(
+        &self,
+        location: &str,
+        owner: &KeyOwner,
+        push: &RemotePush,
+    ) -> Result<PushOutcome> {
+        let Some(key) = self.private_key(owner, &push.deploy_key).await? else {
             return Ok(refused(
                 RefusalCode::DeployKeyMissing,
                 "There is no deploy key yet: make one and add it to the remote with write access.",
@@ -303,10 +309,10 @@ impl Remotes for GitRemotes {
         }
 
         let lock = self.lock(&owner.repo_id);
-        let _pushing = lock.lock().await;
-        let _slot = self.slots.acquire().await?;
+        let _pushing = wait(PUSH, "wait_for_repository", lock.lock()).await;
+        let _slot = step(PUSH, "wait_for_slot", self.slots.acquire()).await?;
         let copy = Copy::open(&self.dir, &owner.repo_id).await?;
-        copy.fetch(location).await?;
+        step(PUSH, "fetch", copy.fetch(location)).await?;
         let all = copy.refs().await?;
         let refs = copy.included(&all, &push.branches).await?;
         // What the repository has but does not push stays as it is on the remote.
@@ -320,16 +326,24 @@ impl Remotes for GitRemotes {
                 leases.retain(|name, _| ours(name));
                 Plan::leased(&refs, &leases)
             }
-            PushMode::Force => match copy.remote_refs(&push.url, &ssh).await {
-                Ok(mut remote) => {
-                    remote.retain(|name| ours(name));
-                    Plan::exact(&refs, &remote)
+            PushMode::Force => {
+                match step(PUSH, "list_remote", copy.remote_refs(&push.url, &ssh)).await {
+                    Ok(mut remote) => {
+                        remote.retain(|name| ours(name));
+                        Plan::exact(&refs, &remote)
+                    }
+                    Err(error) => return Ok(failed(&error)),
                 }
-                Err(error) => return Ok(failed(&error)),
-            },
+            }
         };
         Ok(
-            match push_falling_back(&copy, &push.url, &ssh, &plan).await {
+            match step(
+                PUSH,
+                "push",
+                push_falling_back(&copy, &push.url, &ssh, &plan),
+            )
+            .await
+            {
                 Ok(pushed) => PushOutcome::Pushed(report(pushed, &refs)),
                 Err(error) => failed(&error),
             },
@@ -360,10 +374,9 @@ mod tests {
         )
     }
 
-    fn owner(extension_id: &str) -> KeyOwner {
+    fn owner() -> KeyOwner {
         KeyOwner {
             installation_id: "one".into(),
-            extension_id: extension_id.into(),
             repo_id: "repo".into(),
         }
     }
@@ -390,7 +403,7 @@ mod tests {
     #[tokio::test]
     async fn keys_are_made_once_read_without_making_and_forgotten_together() {
         let remotes = remotes(secrets());
-        let owner = owner(MIRRORS);
+        let owner = owner();
         assert_eq!(
             remotes.deploy_key(&owner, "github").await.expect("read"),
             None
@@ -413,32 +426,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_mirrors_takes_over_the_built_in_mirrors_keys() {
-        let secrets = secrets();
-        let key = make_key("tartan mirror github").expect("a key");
-        let public = public_key(&key).expect("its public half");
-        secrets
-            .put("mirrors/repo/github", key.as_bytes())
-            .await
-            .expect("stored");
-        let remotes = remotes(secrets.clone());
-        let stranger = remotes.deploy_key(&owner("a.b"), "github").await;
-        assert_eq!(stranger.expect("read"), None);
-        let mirrors = owner(MIRRORS);
-        let read = remotes.deploy_key(&mirrors, "github").await.expect("read");
-        assert_eq!(read.as_deref(), Some(public.as_str()));
-        let made = remotes.make_deploy_key(&mirrors, "github").await;
-        assert_eq!(made.expect("the same key"), public);
-        // It is the installation's own now, whatever happens to the old one.
-        secrets.delete("mirrors/repo/github").await.expect("gone");
-        let read = remotes.deploy_key(&mirrors, "github").await.expect("read");
-        assert_eq!(read.as_deref(), Some(public.as_str()));
-    }
-
-    #[tokio::test]
     async fn pushes_are_refused_before_anything_is_contacted() {
         let remotes = remotes(secrets());
-        let owner = owner(MIRRORS);
+        let owner = owner();
         let github = push("git@github.com:acme/web.git", None);
         let outcome = remotes.push("a/b", &owner, &github).await.expect("answer");
         assert_eq!(code(&outcome), RefusalCode::DeployKeyMissing);

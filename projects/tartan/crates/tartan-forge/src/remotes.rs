@@ -105,8 +105,6 @@ impl PushOutcome {
 pub struct KeyOwner {
     /// The installation.
     pub installation_id: String,
-    /// Its extension.
-    pub extension_id: String,
     /// Its repository.
     pub repo_id: String,
 }

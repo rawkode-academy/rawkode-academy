@@ -113,8 +113,6 @@ pub struct GatewayState {
     pub web_dir: Option<Arc<std::path::Path>>,
     /// Imports from other forges, as they run.
     pub imports: Arc<crate::import::Imports>,
-    /// Push mirrors, as they run.
-    pub mirrors: Arc<crate::mirror::Mirrors>,
     /// Optional public-only OIDC discovery and JWKS metadata for CI `self_issuer`.
     pub ci_self_issuer: Option<Arc<crate::ci_oidc::CiSelfIssuerPublic>>,
     /// Crawlers that ignore `robots.txt`, by a part of their user agent.
@@ -219,13 +217,9 @@ pub fn router(state: GatewayState) -> Router {
         .with_state(state)
 }
 
-/// Deep readiness check for `/-/health` and `/readyz`: verifies the background mirror supervisor
-/// has not died and that the Rivet actor engine responds within [`READY_TIMEOUT`].
+/// Deep readiness check for `/-/health` and `/readyz`: verifies that the Rivet actor
+/// engine responds within [`READY_TIMEOUT`].
 async fn ready(State(state): State<GatewayState>) -> (StatusCode, &'static str) {
-    if !state.mirrors.is_alive() {
-        tracing::error!("readiness check failed: mirror supervisor is not running");
-        return (StatusCode::SERVICE_UNAVAILABLE, "mirror supervisor stopped");
-    }
     let handle = match forge_handle(&state.client) {
         Ok(handle) => handle,
         Err(error) => {
@@ -415,14 +409,9 @@ async fn git_host_events(
             tracing::warn!(%location, "ref events for a repository the forge does not know; skipped");
             continue;
         };
-        let updates: Vec<(String, String)> = events
-            .iter()
-            .map(|event| (event.ref_name.clone(), event.old.clone()))
-            .collect();
         repo_handle(&state.client, &found.repo_id, found.pool.clone())?
             .send(RecordRefEvents { events })
             .await?;
-        crate::mirror::Mirrors::pushed(&state, found, updates);
     }
     Ok(StatusCode::NO_CONTENT)
 }

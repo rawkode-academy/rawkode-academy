@@ -67,7 +67,7 @@ The forge fetches the branch in the background. If it can't, the pull request cl
 
 Anyone who takes part in the forge can propose one, up to 10 open at a time. Its author can edit, close and reopen it. Landing it needs the `write` right.
 
-The remote must be a public repository on the usual HTTPS port, share history with the base branch and bring at most 256 MiB of new data. The forge sends it no credentials, follows no redirect and refuses private addresses. Its commits go to `refs/pulls/<number>/head`, which is not a branch, so clones and [mirrors](/configuration/#push-mirrors) don't get them. Nobody can push to `refs/pulls/`.
+The remote must be a public repository on the usual HTTPS port, share history with the base branch and bring at most 256 MiB of new data. The forge sends it no credentials, follows no redirect and refuses private addresses. Its commits go to `refs/pulls/<number>/head`, which is not a branch, so clones and [mirrors](/mirrors/) don't get them. Nobody can push to `refs/pulls/`.
 
 ### Approve CI
 

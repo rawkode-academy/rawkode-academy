@@ -1,4 +1,4 @@
-//! Secrets the forge makes and keeps itself, such as push mirrors' SSH keys, behind
+//! Secrets the forge makes and keeps itself, such as deploy keys, behind
 //! [`SecretStore`] so a deployment can keep them in a key management service instead.
 //!
 //! The forge's own store, [`ObjectSecrets`], keeps each secret as an object under `secrets/` in
@@ -40,7 +40,7 @@ pub mod sigv4;
 
 /// Where the forge keeps the secrets it makes.
 ///
-/// Names are `/`-separated parts of `A-Z a-z 0-9 _ -`, such as `mirrors/<repo id>/<mirror>`.
+/// Names are `/`-separated parts of `A-Z a-z 0-9 _ -`, such as `extensions/<installation id>/deploy-keys`.
 #[async_trait]
 pub trait SecretStore: Send + Sync + fmt::Debug {
     /// What kind of store this is, for logs: `local`, `aws` and so on.

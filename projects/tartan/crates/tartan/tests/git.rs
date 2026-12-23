@@ -11,8 +11,6 @@ mod common;
 mod imports;
 #[path = "git/mirrors.rs"]
 mod mirrors;
-#[path = "git/mirrors_extension.rs"]
-mod mirrors_extension;
 #[path = "git/pulls.rs"]
 mod pulls;
 #[path = "git/releases.rs"]
@@ -356,11 +354,11 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         // Mirrors push over a stand-in for ssh to repositories on this machine.
         remotes: Arc::new(
             tartan::remotes::GitRemotes::new(
-                secrets.clone(),
+                secrets,
                 vec![mirrors::KNOWN_HOST.to_owned()],
                 &dir.join("state"),
             )
-            .with_ssh(fake_ssh.clone()),
+            .with_ssh(fake_ssh),
         ),
         ci_runner: runner.clone(),
         ci_config: Some(tartan_config::deployment::CiDeploymentConfig {
@@ -394,14 +392,6 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         tree: Arc::default(),
         web_dir: None,
         imports: Arc::new(tartan::import::Imports::with_github_api(base.clone())),
-        mirrors: Arc::new(
-            tartan::mirror::Mirrors::new(
-                secrets,
-                vec![mirrors::KNOWN_HOST.to_owned()],
-                dir.join("mirrors-state"),
-            )
-            .with_ssh(fake_ssh),
-        ),
         ci_self_issuer: None,
         refused_crawlers: std::sync::Arc::default(),
     };
@@ -1267,8 +1257,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     })
     .await;
     imports::refresh(&http, &base, dir).await;
-    mirrors::mirrors(&http, &base, dir).await;
-    mirrors_extension::mirrors(&http, &base, dir, async |modules| {
+    mirrors::mirrors(&http, &base, dir, async |modules| {
         common::sync(&modules.deployment(), &registry, &client, &extensions).await
     })
     .await;

@@ -80,10 +80,6 @@ pub enum Resource {
     Signatures,
     /// `-/config/status`.
     ConfigStatus,
-    /// `-/mirrors`: the repository's push mirrors and how each fared last.
-    Mirrors,
-    /// `-/mirrors/<name>/key`: provisions the SSH deploy key for a configured mirror.
-    MirrorKey(String),
     /// `-/activity`: the repository's event log, newest first.
     Activity,
     /// `-/code/<rest>`: Git browsing, read only.
@@ -233,10 +229,6 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
         ["proofs", sha256] => Resource::Proof((*sha256).to_owned()),
         ["signatures"] => Resource::Signatures,
         ["config", "status"] => Resource::ConfigStatus,
-        ["mirrors"] => Resource::Mirrors,
-        ["mirrors", name, "key"] if tartan_config::mirrors::valid_name(name) => {
-            Resource::MirrorKey((*name).to_owned())
-        }
         ["activity"] => Resource::Activity,
         ["issues", number, "move"] => Resource::MoveIssue(number.parse().ok().filter(|n| *n > 0)?),
         ["ci", "dispatch"] => Resource::CiDispatch,
@@ -387,8 +379,7 @@ fn body_limit(method: &Method, resource: &Resource) -> Option<usize> {
         | Resource::CiRerun(_)
         | Resource::MoveIssue(_)
         | Resource::CiDispatch
-        | Resource::CiCancel(_)
-        | Resource::MirrorKey(_) => (*method == Method::POST).then_some(JSON_MUTATION_BODY_MAX),
+        | Resource::CiCancel(_) => (*method == Method::POST).then_some(JSON_MUTATION_BODY_MAX),
         Resource::ExtensionCall { .. } => {
             (*method == Method::POST).then_some(EXTENSION_CALL_BODY_MAX)
         }
@@ -401,7 +392,6 @@ fn body_limit(method: &Method, resource: &Resource) -> Option<usize> {
         | Resource::Proof(_)
         | Resource::Signatures
         | Resource::ConfigStatus
-        | Resource::Mirrors
         | Resource::Activity
         | Resource::Code(_)
         | Resource::Projects
@@ -668,17 +658,6 @@ async fn handle(
         (Resource::ConfigStatus, true) => crate::signature_routes::config_status(state, &repo)
             .await
             .map(IntoResponse::into_response),
-        (Resource::Mirrors, true) => crate::mirror::status(state, &repo)
-            .await
-            .map(IntoResponse::into_response),
-        (Resource::MirrorKey(name), false) => {
-            if *method != Method::POST {
-                return Err(method_not_allowed());
-            }
-            crate::mirror::provision_key(state, &repo, name)
-                .await
-                .map(IntoResponse::into_response)
-        }
         (Resource::Activity, true) => {
             crate::activity_routes::activity(state, &repo, query.before, query.n)
                 .await
@@ -1190,23 +1169,6 @@ mod tests {
             Resource::ConfigStatus
         );
         assert_eq!(
-            parse("/-/api/tree/a/b/-/mirrors", None)
-                .expect("parses")
-                .resource,
-            Resource::Mirrors
-        );
-        assert_eq!(
-            parse("/-/api/tree/a/b/-/mirrors/github/key", None)
-                .expect("parses")
-                .resource,
-            Resource::MirrorKey("github".to_owned())
-        );
-        assert_eq!(parse("/-/api/tree/a/b/-/mirrors/GitHub/key", None), None);
-        assert_eq!(
-            parse("/-/api/tree/a/-/projects/web/mirrors/github/key", None),
-            None
-        );
-        assert_eq!(
             parse("/-/api/tree/a/b/-/activity", None)
                 .expect("parses")
                 .resource,
@@ -1409,16 +1371,6 @@ mod tests {
                     name: "board".into(),
                 }
             ),
-            None
-        );
-        assert_eq!(body_limit(&Method::GET, &Resource::Mirrors), Some(0));
-        assert_eq!(body_limit(&Method::POST, &Resource::Mirrors), None);
-        assert_eq!(
-            body_limit(&Method::POST, &Resource::MirrorKey("github".into())),
-            Some(JSON_MUTATION_BODY_MAX)
-        );
-        assert_eq!(
-            body_limit(&Method::GET, &Resource::MirrorKey("github".into())),
             None
         );
         assert_eq!(

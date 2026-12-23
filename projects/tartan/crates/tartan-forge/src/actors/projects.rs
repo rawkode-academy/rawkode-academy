@@ -533,11 +533,7 @@ impl Repo {
                     (id, wanted)
                 })
                 .collect();
-            let (source, scope, mirrors) = (
-                self.source(),
-                target(Some(project.clone())),
-                BTreeMap::new(),
-            );
+            let (source, scope) = (self.source(), target(Some(project.clone())));
             let installing = installations::reconcile(
                 ctx,
                 &self.outbox,
@@ -549,7 +545,6 @@ impl Repo {
                 None,
                 false,
                 None,
-                &mirrors,
             );
             let installed = match step(APPLY, "install", installing).await {
                 Ok(installed) => installed,
@@ -603,7 +598,6 @@ impl Repo {
                 None,
                 false,
                 None,
-                &BTreeMap::new(),
             )
             .await?;
         }

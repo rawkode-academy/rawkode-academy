@@ -13,13 +13,13 @@
 - [x] 2.1 Settings schema and validation
 - [x] 2.2 Push on updates and every 10 minutes; keep the confirmed sha of each ref for leases
 - [x] 2.3 Settings card and `status` tool
-- [ ] 2.4 End-to-end test for all three modes; publish 0.1.0
+- [x] 2.4 End-to-end test for all three modes; publish 0.1.0
 
 ## 3. Switch over
 
-- [ ] 3.1 Monorepo `tartan.cue`: install Mirrors in place of `mirrors:` with `push: "force-with-lease"`; check the deploy key is unchanged
-- [ ] 3.2 Remove core mirrors: config key, table, worker, route and Settings section
-- [ ] 3.3 Remove the key takeover
+- [x] 3.1 Monorepo `tartan.cue`: install Mirrors in place of `mirrors:` with `push: "force-with-lease"`; check the deploy key is unchanged
+- [x] 3.2 Remove core mirrors: config key, table, worker, route and Settings section
+- [x] 3.3 Remove the key takeover
 
 ## 4. Docs
 

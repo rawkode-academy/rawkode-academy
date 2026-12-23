@@ -308,11 +308,6 @@ pub async fn evaluate_project(
             "projects: only the repository's root package configures projects".into(),
         ));
     }
-    if !config.mirrors.is_empty() {
-        return Err(ConfigError::Invalid(
-            "mirrors: mirrors are the repository's, not a project's".into(),
-        ));
-    }
     Ok(config)
 }
 
@@ -549,16 +544,6 @@ projects: extensions: "issues.tartan.rawkode.academy": {
             .expect_err("signing")
             .to_string();
         assert!(error.contains("signing"), "{error}");
-
-        let repo = files(&[(
-            "apps/web/tartan.cue",
-            "package tartan\nmirrors: github: url: \"git@github.com:acme/web.git\"\n",
-        )]);
-        let error = evaluate_project(repo, "apps/web", None)
-            .await
-            .expect_err("mirrors")
-            .to_string();
-        assert!(error.contains("mirrors"), "{error}");
 
         let error = crate::evaluate(files(&[(
             "tartan.cue",
