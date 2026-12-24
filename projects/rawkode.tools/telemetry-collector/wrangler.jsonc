@@ -38,6 +38,27 @@
 						}
 					]
 				}
+			},
+			// The collector on each of rawkode.cloud's nodes (projects/rawkode.cloud/gitops/node-metrics).
+			// The same cluster, so the same keys as above.
+			{
+				"issuer": "https://kubernetes.rawkode.cloud:6443",
+				"project": "rawkode-cloud",
+				"subjects": [
+					"system:serviceaccount:node-metrics:node-metrics"
+				],
+				"keys": {
+					"keys": [
+						{
+							"kid": "Rg_8XQheL1g2PouF2fB0mooOjICgWhffnT4q1zuZPIQ",
+							"kty": "RSA",
+							"alg": "RS256",
+							"use": "sig",
+							"e": "AQAB",
+							"n": "rxH-4p8HWykaYHuJM2_X3tahI8RS6nXZ4FvMKExHklDMHtLEzsOScJXmPtalVDRVIPEemZh1QfUDO9_9Gn37RhbQPdRYkCfYnIiqH38hCLbrbw3XCdzf5lsokBOmfiv_brAcTVh3QouELNLcDVrGB_Rw2VsZxAmnWa2THxb33u_xPkjY-VcAEnpVKOiTTRaeJKKJ3yzxkfTK5LgshxMJgtojukcBHKY1BE_1DW0k_WJjY09p9IEM80ZGCnyAhlmEnFuPiP8hQoWZYag1n3C_QqQdUdjwV_EoYHG3kaiWdVnT646rgV4DJxb_OLUyThSbyAKrkFcX-Sh1t8R5mbqRbjSZQ3gmbodrQsfIblxuY9rktkJIdUxWPM-YM3S4klBynFiKgjbcOrhDxFHX4ZM91Ecm1Fee3OZVwUlkeTzxEpyJyX_clwKZtOvOXxfH2UZpLCp4_5VxXmePaL7LwuKJ61IfhcIIsT1S88J7t1v2WFS8a8x3kaB3Flh2zkdfGLsFVhiYZA4i94TCxOowXwovW0r1pZXeJJsJwEUVWqx4E5SXGb6izK8Int6VfvfIKtUY-mHUcepTqurJo1uX5dZc0JNbXmIKCJhwVALAbPChmN0QBBrex7M4CbSuTpYsEXb4IJYFf9m_59J4tLHB_7MptOqBSxcJYsxt8nsmsEYxaEE"
+						}
+					]
+				}
 			}
 		]
 	},

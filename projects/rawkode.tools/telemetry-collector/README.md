@@ -1,7 +1,7 @@
 # Telemetry collector
 
 Errors and logs from our Cloudflare Workers, and OpenTelemetry metrics and
-traces from services that run elsewhere (Tartan), kept in Basin (R2 Iceberg) in
+traces from services that run elsewhere (Tartan and rawkode.cloud's nodes), kept in Basin (R2 Iceberg) in
 the `telemetry` namespace of the analytics lake (`rawkode-analytics`). Errors are
 kept 180 days, logs 7, metrics 90, spans 14. It replaces the Sentry and Grafana role for Workers. The
 lake's infrastructure (streams, sinks, pipelines, tokens) lives in
@@ -58,6 +58,10 @@ signed, with audience `https://telemetry.rawkode.tools`, and `OTLP_ISSUERS` in
 `jwks_uri`, or `keys` for a cluster that the internet can't reach), the exact
 subjects, and the `project` label their rows get. An issuer with neither is
 refused. A token is taken for at most 24 hours after it was issued.
+
+Of a resource only `service.name`, `service.instance.id`, `service.version` and
+`deployment.environment.name` are kept. A sender with another way to name itself, such as
+`k8s.node.name`, puts it in `service.instance.id`.
 
 Send metrics with delta temporality. A delta point of zero is dropped, which is
 most of them; cumulative points are all kept.
