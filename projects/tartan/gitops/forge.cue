@@ -96,8 +96,16 @@ refused_crawlers: ["ExaSearchBot"]
 ci: {
 	max_concurrent:        2
 	default_deadline_secs: 2700
-	// The id of the monorepo, which stays the same when the repository is renamed or moved.
-	allowed_repos: ["01m9rnqh7xpjn7v7rm8d6a8tsp"]
+	// Ids, which stay the same when a repository is renamed or moved.
+	allowed_repos: [
+		"01m9rnqh7xpjn7v7rm8d6a8tsp", // rawkode-academy/monorepo
+		"01m9h4xd3f4ey03vnp6ypt6nds", // applications/antarctical
+		"01majcqv776h3mzg57xdvxsd2b", // applications/chinstrap
+		"01majcr7he0gk2cavg4xxem2sd", // applications/eloquawk
+		"01majcrjb2yyh46wpp3d6h3a6x", // applications/flipper
+		"01m9h4xz7fb5vnqwzcft0gewt8", // applications/rockhopper
+		"01majcs7b93qrseyq5z4p77ksa", // kubernetes/kubectl-ditto
+	]
 	// projects/tartan/container/ci-pilot/Dockerfile, built and published by the "ci pilot image" job
 	// of .github/workflows/tartan-container.yml whenever its inputs change. Each attempt pulls the
 	// tag afresh, so a new build needs no change here.
