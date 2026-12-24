@@ -37,6 +37,9 @@ import (
 //   infrastructure writes BASIN_SQL_TOKEN into, which its plan refreshes.
 // - github-actions, the identity deploys on main log in as, in the
 //   `production` GitHub environment. It reads project secrets only.
+// - sough-release and dern-release, the identities those apps' releases log in
+//   as, from their own repositories on Tartan. Each reads its app's folder and
+//   no other.
 //
 // Every other pull request job gets no identity and no secrets. Only main can
 // enter the `infrastructure` environment. Tartan's main takes pull requests
@@ -120,18 +123,24 @@ _tartan: {
 	jwks:   "\(issuer)/-/oidc/jwks.json"
 	// The repository's id, which survives a rename and is never used again.
 	repositoryId: "01m9rnqh7xpjn7v7rm8d6a8tsp"
+	// Apps with a repository of their own, by their name in _projectSecretPaths.
+	apps: {
+		sough: {title: "Sough", repositoryId: "01mam6v8q8zcw14sj4xg6ewd9k"}
+		dern: {title: "Dern", repositoryId: "01mam6vqbmsrwrbhzed2yszshz"}
+	}
 	// cuenv asks for a token meant for the Infisical API it logs in to.
 	audience: "https://app.infisical.com"
 }
 
-// How an identity trusts Tartan's jobs. Each one adds its environment and ref.
+// How an identity trusts Tartan's jobs: this repository's, unless it names
+// another. Each one adds its environment and ref.
 _tartanLogin: infisical_identity_jwt_auth.#Resource & {
 	configuration: {
 		configuration_type: "jwks"
 		jwks_url:           _tartan.jwks
 		bound_issuer:       _tartan.issuer
 		bound_audiences: [_tartan.audience]
-		bound_claims: repository_id: _tartan.repositoryId
+		bound_claims: repository_id: string | *_tartan.repositoryId
 		access_token_ttl:     3600
 		access_token_max_ttl: 3600
 	}
@@ -283,6 +292,44 @@ infrastructure: {
 				bound_claims: {
 					ref:         "refs/heads/main"
 					environment: _github.deployEnvironment
+				}
+			}
+		}
+
+		// For the apps' releases to Google Play, each from its own repository.
+		for app, about in _tartan.apps {
+			"\(app)_role": infisical_project_role.#Resource & {
+				configuration: {
+					project_id: _infisical.projectId
+					name:       "\(about.title) release"
+					slug:       "\(app)-release"
+					permissions_v2: [{
+						subject: "secrets"
+						action: ["describeSecret", "readValue"]
+						conditions: json.Marshal({
+							environment: "$eq": _infisical.environment
+							secretPath: "$eq":  _projectSecretPaths[app]
+						})
+					}]
+				}
+			}
+
+			"\(app)_identity": infisical_project_scoped_identity.#Resource & {
+				configuration: {
+					project_id: _infisical.projectId
+					name:       "\(app)-release"
+					roles: [{role_slug: infrastructure.resources["\(app)_role"].outputs.slug}]
+				}
+			}
+
+			"\(app)_tartan_login": _tartanLogin & {
+				configuration: {
+					identity_id: infrastructure.resources["\(app)_identity"].outputs.id
+					bound_claims: {
+						repository_id: about.repositoryId
+						ref:           "refs/heads/main"
+						environment:   _github.deployEnvironment
+					}
 				}
 			}
 		}
