@@ -1,6 +1,9 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+import (
+	"github.com/cuenv/cuenv/schema"
+	"github.com/rawkode-academy/rawkode-academy/infrastructure/deploys"
+)
 
 schema.#Project
 
@@ -11,10 +14,19 @@ name:        "rawkode-chat"
 displayName: "Rawkode Chat"
 group:       "Sites"
 
+// Deployed by Tartan: the secrets come from Infisical, not 1Password.
+_ownEnvironment:     true
+_ownCloudflareToken: true
+env: environment: production: deploys.#Worker
+
+// The site has a lockfile of its own, which deploy.ts installs from.
+_ciSkipBunWorkspace: true
+
 let _t = tasks
 
 ci: pipelines: {
 	default: {
+		providers: ["tartan"]
 		environment: "production"
 		when: {
 			branch: ["main"]
@@ -36,5 +48,18 @@ tasks: {
 		hermetic: false
 		command:  "bun"
 		args: ["deploy.ts"]
+		// Without inputs, every push to main would deploy the site.
+		inputs: [
+			"astro.config.mjs",
+			"brand-assets.mjs",
+			"bun.lock",
+			"cloudflare.config.ts",
+			"deploy.ts",
+			"env.cue",
+			"package.json",
+			"public/**",
+			"src/**",
+			"tsconfig.json",
+		]
 	}
 }
