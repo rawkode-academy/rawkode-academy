@@ -71,6 +71,9 @@ jobs:
           mkdir -p "$root/$identity"
           cp package.json bun.lock "$root/"
           cp -r "$identity"/{package.json,migrations,src} "$root/$identity/"
+          # The root package.json names these patches, so bun needs them to install.
+          mkdir -p "$root/projects/rawkode.dev"
+          cp -r projects/rawkode.dev/patches "$root/projects/rawkode.dev/"
           mkdir -p "$root/projects/rawkode.cloud"
           cp -r projects/rawkode.cloud/gitops "$root/projects/rawkode.cloud/"
           cd "$root"
