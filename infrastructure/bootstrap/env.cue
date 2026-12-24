@@ -18,6 +18,11 @@ _rootToken: schema.#OnePasswordRef & {ref: "op://Employee/Cloudflare/api-tokens/
 
 _dnsimpleToken: schema.#OnePasswordRef & {ref: "op://sa.rawkode.academy/dnsimple/password"}
 
+// The Workers token every deploy uses, and the token that clears the website's
+// cache. infrastructure.cue copies them to Infisical for deploys on Tartan.
+_workersToken: schema.#OnePasswordRef & {ref: "op://sa.rawkode.academy/cloudflare/api-tokens/workers"}
+_cacheInvalidationToken: schema.#OnePasswordRef & {ref: "op://sa.rawkode.academy/website-cache-invalidation/password"}
+
 // Run by hand with 1Password credentials: everything CI needs comes from here,
 // so this project can't depend on any of it.
 env: {

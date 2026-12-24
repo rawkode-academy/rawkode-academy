@@ -78,6 +78,9 @@ _projectSecretPaths: {
 	codeRawkodeAcademy: "/projects/code-rawkode-academy"
 	// Sough's Android upload keystore and Play publisher service account (set by hand).
 	sough: "/projects/sough"
+	// What several projects' deploys share. Only deploys on main read it: a plan, which runs on
+	// branches, can read the website's folder, so the cache token isn't there.
+	deploys: "/projects/deploys"
 	// Holds nothing secret: a job reads it to show that its login works.
 	loginCheck: "/projects/login-check"
 	// Dern's Android upload keystore and Play publisher service account (set by hand).
@@ -574,6 +577,37 @@ infrastructure: {
 				environment_slug: _infisical.environment
 				folder_path:      "/projects"
 				name:             "sough"
+			}
+		}
+		deploys_folder: infisical_secret_folder.#Resource & {
+			configuration: {
+				project_id:       _infisical.projectId
+				environment_slug: _infisical.environment
+				folder_path:      "/projects"
+				name:             "deploys"
+			}
+		}
+		// Copied from 1Password, which stays the source. Write-only, as CLOUDFLARE_ROOT_TOKEN is:
+		// after changing one in 1Password, bump its version and apply.
+		deploys_cloudflare_token_secret: infisical_secret.#Resource & {
+			configuration: {
+				workspace_id:     _infisical.projectId
+				env_slug:         _infisical.environment
+				folder_path:      infrastructure.resources.deploys_folder.outputs.path
+				name:             "CLOUDFLARE_API_TOKEN"
+				value_wo:         schema.#WriteOnly & _workersToken
+				value_wo_version: 1
+			}
+		}
+		// The website and video-updates deploy with it.
+		deploys_cache_invalidation_token_secret: infisical_secret.#Resource & {
+			configuration: {
+				workspace_id:     _infisical.projectId
+				env_slug:         _infisical.environment
+				folder_path:      infrastructure.resources.deploys_folder.outputs.path
+				name:             "CACHE_INVALIDATION_TOKEN"
+				value_wo:         schema.#WriteOnly & _cacheInvalidationToken
+				value_wo_version: 1
 			}
 		}
 		login_check_folder: infisical_secret_folder.#Resource & {
