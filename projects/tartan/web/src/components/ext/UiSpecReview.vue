@@ -4,6 +4,9 @@
  * requirements are compared with the current specifications, and when the change was already
  * there, everything is compared with how it was. Whatever doesn't follow OpenSpec's format is
  * shown as the Markdown it is.
+ *
+ * With a `reviewDraft` of the same pull request on the page, its decisions take answers and its
+ * parts comments, and a reader who reviewed it before starts with what changed since.
  */
 import { computed, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
@@ -31,6 +34,7 @@ import {
 import { repoParams, scopeOf, unscope } from "../../lib/paths.ts";
 import { pullChanged } from "../../lib/pulls.ts";
 import { useResource } from "../../lib/resource.ts";
+import { type Question, reviewSession } from "../../lib/review-draft.ts";
 import { readChange } from "../../lib/spec-review.ts";
 import type { NodeOf, SpecReviewRange, Tone } from "../../lib/tartan-ui.ts";
 import { useUiContext } from "../../lib/ui-context.ts";
@@ -38,7 +42,9 @@ import Icon from "../ui/Icon.vue";
 import ProblemAlert from "../ui/ProblemAlert.vue";
 import Skeleton from "../ui/Skeleton.vue";
 import { toneBadge } from "./nodes.ts";
+import SpecAnswer from "./SpecAnswer.vue";
 import SpecFold from "./SpecFold.vue";
+import SpecNotes from "./SpecNotes.vue";
 import SpecText from "./SpecText.vue";
 
 const props = defineProps<{ node: NodeOf<"specReview"> }>();
@@ -59,14 +65,32 @@ const changed = useResource(
 );
 const folders = computed(() => changeFolders(changed.data.value?.paths ?? []));
 const folder = computed(() => folders.value.find((f) => f.path === route.query.change) ?? folders.value[0]);
+
+/** The viewer's review, which the pull request's own page or a panel beside this may offer. */
+const number = computed(() => props.node.args?.number);
+const session = computed(() => (typeof number.value === "number" ? reviewSession(ui.org, repo.value, String(number.value)) : null));
+/** What to compare with: the viewer's last review, where the pull request started, or nothing. */
+type Since = "review" | "start" | "none";
+const picked = ref<Since | null>(null);
+/** The commit of the last review, unless that is where the pull request already is. */
+const reviewed = computed(() => {
+	const since = session.value?.node?.since;
+	return since && since !== pull.data.value?.head ? since : null;
+});
+const forReview = computed(() => !!reviewed.value && (picked.value ?? "review") === "review");
+
 const change = useResource(
 	async (signal) => {
 		const range = pull.data.value;
 		const from = changed.data.value?.from;
 		if (!range || !from || !folder.value) return null;
-		return readChange(ui.org, repo.value, folder.value, { from, head: range.head }, signal);
+		const started = readChange(ui.org, repo.value, folder.value, { from, head: range.head }, signal);
+		if (!forReview.value) return started;
+		// A commit that was replaced may be gone, and a change may be newer than the review.
+		const since = await readChange(ui.org, repo.value, folder.value, { from: reviewed.value!, head: range.head }, signal).catch(() => null);
+		return since?.edited ? { ...since, sinceReview: true } : started;
 	},
-	[() => folder.value?.path, () => changed.data.value],
+	[() => folder.value?.path, () => changed.data.value, () => (forReview.value ? reviewed.value : null)],
 );
 const loading = computed(() => pull.loading.value || changed.loading.value || change.loading.value);
 const failed = computed(() => pull.error.value ?? changed.error.value ?? change.error.value);
@@ -76,9 +100,18 @@ const retry = () => (pull.error.value ? pull : changed.error.value ? changed : c
 const elsewhere = computed(() => (changed.data.value?.paths ?? []).filter((path) => !folders.value.some((f) => path.startsWith(`${f.path}/`))));
 
 // A change that was there before is read as an edit of it, until the reader asks for the whole.
-const whole = ref(false);
-watch(folder, () => (whole.value = false));
-const edits = computed(() => !!change.data.value?.edited && !whole.value);
+watch(folder, () => (picked.value = null));
+const sinceReview = computed(() => !!change.data.value && "sinceReview" in change.data.value);
+const edits = computed(() => !!change.data.value?.edited && picked.value !== "none");
+const edited = ref(false);
+watch(() => change.data.value, (found) => {
+	if (found && !("sinceReview" in found)) edited.value = found.edited;
+});
+const choices = computed(() => [
+	{ since: "review" as const, text: "Since your last review", show: !!reviewed.value, on: edits.value && sinceReview.value },
+	{ since: "start" as const, text: "What this pull request edits", show: edited.value, on: edits.value && !sinceReview.value },
+	{ since: "none" as const, text: "The whole change", show: true, on: !edits.value },
+].filter((choice) => choice.show));
 
 const sideOf = (name: string) => change.data.value?.files.find((file) => file.name === name);
 const sha = computed(() => (change.data.value?.removed ? changed.data.value?.from : pull.data.value?.head) ?? "");
@@ -119,6 +152,21 @@ const questions = computed(() =>
 			decisions: parsed.decisions.map((decision) => ({ ...decision, was: was.find((old: OpenDecision) => old.question === decision.question) })),
 		};
 	})
+);
+const pathOf = (name: string) => `${folder.value?.path}/${name}`;
+/** The decisions that wait for an answer, each with its place. */
+const asked = (q: { title: string }, d: OpenDecision): Question => ({
+	path: pathOf("design.md"),
+	headings: [q.title],
+	question: d.question,
+	suggested: d.suggested,
+});
+watch(
+	() => (session.value && change.data.value ? questions.value.flatMap((q) => q.decisions.map((d) => asked(q, d))) : null),
+	(found) => {
+		if (session.value && found) session.value.questions = found;
+	},
+	{ immediate: true },
 );
 const decisionCount = computed(() => questions.value.reduce((n, q) => n + q.decisions.length, 0));
 
@@ -310,9 +358,8 @@ const styles = {
 					:aria-current="f === folder"
 				>{{ label(f.name) }}</RouterLink>
 			</nav>
-			<div v-if="change.data.value.edited" :class="styles.row" role="group" aria-label="What to show">
-				<button type="button" :class="styles.choice" :aria-pressed="!whole" @click="whole = false">What this pull request edits</button>
-				<button type="button" :class="styles.choice" :aria-pressed="whole" @click="whole = true">The whole change</button>
+			<div v-if="choices.length > 1" :class="styles.row" role="group" aria-label="What to show">
+				<button v-for="c in choices" :key="c.since" type="button" :class="styles.choice" :aria-pressed="c.on" @click="picked = c.since">{{ c.text }}</button>
 			</div>
 			<nav v-if="jumps.length" :class="styles.jumps" aria-label="Parts">
 				<button v-for="j in jumps" :key="j.id" type="button" :class="styles.link" @click="jump(j.id)">{{ j.text }}</button>
@@ -333,10 +380,12 @@ const styles = {
 			<template v-for="section in lead" :key="section.title">
 				<h3 :class="styles.h3">{{ section.title === "What Changes" ? "What changes" : section.title }}</h3>
 				<SpecText :source="section.body" :before="against(section)" :file="fileOf('proposal.md')" />
+				<SpecNotes :session="session" :path="pathOf('proposal.md')" :headings="[section.title]" />
 			</template>
 			<div v-if="more.length" :class="styles.folds">
 				<SpecFold v-for="(section, i) in more" :key="i" :title="section.title" :note="editNote(section.mark)" :open="edits && section.mark !== 'same'">
 					<SpecText :source="section.body" :before="against(section)" :file="fileOf('proposal.md')" />
+					<SpecNotes :session="session" :path="pathOf('proposal.md')" :headings="[section.title]" />
 				</SpecFold>
 			</div>
 		</section>
@@ -354,15 +403,17 @@ const styles = {
 							<dt>Why</dt>
 							<dd><SpecText :source="d.why" :before="d.was?.why" :file="fileOf('design.md')" /></dd>
 						</dl>
+						<SpecAnswer :session="session" :question="asked(q, d)" />
 					</li>
 				</ol>
 				<SpecText :source="q.after" :before="q.mark === 'changed' ? q.old?.after : undefined" :file="fileOf('design.md')" />
+				<SpecNotes :session="session" :path="pathOf('design.md')" :headings="[q.title]" />
 			</template>
 		</section>
 
 		<section v-if="capabilities.length" id="spec-requirements" :class="styles.part" tabindex="-1" aria-label="Requirements">
 			<h3 :class="styles.h3">Requirements</h3>
-			<p :class="styles.muted">{{ edits ? "Compared with the change as it was." : "Compared with the current specifications." }}</p>
+			<p :class="styles.muted">{{ sinceReview && edits ? "Compared with the change as you last reviewed it." : edits ? "Compared with the change as it was." : "Compared with the current specifications." }}</p>
 			<template v-for="c in capabilities" :key="c.name">
 				<h4 :class="styles.capability">{{ c.capability }}</h4>
 				<div v-if="c.requirements.length" :class="styles.folds">
@@ -392,6 +443,7 @@ const styles = {
 							</p>
 							<SpecText :source="s.body" :before="against(s)" :file="fileOf(c.name)" />
 						</div>
+						<SpecNotes :session="session" :path="pathOf(c.name)" :headings="[r.name]" />
 					</SpecFold>
 				</div>
 				<template v-for="(o, i) in c.other" :key="`other-${i}`">
@@ -414,12 +466,14 @@ const styles = {
 					<div :class="styles.folds">
 						<SpecFold v-for="(part, k) in p.parts" :key="k" :title="part.title" :note="editNote(part.mark)" :group="edits ? undefined : 'spec-design'" :open="edits && part.mark !== 'same'">
 							<SpecText :source="part.body" :before="against(part)" :file="fileOf('design.md')" />
+							<SpecNotes :session="session" :path="pathOf('design.md')" :headings="[p.section.title, part.title]" />
 						</SpecFold>
 					</div>
 				</template>
 				<div v-else :class="styles.folds">
 					<SpecFold :title="p.section.title" :note="editNote(p.section.mark)" :group="edits ? undefined : 'spec-design'" :open="edits && p.section.mark !== 'same'">
 						<SpecText :source="p.section.body" :before="against(p.section)" :file="fileOf('design.md')" />
+						<SpecNotes :session="session" :path="pathOf('design.md')" :headings="[p.section.title]" />
 					</SpecFold>
 				</div>
 			</template>
@@ -432,6 +486,7 @@ const styles = {
 			<div v-if="tasks.sections.length" :class="styles.folds">
 				<SpecFold v-for="(section, i) in tasks.sections" :key="i" :title="unnumbered(section.title)" :note="editNote(section.mark) ?? taskNote(section.body)" :group="edits ? undefined : 'spec-tasks'" :open="edits && section.mark !== 'same'">
 					<SpecText :source="section.body" :before="against(section)" :file="fileOf('tasks.md')" />
+					<SpecNotes :session="session" :path="pathOf('tasks.md')" :headings="[section.title]" />
 				</SpecFold>
 			</div>
 		</section>

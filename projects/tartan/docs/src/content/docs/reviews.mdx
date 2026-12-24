@@ -1,0 +1,84 @@
+---
+title: Approvals
+description: Hold chosen files on main until a person has approved them, and review specifications inside pull requests.
+sidebar:
+  order: 9.45
+---
+
+Reviews (`reviews.tartan.rawkode.academy`) lets a repository name files that only change on `main` once a person has approved the change. [Pull requests](/pulls/) that touch one get an **Approval** panel, where the people who may approve answer, comment, approve or send it back. For a review that somebody asks for on a branch, see [Reviews and Delivery](/delivery/#ask-for-a-review).
+
+## Choose the files
+
+Give Reviews a root file of its own, and let the rule cover that file too. Then no change can switch the rule off without an approval.
+
+```cue
+// approvals.cue
+package tartan
+
+extensions: "reviews.tartan.rawkode.academy": {
+	version: "0.2.0"
+	settings: approvals: [{
+		paths: ["approvals.cue", "**/openspec/changes/**"]
+		except: ["**/openspec/changes/*/tasks.md", "**/openspec/changes/archive/**"]
+	}]
+}
+```
+
+In a path, `**` is any number of directories, `*` any part of one name and `?` one character of it. `except` leaves files out of its own rule.
+
+- Install it on the repository. A rule on a [project](/projects/) holds nothing, because a branch belongs to the whole repository.
+- Another file of the configuration can't change the rule: CUE refuses a contradiction, and the last valid configuration stays in force. Settings that Reviews doesn't know make every change to `main` need an approval until they are gone.
+- Whoever lands the first `approvals.cue` doesn't need an approval. Every later change to it does.
+
+## Who approves
+
+The repository's owners, and anybody with `reviews.approve` in its [`access`](/access/):
+
+```cue
+access: users: bob: permissions: ["reviews.approve"]
+```
+
+Approving takes a browser. A program can act as a person with their `tt` sign-in or a token, so neither approves, not even an owner's. Owners may approve pull requests of their own and of their agents.
+
+People who may approve get a notice when a pull request needs it, and again when it has a new commit.
+
+## Review a pull request
+
+On a [specification](/openspec/#reviewing-a-specification), answer the open decisions and comment on any part of it. What you write stays in your browser until you send it from the **Approval** panel:
+
+- **Approve** records the approval for the commit you see, and lands the pull request if its required checks have passed. If it can't land yet, the panel says why and the approval stays. Somebody with `pulls.land` can land it later.
+- **Send back** asks for changes. It needs an answer, a comment or a few words about the whole.
+- **Send without a verdict** only posts what you wrote.
+
+Approve waits until every open decision has an answer. **Take the suggestion for the rest** fills in what the author suggests.
+
+An approval is for one commit. A push to the branch starts a new review, and the specification then opens on what changed since your last one, with your earlier comments and answers in their places.
+
+## What is refused
+
+Until the approval is there, nothing brings the files to `main`: no pull request, no push, whoever makes it. `git push` and the pull request's page both name the files and what to do. Going back to an older commit is refused too if it would take covered files out, and so is deleting `main`.
+
+This holds for owners as well, also where Pull requests lets administrators push to `main`. An owner who has to fix the rule itself opens a pull request and approves it.
+
+## From an agent
+
+An agent can read a review and answer comments, and can't approve.
+
+- `get` with `pull`, the pull request's number, answers with the current review and everything said on earlier commits. `state` is `pending`, `changes_requested`, `approved` or `superseded`. Each entry's `notes` hold the comments and answers, with the file, the headings above the text and, for an answer, the question.
+- `comment` with `pull`, `sha` and `body` or `notes` replies. `sha` is the commit it is about, and is refused once the pull request has a newer one.
+
+After changes are requested, push to the same branch. The people who may approve are told.
+
+## Write open decisions
+
+Put what the reviewer has to decide in a table in the change's `design.md`, under `## Open decisions` or `## Open questions`. Each row becomes a question with buttons:
+
+```markdown
+## Open decisions
+
+| Question | Suggested | Why |
+| --- | --- | --- |
+| 1. Who sees a private issue? | Its author and the owners | Nobody else needs it to work on it |
+```
+
+The headings must be exactly `Question`, `Suggested` and `Why`. Text around the table is shown as it is.

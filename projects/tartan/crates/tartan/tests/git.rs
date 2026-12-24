@@ -3,9 +3,11 @@
 //!
 //! Needs `WALGIT_BIN`, `RIVET_ENGINE_BINARY_PATH`, the first-party modules
 //! (`TARTAN_EXTENSION_MODULES`, `TARTAN_MODULE_SOURCE`, `CUE_REGISTRY`), `TARTAN_PULLS_PACKAGE`,
-//! `TARTAN_RELEASES_PACKAGE`, `TARTAN_MIRRORS_PACKAGE`, and `rustfs`, `rclone` and `git` on
+//! `TARTAN_REVIEWS_PACKAGE`, `TARTAN_RELEASES_PACKAGE`, `TARTAN_MIRRORS_PACKAGE`, and `rustfs`, `rclone` and `git` on
 //! `PATH`; `scripts/e2e.sh` provides them.
 
+#[path = "git/approvals.rs"]
+mod approvals;
 mod common;
 #[path = "git/contributors.rs"]
 mod contributors;
@@ -1317,7 +1319,18 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         bob: session("bob").await,
         carol: session("carol").await,
     };
+    let reviewers = approvals::Sessions {
+        alice: sessions.alice.clone(),
+        alice_browser: sessions.alice_browser.clone(),
+        bob_browser: user("bob").await,
+        carol: sessions.carol.clone(),
+        carol_browser: user("carol").await,
+    };
     contributors::contributors(&http, &base, dir, token(), &runner, sessions).await;
+    approvals::approvals(&http, &base, dir, token(), reviewers, async |modules| {
+        common::sync(&modules.deployment(), &registry, &client, &extensions).await
+    })
+    .await;
     releases::releases(&http, &base, dir, async |modules| {
         common::sync(&modules.deployment(), &registry, &client, &extensions).await
     })

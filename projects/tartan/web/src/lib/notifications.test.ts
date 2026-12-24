@@ -26,6 +26,10 @@ test("review assignments link only to local review pages in the correct scope", 
 	expect(target("a", "../escape")).toBeUndefined();
 	expect(target("a", null, "x.other.review.created")).toBeUndefined();
 	expect(target("a", null, type, "../escape")).toBeUndefined();
+	// A review of a pull request, asked of everybody who may approve it.
+	const wanted = notification("holder", type.replace("created", "wanted"), { extension: "reviews.tartan.rawkode.academy", project: null, id: "118" });
+	expect(reviewTarget(wanted)).toBe("/acme/api/-/x/pulls.tartan.rawkode.academy/118");
+	expect(target("a", "site", type, "118")).toBeUndefined();
 });
 
 test("each reason reads as a sentence to the recipient", () => {

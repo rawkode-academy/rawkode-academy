@@ -194,10 +194,10 @@ defineExpose({ reload: () => load({ quiet: true }), state: reactive({ doc, error
 
 const styles = {
 	// The live state sits at the top right, beside the document's first row (a board switcher,
-	// say), which leaves it room; on narrow screens it comes first instead.
+	// say), which leaves it room; on narrow screens and in panels it comes first instead.
 	view: css({
 		position: "relative",
-		"&[data-live=true] > div:last-child > * > :first-child": { pe: { md: "64" } },
+		"&[data-live=page] > div:last-child > * > :first-child": { pe: { md: "64" } },
 	}),
 	live: css({
 		display: "flex",
@@ -205,13 +205,16 @@ const styles = {
 		justifyContent: "flex-end",
 		gap: "2",
 		h: "7",
-		mb: { base: "2", md: "0" },
+		mb: "2",
 		fontSize: "sm",
 		color: "fg.muted",
-		position: { base: "static", md: "absolute" },
+	}),
+	livePage: css({
+		position: { md: "absolute" },
 		top: 0,
 		right: 0,
 		zIndex: 1,
+		mb: { md: "0" },
 	}),
 	toggle: css({
 		display: "inline-flex",
@@ -249,9 +252,9 @@ const styles = {
 		v-else
 		:class="styles.view"
 		:data-contribution="`${props.contribution.extension}/${props.contribution.id}`"
-		:data-live="declaresLive"
+		:data-live="declaresLive ? (props.page ? 'page' : 'panel') : undefined"
 	>
-		<div v-if="declaresLive" :class="styles.live">
+		<div v-if="declaresLive" :class="[styles.live, props.page && styles.livePage]">
 			<button
 				type="button"
 				:class="styles.toggle"

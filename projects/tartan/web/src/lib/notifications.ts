@@ -109,11 +109,14 @@ export const repoOf = (notification: Notification): { org: string; repo: string 
 /** Restrict first-party review links to local, well-formed forge paths. An
  * extension event must never provide a free-form URL for an inbox item. */
 export const reviewTarget = (item: Notification): string | undefined => {
-	if (item.reason !== "named" || !/^x\.reviews\.tartan\.rawkode\.academy\.review\.(created|updated)$/.test(item.type)) return;
+	if (item.reason !== "named" && item.reason !== "holder") return;
+	if (!/^x\.reviews\.tartan\.rawkode\.academy\.review\.(created|updated|wanted)$/.test(item.type)) return;
 	if (item.data.extension !== "reviews.tartan.rawkode.academy") return;
 	const path = item.repo_path;
 	if (!path || path.split("/").some(slugProblem)) return;
 	const id = str(item.data.id);
+	// A review of a pull request is on the pull request's page.
+	if (/^[1-9][0-9]{0,8}$/.test(id) && item.data.project == null) return `/${path}/-/x/pulls.tartan.rawkode.academy/${id}`;
 	if (!/^[0-7][0-9a-hjkmnp-tv-z]{25}$/i.test(id)) return;
 	const project = item.data.project;
 	if (project != null && (typeof project !== "string" || !/^[a-z0-9][a-z0-9._-]{0,99}$/.test(project))) return;

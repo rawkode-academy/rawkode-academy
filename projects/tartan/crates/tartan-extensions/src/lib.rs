@@ -35,8 +35,8 @@ pub use crate::bindings::builds::{
 };
 pub use crate::bindings::git::{
     ApproveRequest as GitApproval, Commit as GitCommit, CommitList as GitCommitList,
-    CommitQuery as GitCommitQuery, FetchRequest as GitFetch, PushMode as GitPushMode,
-    PushRequest as GitPush, Strategy as GitStrategy, TagRequest as GitTag,
+    CommitQuery as GitCommitQuery, FetchRequest as GitFetch, PathList as GitChangedPaths,
+    PushMode as GitPushMode, PushRequest as GitPush, Strategy as GitStrategy, TagRequest as GitTag,
     UpdateRequest as GitUpdate,
 };
 pub use crate::bindings::types::{

@@ -169,6 +169,9 @@ pub struct CallOutcome<T> {
     pub result: Result<T, ExtensionError>,
     /// The effects the call buffered; empty unless `result` is `Ok`.
     pub effects: Vec<Effect>,
+    /// Whether the call asked about commits the repository doesn't have, as a gate does for a
+    /// push that hasn't arrived.
+    pub missing_commits: bool,
 }
 
 /// The environment of one call.
@@ -567,12 +570,16 @@ async fn with_timeout<T>(timeout: Duration, call: impl Future<Output = Result<T>
 }
 
 fn finish<T>(store: Store<HostState>, result: Result<T, ExtensionError>) -> CallOutcome<T> {
-    let effects = if result.is_ok() {
-        store.into_data().effects
-    } else {
-        Vec::new()
-    };
-    CallOutcome { result, effects }
+    let state = store.into_data();
+    CallOutcome {
+        effects: if result.is_ok() {
+            state.effects
+        } else {
+            Vec::new()
+        },
+        missing_commits: state.missing_commits,
+        result,
+    }
 }
 
 #[cfg(test)]

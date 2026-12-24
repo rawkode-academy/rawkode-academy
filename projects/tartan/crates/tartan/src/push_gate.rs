@@ -6,6 +6,10 @@
 //! push depends on their permissions in the repository's `access`. Then the installations that
 //! gate `ref.update` are asked.
 //!
+//! An extension may have to see which files a push changes, and the commits are still in the
+//! request then. The gateway stores them on the Git host under [`INCOMING`], asks again, and
+//! forwards the push without them. Nothing else sees that ref, and it goes right after.
+//!
 //! An owner's push with the sign-in of `tt` does not administer the forge until they allow it
 //! ([`crate::git_sign_in`]). When that is all that stands in the way, the refusal says so.
 //!
@@ -13,6 +17,7 @@
 //! forge: the configuration that installs a broken extension lives on `main`, so somebody has to
 //! be able to push the fix.
 
+use anyhow::Context as _;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -21,13 +26,15 @@ use std::collections::BTreeSet;
 
 use tartan_config::access::{BRANCHES_PUSH, BUILDS_TRUSTED, Permissions, TAGS_PUSH};
 use tartan_forge::{
-    GateRefs, GatedRepo, MirroredBranches, NodeInfo, RefChange, RefVia, RepoStatusQuery,
-    ask_ref_gates, is_mirrored, ref_gates, repo_handle,
+    GateRefs, GateReply, GatedRepo, INCOMING, MirroredBranches, NodeInfo, RefChange, RefVia,
+    RepoStatusQuery, ask_ref_gates, is_mirrored, ref_gates, repo_handle,
 };
 
 use crate::ApiError;
 use crate::access::{Principal, PrincipalKind};
+use crate::auth::random_secret;
 use crate::gateway::GatewayState;
+use crate::git_proxy;
 
 /// The most bytes of ref commands read before asking.
 const COMMANDS_MAX: usize = 4 * 1024 * 1024;
@@ -43,6 +50,9 @@ struct Commands {
     changes: Vec<RefChange>,
     report: bool,
     side_band: bool,
+    push_options: bool,
+    /// The commits where a shallow clone's history ends.
+    shallow: Vec<String>,
 }
 
 /// Why somebody who is not an owner may not make `changes`, if so: a push lands whole or not at
@@ -115,6 +125,20 @@ async fn against_rules(
     }))
 }
 
+/// A push that may go on.
+pub(crate) struct Cleared {
+    /// What to forward.
+    pub(crate) body: Body,
+    /// Refs to delete once the Git host has answered.
+    pub(crate) stored: Option<Stored>,
+}
+
+impl From<Body> for Cleared {
+    fn from(body: Body) -> Self {
+        Self { body, stored: None }
+    }
+}
+
 /// The body to forward, or the answer to a push that may not land.
 pub(crate) async fn ask(
     state: &GatewayState,
@@ -122,12 +146,12 @@ pub(crate) async fn ask(
     pusher: &Principal,
     headers: &HeaderMap,
     body: Body,
-) -> Result<Body, Box<Response>> {
+) -> Result<Cleared, Box<Response>> {
     let failed = |error: anyhow::Error| Box::new(ApiError::Unavailable(error).into_response());
     let ruled =
         !pusher.owner || !pusher.rights.admin || matches!(pusher.kind, PrincipalKind::Token { .. });
     let gates = match ref_gates(&state.client, &repo.id).await {
-        Ok(gates) if gates.is_empty() && !ruled => return Ok(body),
+        Ok(gates) if gates.is_empty() && !ruled => return Ok(body.into()),
         Ok(gates) => gates,
         Err(error) if pusher.rights.admin => {
             tracing::warn!(repo = %repo.id, error = %format!("{error:#}"), "an administrator's push was not checked by extensions");
@@ -178,8 +202,31 @@ pub(crate) async fn ask(
             id: &repo.id,
             pool: repo.pool.clone(),
         };
-        let refused = match ask_ref_gates(&state.client, &gated, &gates, &request).await {
-            Ok(refused) => refused,
+        let mut answer = ask_ref_gates(&state.client, &gated, &gates, &request).await;
+        let mut stored = None;
+        if matches!(answer, Ok(GateReply::NeedsCommits)) {
+            // Who administers the forge gets past a gate that fails, not past one that has yet
+            // to see the push.
+            let kept = match Stored::store(repo, pusher, &commands, rest.by_ref()).await {
+                Ok(kept) => kept,
+                Err(error) => {
+                    tracing::warn!(repo = %repo.id, error = %format!("{error:#}"), "a push could not be stored for the extensions that check it");
+                    drain(rest).await;
+                    return Err(Box::new(refusal(
+                        &commands,
+                        "an extension could not read this push; push it to a branch first",
+                    )));
+                }
+            };
+            answer = ask_ref_gates(&state.client, &gated, &gates, &request).await;
+            stored = Some(kept);
+        }
+        let refused = match answer {
+            Ok(GateReply::Allow) => None,
+            Ok(GateReply::Veto(message)) => Some(message),
+            Ok(GateReply::NeedsCommits) => {
+                Some("an extension could not read this push; push it to a branch first".to_owned())
+            }
             Err(error) => {
                 tracing::warn!(repo = %repo.id, admin = pusher.rights.admin,
                     error = %format!("{error:#}"), "a push could not be checked");
@@ -191,16 +238,117 @@ pub(crate) async fn ask(
                 // Would the same push land once its owner allows it?
                 request.rights = pusher.with_main_allowed().told();
                 let allowed = ask_ref_gates(&state.client, &gated, &gates, &request).await;
-                if matches!(allowed, Ok(None) | Err(_)) {
+                if matches!(allowed, Ok(GateReply::Allow) | Err(_)) {
                     message = format!("{message}; or {ALLOW_MAIN}");
                 }
+            }
+            if let Some(stored) = stored {
+                stored.forget().await;
             }
             drain(rest).await;
             return Err(Box::new(refusal(&commands, &message)));
         }
+        if stored.is_some() {
+            // The Git host has the commits, so only the commands are left to send.
+            read.extend_from_slice(EMPTY_PACK);
+            return Ok(Cleared {
+                body: Body::from(read),
+                stored,
+            });
+        }
     }
     let read = stream::once(async move { Ok(Bytes::from(read)) });
-    Ok(Body::from_stream(read.chain(rest)))
+    Ok(Body::from_stream(read.chain(rest)).into())
+}
+
+/// A pack without objects, for a push whose commits the Git host already has.
+const EMPTY_PACK: &[u8] = b"PACK\0\0\0\x02\0\0\0\0\
+    \x02\x9d\x08\x82\x3b\xd8\xa8\xea\xb5\x10\xad\x6a\xc7\x5c\x82\x3c\xfd\x3e\xd3\x1e";
+
+/// A push's commits on the Git host, under refs that only this push knows.
+pub(crate) struct Stored {
+    git: git_proxy::ReceivePack,
+    refs: Vec<(String, String)>,
+}
+
+impl Stored {
+    /// Sends the pack in `rest` with commands that create refs under [`INCOMING`] in place of
+    /// the push's own.
+    async fn store(
+        repo: &NodeInfo,
+        pusher: &Principal,
+        commands: &Commands,
+        rest: &mut axum::body::BodyDataStream,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(!commands.push_options, "the push has options");
+        let commits: BTreeSet<&String> = commands
+            .changes
+            .iter()
+            .filter_map(|change| change.new.as_ref())
+            .collect();
+        anyhow::ensure!(!commits.is_empty(), "the push brings no commits");
+        let push = random_secret().context("no random numbers")?;
+        let refs: Vec<(String, String)> = commits
+            .into_iter()
+            .enumerate()
+            .map(|(index, commit)| (format!("{INCOMING}{push}/{index}"), commit.clone()))
+            .collect();
+        let mut head = Vec::new();
+        for line in &commands.shallow {
+            packet(&mut head, line.as_bytes());
+        }
+        let creations = refs
+            .iter()
+            .map(|(name, commit)| format!("{NO_COMMIT} {commit} {name}"));
+        head.extend(ref_commands(creations));
+        // The pack can only be read once, and the request must own what it sends.
+        let (sender, receiver) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(1);
+        let feed = async move {
+            while let Some(chunk) = rest.next().await {
+                let chunk = chunk.map_err(std::io::Error::other);
+                let last = chunk.is_err();
+                if sender.send(chunk).await.is_err() || last {
+                    break;
+                }
+            }
+        };
+        let receiver = stream::unfold(receiver, |mut receiver| async {
+            Some((receiver.recv().await?, receiver))
+        });
+        let git = git_proxy::ReceivePack::new(repo, pusher)?;
+        let body = stream::once(async move { Ok(Bytes::from(head)) }).chain(receiver);
+        let ((), answer) = tokio::join!(feed, git.send(reqwest::Body::wrap_stream(body)));
+        let answer = answer?;
+        let taken = refs
+            .iter()
+            .all(|(name, _)| answer.contains(&format!("ok {name}")));
+        anyhow::ensure!(taken, "the Git host answered {}", answer.escape_debug());
+        Ok(Self { git, refs })
+    }
+
+    /// Deletes the refs. One that stays is harmless: nothing lists it.
+    pub(crate) async fn forget(self) {
+        let deletions = self
+            .refs
+            .iter()
+            .map(|(name, commit)| format!("{commit} {NO_COMMIT} {name}"));
+        if let Err(error) = self.git.send(ref_commands(deletions).into()).await {
+            tracing::warn!(error = %format!("{error:#}"), "could not delete a push's stored commits");
+        }
+    }
+}
+
+/// The ref commands of a push of the gateway's own.
+fn ref_commands(commands: impl Iterator<Item = String>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (index, mut command) in commands.enumerate() {
+        if index == 0 {
+            command.push_str("\0 report-status agent=tartan");
+        }
+        packet(&mut out, command.as_bytes());
+    }
+    out.extend_from_slice(b"0000");
+    out
 }
 
 /// Reads what is left of a refused push: Git reads the answer only once it has sent it all.
@@ -232,6 +380,7 @@ fn parse(mut read: &[u8]) -> Result<Option<Commands>, &'static str> {
         let line = std::str::from_utf8(line).map_err(|_| "ref names must be UTF-8")?;
         let line = line.strip_suffix('\n').unwrap_or(line);
         if line.starts_with("shallow ") {
+            commands.shallow.push(line.to_owned());
             continue;
         }
         let line = match line.split_once('\0') {
@@ -239,6 +388,7 @@ fn parse(mut read: &[u8]) -> Result<Option<Commands>, &'static str> {
                 for capability in capabilities.split(' ') {
                     commands.report |= matches!(capability, "report-status" | "report-status-v2");
                     commands.side_band |= capability == "side-band-64k";
+                    commands.push_options |= capability == "push-options";
                 }
                 line
             }

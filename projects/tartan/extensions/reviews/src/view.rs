@@ -4,8 +4,9 @@ use tartan_ext::serde_json::{Value, json};
 use tartan_ext::ui::{self, Tone};
 use tartan_ext::{Error, SlotContext, account, context, has_right, route_param};
 
-use crate::model::{Author, Review, State};
-use crate::store::{self, Filter};
+use crate::model::{Author, Note, Review, State};
+use crate::pulls;
+use crate::store::{self, Entry, Filter};
 
 fn person(author: &Author) -> Value {
     let mut who = if account::is_person(&author.account) {
@@ -58,10 +59,208 @@ fn summary(ctx: &SlotContext, review: &Review, detail: bool) -> Value {
     ui::row(row)
 }
 
+fn pull_link(ctx: &SlotContext, number: u32) -> Option<Value> {
+    context::base_path(ctx, false).map(|base| {
+        ui::link(
+            format!("Open pull request #{number}"),
+            format!("{base}/x/{}/{number}", pulls::PULLS),
+        )
+    })
+}
+
+/// A comment or an answer, after the place it is about.
+fn note(note: &Note) -> Value {
+    let place = match &note.question {
+        Some(question) => question.clone(),
+        None if note.headings.is_empty() => note.path.clone().unwrap_or_default(),
+        None => note.headings.join(" › "),
+    };
+    if place.is_empty() {
+        ui::text(&note.body)
+    } else {
+        let colon = if place.ends_with('?') { "" } else { ":" };
+        ui::text(format!("{place}{colon} {}", note.body))
+    }
+}
+
+/// How many of `history`, newest first, fit in a page that shows them twice. The newest always
+/// does: one entry is limited to about this much.
+fn fitting(history: &[Entry]) -> usize {
+    let mut left = 20_480_usize;
+    let fits = history
+        .iter()
+        .take_while(|entry| {
+            let notes = entry.notes.iter().map(|note| note.bytes() + 128);
+            let size = 256 + entry.body.len() + notes.sum::<usize>();
+            let fits = left >= size;
+            left = left.saturating_sub(size);
+            fits
+        })
+        .count();
+    fits.max(1).min(history.len())
+}
+
+/// `end` is the last part of the line: the version, or the commit it was said on.
+fn moment(entry: Entry, end: String) -> ui::Moment {
+    let (action, tone) = match entry.action.as_str() {
+        "approve" => ("approved this commit", Some(Tone::Success)),
+        "request_changes" => ("requested changes", Some(Tone::Warning)),
+        "comment" => ("commented", None),
+        "withdraw" => ("withdrew the request", Some(Tone::Muted)),
+        "superseded" => (
+            "The branch moved. This review no longer applies.",
+            Some(Tone::Muted),
+        ),
+        _ if entry.author.is_none() => ("An approval is needed", None),
+        _ => ("requested a review", None),
+    };
+    let agent = if entry.author.as_ref().is_some_and(|a| a.agent.is_some()) {
+        "via agent · "
+    } else {
+        ""
+    };
+    let mut said: Vec<Value> = entry.notes.iter().map(note).collect();
+    if !entry.body.is_empty() {
+        said.insert(0, ui::text(entry.body));
+    }
+    ui::Moment {
+        time: entry.at_ms,
+        actor: entry
+            .author
+            .map(|a| a.account)
+            .filter(|id| account::is_person(id)),
+        text: format!("{agent}{action} · {end}"),
+        body: (!said.is_empty()).then(|| ui::stack(said)),
+        comment: entry.action == "comment",
+        tone,
+        ..Default::default()
+    }
+}
+
+/// The panel beside a pull request: what needs an approval, what was said, and the draft of the
+/// viewer's own review.
+fn pull(ctx: &SlotContext) -> Result<Value, Error> {
+    let number = ctx
+        .entity
+        .as_ref()
+        .and_then(|e| e.id.parse().ok())
+        .ok_or_else(|| Error::invalid("pull request required"))?;
+    let pull = pulls::read(ctx, number)?;
+    let review = store::of_pull(number)?.filter(|review| review.sha == pull.head_sha);
+    let mut history = store::pull_history(number)?;
+    history.truncate(fitting(&history));
+    let open = pull.under_way();
+    let needs = if open {
+        match pull.needs() {
+            Err(Error::NotFound(_)) => Some("Its commits aren't here yet.".into()),
+            needs => needs?,
+        }
+    } else {
+        review.as_ref().and_then(|review| review.needs.clone())
+    };
+    if needs.is_none() && history.is_empty() {
+        return Ok(ui::text_toned(
+            "This pull request needs no approval.",
+            Tone::Muted,
+        ));
+    }
+
+    let approved = review.as_ref().is_some_and(|r| r.approval.is_some());
+    let state = review.as_ref().map_or(State::Pending, |r| r.state);
+    let mut nodes = vec![ui::row(vec![match (&needs, state) {
+        (_, State::Approved | State::ChangesRequested) => badge(state),
+        (Some(_), _) if open => ui::badge("Needs an approval", Tone::Info),
+        _ => badge(state),
+    }])];
+    if let Some(needs) = needs.as_ref().filter(|_| open && !approved) {
+        nodes.push(ui::text(needs));
+        nodes.push(ui::text_toned(
+            "The repository's owners and people with reviews.approve can approve it, signed in with a browser.",
+            Tone::Muted,
+        ));
+    }
+    if let Some(reason) = review
+        .as_ref()
+        .and_then(|r| r.not_landed.as_ref())
+        .filter(|_| open)
+    {
+        nodes.push(ui::alert(
+            Tone::Warning,
+            "Approved, but not landed",
+            Some(ui::text(reason)),
+        ));
+    }
+
+    let viewer = Author::of(ctx.viewer.as_ref()).ok();
+    let by = pulls::standing(ctx);
+    if let Some(viewer) =
+        viewer.filter(|_| open && (by.write || by.approver || has_right(ctx, "participate")))
+    {
+        let standing = review.unwrap_or_else(|| pull.review(needs.clone()));
+        let covering = Review { needs, ..standing };
+        nodes.push(ui::review_draft(&ui::ReviewDraft {
+            id: number.to_string(),
+            sha: &pull.head_sha,
+            since: history
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .author
+                        .as_ref()
+                        .is_some_and(|a| a.account == viewer.account)
+                })
+                .map(|entry| entry.sha.as_str())
+                .find(|sha| !sha.is_empty() && *sha != pull.head_sha),
+            notes: notes(&history),
+            payload: json!({"pull": number, "sha": pull.head_sha}),
+            approve: if approved {
+                Some("This commit is approved.")
+            } else {
+                covering.refusal(&viewer, "approve", by)
+            },
+            send_back: covering.refusal(&viewer, "request_changes", by),
+        }));
+    }
+    nodes.push(ui::timeline(
+        history
+            .into_iter()
+            .rev()
+            // A fresh request says nothing that the state above doesn't.
+            .filter(|entry| entry.author.is_some())
+            .map(|entry| {
+                let end = format!("on {}", entry.sha.chars().take(10).collect::<String>());
+                moment(entry, end)
+            })
+            .collect(),
+    ));
+    Ok(ui::stack(nodes))
+}
+
+/// Every comment and answer with a place, oldest first, for the page to show where it belongs.
+fn notes(history: &[Entry]) -> Vec<Value> {
+    history
+        .iter()
+        .rev()
+        .flat_map(|entry| {
+            entry.notes.iter().map(move |note| {
+                let mut value = json!(note);
+                value["at"] = json!(entry.at_ms);
+                value["sha"] = json!(entry.sha);
+                if let Some(author) = &entry.author {
+                    value["by"] = json!(author.account);
+                    value["agent"] = json!(author.agent.is_some());
+                }
+                value
+            })
+        })
+        .collect()
+}
+
 fn detail(ctx: &SlotContext, id: &str, before: Option<u32>) -> Result<Value, Error> {
     let review = store::read(id)?;
     let mut nodes = vec![ui::heading(&review.title, 2), summary(ctx, &review, true)];
-    let entries = store::history(id, before)?;
+    let mut entries = store::history(id, before)?;
+    entries.truncate(fitting(&entries));
     let oldest = entries.last().map(|e| e.version).unwrap_or_default();
     if oldest > 1 {
         nodes.push(ui::link("Earlier feedback", format!("{id}/{oldest}")));
@@ -70,39 +269,15 @@ fn detail(ctx: &SlotContext, id: &str, before: Option<u32>) -> Result<Value, Err
         .into_iter()
         .rev()
         .map(|entry| {
-            let (action, tone) = match entry.action.as_str() {
-                "approve" => ("approved this commit", Some(Tone::Success)),
-                "request_changes" => ("requested changes", Some(Tone::Warning)),
-                "comment" => ("commented", None),
-                "withdraw" => ("withdrew the request", Some(Tone::Muted)),
-                "superseded" => (
-                    "The branch moved. This review no longer applies.",
-                    Some(Tone::Muted),
-                ),
-                _ => ("requested a review", None),
-            };
-            let agent = if entry.author.as_ref().is_some_and(|a| a.agent.is_some()) {
-                "via agent · "
-            } else {
-                ""
-            };
-            ui::Moment {
-                time: entry.at_ms,
-                actor: entry
-                    .author
-                    .map(|a| a.account)
-                    .filter(|id| account::is_person(id)),
-                text: format!("{agent}{action} · v{}", entry.version),
-                body: (!entry.body.is_empty()).then(|| ui::text(entry.body)),
-                comment: entry.action == "comment",
-                tone,
-                ..Default::default()
-            }
+            let version = entry.version;
+            moment(entry, format!("v{version}"))
         })
         .collect();
     nodes.push(ui::timeline(moments));
     if before.is_some() {
         nodes.push(ui::link("Latest feedback", id));
+    } else if let Some(number) = review.pull {
+        nodes.extend(pull_link(ctx, number));
     } else if review.state.active() {
         let payload = json!({"id": id, "version":review.version});
         let write = has_right(ctx, "write");
@@ -129,9 +304,11 @@ fn detail(ctx: &SlotContext, id: &str, before: Option<u32>) -> Result<Value, Err
                 Some(Tone::Danger),
             ));
         } else if participate
-            && viewer
-                .as_ref()
-                .is_some_and(|actor| review.can_decide(actor, write))
+            && viewer.as_ref().is_some_and(|actor| {
+                review
+                    .refusal(actor, "approve", pulls::standing(ctx))
+                    .is_none()
+            })
         {
             nodes.push(ui::form(
                 vec![
@@ -331,6 +508,7 @@ pub fn render(renderer: &str, ctx: &SlotContext) -> Result<String, Error> {
             }
         }
         "change" => change(ctx)?,
+        "pull" => pull(ctx)?,
         "issue" => {
             let issue = ctx
                 .entity
@@ -354,6 +532,7 @@ pub fn render(renderer: &str, ctx: &SlotContext) -> Result<String, Error> {
             "x.reviews.tartan.rawkode.academy.review.created",
             "x.reviews.tartan.rawkode.academy.review.updated",
             "ref.updated",
+            "x.pulls.tartan.rawkode.academy.pull.updated",
         ],
     )
     .to_string())

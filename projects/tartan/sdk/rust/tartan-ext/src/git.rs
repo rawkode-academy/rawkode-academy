@@ -6,7 +6,7 @@ use crate::Error;
 use crate::bindings::tartan::ext::git as raw;
 
 pub use raw::{
-	ApproveRequest, Commit, CommitList, CommitQuery, FetchRequest, Lease, PushMode, PushRequest,
+	ApproveRequest, Commit, CommitList, CommitQuery, FetchRequest, Lease, PathList, PushMode, PushRequest,
 	Strategy, TagRequest, UpdateRequest,
 };
 
@@ -51,6 +51,13 @@ pub fn approve(request: &ApproveRequest) -> Result<(), Error> {
 /// The commits `query.until` has and `query.since` lacks, newest first.
 pub fn commits(query: &CommitQuery) -> Result<CommitList, Error> {
 	raw::commits(query)
+}
+
+/// The files `commit` changes against the newest commit it shares with `base`, a renamed one under
+/// both names. [`Error::NotFound`] when the repository lacks one of them: a gate that is asked
+/// about a push passes that on, and is asked again once the push's commits have arrived.
+pub fn changed_paths(base: &str, commit: &str) -> Result<PathList, Error> {
+	raw::changed_paths(base, commit)
 }
 
 /// The public half of the installation's deploy key `name`, or `None` before one is made.

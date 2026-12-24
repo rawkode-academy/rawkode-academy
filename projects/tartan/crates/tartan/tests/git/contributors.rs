@@ -24,20 +24,33 @@ pub(super) struct Sessions {
 }
 
 /// Somebody at their own machine.
-struct Person<'a> {
-    http: &'a Client,
-    base: &'a str,
-    url: &'a str,
-    work: &'a Path,
-    session: &'a str,
+pub(super) struct Person<'a> {
+    pub http: &'a Client,
+    pub base: &'a str,
+    /// The repository's path.
+    pub repo: &'a str,
+    pub url: &'a str,
+    pub work: &'a Path,
+    pub session: &'a str,
+    /// Whether the session is a browser's, which comes as a cookie.
+    pub browser: bool,
 }
 
 impl Person<'_> {
-    async fn send(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
-        let mut request = self
-            .http
-            .request(method, format!("{}{path}", self.base))
-            .bearer_auth(self.session);
+    pub async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut request = self.http.request(method, format!("{}{path}", self.base));
+        request = if self.browser {
+            request
+                .header("cookie", format!("tartan_session={}", self.session))
+                .header("origin", self.base)
+        } else {
+            request.bearer_auth(self.session)
+        };
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -46,17 +59,17 @@ impl Person<'_> {
         (status, response.json().await.unwrap_or(Value::Null))
     }
 
-    async fn get(&self, path: &str) -> (u16, Value) {
+    pub async fn get(&self, path: &str) -> (u16, Value) {
         self.send(reqwest::Method::GET, path, None).await
     }
 
-    async fn tool(&self, name: &str, body: Value) -> (u16, Value) {
-        let path = format!("{REPO}/extensions/{ID}/tools/{name}");
+    pub async fn tool(&self, name: &str, body: Value) -> (u16, Value) {
+        let path = format!("/-/api/tree/{}/-/extensions/{ID}/tools/{name}", self.repo);
         self.send(reqwest::Method::POST, &path, Some(body)).await
     }
 
     /// Git's exit and what it said, with an access token or a Git token for the CLI session.
-    async fn git(&self, args: &[&str]) -> (bool, String) {
+    pub async fn git(&self, args: &[&str]) -> (bool, String) {
         let secret = if self.session.starts_with("tartan_pat_") {
             self.session.to_owned()
         } else {
@@ -83,21 +96,23 @@ impl Person<'_> {
         )
     }
 
-    async fn pushes(&self, refspecs: &[&str]) {
+    pub async fn pushes(&self, refspecs: &[&str]) {
         let (ok, said) = self.git(&[&["push", self.url], refspecs].concat()).await;
         assert!(ok, "{refspecs:?}: {said}");
     }
 
-    async fn is_refused(&self, refspecs: &[&str], why: &str) {
+    pub async fn is_refused(&self, refspecs: &[&str], why: &str) {
         let (ok, said) = self.git(&[&["push", self.url], refspecs].concat()).await;
         assert!(!ok && said.contains(why), "{refspecs:?}: {said}");
     }
 
     /// Waits until the pushed configuration gives them `permission`.
-    async fn until_holds(&self, permission: &str) {
+    pub async fn until_holds(&self, permission: &str) {
         let start = Instant::now();
         loop {
-            let (_, seen) = self.get(&format!("{REPO}/contributions")).await;
+            let (_, seen) = self
+                .get(&format!("/-/api/tree/{}/-/contributions", self.repo))
+                .await;
             let rights = seen["rights"].as_array().cloned().unwrap_or_default();
             if rights.contains(&json!(permission)) {
                 return;
@@ -111,8 +126,8 @@ impl Person<'_> {
     }
 
     /// Allows this person's Git to push to the protected main, from their browser.
-    async fn allows_main(&self, browser: &str) {
-        let ask = json!({"repo": "acme/proposals", "device": "laptop"});
+    pub async fn allows_main(&self, browser: &str) {
+        let ask = json!({"repo": self.repo, "device": "laptop"});
         let (status, asked) = self
             .send(reqwest::Method::POST, "/-/auth/allow-main", Some(ask))
             .await;
@@ -122,7 +137,20 @@ impl Person<'_> {
         assert_eq!(status, 204);
     }
 
-    async fn until_hidden(&self) {
+    /// Waits until a notice that says `summary` is in their inbox.
+    pub async fn is_told(&self, summary: &str) {
+        let start = Instant::now();
+        loop {
+            let (_, inbox) = self.get("/-/api/notifications").await;
+            if inbox.to_string().contains(summary) {
+                return;
+            }
+            assert!(start.elapsed() < DEADLINE, "never told {summary}: {inbox}");
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
+    pub async fn until_hidden(&self) {
         let start = Instant::now();
         while self.git(&["ls-remote", self.url]).await.0 {
             assert!(start.elapsed() < DEADLINE, "still sees the repository");
@@ -130,7 +158,7 @@ impl Person<'_> {
         }
     }
 
-    async fn until(&self, number: u64, what: &str, found: impl Fn(&Value) -> bool) -> Value {
+    pub async fn until(&self, number: u64, what: &str, found: impl Fn(&Value) -> bool) -> Value {
         let start = Instant::now();
         loop {
             let (_, read) = self.tool("get", json!({"number": number})).await;
@@ -186,9 +214,11 @@ pub(super) async fn contributors(
     let person = |session| Person {
         http,
         base,
+        repo: "acme/proposals",
         url: &url,
         work: &work,
         session,
+        browser: false,
     };
     let alice = person(&sessions.alice);
     let bob = person(&sessions.bob);

@@ -17,7 +17,7 @@ For an existing repository, add these entries to the repository's `tartan.cue` o
 package tartan
 
 extensions: "issues.tartan.rawkode.academy": version: "0.13.0"
-extensions: "reviews.tartan.rawkode.academy": version: "0.1.1"
+extensions: "reviews.tartan.rawkode.academy": version: "0.2.0"
 extensions: "delivery.tartan.rawkode.academy": version: "0.1.1"
 ```
 
@@ -44,7 +44,7 @@ To nominate a reviewer, enter a forge account ID, linked DID or verified handle 
 
 The requester and their agents cannot approve their own request. Actions require the current review version. To change the reviewer, withdraw the request and create a new one.
 
-When a push changes or deletes the branch, Reviews marks its active request superseded. Even a return to the same commit requires a new request. Delivery shows linked reviews on the issue's timeline. The decision is advisory. It does not merge code or block a Git push.
+When a push changes or deletes the branch, Reviews marks its active request superseded. Even a return to the same commit requires a new request. Delivery shows linked reviews on the issue's timeline. The decision on such a request is advisory. It does not merge code or block a Git push. To hold files on `main` until somebody approves them, add an [approval rule](/reviews/).
 
 ## Record a run
 

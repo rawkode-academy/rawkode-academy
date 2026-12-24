@@ -46,7 +46,9 @@ The forge's inbox receives every event, as a built-in subscriber, and files a no
 
 An extension can name up to 50 forge accounts in an event emitted by an authenticated tool or action. Include `notify` as an array of account IDs and `summary` as plain text. The host uses the signed-in account or the account behind a token as the actor. It supplies the repository, project and extension from the installation. The inbox includes the entity ID and up to 320 characters of the summary. Keep sensitive information out of that text. The rest of the event payload and the recipient list stay out of the inbox.
 
-[Reviews](/delivery/#ask-for-a-review) uses this for assignments, decisions and withdrawals. A recipient can open the review directly from the notification.
+An event can also reach whoever holds one of the extension's own [permissions](/extensions/#permissions): set `notifyHolders` to the permission's short name, with `summary`. The forge looks the holders up when it delivers the notice, and the owners are among them. This works without a caller, so in `on-event` and `on-timer` too, and the notice names nobody as its actor.
+
+[Reviews](/delivery/#ask-for-a-review) uses `notify` for assignments, decisions and withdrawals, and `notifyHolders` for a pull request that [needs an approval](/reviews/). A recipient can open the review directly from the notification.
 
 The pusher is known when the push was made with a Tartan token (see [Git hosting](/git-hosting/)); a push with the Git host's own token concerns no one. Nobody is notified of their own action: an event whose data's `actor` is the recipient files nothing for them.
 
@@ -56,7 +58,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" localhost:8080/-/api/notification
   -d '{"ns": [3]}'
 ```
 
-`GET /-/api/notifications` answers the caller's notifications newest first (`n` per page, 30 by default, at most 100; `before` for the next page; `unread=true` for unread only), whether older ones remain, and how many are unread. Each names its event (`type`, `source`, `seq`, `at_ms`, `data`, trimmed like the activity feed), its `reason` (`signature_failed`, `signature_violation`, `config_applied`, `config_refused` or `named`), the repository's `repo_path` and whether it was `read`. `POST /-/api/notifications/read` marks the notifications at `ns` read, or every one when `ns` is left out. Notifications filed for the caller's account and for its linked DID are both theirs. A token limited to some repositories cannot read them. The web app's Inbox, in the header, shows them with the unread count.
+`GET /-/api/notifications` answers the caller's notifications newest first (`n` per page, 30 by default, at most 100; `before` for the next page; `unread=true` for unread only), whether older ones remain, and how many are unread. Each names its event (`type`, `source`, `seq`, `at_ms`, `data`, trimmed like the activity feed), its `reason` (`signature_failed`, `signature_violation`, `config_applied`, `config_refused`, `named` or `holder`), the repository's `repo_path` and whether it was `read`. `POST /-/api/notifications/read` marks the notifications at `ns` read, or every one when `ns` is left out. Notifications filed for the caller's account and for its linked DID are both theirs. A token limited to some repositories cannot read them. The web app's Inbox, in the header, shows them with the unread count.
 
 ## Extensions
 

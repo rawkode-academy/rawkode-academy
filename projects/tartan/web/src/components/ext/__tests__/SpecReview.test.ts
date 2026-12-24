@@ -3,8 +3,9 @@ import { afterEach, expect, test, vi } from "vitest";
 import { ApiError } from "../../../lib/api.ts";
 import { client, registry } from "../../../lib/client.ts";
 import { settleUntil } from "../../../test-utils.ts";
+import { resetSessions } from "../../../lib/review-draft.ts";
 import UiRenderer from "../UiRenderer.vue";
-import { fakeContext, router } from "./context.ts";
+import { fakeContext, renderDoc, router } from "./context.ts";
 
 type Files = Record<string, string | null>;
 const CHANGE = "projects/api/openspec/changes/private-issues";
@@ -63,7 +64,11 @@ const open = async (at: Record<string, Files>, touched: string[], url = "/") => 
 const paths = (files: Files) => Object.keys(files).filter((path) => path.startsWith(CHANGE));
 const fold = (w: ReturnType<typeof mount>, title: string) => w.findAll("details").find((d) => d.get("summary").text().includes(title))!;
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+	vi.restoreAllMocks();
+	localStorage.clear();
+	resetSessions();
+});
 
 test("a proposed change in reading order, compared with the current specification", async () => {
 	const { w, tool } = await open({ m0: main, h1: proposed }, [...paths(proposed), "README.md"]);
@@ -125,4 +130,114 @@ test("a change taken away says so", async () => {
 	const { w } = await open({ m0: proposed, h1: main }, paths(proposed));
 	expect(w.text()).toContain("deletes the change");
 	expect(w.text()).toContain("Deleted");
+});
+
+const REVIEW = {
+	t: "reviewDraft" as const,
+	id: "7",
+	sha: "h1",
+	comment: { id: "comment", payload: { pull: 7, sha: "h1" } },
+	decide: { id: "decide", payload: { pull: 7, sha: "h1" } },
+};
+const button = (w: ReturnType<typeof mount>, text: string) => w.findAll("button").find((b) => b.text() === text)!;
+
+test("answers and comments are gathered from the specification and sent with the verdict", async () => {
+	const { w } = await open({ m0: main, h1: proposed }, paths(proposed));
+	// Nobody can review: there is nothing to press.
+	expect(button(w, "Comment")).toBeUndefined();
+	expect(button(w, "Take the suggestion")).toBeUndefined();
+
+	const ctx = fakeContext();
+	const panel = renderDoc(REVIEW, ctx);
+	await vi.dynamicImportSettled();
+	await flushPromises();
+	expect(panel.text()).toContain("0 of 1 decision answered");
+	expect(button(panel, "Approve").attributes("disabled")).toBeDefined();
+	expect(button(panel, "Send back").attributes("disabled")).toBeDefined();
+
+	await button(w, "Take the suggestion").trigger("click");
+	expect(panel.text()).toContain("1 of 1 decision answered");
+	expect(button(panel, "Approve").attributes("disabled")).toBeUndefined();
+	const loud = button(panel, "Approve").classes().join(" ");
+
+	// Another answer, or a comment, makes sending it back the main thing to do.
+	await button(w, "Answer something else").trigger("click");
+	expect(button(panel, "Approve").attributes("disabled")).toBeDefined();
+	await w.get("textarea[aria-label^='Your answer']").setValue("Only the owner");
+	expect(button(panel, "Send back").classes().join(" ")).toBe(loud);
+	await fold(w, "Levels").findAll("button").find((b) => b.text() === "Comment")!.trigger("click");
+	await fold(w, "Levels").get("textarea").setValue("Which levels?");
+	expect(panel.text()).toContain("1 comment");
+	expect(localStorage.length).toBe(1);
+
+	await button(panel, "Send back").trigger("click");
+	await flushPromises();
+	expect(ctx.run).toHaveBeenCalledWith(REVIEW.decide, {
+		pull: 7,
+		sha: "h1",
+		decision: "request_changes",
+		body: "",
+		notes: [
+			{ kind: "answer", body: "Only the owner", path: `${CHANGE}/design.md`, headings: ["Open decisions"], question: "Who sees them?" },
+			{ kind: "comment", body: "Which levels?", path: `${CHANGE}/specs/issues/spec.md`, headings: ["Levels"] },
+		],
+	});
+	await flushPromises();
+	expect(localStorage.length).toBe(0);
+	expect(w.find("textarea").exists()).toBe(false);
+	panel.unmount();
+});
+
+test("a draft outlives the page and a review that failed", async () => {
+	const { w } = await open({ m0: main, h1: proposed }, paths(proposed));
+	const ctx = fakeContext({ run: vi.fn(async () => Promise.reject(new Error("a new commit"))) as never });
+	const panel = renderDoc(REVIEW, ctx);
+	await vi.dynamicImportSettled();
+	await button(panel, "Take every suggestion").trigger("click");
+	await button(panel, "Approve").trigger("click");
+	await flushPromises();
+	expect(ctx.run).toHaveBeenCalled();
+	expect(panel.text()).toContain("1 of 1 decision answered");
+	await flushPromises();
+	w.unmount();
+	panel.unmount();
+
+	resetSessions();
+	const again = await open({ m0: main, h1: proposed }, paths(proposed));
+	const later = renderDoc({ ...REVIEW, sha: "h2", noApprove: "approving this takes the permission reviews.approve" });
+	await vi.dynamicImportSettled();
+	await flushPromises();
+	expect(later.text()).toContain("1 of 1 decision answered");
+	expect(later.text()).toContain("about an earlier version");
+	expect(later.text()).toContain("takes the permission");
+	expect(button(later, "Approve")).toBeUndefined();
+	expect(button(again.w, "Take the suggestion").attributes("aria-pressed")).toBe("true");
+	later.unmount();
+});
+
+test("whoever reviewed it before sees what they said and what changed since", async () => {
+	const design = `${CHANGE}/design.md`;
+	const before = { ...proposed, [design]: proposed[design]!.replace("Text two.", "Text one and a half.") };
+	const panel = renderDoc({
+		...REVIEW,
+		since: "h0",
+		notes: [
+			{ kind: "answer", question: "Who sees them?", body: "Members", path: design, headings: ["Open decisions"], sha: "h0", at: 1, by: "acct_a" },
+			{ kind: "comment", body: "Not a half", path: design, headings: ["Decisions", "D2 Second"], sha: "h0", at: 2, by: "acct_a" },
+		],
+	});
+	await vi.dynamicImportSettled();
+	const { w } = await open({ m0: main, h0: before, h1: proposed }, paths(proposed));
+	await settleUntil(() => w.text().includes("as you last reviewed it"));
+	const second = fold(w, "D2 Second");
+	expect(second.text()).toContain("Edited here");
+	expect(second.text()).toContain("Not a half");
+	expect(second.text()).toContain("about an earlier version");
+	expect(fold(w, "D1 First").text()).not.toContain("Edited here");
+	// An answer stands until it is given again.
+	expect(panel.text()).toContain("1 of 1 decision answered");
+	await button(w, "The whole change").trigger("click");
+	await settleUntil(() => w.text().includes("with the current specifications"));
+	expect(fold(w, "D2 Second").text()).not.toContain("Edited here");
+	panel.unmount();
 });

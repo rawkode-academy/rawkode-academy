@@ -43,7 +43,8 @@ interface types {
   // includes all of the extension's own. `route` holds the page route's parameters (`board` →
   // `triage`), in declaration order.
   // `extra` carries kernel-derived context without a dedicated field, as a JSON
-  // object.
+  // object. `signedIn` says how the viewer signed in: `browser`, `cli` (with `tt`) or `token`
+  // (as an agent does); it is missing for guests, jobs, events and timers.
   record slot-context {
     slot: option<string>,
     contribution: option<string>,
@@ -304,6 +305,18 @@ interface git {
 
   // Newest first. `since` and `until` are full commit ids.
   commits: func(query: commit-query) -> result<commit-list, error>;
+
+  record path-list {
+    paths: list<string>,
+    // There are more, or the commits are too far apart to compare.
+    truncated: bool,
+  }
+
+  // The files that `commit` changes against the newest commit it shares with `base`, sorted; a
+  // renamed file is listed under both names. Both are full commit ids. `not-found` when the
+  // repository lacks one of them. A gate that is asked about a push may name the commits it
+  // brings: the host then takes them in and asks the gate again, before any branch moves.
+  changed-paths: func(base: string, commit: string) -> result<path-list, error>;
 
   // The host keeps an Ed25519 key pair per installation and `name` (lower case letters, digits
   // and `-`) for pushing to other Git hosts, and shows only the public half, as an

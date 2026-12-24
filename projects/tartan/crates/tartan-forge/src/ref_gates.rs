@@ -12,6 +12,10 @@ use crate::clients::{existing_repo_handle, extension_handle};
 use crate::services::services;
 use crate::{Caller, InstallationInfo, ListInstallations, PlanRef};
 
+/// Where the gateway puts a push's commits while a gate reads them, before the push's own refs
+/// move. No branch, tag or event comes of a ref under it.
+pub const INCOMING: &str = "refs/incoming/";
+
 /// One ref a push or an update moves.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefChange {
@@ -61,6 +65,8 @@ pub enum GateReply {
     Allow,
     /// They may not, for the reason given.
     Veto(String),
+    /// It can't say until the repository has the push's commits ([`INCOMING`]).
+    NeedsCommits,
 }
 
 impl Action for GateRefs {
@@ -109,14 +115,15 @@ pub(crate) async fn gates_at(
     Ok(gates)
 }
 
-/// Asks every gate, and returns why the refs may not move, if they may not. `Err` when a gate
-/// could not answer and none refused.
+/// Asks every gate. One refusal is enough, then one that needs the commits. `Err` when a gate
+/// could not answer and none of the others said either.
 pub async fn ask_ref_gates(
     client: &Client,
     repo: &GatedRepo<'_>,
     gates: &[InstallationInfo],
     ask: &GateRefs,
-) -> Result<Option<String>> {
+) -> Result<GateReply> {
+    let mut needed = false;
     let mut failed = None;
     for gate in gates {
         let ask = GateRefs {
@@ -128,7 +135,8 @@ pub async fn ask_ref_gates(
             .await;
         match answer {
             Ok(GateReply::Allow) => {}
-            Ok(GateReply::Veto(message)) => return Ok(Some(message)),
+            Ok(GateReply::Veto(message)) => return Ok(GateReply::Veto(message)),
+            Ok(GateReply::NeedsCommits) => needed = true,
             Err(error) => {
                 failed = Some(
                     error.context(format!("{} could not check this change", gate.extension_id)),
@@ -136,5 +144,8 @@ pub async fn ask_ref_gates(
             }
         }
     }
-    failed.map_or(Ok(None), Err)
+    if needed {
+        return Ok(GateReply::NeedsCommits);
+    }
+    failed.map_or(Ok(GateReply::Allow), Err)
 }

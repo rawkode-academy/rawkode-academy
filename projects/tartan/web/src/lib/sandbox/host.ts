@@ -551,6 +551,12 @@ export class RepositoryHost {
 					if (current()?.readOnly) throw witError("denied", "read-only");
 				},
 			},
+			// The sandbox has no commits to read.
+			"tartan:ext/git": Object.fromEntries(
+				["resolve", "isAncestor", "changedPaths"].map((name) => [name, () => {
+					throw witError("unavailable", "the sandbox has no Git repository");
+				}]),
+			),
 			"tartan:ext/calls": {
 				call: (extension: string, _repo: string | undefined, tool: string, args: string) => {
 					const allowed = installation.manifest.permissions?.calls?.[extension] ?? [];

@@ -106,6 +106,14 @@ pub trait GitAccess: Send + Sync {
     /// The commits `query.until` has and `query.since` lacks, newest first.
     async fn commits(&self, query: &crate::GitCommitQuery) -> Result<crate::GitCommitList>;
 
+    /// The paths `commit` changes against the newest commit it shares with `base`, or `None`
+    /// when the repository lacks one of them.
+    async fn changed_paths(
+        &self,
+        base: &str,
+        commit: &str,
+    ) -> Result<Option<crate::GitChangedPaths>>;
+
     /// Why this call may not move a branch, or `None` when it may.
     fn update_refusal(&self) -> Option<String>;
 

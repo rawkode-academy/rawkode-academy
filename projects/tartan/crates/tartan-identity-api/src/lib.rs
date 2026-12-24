@@ -346,6 +346,16 @@ pub struct Accounts {
 
 identity_action!(Accounts, "accounts", Vec<Option<Account>>);
 
+/// Finds the accounts that any of these canonical identity references belongs to, for telling
+/// the people a configuration names. Answers account ids. A name nobody signed in with is nobody.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountsNamed {
+    /// The references.
+    pub references: Vec<String>,
+}
+
+identity_action!(AccountsNamed, "accountsNamed", Vec<String>);
+
 /// The handle stored for a DID whose claimed handle affirmatively failed verification
 /// (design D9, *Caching and display*).
 pub const INVALID_HANDLE: &str = "handle.invalid";

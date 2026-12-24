@@ -7,13 +7,15 @@
 //! - the pusher of the configuration commit, when the forge applies or refuses it
 //!   (`config.applied`, `config.refused`);
 //! - every account or DID an event lists in its data's `notify`, which is how an extension
-//!   tells someone they were assigned or mentioned.
+//!   tells someone they were assigned or mentioned;
+//! - everybody who holds a permission in the event's repository, when an extension asks for its
+//!   own: the forge's owners, and who the repository's `access` gives it to.
 //!
 //! Pushers are known since the gateway names the person who pushed with a Tartan token
 //! (`ref.updated`'s `pusher`); pushes made with the Git host's own token concern no one. A
 //! person is never notified of their own action (an event whose data's `actor` is them).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -22,15 +24,18 @@ use rivetkit::prelude::*;
 use rivetkit::{Handler, SqliteTransaction, action};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tartan_identity_api::AccountsNamed;
 
-use crate::Envelope;
 use crate::actors::apply_schema;
 use crate::actors::subscriber::Deliver;
 use crate::actors::{CallerSpan, trace_actor_rpc};
+use crate::clients::{existing_repo_handle, identity_handle};
+use crate::services::services;
 use crate::sql::{
     SQL_VAR_CHUNK, integer, param_integer, param_optional_text, param_text, placeholders, run_tx,
     text,
 };
+use crate::{Envelope, RepoStatusQuery};
 
 /// The inbox actor.
 #[derive(Debug)]
@@ -92,6 +97,8 @@ enum Reason {
     ConfigRefused,
     /// The event names the recipient.
     Named,
+    /// The recipient holds the permission the event is about.
+    Holder,
 }
 
 impl Reason {
@@ -102,6 +109,7 @@ impl Reason {
             Self::ConfigApplied => "config_applied",
             Self::ConfigRefused => "config_refused",
             Self::Named => "named",
+            Self::Holder => "holder",
         }
     }
 }
@@ -206,8 +214,8 @@ pub struct Notification {
     pub at_ms: i64,
     /// The event's data.
     pub data: Value,
-    /// Why: `signature_failed`, `signature_violation`, `config_applied`, `config_refused` or
-    /// `named`.
+    /// Why: `signature_failed`, `signature_violation`, `config_applied`, `config_refused`,
+    /// `named` or `holder`.
     pub reason: String,
     /// The path of the repository the event is from, when the inbox knows it.
     pub repo_path: Option<String>,
@@ -328,6 +336,7 @@ async fn file(
     if event.source.starts_with("extension:") {
         if let Some(fields) = data.as_object_mut() {
             fields.remove("notify");
+            fields.remove("holders");
         }
         // Its address may be older than the repository's last move.
         if let Some(id) = event.data["repo_id"].as_str() {
@@ -355,7 +364,58 @@ async fn file(
     Ok(())
 }
 
-async fn receive(tx: &SqliteTransaction, event: &Envelope) -> Result<()> {
+/// How long the inbox tries to find out who holds a permission before it gives up, so that a
+/// repository that is gone doesn't hold up everybody's notifications.
+const HOLDERS_RETRY_MS: i64 = 10 * 60 * 1000;
+
+/// The accounts an extension's event is for because of a permission they hold.
+async fn holders(ctx: &Ctx<Inbox>, event: &Envelope) -> Result<Vec<String>> {
+    if !event.source.starts_with("extension:") {
+        return Ok(Vec::new());
+    }
+    let (Some(permission), Some(repo)) = (
+        event.data["notice"]["holders"].as_str(),
+        event.data["repo_id"].as_str(),
+    ) else {
+        return Ok(Vec::new());
+    };
+    let found = async {
+        let client = ctx.client()?;
+        let status = existing_repo_handle(&client, repo)?
+            .send(RepoStatusQuery {})
+            .await?;
+        let mut references: Vec<String> = services()?
+            .owners
+            .iter()
+            .map(|owner| owner.canonical())
+            .collect();
+        let people = status.access.people.into_values();
+        references.extend(
+            people
+                .filter(|person| person.permissions.allow(permission))
+                .map(|person| person.identity),
+        );
+        let mut accounts = identity_handle(&client)?
+            .send(AccountsNamed { references })
+            .await?;
+        accounts.truncate(NOTIFY_MAX);
+        Ok(accounts)
+    };
+    match found.await {
+        Err(error) if crate::sql::now_ms() - event.at_ms > HOLDERS_RETRY_MS => {
+            tracing::warn!(source = %event.source, seq = event.seq, permission,
+                error = %format!("{error:#}"), "gave up on telling the holders of a permission");
+            Ok(Vec::new())
+        }
+        found => found,
+    }
+}
+
+async fn receive(
+    tx: &SqliteTransaction,
+    event: &Envelope,
+    holders: Option<&Vec<String>>,
+) -> Result<()> {
     let data = &event.data;
     let str_of = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default();
     match event.kind.as_str() {
@@ -439,6 +499,9 @@ async fn receive(tx: &SqliteTransaction, event: &Envelope) -> Result<()> {
     for recipient in named(event) {
         file(tx, event, &recipient, Reason::Named).await?;
     }
+    for recipient in holders.into_iter().flatten() {
+        file(tx, event, recipient, Reason::Holder).await?;
+    }
     Ok(())
 }
 
@@ -446,6 +509,14 @@ impl Handler<Deliver> for Inbox {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Deliver) -> Result<()> {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, "inbox", Deliver::NAME, async move {
+            // Asked before the transaction, which must not wait for other actors.
+            let mut told = BTreeMap::new();
+            for event in &action.events {
+                let accounts = holders(&ctx, event).await?;
+                if !accounts.is_empty() {
+                    told.insert(event.seq, accounts);
+                }
+            }
             run_tx(ctx.sql(), "inbox_deliver", move |tx| async move {
                 let current = tx
                     .execute(
@@ -459,7 +530,7 @@ impl Handler<Deliver> for Inbox {
                 };
                 let mut filed_any = false;
                 for event in action.events.iter().filter(|event| event.seq > cursor) {
-                    receive(&tx, event).await?;
+                    receive(&tx, event, told.get(&event.seq)).await?;
                     filed_any = true;
                 }
                 tx.execute(

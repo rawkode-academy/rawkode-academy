@@ -176,6 +176,37 @@ export interface DiffNode {
 	path?: string;
 	annotations?: { path: string; line: number; text: string; tone?: Tone }[];
 }
+/** The viewer's review of a pull request: a `specReview` on the page takes answers and comments, this sends them. */
+export interface ReviewDraftNode {
+	t: "reviewDraft";
+	/** The pull request's number. */
+	id: string;
+	sha: string;
+	/** The commit the viewer reviewed last, if it was another one. */
+	since?: string;
+	/** What was said before, oldest first. */
+	notes?: SaidNote[];
+	comment: UiAction;
+	decide: UiAction;
+	/** Why the viewer can't approve it, or send it back. */
+	noApprove?: string;
+	noSendBack?: string;
+}
+/** A comment or an answer with a place: a file, and the headings above the text. */
+export interface ReviewNote {
+	kind: "comment" | "answer";
+	body: string;
+	path?: string;
+	headings?: string[];
+	/** The open decision that an answer is for. */
+	question?: string;
+}
+export interface SaidNote extends ReviewNote {
+	sha: string;
+	at: number;
+	by?: string;
+	agent?: boolean;
+}
 /** The OpenSpec changes that one commit adds or edits, compared with another's specifications. */
 export interface SpecReviewNode {
 	t: "specReview";
@@ -325,7 +356,8 @@ export type UiNode =
 	| ComposeNode
 	| DecisionLogNode
 	| AccessChangesNode
-	| SpecReviewNode;
+	| SpecReviewNode
+	| ReviewDraftNode;
 
 export type NodeType = UiNode["t"];
 export type NodeOf<T extends NodeType> = Extract<UiNode, { t: T }>;
@@ -375,6 +407,7 @@ const NODE_TYPE_SET = {
 	decisionLog: 1,
 	accessChanges: 1,
 	specReview: 1,
+	reviewDraft: 1,
 } satisfies Record<NodeType, 1>;
 export const NODE_TYPES = Object.keys(NODE_TYPE_SET) as NodeType[];
 

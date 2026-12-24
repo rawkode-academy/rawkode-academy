@@ -22,6 +22,7 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use anyhow::Context as _;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header};
@@ -300,6 +301,57 @@ async fn person(
         })
 }
 
+/// The gateway's own pushes to one repository, in the name of a person whose push it checks.
+pub(crate) struct ReceivePack {
+    url: String,
+    headers: reqwest::header::HeaderMap,
+}
+
+impl ReceivePack {
+    pub(crate) fn new(repo: &NodeInfo, pusher: &Principal) -> anyhow::Result<Self> {
+        let (owner, name) = repo
+            .git_location
+            .as_deref()
+            .and_then(|location| location.split_once('/'))
+            .context("the repository has no Git host location")?;
+        let token = git_host_forwarding_token()?.context("the Git host has no credential")?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_str(&format!("Bearer {token}"))?,
+        );
+        headers.insert(
+            HeaderName::from_static(PRINCIPAL_HEADER),
+            header::HeaderValue::from_str(&forwarded_pusher(&pusher.account, false))?,
+        );
+        headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/x-git-receive-pack-request"),
+        );
+        Ok(Self {
+            url: format!("{}/git-receive-pack", git_host_url(owner, name)?),
+            headers,
+        })
+    }
+
+    /// Sends a push and returns the Git host's report.
+    pub(crate) async fn send(&self, body: reqwest::Body) -> anyhow::Result<String> {
+        let response = http()
+            .post(&self.url)
+            .headers(self.headers.clone())
+            .body(body)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(reqwest::Error::without_url)?;
+        let report = response
+            .bytes()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        Ok(String::from_utf8_lossy(&report).into_owned())
+    }
+}
+
 /// Git smart HTTP for a repository path, else 404.
 pub(crate) async fn git_smart_http(
     State(state): State<GatewayState>,
@@ -365,11 +417,15 @@ pub(crate) async fn git_smart_http(
     }
 
     let (parts, mut body) = request.into_parts();
+    let mut stored = None;
     if suffix == "git-receive-pack"
         && let Some(pusher) = &pusher
     {
         body = match push_gate::ask(&state, &repo, pusher, &parts.headers, body).await {
-            Ok(body) => body,
+            Ok(cleared) => {
+                stored = cleared.stored;
+                cleared.body
+            }
             Err(response) => return *response,
         };
     }
@@ -443,6 +499,9 @@ pub(crate) async fn git_smart_http(
             );
             // The error names the URL, never the request's headers.
             tracing::warn!(%path, %suffix, error = %error.without_url(), "the Git host did not answer");
+            if let Some(stored) = stored {
+                stored.forget().await;
+            }
             return (StatusCode::BAD_GATEWAY, "the Git host did not answer\n").into_response();
         }
     };
@@ -453,7 +512,22 @@ pub(crate) async fn git_smart_http(
         }
     }
     let status = upstream.status();
-    let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
+    let answer = match stored {
+        // The push has moved its refs once the whole answer is here.
+        Some(stored) => {
+            let answer = upstream.bytes().await;
+            stored.forget().await;
+            match answer {
+                Ok(answer) => Body::from(answer),
+                Err(_) => {
+                    return (StatusCode::BAD_GATEWAY, "the Git host did not answer\n")
+                        .into_response();
+                }
+            }
+        }
+        None => Body::from_stream(upstream.bytes_stream()),
+    };
+    let mut response = Response::new(answer);
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response

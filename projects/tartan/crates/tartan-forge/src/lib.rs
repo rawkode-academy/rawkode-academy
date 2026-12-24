@@ -54,7 +54,7 @@ pub use crate::actors::ci::{
 };
 pub use crate::actors::extension::{
     Act, Apply, Badges, CallReply, CallTool, Caller, CallerKind, Disable, Extension,
-    InstallationSpec, Render, RunBranchUpdates, ViewContext, ViewEntity,
+    InstallationSpec, Render, RunBranchUpdates, SignedIn, ViewContext, ViewEntity,
 };
 pub use crate::actors::forge::moves::{
     AddressChange, CancelMove, MovePreview, MoveQuery, MoveRefusal, MoveState, NodeMove,
@@ -112,9 +112,9 @@ pub use crate::event_log::{ReadEvents, ReadRecentEvents};
 pub use crate::event_pattern::{EventPattern, EventPatternError};
 pub use crate::extensions::{Extensions, Loaded, RegisterError, register_package};
 pub use crate::git_objects::{
-    CommitPage, CommitRange, ConflictPath, ConflictTerm, Conflicts, GIT_CACHE_MAX_BYTES, GitCache,
-    JjCommit, ListedCommit, MemoryObjects, ObjectKind, ObjectNotServed, RawObject, SearchLimits,
-    SearchMatch, SearchResult, WALK_LIMIT, Walk,
+    ChangedPaths, CommitPage, CommitRange, ConflictPath, ConflictTerm, Conflicts,
+    GIT_CACHE_MAX_BYTES, GitCache, JjCommit, ListedCommit, MemoryObjects, ObjectKind,
+    ObjectNotServed, RawObject, SearchLimits, SearchMatch, SearchResult, WALK_LIMIT, Walk,
 };
 pub use crate::outbox::Flush;
 pub use crate::plan::{
@@ -122,7 +122,7 @@ pub use crate::plan::{
     Subscriber as EventSubscriber, WhoWants,
 };
 pub use crate::ref_gates::{
-    GateRefs, GateReply, GatedRepo, RefChange, RefVia, ask_ref_gates, ref_gates,
+    GateRefs, GateReply, GatedRepo, INCOMING, RefChange, RefVia, ask_ref_gates, ref_gates,
 };
 pub use crate::remotes::{
     KeyOwner, NoRemotes, PushMode, PushOutcome, PushReport, RefusedRef, RemotePush, Remotes,

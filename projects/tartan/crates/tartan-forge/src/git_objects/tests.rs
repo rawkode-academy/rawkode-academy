@@ -651,6 +651,73 @@ fn impact_tracks_both_sides_of_a_move_and_skips_unchanged_files() {
 }
 
 #[test]
+fn comparisons_start_from_what_both_commits_share() {
+    let source = Source::new();
+    let work = source.path.join("work");
+    std::fs::create_dir_all(&work).expect("mkdir");
+    let run = |args: &[&str]| {
+        git(
+            &source.path,
+            &[
+                &[
+                    "--work-tree",
+                    "work",
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@example.com",
+                ],
+                args,
+            ]
+            .concat(),
+        )
+    };
+    let commit = |name: &str| {
+        std::fs::write(work.join(name), format!("the text of {name}\n")).expect("write");
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", name]);
+        run(&["rev-parse", "HEAD"])
+    };
+    let root = commit("root");
+    run(&["checkout", "-qb", "topic"]);
+    let topic = commit("proposal");
+    run(&["checkout", "-q", "main"]);
+    let main = commit("others");
+    run(&["checkout", "-q", "topic"]);
+    run(&["merge", "-q", "--no-edit", "main"]);
+    let merged = run(&["rev-parse", "HEAD"]);
+    run(&["mv", "root", "renamed"]);
+    run(&["commit", "-qm", "rename"]);
+    let renamed = run(&["rev-parse", "HEAD"]);
+    run(&["checkout", "-q", "--orphan", "other"]);
+    run(&["commit", "-qm", "unrelated"]);
+    let unrelated = run(&["rev-parse", "HEAD"]);
+
+    let (_dir, cache) = cache();
+    let changed = |base: &str, head: &str| {
+        let found = cache
+            .compare("acme/mono", &source.url(), None, base, head)
+            .expect("a comparison");
+        assert!(!found.truncated);
+        found.paths
+    };
+    assert_eq!(changed(&root, &topic), ["proposal"]);
+    assert_eq!(changed(&main, &topic), ["proposal"], "behind");
+    assert_eq!(changed(&main, &merged), ["proposal"], "main merged in");
+    assert_eq!(changed(&main, &renamed), ["proposal", "renamed", "root"]);
+    assert!(changed(&topic, &root).is_empty(), "nothing of its own");
+    assert_eq!(
+        changed(&main, &unrelated),
+        ["others", "proposal", "renamed"],
+        "all of an unrelated history"
+    );
+    let missing = cache
+        .compare("acme/mono", &source.url(), None, &main, &"1".repeat(40))
+        .expect_err("not there");
+    assert!(missing.downcast_ref::<ObjectNotServed>().is_some());
+}
+
+#[test]
 fn dotted_repo_names_do_not_collide_and_evicted_reads_refetch() {
     let source = Source::new();
     let chain = source.chain(1, None);

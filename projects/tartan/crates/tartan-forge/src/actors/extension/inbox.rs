@@ -568,7 +568,8 @@ impl Extension {
             Ok(CallOutcome {
                 result: Ok(()),
                 effects,
-            }) => match self.prepare_effects(spec, None, effects) {
+                ..
+            }) => match self.prepare_effects(spec, &loaded.package.manifest, None, effects) {
                 Ok(prepared) => match self.stage_effects_in_tx(&tx, spec, prepared).await {
                     Ok(staged) => EventOutcome::Succeeded(staged),
                     Err(error) => EventOutcome::DeadLetter(format!("{error:#}")),

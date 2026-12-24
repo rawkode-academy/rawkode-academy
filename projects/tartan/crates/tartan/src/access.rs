@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use tartan_atproto::resolver::VerifyingResolver;
 use tartan_config::access::{BUILDS_READ, BUILDS_RUN, Permissions};
 use tartan_config::deployment::{IdentityRef, Readers, matches_any};
-use tartan_forge::{Caller, Clock, NodeKind, identity_handle};
+use tartan_forge::{Caller, Clock, NodeKind, SignedIn, identity_handle};
 use tartan_identity_api::{
     Authenticate, Authenticated, CLI_SESSION_PREFIX, Credential, CredentialKind, SessionKind,
     TOKEN_PREFIX, TokenScope, ToolGrant,
@@ -545,7 +545,13 @@ impl Principal {
     pub fn caller(&self) -> Caller {
         match &self.kind {
             PrincipalKind::Guest => Caller::user("anonymous"),
-            PrincipalKind::Session { .. } => Caller::user(&self.account),
+            PrincipalKind::Session { kind, .. } => {
+                Caller::user(&self.account).signed_in(match kind {
+                    SessionKind::Browser => SignedIn::Browser,
+                    SessionKind::Cli => SignedIn::Cli,
+                    SessionKind::Mcp => SignedIn::Token,
+                })
+            }
             PrincipalKind::Token { id, .. } => Caller::agent(id, &self.account),
         }
     }

@@ -406,6 +406,7 @@ impl Visit<'_> {
                 kind: CallerKind::Agent,
                 id: format!("job:{}", job.attempt_id),
                 on_behalf_of: None,
+                signed_in: None,
             });
         }
         let area = tartan_config::access::extension_area(&self.claim.installation.extension_id);

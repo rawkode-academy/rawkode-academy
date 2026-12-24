@@ -148,6 +148,8 @@ pub(crate) struct HostState {
     /// Lists and starts pipelines; `None` where that is not offered.
     pub(crate) builds: Option<Arc<dyn BuildAccess>>,
     kv_ready: bool,
+    /// Whether the call asked about commits the repository doesn't have.
+    pub(crate) missing_commits: bool,
 }
 
 impl HostState {
@@ -173,6 +175,7 @@ impl HostState {
             git,
             builds: None,
             kv_ready: false,
+            missing_commits: false,
         }
     }
 
@@ -1066,6 +1069,33 @@ impl git::Host for HostState {
             .map_err(|error| types::Error::Unavailable(format!("{error:#}"))))
     }
 
+    async fn changed_paths(
+        &mut self,
+        base: String,
+        commit: String,
+    ) -> wasmtime::Result<Result<git::PathList, types::Error>> {
+        for sha in [&base, &commit] {
+            if !valid_commit(sha) {
+                return Ok(Err(types::Error::Invalid(format!(
+                    "{sha:?} is not a full commit id"
+                ))));
+            }
+        }
+        let Some(git) = self.git.clone() else {
+            return Ok(Err(types::Error::Denied("grant".to_owned())));
+        };
+        Ok(match git.changed_paths(&base, &commit).await {
+            Ok(Some(paths)) => Ok(paths),
+            Ok(None) => {
+                self.missing_commits = true;
+                Err(types::Error::NotFound(
+                    "the repository lacks one of these commits".to_owned(),
+                ))
+            }
+            Err(error) => Err(types::Error::Unavailable(format!("{error:#}"))),
+        })
+    }
+
     async fn deploy_key(
         &mut self,
         name: String,
@@ -1276,6 +1306,13 @@ mod tests {
                 commits: Vec::new(),
                 truncated: query.path.is_some(),
             })
+        }
+
+        async fn changed_paths(&self, base: &str, commit: &str) -> Result<Option<git::PathList>> {
+            Ok((base != commit).then(|| git::PathList {
+                paths: vec!["README.md".to_owned()],
+                truncated: false,
+            }))
         }
 
         fn update_refusal(&self) -> Option<String> {

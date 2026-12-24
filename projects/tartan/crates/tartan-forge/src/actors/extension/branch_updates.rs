@@ -10,13 +10,16 @@ use crate::branch_updates::{
     RemoteFetch, TagCreation,
 };
 use crate::clients::existing_repo_handle;
-use crate::ref_gates::{GateRefs, GatedRepo, RefChange, RefVia, ask_ref_gates, ref_gates};
+use crate::git_objects::ObjectNotServed;
+use crate::ref_gates::{
+    GateRefs, GateReply, GatedRepo, RefChange, RefVia, ask_ref_gates, ref_gates,
+};
 use crate::remotes::{KeyOwner, PushMode, RemotePush};
 use tartan_config::access::BUILDS_RUN;
 use tartan_config::remotes::{known_hosts_name, valid_url};
 use tartan_extensions::{
-    GitAccess, GitApproval, GitCommit, GitCommitList, GitCommitQuery, GitFetch, GitPermission,
-    GitPush, GitPushMode, GitStrategy, GitTag, GitUpdate, Manifest,
+    GitAccess, GitApproval, GitChangedPaths, GitCommit, GitCommitList, GitCommitQuery, GitFetch,
+    GitPermission, GitPush, GitPushMode, GitStrategy, GitTag, GitUpdate, Manifest,
 };
 
 /// Attempts at one update, or at telling the extension its outcome, before giving up.
@@ -138,6 +141,24 @@ impl GitAccess for RepoGit {
                 .collect(),
             truncated: found.truncated,
         })
+    }
+
+    async fn changed_paths(&self, base: &str, commit: &str) -> Result<Option<GitChangedPaths>> {
+        self.readable()?;
+        let location = git_location(&self.client, &self.repo_id).await?;
+        let (owner, name) = split(&location)?;
+        let found = services()?
+            .git_objects()
+            .compare(owner, name, base, commit)
+            .await;
+        match found {
+            Ok(found) => Ok(Some(GitChangedPaths {
+                paths: found.paths,
+                truncated: found.truncated,
+            })),
+            Err(error) if error.downcast_ref::<ObjectNotServed>().is_some() => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     fn update_refusal(&self) -> Option<String> {
@@ -702,7 +723,11 @@ impl Extension {
             id: &spec.repo_id,
             pool: ctx.inner().client_pool_name().map(str::to_owned),
         };
-        ask_ref_gates(&client, &repo, &gates, &ask).await
+        match ask_ref_gates(&client, &repo, &gates, &ask).await? {
+            GateReply::Allow => Ok(None),
+            GateReply::Veto(message) => Ok(Some(message)),
+            GateReply::NeedsCommits => bail!("a gate asked about commits the repository lacks"),
+        }
     }
 
     /// Delivers `git.updated`, `git.tagged`, `git.pushed`, `git.fetched`, `git.approved` or
@@ -741,7 +766,8 @@ impl Extension {
             if let Err(error) = called.result {
                 bail!("on-event refused {}: {error:?}", update.event_kind());
             }
-            let prepared = self.prepare_effects(&spec, None, called.effects)?;
+            let prepared =
+                self.prepare_effects(&spec, &loaded.package.manifest, None, called.effects)?;
             let staged = self.stage_effects_in_tx(&tx, &spec, prepared).await?;
             tx.execute(
                 "DELETE FROM _tartan_branch_updates WHERE job = ?",

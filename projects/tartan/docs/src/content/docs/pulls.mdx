@@ -48,6 +48,10 @@ List pipelines in `checks`, each by its cuenv `project` and `pipeline`, and a pu
 - Checks run on the branch as it is, not on the result of a rebase or a squash. Allow only `fast_forward` if `main` must never hold a commit that CI has not seen.
 - If CI itself is broken, somebody who administers the forge can still push, unless `admins_may_push` is `false`.
 
+## Require an approval
+
+[Reviews](/reviews/) can hold chosen files, such as specifications, until a person has approved the change. A pull request that touches one shows an **Approval** panel. Landing it before that is refused, and the page says why.
+
 ## Open one
 
 1. Push a branch.

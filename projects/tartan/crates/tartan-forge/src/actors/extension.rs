@@ -243,6 +243,22 @@ pub struct Caller {
     pub id: String,
     /// The DID an agent acts for.
     pub on_behalf_of: Option<String>,
+    /// How the person signed in. None for guests, jobs and the forge itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_in: Option<SignedIn>,
+}
+
+/// How the person behind a [`Caller`] signed in. Extensions read it as `extra.signedIn`, so that
+/// one can ask for a person at a browser, which a program with their `tt` sign-in isn't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignedIn {
+    /// The web's cookie.
+    Browser,
+    /// The sign-in that `tt` holds.
+    Cli,
+    /// An access token.
+    Token,
 }
 
 /// The kinds of [`Caller`].
@@ -264,6 +280,16 @@ impl Caller {
             kind: CallerKind::User,
             id: did.into(),
             on_behalf_of: None,
+            signed_in: None,
+        }
+    }
+
+    /// The same caller, signed in as `signed_in`.
+    #[must_use]
+    pub fn signed_in(self, signed_in: SignedIn) -> Self {
+        Self {
+            signed_in: Some(signed_in),
+            ..self
         }
     }
 
@@ -273,6 +299,7 @@ impl Caller {
             kind: CallerKind::Agent,
             id: format!("token:{token_id}"),
             on_behalf_of: Some(did.into()),
+            signed_in: Some(SignedIn::Token),
         }
     }
 
@@ -762,6 +789,7 @@ impl Extension {
     fn prepare_effects(
         &self,
         spec: &InstallationSpec,
+        manifest: &Manifest,
         by: Option<CalledBy<'_>>,
         effects: Vec<Effect>,
     ) -> Result<PreparedEffects> {
@@ -793,8 +821,9 @@ impl Extension {
                     });
                     // Inbox metadata is derived from the host's authenticated caller
                     // and installed scope, never an extension-supplied actor or URL.
-                    if let Some(viewer) = viewer
-                        && let Some(notice) = inbox_notice(&envelope, viewer, spec)
+                    if let Some(notice) = viewer
+                        .and_then(|viewer| inbox_notice(&envelope, viewer, spec))
+                        .or_else(|| holders_notice(&envelope, spec, manifest))
                     {
                         envelope["notice"] = notice;
                     }
@@ -1182,7 +1211,12 @@ impl Extension {
             let _ = tx.rollback().await;
             return Ok(reply);
         }
-        let prepared = match self.prepare_effects(&spec, Some(by), outcome.effects) {
+        let prepared = match self.prepare_effects(
+            &spec,
+            &loaded.package.manifest,
+            Some(by),
+            outcome.effects,
+        ) {
             Ok(prepared) => prepared,
             Err(error) => {
                 let _ = tx.rollback().await;
@@ -1314,7 +1348,12 @@ impl Extension {
                 };
                 bail!("{} init failed ({kind}): {message}", spec.extension_id);
             }
-            let prepared = match self.prepare_effects(&spec, None, outcome.effects) {
+            let prepared = match self.prepare_effects(
+                &spec,
+                &loaded.package.manifest,
+                None,
+                outcome.effects,
+            ) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     let _ = tx.rollback().await;
@@ -1482,6 +1521,26 @@ fn inbox_notice(envelope: &Value, viewer: &Caller, spec: &InstallationSpec) -> O
     Some(json!({
         "notify": recipients,
         "actor": actor,
+        "extension": spec.extension_id,
+        "project": spec.project.as_ref().map(|p| &p.name),
+        "id": envelope["subject"]["id"].as_str().filter(|s| s.len() <= 128),
+        "summary": summary.chars().take(320).collect::<String>(),
+    }))
+}
+
+/// A notice for everybody who holds one of the extension's own permissions, which the event
+/// names in `notifyHolders`. It needs no caller, so events and timers can ask for it, and it
+/// names none: the people it is for are to act on it, whoever caused it.
+fn holders_notice(envelope: &Value, spec: &InstallationSpec, manifest: &Manifest) -> Option<Value> {
+    let payload = envelope.get("data")?;
+    let permission = payload.get("notifyHolders")?.as_str()?;
+    let summary = payload.get("summary")?.as_str()?.trim();
+    if summary.is_empty() || !manifest.access.contains_key(permission) {
+        return None;
+    }
+    let area = tartan_config::access::extension_area(&spec.extension_id);
+    Some(json!({
+        "holders": format!("{area}.{permission}"),
         "extension": spec.extension_id,
         "project": spec.project.as_ref().map(|p| &p.name),
         "id": envelope["subject"]["id"].as_str().filter(|s| s.len() <= 128),
@@ -1858,7 +1917,12 @@ impl Handler<Act> for Extension {
                 let _ = tx.rollback().await;
                 return Ok(reply);
             }
-            let prepared = match self.prepare_effects(&spec, Some(by), outcome.effects) {
+            let prepared = match self.prepare_effects(
+                &spec,
+                &loaded.package.manifest,
+                Some(by),
+                outcome.effects,
+            ) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     let _ = tx.rollback().await;
@@ -1996,7 +2060,7 @@ impl Handler<Timer> for Extension {
                     .await;
                 return Ok(());
             }
-            let prepared = match self.prepare_effects(&spec, None, outcome.effects) {
+            let prepared = match self.prepare_effects(&spec, &loaded.package.manifest, None, outcome.effects) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     let _ = tx.rollback().await;
@@ -2122,8 +2186,17 @@ fn slot_context(spec: &InstallationSpec, viewer: &Caller) -> SlotContext {
         route: Vec::new(),
         mode: InstallMode::Enforce,
         // Extension links must come from the installed path, never a caller's view props.
-        extra: Some(installed_at(spec)),
+        extra: Some(call_extra(spec, viewer)),
     }
+}
+
+/// The `extra` of a call: where the installation is, and how the caller signed in.
+fn call_extra(spec: &InstallationSpec, viewer: &Caller) -> String {
+    let mut extra = json!({"repositoryPath": spec.path, "project": spec.project});
+    if let Some(signed_in) = viewer.signed_in {
+        extra["signedIn"] = json!(signed_in);
+    }
+    extra.to_string()
 }
 
 /// Gives `context` the caller's rights and, in `extra`, their role (design D4): `owner` for
@@ -2698,6 +2771,38 @@ mod tests {
             repo_id: "repo".into(),
             path: "acme/web".into(),
             project: None,
+        }
+    }
+
+    #[test]
+    fn a_notice_for_the_holders_of_a_permission_needs_the_extension_to_declare_it() {
+        let manifest =
+            Manifest::parse(include_bytes!("../../../../extensions/reviews/tartan.json"))
+                .expect("a manifest");
+        let spec = InstallationSpec {
+            extension_id: manifest.id.clone(),
+            ..spec()
+        };
+        let event = |holders: &str, summary: &str| {
+            json!({"subject": {"kind": "pull", "id": "7"},
+                "data": {"notifyHolders": holders, "summary": summary, "sha": "secret"}})
+        };
+        assert_eq!(
+            holders_notice(&event("approve", " Approve #7 "), &spec, &manifest),
+            Some(
+                json!({"holders": "reviews.approve", "extension": manifest.id,
+                "project": null, "id": "7", "summary": "Approve #7"})
+            )
+        );
+        for (holders, summary) in [
+            ("land", "Land it"),
+            ("pulls.land", "Land it"),
+            ("approve", " "),
+        ] {
+            assert_eq!(
+                holders_notice(&event(holders, summary), &spec, &manifest),
+                None
+            );
         }
     }
 

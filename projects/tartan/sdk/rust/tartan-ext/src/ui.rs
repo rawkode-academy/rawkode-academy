@@ -445,6 +445,45 @@ pub fn spec_review(tool: &str, args: Value) -> Node {
 	node("specReview", vec![("tool", json!(tool)), ("args", args)])
 }
 
+/// The viewer's review of a pull request, for [`review_draft`].
+pub struct ReviewDraft<'a> {
+	/// What tells it from the drafts of other pull requests.
+	pub id: String,
+	/// The commit under review: what the viewer wrote about an earlier one is kept, and marked.
+	pub sha: &'a str,
+	/// The commit they reviewed last, to show what changed since.
+	pub since: Option<&'a str>,
+	/// What was said before: `{kind: comment|answer, body, path?, headings?, question?, sha, at,
+	/// by?, agent?}`.
+	pub notes: Vec<Value>,
+	/// What both actions get, besides `body` and `notes`.
+	pub payload: Value,
+	/// Why the viewer can't approve it, if so.
+	pub approve: Option<&'a str>,
+	/// Why they can't send it back, if so.
+	pub send_back: Option<&'a str>,
+}
+
+/// A review that is written across the page: a `specReview` on it takes answers and comments,
+/// and this gathers and sends them. `comment` gets the payload with `body` and `notes`, and
+/// `decide` also `decision`: `approve` or `request_changes`.
+pub fn review_draft(draft: &ReviewDraft<'_>) -> Node {
+	let on = |id: &str| action(id, Some(draft.payload.clone()), None);
+	node(
+		"reviewDraft",
+		vec![
+			("id", json!(draft.id)),
+			("sha", json!(draft.sha)),
+			("since", json!(draft.since)),
+			("notes", json!(draft.notes)),
+			("comment", on("comment")),
+			("decide", on("decide")),
+			("noApprove", json!(draft.approve)),
+			("noSendBack", json!(draft.send_back)),
+		],
+	)
+}
+
 /// A board column.
 pub struct Column<'a> {
 	pub id: &'a str,
@@ -1198,6 +1237,15 @@ mod tests {
 				diff_range("main", "topic"),
 				access_changes("main", "topic"),
 				spec_review("review", json!({ "number": 1 })),
+				review_draft(&ReviewDraft {
+					id: "1".into(),
+					sha: "h1",
+					since: Some("h0"),
+					notes: vec![json!({ "kind": "answer", "question": "Which?", "body": "This", "sha": "h0", "at": 1 })],
+					payload: json!({ "pull": 1, "sha": "h1" }),
+					approve: None,
+					send_back: Some("no"),
+				}),
 				or_projects(
 					markdown_library("Docs", &[Collection { label: "Guides", path: "docs", index: "intro.md", ..Default::default() }]),
 					"docs",

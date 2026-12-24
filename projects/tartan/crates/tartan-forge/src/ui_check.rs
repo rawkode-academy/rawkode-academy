@@ -80,13 +80,16 @@ pub const NODE_TYPES: &[&str] = &[
     "decisionLog",
     "accessChanges",
     "specReview",
+    "reviewDraft",
 ];
 
 /// The tones, frozen.
 pub const TONES: &[&str] = &["neutral", "info", "success", "warning", "danger", "muted"];
 
 /// Keys that bind an intent to a declared action.
-const INTENT_KEYS: &[&str] = &["action", "onMove", "onChange", "onSave"];
+const INTENT_KEYS: &[&str] = &[
+    "action", "onMove", "onChange", "onSave", "comment", "decide",
+];
 
 /// Keys whose value would be markup.
 const HTML_KEYS: &[&str] = &["html", "innerHTML", "dangerouslySetInnerHTML"];

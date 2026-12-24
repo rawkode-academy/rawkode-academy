@@ -1,7 +1,7 @@
 //! Forge accounts and their identities (design `oidc-accounts` D1): OpenID Connect sign-in,
 //! linking an ATProto identity, and the facts a credential carries to the gateway.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -10,8 +10,9 @@ use rivetkit::{SqliteDb, SqliteTransaction};
 use serde_json::json;
 use tartan_config::deployment::IdentityRef;
 use tartan_identity_api::{
-    ACCOUNT_PREFIX, Account, AccountIdentity, Accounts, KnownAs, LinkAtproto, Linked, SessionKind,
-    SignInOidc, SignedInOidc, UnlinkAtproto, is_account_id, status_is_inactive,
+    ACCOUNT_PREFIX, Account, AccountIdentity, Accounts, AccountsNamed, KnownAs, LinkAtproto,
+    Linked, SessionKind, SignInOidc, SignedInOidc, UnlinkAtproto, is_account_id,
+    status_is_inactive,
 };
 
 use super::people::{decode_known_as, encode_known_as};
@@ -632,6 +633,54 @@ impl Handler<Accounts> for Identity {
                 }
             }
             Ok(action.ids.iter().map(|id| by_id.get(id).cloned()).collect())
+        })
+        .await
+    }
+}
+
+impl Handler<AccountsNamed> for Identity {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: AccountsNamed) -> Result<Vec<String>> {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "identity", AccountsNamed::NAME, async move {
+            run_tx(ctx.sql(), "accounts_named", move |tx| async move {
+                let mut found = BTreeSet::new();
+                for reference in &action.references {
+                    let Ok(parsed) = reference.parse::<IdentityRef>() else {
+                        continue;
+                    };
+                    let (query, params) = match &parsed {
+                        IdentityRef::Subject { provider, subject } => (
+                            "SELECT account FROM identities
+                             WHERE kind = 'oidc' AND provider = ? AND subject = ?",
+                            vec![param_text(provider.as_str()), param_text(subject.as_str())],
+                        ),
+                        IdentityRef::Email { provider, email } => (
+                            "SELECT account FROM identities
+                             WHERE kind = 'oidc' AND provider = ? AND lower(email) = ?",
+                            vec![param_text(provider.as_str()), param_text(email.as_str())],
+                        ),
+                        IdentityRef::Username(username) => (
+                            "SELECT account FROM usernames WHERE username = ?",
+                            vec![param_text(username.as_str())],
+                        ),
+                        IdentityRef::Did(did) => (
+                            "SELECT account FROM identities
+                             WHERE kind = 'atproto' AND subject = ?",
+                            vec![param_text(did.as_str())],
+                        ),
+                    };
+                    for row in &tx.execute(query, Some(params)).await?.rows {
+                        let account = text(row, 0)?;
+                        // What decides is the same as for a sign-in, such as a DID's status.
+                        let facts = credential_facts(&tx, &account).await?;
+                        if facts.is_some_and(|facts| facts.references.contains(reference)) {
+                            found.insert(account);
+                        }
+                    }
+                }
+                Ok(found.into_iter().collect())
+            })
+            .await
         })
         .await
     }

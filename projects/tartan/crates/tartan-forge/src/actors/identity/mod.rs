@@ -27,12 +27,13 @@ use async_trait::async_trait;
 use rivetkit::prelude::*;
 use rivetkit::{CronEveryOptions, Handler, action};
 use tartan_identity_api::{
-    Accounts, AdminCreateToken, AdminListTokens, AdminRevokeToken, Authenticate, BeginAuth,
-    CompleteAuth, CreateMcpSession, CreateSession, CreateToken, EndSession, GetJetstreamCursor,
-    IssueCliCode, KnowDid, KnownAs, LinkAtproto, ListSessions, ListTokens, People, PutOutcome,
-    RecordSignature, RedeemCliCode, RefreshIdentity, ReproveSignature, RevokeToken, SWEEP_SCHEDULE,
-    Schedules, SetJetstreamCursor, SignInCapacity, SignInOidc, SignatureRecordQuery,
-    SignerStanding, Sweep, TakeOutcome, UnlinkAtproto, WatchedDids, WithdrawSignature,
+    Accounts, AccountsNamed, AdminCreateToken, AdminListTokens, AdminRevokeToken, Authenticate,
+    BeginAuth, CompleteAuth, CreateMcpSession, CreateSession, CreateToken, EndSession,
+    GetJetstreamCursor, IssueCliCode, KnowDid, KnownAs, LinkAtproto, ListSessions, ListTokens,
+    People, PutOutcome, RecordSignature, RedeemCliCode, RefreshIdentity, ReproveSignature,
+    RevokeToken, SWEEP_SCHEDULE, Schedules, SetJetstreamCursor, SignInCapacity, SignInOidc,
+    SignatureRecordQuery, SignerStanding, Sweep, TakeOutcome, UnlinkAtproto, WatchedDids,
+    WithdrawSignature,
 };
 
 use accounts::require_account;
@@ -198,6 +199,7 @@ impl Actor for Identity {
         LinkAtproto,
         UnlinkAtproto,
         Accounts,
+        AccountsNamed,
         RefreshIdentity,
         People,
         CreateSession,

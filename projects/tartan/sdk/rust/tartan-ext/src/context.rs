@@ -18,6 +18,14 @@ pub fn attribution(actor: Option<&Actor>) -> Result<(&str, Option<&str>), Error>
 	}
 }
 
+/// How the caller signed in: `browser`, `cli` or `token`. `None` for guests, jobs, events and
+/// timers. A program can act as a person with their `tt` sign-in, so ask for `browser` where a
+/// person has to decide.
+pub fn signed_in(ctx: &SlotContext) -> Option<String> {
+	let extra = crate::parse_json(ctx.extra.as_deref()?).ok()?;
+	extra["signedIn"].as_str().map(str::to_owned)
+}
+
 /// The repository's base path or the base of its current project for extension links.
 pub fn base_path(ctx: &SlotContext, project: bool) -> Option<String> {
 	let extra = crate::parse_json(ctx.extra.as_deref()?).ok()?;

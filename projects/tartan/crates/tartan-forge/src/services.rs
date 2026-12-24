@@ -120,6 +120,15 @@ pub trait GitObjectReader: Send + Sync {
 
     /// Paths changed since the first parent.
     async fn changed_paths(&self, owner: &str, name: &str, commit: &str) -> Result<Vec<String>>;
+
+    /// Paths `head` changes against the newest commit it shares with `base`.
+    async fn compare(
+        &self,
+        owner: &str,
+        name: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<crate::ChangedPaths>;
 }
 
 /// Interactive browsing, search, and Jujutsu metadata reads on a Git host.
@@ -296,6 +305,19 @@ pub trait GitHost: Send + Sync {
     async fn changed_paths(&self, owner: &str, name: &str, commit: &str) -> Result<Vec<String>> {
         let _ = (owner, name, commit);
         anyhow::bail!("this Git host cannot report changed paths")
+    }
+
+    /// The paths `head` changes in `owner/name` against the newest commit it shares with
+    /// `base`. A host without objects refuses.
+    async fn compare(
+        &self,
+        owner: &str,
+        name: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<crate::ChangedPaths> {
+        let _ = (owner, name, base, head);
+        anyhow::bail!("this Git host does not compare commits")
     }
 
     /// The paths of `commit` in `owner/name` containing `query`, and the lines of its text
@@ -483,6 +505,16 @@ impl<T: GitHost + ?Sized> GitHost for Arc<T> {
         (**self).changed_paths(owner, name, commit).await
     }
 
+    async fn compare(
+        &self,
+        owner: &str,
+        name: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<crate::ChangedPaths> {
+        (**self).compare(owner, name, base, head).await
+    }
+
     async fn search(
         &self,
         owner: &str,
@@ -619,6 +651,16 @@ impl<T: GitHost + ?Sized> GitObjectReader for T {
 
     async fn changed_paths(&self, owner: &str, name: &str, commit: &str) -> Result<Vec<String>> {
         GitHost::changed_paths(self, owner, name, commit).await
+    }
+
+    async fn compare(
+        &self,
+        owner: &str,
+        name: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<crate::ChangedPaths> {
+        GitHost::compare(self, owner, name, base, head).await
     }
 }
 

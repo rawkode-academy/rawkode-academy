@@ -1328,6 +1328,7 @@ mod commits;
 mod impact;
 mod jj;
 pub use commits::{CommitPage, CommitRange, ListedCommit};
+pub use impact::ChangedPaths;
 pub use jj::{ConflictPath, ConflictTerm, Conflicts, JjCommit};
 
 #[cfg(test)]

@@ -695,6 +695,10 @@ impl Repo {
                     event.repo
                 );
             }
+            // A push that a gate is still reading.
+            if event.ref_name.starts_with(crate::ref_gates::INCOMING) {
+                continue;
+            }
             let seq: u64 = event.walgit.seq.parse()?;
             events.push((seq, event));
         }

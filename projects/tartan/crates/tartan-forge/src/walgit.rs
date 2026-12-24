@@ -501,6 +501,22 @@ impl GitHost for WalgitClient {
         .await?
     }
 
+    async fn compare(
+        &self,
+        owner: &str,
+        name: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<crate::ChangedPaths> {
+        let cache = self.cache()?;
+        let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
+        let (token, base, head) = (self.token.clone(), base.to_owned(), head.to_owned());
+        tartan_telemetry::spawn_blocking_instrumented(move || {
+            cache.compare(&key, &url, token.as_deref(), &base, &head)
+        })
+        .await?
+    }
+
     async fn search(
         &self,
         owner: &str,

@@ -68,6 +68,7 @@ const samples: Record<NodeType, [UiNode, string]> = {
 	compose: [{ t: "compose", title: { name: "_title", placeholder: "Issue title" }, body: { name: "_body" }, submit: { text: "Create issue", action } }, "Create issue"],
 	accessChanges: [{ t: "accessChanges", ref: "h2", base: "b1" }, ""],
 	specReview: [{ t: "specReview", tool: "review", args: { number: 1 } }, ""],
+	reviewDraft: [{ t: "reviewDraft", id: "1", sha: "h1", comment: action, decide: action }, "Approve"],
 	decisionLog: [{ t: "decisionLog", title: "Decisions", paths: ["docs/adr"], statuses: [{ value: "accepted", label: "Accepted", tone: "success" }] }, "Decisions"],
 };
 
@@ -76,7 +77,7 @@ describe("each node type renders", () => {
 		const [node, shows] = samples[t];
 		const w = renderDoc(node, fakeContext({ tool: (async () => ({ issues: [{ title: "Row" }] })) as never }));
 		await flushPromises();
-		if (["diff", "markdownLibrary", "decisionLog", "specReview"].includes(t)) await vi.dynamicImportSettled();
+		if (["diff", "markdownLibrary", "decisionLog", "specReview", "reviewDraft"].includes(t)) await vi.dynamicImportSettled();
 		// Access changes show nothing to somebody who is not signed in.
 		if (t !== "accessChanges") expect(w.html().length).toBeGreaterThan(0);
 		if (shows) expect(w.text()).toContain(shows);

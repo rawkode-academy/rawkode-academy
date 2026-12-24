@@ -2,27 +2,47 @@
 	"schema": 1,
 	"id": "reviews.tartan.rawkode.academy",
 	"name": "Reviews",
-	"description": "Request review on an exact branch tip. Decisions follow the push log and expire when the branch moves.",
-	"version": "0.1.1",
+	"description": "Review pull requests and pushed commits. A rule can hold files on the default branch until a person approves them.",
+	"version": "0.2.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
 	"storage": {
 		"scope": "repo",
 		"migrations": [
-			"migrations/0001_reviews.sql"
+			"migrations/0001_reviews.sql",
+			"migrations/0002_pulls.sql"
 		]
 	},
 	"subscribe": [
 		{
 			"event": "ref.updated",
 			"history": true
+		},
+		{
+			"event": "x.pulls.tartan.rawkode.academy.pull.*"
 		}
 	],
+	"gates": [
+		"ref.update"
+	],
+	"access": {
+		"approve": {
+			"description": "Approve changes to files that a rule covers, signed in with a browser"
+		}
+	},
 	"permissions": {
+		"git": [
+			"read"
+		],
 		"calls": {
 			"issues.tartan.rawkode.academy": [
 				"get"
+			],
+			"pulls.tartan.rawkode.academy": [
+				"get",
+				"ready",
+				"merge"
 			]
 		}
 	},
@@ -71,6 +91,14 @@
 				"title": "Linked reviews",
 				"icon": "eye",
 				"right": "read"
+			},
+			{
+				"slot": "entity.panel:pull",
+				"id": "pull-review",
+				"render": "pull",
+				"title": "Approval",
+				"icon": "eye",
+				"right": "read"
 			}
 		],
 		"actions": [
@@ -113,13 +141,17 @@
 					"reviews",
 					"review",
 					"change-reviews",
-					"issue-reviews"
+					"issue-reviews",
+					"pull-review"
 				]
 			},
 			{
 				"id": "comment",
 				"right": "participate",
-				"description": "Comment on the current version of a review.",
+				"allow": [
+					"approve"
+				],
+				"description": "Comment on a review at its current version (`id`, `version`), or on a pull request at its current commit (`pull`, `sha`). `notes` holds comments and answers with a place: a file, the headings above the text and, for an answer, the question.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -135,25 +167,73 @@
 						"body": {
 							"type": "string",
 							"maxLength": 2048
+						},
+						"pull": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"sha": {
+							"type": "string",
+							"pattern": "^[a-f0-9]{40}$"
+						},
+						"notes": {
+							"type": "array",
+							"maxItems": 100,
+							"items": {
+								"type": "object",
+								"additionalProperties": false,
+								"properties": {
+									"kind": {
+										"type": "string",
+										"enum": [
+											"comment",
+											"answer"
+										]
+									},
+									"body": {
+										"type": "string",
+										"maxLength": 4096
+									},
+									"path": {
+										"type": "string",
+										"maxLength": 1024
+									},
+									"headings": {
+										"type": "array",
+										"maxItems": 6,
+										"items": {
+											"type": "string",
+											"maxLength": 1024
+										}
+									},
+									"question": {
+										"type": "string",
+										"maxLength": 1024
+									}
+								},
+								"required": [
+									"kind",
+									"body"
+								]
+							}
 						}
-					},
-					"required": [
-						"id",
-						"version",
-						"body"
-					]
+					}
 				},
 				"invalidates": [
 					"reviews",
 					"review",
 					"change-reviews",
-					"issue-reviews"
+					"issue-reviews",
+					"pull-review"
 				]
 			},
 			{
 				"id": "decide",
 				"right": "participate",
-				"description": "Approve or request changes as the nominated reviewer, or as an independent writer for an unassigned review.",
+				"allow": [
+					"approve"
+				],
+				"description": "Approve or request changes, with `id` and `version` or `pull` and `sha`. It takes the nominated reviewer, or another writer when nobody is nominated. Where a rule covers a pull request, only a person with `reviews.approve` can approve it, signed in with a browser: an agent and `tt` cannot, not even the owner's. That approval also lands it once its checks have passed.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -176,11 +256,58 @@
 						"body": {
 							"type": "string",
 							"maxLength": 2048
+						},
+						"pull": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"sha": {
+							"type": "string",
+							"pattern": "^[a-f0-9]{40}$"
+						},
+						"notes": {
+							"type": "array",
+							"maxItems": 100,
+							"items": {
+								"type": "object",
+								"additionalProperties": false,
+								"properties": {
+									"kind": {
+										"type": "string",
+										"enum": [
+											"comment",
+											"answer"
+										]
+									},
+									"body": {
+										"type": "string",
+										"maxLength": 4096
+									},
+									"path": {
+										"type": "string",
+										"maxLength": 1024
+									},
+									"headings": {
+										"type": "array",
+										"maxItems": 6,
+										"items": {
+											"type": "string",
+											"maxLength": 1024
+										}
+									},
+									"question": {
+										"type": "string",
+										"maxLength": 1024
+									}
+								},
+								"required": [
+									"kind",
+									"body"
+								]
+							}
 						}
 					},
 					"required": [
-						"id",
-						"version",
 						"decision"
 					]
 				},
@@ -188,7 +315,8 @@
 					"reviews",
 					"review",
 					"change-reviews",
-					"issue-reviews"
+					"issue-reviews",
+					"pull-review"
 				]
 			},
 			{
@@ -217,7 +345,8 @@
 					"reviews",
 					"review",
 					"change-reviews",
-					"issue-reviews"
+					"issue-reviews",
+					"pull-review"
 				]
 			}
 		],
@@ -277,7 +406,7 @@
 			{
 				"name": "get",
 				"access": "read",
-				"description": "Get a review and its feedback, newest first. Use before for older feedback.",
+				"description": "Get a review and its feedback, newest first: by `id`, with `before` for older feedback, or the current one of a pull request with `pull`, which holds everything said on earlier commits too.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -289,11 +418,12 @@
 						"before": {
 							"type": "integer",
 							"minimum": 1
+						},
+						"pull": {
+							"type": "integer",
+							"minimum": 1
 						}
-					},
-					"required": [
-						"id"
-					]
+					}
 				},
 				"output": {
 					"type": "object",
@@ -457,7 +587,10 @@
 			{
 				"name": "comment",
 				"access": "participate",
-				"description": "Comment on the current version of a review.",
+				"allow": [
+					"approve"
+				],
+				"description": "Comment on a review at its current version (`id`, `version`), or on a pull request at its current commit (`pull`, `sha`). `notes` holds comments and answers with a place: a file, the headings above the text and, for an answer, the question.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -473,13 +606,57 @@
 						"body": {
 							"type": "string",
 							"maxLength": 2048
+						},
+						"pull": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"sha": {
+							"type": "string",
+							"pattern": "^[a-f0-9]{40}$"
+						},
+						"notes": {
+							"type": "array",
+							"maxItems": 100,
+							"items": {
+								"type": "object",
+								"additionalProperties": false,
+								"properties": {
+									"kind": {
+										"type": "string",
+										"enum": [
+											"comment",
+											"answer"
+										]
+									},
+									"body": {
+										"type": "string",
+										"maxLength": 4096
+									},
+									"path": {
+										"type": "string",
+										"maxLength": 1024
+									},
+									"headings": {
+										"type": "array",
+										"maxItems": 6,
+										"items": {
+											"type": "string",
+											"maxLength": 1024
+										}
+									},
+									"question": {
+										"type": "string",
+										"maxLength": 1024
+									}
+								},
+								"required": [
+									"kind",
+									"body"
+								]
+							}
 						}
-					},
-					"required": [
-						"id",
-						"version",
-						"body"
-					]
+					}
 				},
 				"output": {
 					"type": "object",
@@ -496,7 +673,10 @@
 			{
 				"name": "decide",
 				"access": "participate",
-				"description": "Approve or request changes as the nominated reviewer, or as an independent writer for an unassigned review.",
+				"allow": [
+					"approve"
+				],
+				"description": "Approve or request changes, with `id` and `version` or `pull` and `sha`. It takes the nominated reviewer, or another writer when nobody is nominated. Where a rule covers a pull request, only a person with `reviews.approve` can approve it, signed in with a browser: an agent and `tt` cannot, not even the owner's. That approval also lands it once its checks have passed.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -519,11 +699,58 @@
 						"body": {
 							"type": "string",
 							"maxLength": 2048
+						},
+						"pull": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"sha": {
+							"type": "string",
+							"pattern": "^[a-f0-9]{40}$"
+						},
+						"notes": {
+							"type": "array",
+							"maxItems": 100,
+							"items": {
+								"type": "object",
+								"additionalProperties": false,
+								"properties": {
+									"kind": {
+										"type": "string",
+										"enum": [
+											"comment",
+											"answer"
+										]
+									},
+									"body": {
+										"type": "string",
+										"maxLength": 4096
+									},
+									"path": {
+										"type": "string",
+										"maxLength": 1024
+									},
+									"headings": {
+										"type": "array",
+										"maxItems": 6,
+										"items": {
+											"type": "string",
+											"maxLength": 1024
+										}
+									},
+									"question": {
+										"type": "string",
+										"maxLength": 1024
+									}
+								},
+								"required": [
+									"kind",
+									"body"
+								]
+							}
 						}
 					},
 					"required": [
-						"id",
-						"version",
 						"decision"
 					]
 				},

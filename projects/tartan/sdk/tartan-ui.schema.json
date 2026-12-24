@@ -1676,6 +1676,42 @@
 				"args": { "type": "object" }
 			}
 		},
+		"reviewDraft": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["t", "id", "sha", "comment", "decide"],
+			"description": "The viewer's review of a pull request, written across the page: a specReview on it takes answers and comments, and this gathers and sends them. `comment` runs with its payload and `body` and `notes` ([{kind, body, path?, headings?, question?}]), and `decide` also with `decision`, `approve` or `request_changes`. The web keeps an unsent draft in the browser.",
+			"properties": {
+				"t": { "const": "reviewDraft" },
+				"id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "The pull request's number, which tells its draft from others." },
+				"sha": { "type": "string", "description": "The commit under review." },
+				"since": { "type": "string", "description": "The commit the viewer reviewed last, if it was another one." },
+				"notes": {
+					"type": "array",
+					"description": "What was said before, oldest first.",
+					"items": {
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["kind", "body", "sha", "at"],
+						"properties": {
+							"kind": { "enum": ["comment", "answer"] },
+							"body": { "type": "string" },
+							"path": { "type": "string" },
+							"headings": { "type": "array", "items": { "type": "string" } },
+							"question": { "type": "string" },
+							"sha": { "type": "string" },
+							"at": { "type": "integer" },
+							"by": { "type": "string" },
+							"agent": { "type": "boolean" }
+						}
+					}
+				},
+				"comment": { "$ref": "#/$defs/action" },
+				"decide": { "$ref": "#/$defs/action" },
+				"noApprove": { "type": "string", "description": "Why the viewer can't approve it, if so." },
+				"noSendBack": { "type": "string", "description": "Why the viewer can't send it back, if so." }
+			}
+		},
 		"decisionLog": {
 			"type": "object",
 			"additionalProperties": false,
@@ -1914,6 +1950,9 @@
 				},
 				{
 					"$ref": "#/$defs/specReview"
+				},
+				{
+					"$ref": "#/$defs/reviewDraft"
 				}
 			],
 			"description": "A tartan-ui@2 node, by its t."

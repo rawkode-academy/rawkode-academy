@@ -33,6 +33,7 @@ modules: [
 	"tartan.rawkode.academy/adr@v0.1.0",
 	"tartan.rawkode.academy/reviews@v0.1.0",
 	"tartan.rawkode.academy/reviews@v0.1.1",
+	"tartan.rawkode.academy/reviews@v0.2.0",
 	"tartan.rawkode.academy/delivery@v0.1.0",
 	"tartan.rawkode.academy/delivery@v0.1.1",
 	"tartan.rawkode.academy/cuenv-build@v0.1.0",

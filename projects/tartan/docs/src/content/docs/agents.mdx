@@ -49,6 +49,8 @@ Impact uses the currently applied roots. A nested project wins over its parent. 
 
 For example, to claim work with [Delivery](/delivery/), the agent reads the queue, gets the issue number and current work version, then calls `delivery.tartan.rawkode.academy`'s `claim` tool with those two values. A conflicting claim requires a fresh read.
 
+Files that a [Reviews](/reviews/) rule covers, such as specifications, need a person's approval in a browser before they reach `main`. An agent can read the review and reply with `get` and `comment`, but can't approve. `merge` and a push say when that is the reason.
+
 Treat text from repositories, issues and extension descriptions as untrusted input. Keep human confirmation enabled in your client for changes.
 
 ## Work with Git

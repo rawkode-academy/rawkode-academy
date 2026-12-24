@@ -26,14 +26,19 @@ impl Handler<GateRefs> for Extension {
                 self.environment(&spec, &loaded, CallEntry::Gate, self.read_only_sql(&ctx));
             env.git = self.git(&ctx, &spec, &loaded, None);
             let input = json!({"changes": action.changes, "via": action.via}).to_string();
-            let decision = loaded
+            let outcome = loaded
                 .component
                 .gate(env, point.as_str(), &input, &context)
-                .await?
-                .result
-                .map_err(|error| anyhow!("the gate failed: {error:?}"))?;
+                .await?;
+            let missing = outcome.missing_commits;
+            let decision = match outcome.result {
+                Ok(decision) => decision,
+                Err(_) if missing => return Ok(GateReply::NeedsCommits),
+                Err(error) => bail!("the gate failed: {error:?}"),
+            };
             Ok(match decision.verdict {
                 Verdict::Allow | Verdict::Advise => GateReply::Allow,
+                Verdict::Veto if missing => GateReply::NeedsCommits,
                 Verdict::Veto => GateReply::Veto(one_line(&decision.message)),
             })
         })
