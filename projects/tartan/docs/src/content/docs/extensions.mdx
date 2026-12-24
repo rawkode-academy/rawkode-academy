@@ -223,7 +223,7 @@ An extension can decide whether refs of its repository may move, and whether a C
 
 For `ref.update`, the forge asks before it takes a push, and before it runs a branch update that another extension asked for. The input lists every ref with its old and new commit, and says whether it is a push or an update. The context holds who is asking and their rights. A gate may read its own database and the repository's refs but change nothing.
 
-If one extension answers `veto`, none of the push lands and `git push` shows the message beside each ref. If an extension fails or runs out of time, the push is refused too. Only people who administer the forge may push past a gate that fails, because the configuration that installs it lives in the repository.
+If one extension answers `veto`, none of the push lands and `git push` shows the message beside each ref. If an extension fails or runs out of time, the push is refused too. Only people who administer the forge may push past a gate that fails, because the configuration that installs it lives in the repository. A token or an agent may not, whoever it acts for.
 
 Moves the operator makes with the Git host's own credential, and imports, are not gated.
 

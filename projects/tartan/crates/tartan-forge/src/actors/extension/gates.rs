@@ -34,7 +34,12 @@ impl Handler<GateRefs> for Extension {
             let decision = match outcome.result {
                 Ok(decision) => decision,
                 Err(_) if missing => return Ok(GateReply::NeedsCommits),
-                Err(error) => bail!("the gate failed: {error:?}"),
+                Err(error) => {
+                    // The caller only hears of an internal error.
+                    tracing::warn!(repo = %spec.repo_id, extension = %spec.extension_id,
+                        error = ?error, "a gate failed");
+                    bail!("the gate failed: {error:?}")
+                }
             };
             Ok(match decision.verdict {
                 Verdict::Allow | Verdict::Advise => GateReply::Allow,

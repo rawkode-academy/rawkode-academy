@@ -60,6 +60,21 @@ Until the approval is there, nothing brings the files to `main`: no pull request
 
 This holds for owners as well, also where Pull requests lets administrators push to `main`. An owner who has to fix the rule itself opens a pull request and approves it.
 
+## Switch the rule off
+
+Open a pull request that deletes `approvals.cue`, and approve it on its page.
+
+If Reviews itself fails, it can't let anything through, so nothing lands on `main`: no pull request, no token and no agent. An owner can still push the fix with Git, after [allowing it in the browser](/tt/#pushing-to-a-protected-main):
+
+```sh
+tt allow-main acme/monorepo
+git rm approvals.cue
+git commit -m "Switch the approval rule off"
+git push origin HEAD:main
+```
+
+This only gets past a check that fails. One that works still wants the approval.
+
 ## From an agent
 
 An agent can read a review and answer comments, and can't approve.

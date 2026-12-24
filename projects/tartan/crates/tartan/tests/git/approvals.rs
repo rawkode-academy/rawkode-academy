@@ -267,6 +267,36 @@ pub(super) async fn approvals(
         .is_refused(&["--force", &format!("{first}:main")], "needs an approval")
         .await;
 
+    // The rule doesn't go by another name either: not by a push, and not by an owner's agent.
+    let start = main().await;
+    for (branch, change) in [
+        ("renamed", &["mv", "approvals.cue", "other.cue"][..]),
+        ("removed", &["rm", "--quiet", "approvals.cue"]),
+    ] {
+        world
+            .git(&["checkout", "--quiet", "-B", branch, &start])
+            .await;
+        world.git(change).await;
+        world.git(&["commit", "--quiet", "-m", branch]).await;
+        let sha = world.git(&["rev-parse", "HEAD"]).await;
+        let to_main = format!("{branch}:main");
+        for refspecs in [&[to_main.as_str()][..], &["--force", &to_main]] {
+            owner.is_refused(refspecs, "needs an approval").await;
+        }
+        world.push(branch).await;
+        let opened = world.tool("open", json!({"head": branch, "title": branch}));
+        let number = opened.await["pull"]["number"].as_u64().expect("a number");
+        let merge = json!({"number": number, "expected_head": sha});
+        assert_eq!(token.tool("merge", merge).await.0, 200);
+        let refused = token
+            .until(number, "answered", |pull| pull["state"] != "merging")
+            .await;
+        assert_eq!(refused["state"], "open", "{refused}");
+        let message = refused["problem"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("needs an approval"), "{refused}");
+    }
+    assert_eq!(main().await, start);
+
     // Bob may approve but not land: his approval stays, and Carol lands it.
     let rule = RULE.replace("\"approvals.cue\"", "\"approvals.cue\", \"b.txt\"");
     let (number, sha) = propose("rule", &main().await, "approvals.cue", &rule).await;

@@ -15,7 +15,7 @@
 //!
 //! A push that an extension could not check is refused, except for people who administer the
 //! forge: the configuration that installs a broken extension lives on `main`, so somebody has to
-//! be able to push the fix.
+//! be able to push the fix. An agent isn't let past, whoever it acts for.
 
 use anyhow::Context as _;
 use axum::body::{Body, Bytes};
@@ -29,6 +29,7 @@ use tartan_forge::{
     GateRefs, GateReply, GatedRepo, INCOMING, MirroredBranches, NodeInfo, RefChange, RefVia,
     RepoStatusQuery, ask_ref_gates, is_mirrored, ref_gates, repo_handle,
 };
+use tartan_identity_api::SessionKind;
 
 use crate::ApiError;
 use crate::access::{Principal, PrincipalKind};
@@ -125,6 +126,15 @@ async fn against_rules(
     }))
 }
 
+/// Whether an extension that fails doesn't hold up `pusher`: a person who administers the forge.
+fn gets_past_failures(pusher: &Principal) -> bool {
+    let person = match pusher.kind {
+        PrincipalKind::Session { kind, .. } => kind != SessionKind::Mcp,
+        PrincipalKind::Token { .. } | PrincipalKind::Guest => false,
+    };
+    person && pusher.rights.admin
+}
+
 /// A push that may go on.
 pub(crate) struct Cleared {
     /// What to forward.
@@ -150,10 +160,11 @@ pub(crate) async fn ask(
     let failed = |error: anyhow::Error| Box::new(ApiError::Unavailable(error).into_response());
     let ruled =
         !pusher.owner || !pusher.rights.admin || matches!(pusher.kind, PrincipalKind::Token { .. });
+    let gets_past_failures = gets_past_failures(pusher);
     let gates = match ref_gates(&state.client, &repo.id).await {
         Ok(gates) if gates.is_empty() && !ruled => return Ok(body.into()),
         Ok(gates) => gates,
-        Err(error) if pusher.rights.admin => {
+        Err(error) if gets_past_failures => {
             tracing::warn!(repo = %repo.id, error = %format!("{error:#}"), "an administrator's push was not checked by extensions");
             Default::default()
         }
@@ -167,9 +178,9 @@ pub(crate) async fn ask(
     }
     let mut rest = body.into_data_stream();
     let mut read = Vec::new();
-    let commands = loop {
+    let (commands, length) = loop {
         match parse(&read) {
-            Ok(Some(commands)) => break commands,
+            Ok(Some(found)) => break found,
             Ok(None) if read.len() <= COMMANDS_MAX => {}
             Ok(None) => return Err(unreadable("this push names too many refs")),
             Err(message) => return Err(unreadable(message)),
@@ -179,6 +190,9 @@ pub(crate) async fn ask(
             Some(Err(_)) | None => return Err(unreadable("the push ended early")),
         }
     };
+    // A small push arrives in one piece, with its pack right behind the commands.
+    let behind = Bytes::from(read.split_off(length));
+    let mut rest = stream::iter([Ok(behind)]).chain(rest);
     // Git first sends an empty request to see whether its credentials are taken.
     if !commands.changes.is_empty() {
         let refused = match against_rules(state, repo, pusher, &commands.changes).await {
@@ -204,7 +218,10 @@ pub(crate) async fn ask(
         };
         let mut answer = ask_ref_gates(&state.client, &gated, &gates, &request).await;
         let mut stored = None;
-        if matches!(answer, Ok(GateReply::NeedsCommits)) {
+        // A gate that asks for the push's commits may also just fail, because they aren't there.
+        // So one has failed only once it had them. A push that only deletes brings none.
+        let brings_commits = commands.changes.iter().any(|change| change.new.is_some());
+        if matches!(answer, Ok(GateReply::NeedsCommits)) || answer.is_err() && brings_commits {
             // Who administers the forge gets past a gate that fails, not past one that has yet
             // to see the push.
             let kept = match Stored::store(repo, pusher, &commands, rest.by_ref()).await {
@@ -228,9 +245,9 @@ pub(crate) async fn ask(
                 Some("an extension could not read this push; push it to a branch first".to_owned())
             }
             Err(error) => {
-                tracing::warn!(repo = %repo.id, admin = pusher.rights.admin,
+                tracing::warn!(repo = %repo.id, let_past = gets_past_failures,
                     error = %format!("{error:#}"), "a push could not be checked");
-                (!pusher.rights.admin).then(|| "an extension could not check this push".to_owned())
+                (!gets_past_failures).then(|| "an extension could not check this push".to_owned())
             }
         };
         if let Some(mut message) = refused {
@@ -278,7 +295,7 @@ impl Stored {
         repo: &NodeInfo,
         pusher: &Principal,
         commands: &Commands,
-        rest: &mut axum::body::BodyDataStream,
+        mut rest: impl Stream<Item = Result<Bytes, axum::Error>> + Unpin,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(!commands.push_options, "the push has options");
         let commits: BTreeSet<&String> = commands
@@ -356,8 +373,10 @@ async fn drain(mut rest: impl Stream<Item = Result<Bytes, axum::Error>> + Unpin)
     while let Some(Ok(_)) = rest.next().await {}
 }
 
-/// The commands at the start of a receive-pack request, or `None` until all have arrived.
-fn parse(mut read: &[u8]) -> Result<Option<Commands>, &'static str> {
+/// The commands at the start of a receive-pack request and how many bytes they take, or `None`
+/// until all have arrived.
+fn parse(mut read: &[u8]) -> Result<Option<(Commands, usize)>, &'static str> {
+    let arrived = read.len();
     const MALFORMED: &str = "the push is malformed";
     let mut commands = Commands::default();
     let mut first = true;
@@ -370,7 +389,7 @@ fn parse(mut read: &[u8]) -> Result<Option<Commands>, &'static str> {
             .and_then(|digits| usize::from_str_radix(digits, 16).ok())
             .ok_or(MALFORMED)?;
         if length == 0 {
-            return Ok(Some(commands));
+            return Ok(Some((commands, arrived - after.len())));
         }
         let length = length.checked_sub(4).ok_or(MALFORMED)?;
         let Some((line, next)) = after.split_at_checked(length) else {
@@ -456,9 +475,48 @@ fn refusal(commands: &Commands, message: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access::Rights;
+    use crate::repo_rights::Reach;
 
     fn line(text: &str) -> String {
         format!("{:04x}{text}", text.len() + 4)
+    }
+
+    #[test]
+    fn only_a_person_gets_past_a_gate_that_fails() {
+        let session = |kind| PrincipalKind::Session {
+            id: "s".to_owned(),
+            kind,
+        };
+        let token = PrincipalKind::Token {
+            id: "t".to_owned(),
+            repos: None,
+            tool_grant: None,
+        };
+        let pusher = |kind, admin| Principal {
+            account: "acct_alice".to_owned(),
+            name: None,
+            did: None,
+            references: Vec::new(),
+            kind,
+            rights: Rights {
+                admin,
+                ..Rights::ALL
+            },
+            owner: true,
+            reach: Reach::FULL,
+            permissions: Permissions::default(),
+        };
+        assert!(gets_past_failures(&pusher(session(SessionKind::Cli), true)));
+        assert!(!gets_past_failures(&pusher(
+            session(SessionKind::Cli),
+            false
+        )));
+        assert!(!gets_past_failures(&pusher(
+            session(SessionKind::Mcp),
+            true
+        )));
+        assert!(!gets_past_failures(&pusher(token, true)));
     }
 
     #[test]
@@ -478,7 +536,8 @@ mod tests {
         for cut in 0..end {
             assert_eq!(parse(&request.as_bytes()[..cut]), Ok(None), "{cut}");
         }
-        let commands = parse(request.as_bytes()).expect("valid").expect("all");
+        let (commands, length) = parse(request.as_bytes()).expect("valid").expect("all");
+        assert_eq!(length, end);
         assert!(commands.report && commands.side_band);
         let change = |name: &str, old: Option<&str>, new: Option<&str>| RefChange {
             ref_name: name.to_owned(),
@@ -493,7 +552,7 @@ mod tests {
                 change("refs/tags/old", Some(&a), None),
             ]
         );
-        assert_eq!(parse(b"0000"), Ok(Some(Commands::default())));
+        assert_eq!(parse(b"0000"), Ok(Some((Commands::default(), 4))));
     }
 
     #[test]
