@@ -16,7 +16,7 @@ type Target = (String, u32);
 type Line = (String, String, u32);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Batch {
+pub(super) struct Batch {
     installation: String,
     project: String,
     targets: Vec<Target>,
@@ -112,7 +112,7 @@ pub(super) async fn bind(
     ctx: &Ctx<Extension>,
     spec: &InstallationSpec,
     effects: &mut Vec<Effect>,
-) -> Result<Option<String>> {
+) -> Result<Option<Vec<Batch>>> {
     let mut lines = Vec::new();
     for effect in std::mem::take(effects) {
         match effect {
@@ -159,18 +159,16 @@ pub(super) async fn bind(
             });
         }
     }
-    Ok((!batches.is_empty())
-        .then(|| serde_json::to_string(&batches))
-        .transpose()?)
+    Ok((!batches.is_empty()).then_some(batches))
 }
 
 pub(super) fn pending(push: &Envelope) -> bool {
     push.data.get(WORK).is_some()
 }
 
-pub(super) fn save(push: &Envelope, batches: &str) -> Result<String> {
+pub(super) fn save(push: &Envelope, batches: &[Batch]) -> Result<String> {
     let mut next = push.clone();
-    next.data[WORK] = serde_json::from_str(batches)?;
+    next.data[WORK] = serde_json::to_value(batches)?;
     Ok(serde_json::to_string(&next)?)
 }
 
@@ -368,7 +366,7 @@ impl Extension {
         if batches.is_empty() {
             ctx.sql().execute(super::inbox::DONE, Some(params)).await?;
         } else {
-            let mut values = vec![param_text(save(push, &serde_json::to_string(&batches)?)?)];
+            let mut values = vec![param_text(save(&request.push, &batches)?)];
             values.extend(params);
             ctx.sql()
                 .execute(super::inbox::REPLACE, Some(values))
@@ -441,7 +439,7 @@ mod tests {
             project: "site".into(),
             targets: groups["site"].iter().cloned().collect(),
         };
-        let saved = save(&push(), &json!([pending]).to_string()).expect("stored");
+        let saved = save(&push(), &[pending]).expect("stored");
         let resumed: Envelope = serde_json::from_str(&saved).expect("inbox round trip");
         let queued: Vec<Batch> =
             serde_json::from_value(resumed.data[WORK].clone()).expect("batches");

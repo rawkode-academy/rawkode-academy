@@ -21,6 +21,23 @@ fn tool(extension: &str, operation: &str) -> String {
     route(extension, "tools", operation)
 }
 
+async fn push_web(forge: &Forge, config: &str) -> String {
+    forge
+        .push_files(
+            "acme/app",
+            &[
+                ("cue.mod/module.cue", PLAIN_MODULE),
+                ("tartan.cue", CONFIG),
+                (
+                    "projects/web/env.cue",
+                    "package cuenv\nname: \"web\"\ndisplayName: \"Website\"\ngroup: \"Academy\"\n",
+                ),
+                ("projects/web/tartan.cue", config),
+            ],
+        )
+        .await
+}
+
 async fn rendered(forge: &Forge, extension: &str, name: &str, body: Value) -> String {
     let doc = forge.ok(&route(extension, "render", name), body).await;
     assert_eq!(doc["v"], 2, "{doc}");
@@ -187,20 +204,7 @@ async fn planning_review_and_release_follow_their_sources() {
     );
     // Pilot configuration: the same extensions on a repository and one project.
     // Branch events belong to both, issue and review snapshots to their own scope.
-    let project_sha = forge
-        .push_files(
-            "acme/app",
-            &[
-                ("cue.mod/module.cue", PLAIN_MODULE),
-                ("tartan.cue", CONFIG),
-                (
-                    "projects/web/env.cue",
-                    "package cuenv\nname: \"web\"\ndisplayName: \"Website\"\ngroup: \"Academy\"\n",
-                ),
-                ("projects/web/tartan.cue", CONFIG),
-            ],
-        )
-        .await;
+    let project_sha = push_web(&forge, CONFIG).await;
     let scoped = |path: &str| path.replacen("/-/extensions/", "/-/projects/web/extensions/", 1);
     let heads = scoped(&tool("reviews", "heads"));
     let branch = forge
@@ -224,6 +228,7 @@ async fn planning_review_and_release_follow_their_sources() {
         )
         .await;
     assert_eq!(project_issue["issue"]["number"], 1, "{project_issue}");
+    assert_eq!(project_issue["issue"]["key"], "#1");
     let reviewed = participant_review(&forge, &project_sha).await;
     let project_get = scoped(&tool("delivery", "get"));
     let project_work = forge
@@ -238,6 +243,39 @@ async fn planning_review_and_release_follow_their_sources() {
         .await;
     assert_eq!(project_work["work"]["title"], "Independent project work");
     assert!(project_work["work"]["production"].is_null());
+
+    // Apply a prefix after both projections exist. No issue or review event is needed
+    // to update their labels. The numeric links and work version must survive the change.
+    let prefixed = format!(
+        "{CONFIG}\nextensions: \"issues.tartan.rawkode.academy\": settings: prefix: \"WEB\"\n"
+    );
+    push_web(&forge, &prefixed).await;
+    let issue_get = scoped(&tool("issues", "get"));
+    let refreshed = forge
+        .until(
+            "applied project prefix",
+            async || forge.post(&issue_get, json!({"number":1})).await.1,
+            |v| v["issue"]["key"] == "WEB-1",
+        )
+        .await;
+    assert_eq!(
+        refreshed["issue"]["version"],
+        project_issue["issue"]["version"]
+    );
+    let url = "/acme/app/-/p/web/x/issues.tartan.rawkode.academy/1";
+    let review = forge
+        .ok(&view, json!({"route":reviewed["review"]["id"]}))
+        .await
+        .to_string();
+    assert!(review.contains("WEB-1") && review.contains(url), "{review}");
+    let queue = forge
+        .ok(&scoped(&route("delivery", "render", "delivery")), json!({}))
+        .await
+        .to_string();
+    assert!(
+        queue.contains("WEB-1 Independent project work") && queue.contains("issue/1"),
+        "{queue}"
+    );
     let doc = forge
         .ok(
             &scoped(&route("delivery", "render", "detail")),
@@ -249,6 +287,12 @@ async fn planning_review_and_release_follow_their_sources() {
         doc.contains("/acme/app/-/p/web/x/reviews.tartan.rawkode.academy/"),
         "{doc}"
     );
+    assert!(
+        doc.contains("WEB-1 Independent project work") && doc.contains(url),
+        "{doc}"
+    );
+    let current = forge.ok(&project_get, json!({"number":1})).await;
+    assert_eq!(current["work"]["version"], project_work["work"]["version"]);
     let original = get().await;
     assert_eq!(
         original["reviews"].as_array().map(Vec::len),

@@ -89,7 +89,7 @@ mod tests {
             123
         ])
         .as_array()
-        .unwrap()
+        .expect("array of invalid prefixes")
         {
             assert!(check(&json!({"prefix":prefix}), true).is_err());
         }

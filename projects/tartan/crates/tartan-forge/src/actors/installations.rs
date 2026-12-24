@@ -1158,6 +1158,50 @@ mod tests {
     }
 
     #[test]
+    fn changing_a_prefix_refreshes_siblings_without_reinstalling_them() {
+        let id = tartan_config::issues::ID;
+        let board = "kanban.tartan.rawkode.academy";
+        let site = ProjectRef {
+            name: "site".into(),
+            root: "www".into(),
+            ..ProjectRef::default()
+        };
+        let packages = [id, board]
+            .map(|name| (name.to_owned(), package(name, json!([]))))
+            .into_iter()
+            .collect();
+        let mut settings = wanted(&[id, board]);
+        let mut plan = Plan::new(BTreeMap::new(), 1);
+        plan.configure(Some(&site), "one", &settings, &packages)
+            .expect("unprefixed project");
+        let key = (site.name.clone(), board.to_owned());
+        let original = plan.rows[&key].info.installation_id.clone();
+
+        for (sha, config) in [
+            ("two", json!({"prefix":"WEB"})),
+            ("three", json!({"prefix":"SITE"})),
+            ("four", json!({})),
+        ] {
+            let previous = plan.rows[&key].info.revision;
+            settings.get_mut(id).expect("Issues").config = config;
+            plan = Plan::new(plan.rows, 2);
+            plan.configure(Some(&site), sha, &settings, &packages)
+                .expect("prefix update");
+            assert_eq!(plan.rows[&key].info.installation_id, original);
+            assert!(plan.rows[&key].info.revision > previous);
+            assert_eq!(plan.changes.rows.len(), 2);
+            assert_eq!(
+                plan.changes.events.last().expect("config applied").1["changes"],
+                json!([{"extension_id":id,"change":"configured"}])
+            );
+        }
+        plan = Plan::new(plan.rows, 3);
+        plan.configure(Some(&site), "five", &settings, &packages)
+            .expect("unchanged");
+        assert!(plan.changes.rows.is_empty());
+    }
+
+    #[test]
     fn required_extensions_are_initialised_first() {
         let packages: BTreeMap<String, PackageInfo> = [
             package("a.board", json!(["z.issues"])),
