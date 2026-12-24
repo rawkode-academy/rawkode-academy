@@ -11,8 +11,9 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Forge, package, ref_event};
+use common::{Forge, package, ref_event, repository_module};
 use serde_json::{Value, json};
+use tartan_extensions::ExtensionPackage;
 
 const FIXTURE: &str = "tartan.fixture";
 const LISTENER: &str = "tartan.listener";
@@ -152,6 +153,8 @@ async fn an_extension_receives_its_scope_and_emits_its_own() {
     }
 
     another_extension_on_the_repository_receives_its_events(&forge).await;
+
+    a_project_only_reads_from_the_repositorys_extensions(&forge, &fixture).await;
 
     forge.stop().await;
 }
@@ -384,4 +387,69 @@ async fn another_extension_on_the_repository_receives_its_events(forge: &Forge) 
                 && row["source"] == fixture_source.as_str()),
         "{heard:#?}"
     );
+}
+
+/// A project without an extension reads from the repository's installation of it, through its
+/// `read` tools only.
+async fn a_project_only_reads_from_the_repositorys_extensions(
+    forge: &Forge,
+    fixture: &ExtensionPackage,
+) {
+    const SHARED: &str = "tartan.shared";
+    const CALLER: &str = "tartan.caller";
+    forge
+        .ok("/-/api/tree/acme", json!({"kind": "repo", "slug": "mono"}))
+        .await;
+    let mut shared = fixture.manifest.raw.clone();
+    shared["id"] = json!(SHARED);
+    for tool in shared["contributes"]["tools"]
+        .as_array_mut()
+        .expect("tools")
+    {
+        if tool["name"] == "seen" {
+            tool["access"] = json!("read");
+        }
+    }
+    let mut caller = fixture.manifest.raw.clone();
+    caller["id"] = json!(CALLER);
+    caller["permissions"]["calls"] = json!({SHARED: ["seen", "call"]});
+    forge.modules.publish(fixture, &shared, None).await;
+    forge.publish(fixture, &caller).await;
+    forge
+        .push_files(
+            "acme/mono",
+            &[
+                ("cue.mod/module.cue", &repository_module()),
+                ("tartan.cue", &install(&[SHARED])),
+                ("api/env.cue", "package cuenv\n\nname: \"api\"\n"),
+                ("api/tartan.cue", &install(&[CALLER])),
+            ],
+        )
+        .await;
+
+    let (_, info) = forge.get("/-/api/tree/acme/mono").await;
+    let repo = info["id"].as_str().expect("an id");
+    let path = format!("/-/api/tree/acme/mono/-/projects/api/extensions/{CALLER}/tools/call");
+    let call = |tool: &'static str| {
+        forge.post(
+            &path,
+            json!({"extension": SHARED, "repo": repo, "tool": tool, "args": {}}),
+        )
+    };
+    let reply = forge
+        .until(
+            "the project's call to be answered",
+            async || {
+                let (status, body) = call("seen").await;
+                json!({"status": status, "body": body})
+            },
+            |reply| reply["status"] == 200,
+        )
+        .await;
+    assert!(reply["body"]["result"]["seen"].is_array(), "{reply}");
+
+    // The owner may use this tool, but not from a project.
+    let (status, refusal) = call("call").await;
+    assert_eq!(status, 403, "{refusal}");
+    assert!(refusal.to_string().contains("may only read"), "{refusal}");
 }

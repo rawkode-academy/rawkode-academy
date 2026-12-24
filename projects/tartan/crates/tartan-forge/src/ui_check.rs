@@ -79,6 +79,7 @@ pub const NODE_TYPES: &[&str] = &[
     "compose",
     "decisionLog",
     "accessChanges",
+    "specReview",
 ];
 
 /// The tones, frozen.
@@ -209,6 +210,22 @@ pub fn safe_link(link: &str) -> bool {
     !head.contains(':')
 }
 
+/// The tools the web calls to fill a node of type `t`.
+fn named_tools<'a>(t: &str, map: &'a Map<String, Value>) -> Vec<&'a Value> {
+    match t {
+        "query" | "specReview" => vec![map.get("tool").unwrap_or(&Value::Null)],
+        "markdownLibrary" => map
+            .get("collections")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|collection| collection.get("proposals"))
+            .map(|proposals| &proposals["tool"])
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 struct Walker<'a> {
     mode: Mode,
     contributes: Option<&'a Contributes>,
@@ -289,17 +306,17 @@ impl Walker<'_> {
         if depth >= MAX_DEPTH {
             return Err(format!("nodes are nested more than {MAX_DEPTH} deep"));
         }
-        if t == "query"
-            && let Some(contributes) = self.contributes
-        {
-            let tool = map.get("tool").and_then(Value::as_str).unwrap_or_default();
-            let readable = contributes
-                .tool(tool)
-                .is_some_and(Contributes::tool_reads_only);
-            if !readable {
-                return Err(format!(
-                    "a query node names tool {tool:?}, which is not one of the extension's read tools"
-                ));
+        if let Some(contributes) = self.contributes {
+            for tool in named_tools(t, map) {
+                let tool = tool.as_str().unwrap_or_default();
+                let readable = contributes
+                    .tool(tool)
+                    .is_some_and(Contributes::tool_reads_only);
+                if !readable {
+                    return Err(format!(
+                        "a {t} node names tool {tool:?}, which is not one of the extension's read tools"
+                    ));
+                }
             }
         }
         Ok(())
@@ -652,6 +669,20 @@ mod tests {
         let members_only = json!({"t": "query", "tool": "members", "items": "x",
             "columns": [{"key": "a", "title": "A"}]});
         assert_eq!(check(doc(members_only)), Ok(()));
+
+        let review = |tool: &str| doc(json!({"t": "specReview", "tool": tool, "args": {}}));
+        assert_eq!(check(review("list")), Ok(()));
+        assert!(check(review("move")).is_err());
+        assert!(check(doc(json!({"t": "specReview"}))).is_err());
+        let library = |tool: &str| {
+            doc(
+                json!({"t": "markdownLibrary", "title": "Specs", "collections": [
+                {"label": "Changes", "path": "changes", "index": "proposal.md",
+                 "proposals": {"tool": tool, "entity": "pull"}}]}),
+            )
+        };
+        assert_eq!(check(library("list")), Ok(()));
+        assert!(check(library("move")).is_err());
     }
 
     #[test]

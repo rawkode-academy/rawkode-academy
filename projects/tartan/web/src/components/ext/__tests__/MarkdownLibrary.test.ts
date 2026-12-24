@@ -1,7 +1,7 @@
 import { flushPromises, mount } from "@vue/test-utils";
 import { afterEach, expect, test, vi } from "vitest";
 import { ApiError } from "../../../lib/api.ts";
-import { client } from "../../../lib/client.ts";
+import { client, registry } from "../../../lib/client.ts";
 import type { NodeOf } from "../../../lib/tartan-ui.ts";
 import UiRenderer from "../UiRenderer.vue";
 import { fakeContext, router } from "./context.ts";
@@ -134,7 +134,7 @@ const contents: Record<string, string> = {
 	"feat1:openspec/changes/add-search/proposal.md": "# Add search",
 };
 
-async function openInFlight(url = "/") {
+async function openInFlight(url = "/", node = inFlight, ctx: Parameters<typeof fakeContext>[0] = {}) {
 	const r = router();
 	r.addRoute({ path: "/:org*/:repo/-/blob/:rest*", name: "code-blob", component: { template: "<div />" } });
 	await r.push(url);
@@ -155,7 +155,7 @@ async function openInFlight(url = "/") {
 		return { path, ref: sha, sha, name: path, size: text.length, contents: text };
 	});
 	const w = mount(UiRenderer, {
-		props: { doc: { v: 2, root: inFlight }, ctx: fakeContext({ repo: "api" }) },
+		props: { doc: { v: 2, root: node }, ctx: fakeContext({ repo: "api", ...ctx }) },
 		global: { plugins: [r] },
 	});
 	await vi.dynamicImportSettled();
@@ -198,4 +198,51 @@ test("the outline lists decisions across collections and opens at the heading", 
 		collection: "openspec/changes/archive", folder: "2026-01-01-old", file: "design.md", heading: "Keep it simple",
 	});
 	expect(r.currentRoute.value.query.outline).toBeUndefined();
+});
+
+const withProposals: NodeOf<"markdownLibrary"> = {
+	...inFlight,
+	collections: inFlight.collections.map(c => c.branches ? { ...c, proposals: { tool: "proposals", entity: "pull" } } : c),
+};
+
+test("open pull requests say which changes are proposed, however many branches there are", async () => {
+	const page = { id: "pull", route: ":number", title: "Pull request" };
+	vi.spyOn(registry, "ensure").mockResolvedValue();
+	vi.spyOn(registry, "get").mockReturnValue({ catalogue: "", rights: [], actions: [], commands: [], contributions: [
+		{ extension: "x.pulls", extensionName: "Pull requests", id: "pull-page", slot: "repo.page", kind: "page", title: null,
+			icon: null, right: "read", render: "pull", page },
+	] });
+	const tool = vi.fn(async () => ({ items: [{ id: "118", title: "Propose search", ref: "add-search", sha: "feat1" }] }));
+	const { w, branches } = await openInFlight("/?folder=add-search&ref=add-search", withProposals, { tool: tool as never, repo: "api/-/p/web" });
+	expect(tool).toHaveBeenCalledWith("proposals", {}, expect.anything());
+	expect(branches).not.toHaveBeenCalled();
+	expect(w.findAll("aside nav a").map(a => a.text())).toEqual(["improve search1/3", "add searchProposed in 1182/2"]);
+	// The pull request is the repository's, also on a project's page.
+	const link = w.get("[data-testid=proposed-note] a");
+	expect(link.text()).toBe("Propose search (118)");
+	expect(link.attributes("href")).toBe("/acme/api/-/x/x.pulls/118");
+	await w.get("input").setValue("propose");
+	expect(w.findAll("aside nav a")).toHaveLength(1);
+});
+
+test("without the tool that lists proposals the branches are read", async () => {
+	const tool = vi.fn(async () => { throw new ApiError(404, null, "Not found", "POST", "tools/proposals"); });
+	const { w, branches } = await openInFlight("/", withProposals, { tool: tool as never });
+	expect(branches).toHaveBeenCalledTimes(1);
+	expect(w.text()).toContain("Proposed on add-search");
+});
+
+test("a repository without documents lists the projects that have some", async () => {
+	const project = (name: string, root: string, installed = false) => ({ name, root, sha: "main", installations: installed
+		? [{ installation_id: name, extension_id: "x.test", version: "1.0.0", digest: "" }] : [] });
+	vi.spyOn(client, "listProjects").mockResolvedValue([project("web", "projects/web"), project("api", "projects/api", true), project("docs", "docs")]);
+	vi.spyOn(registry, "ensure").mockResolvedValue();
+	trees.main!["projects/api/openspec"] = ["specs"];
+	trees.main!["projects/web/openspec"] = ["changes"];
+	const node = { ...inFlight, projects: "openspec", collections: inFlight.collections.map(c => ({ ...c, path: "nowhere/" + c.path })) };
+	const { w } = await openInFlight("/", node);
+	expect(w.findAll("[aria-label=Projects] a").map(a => [a.text(), a.attributes("href")])).toEqual([
+		["api projects/api", "/acme/api/-/p/api/x/x.test"],
+		["web projects/web", "/acme/api/-/tree/main/projects/web/openspec"],
+	]);
 });

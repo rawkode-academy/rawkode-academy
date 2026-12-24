@@ -10,7 +10,7 @@ Open the **OpenSpec** tab on a repository or project to read specifications. Fil
 | View | Files |
 | --- | --- |
 | Specs | `openspec/specs/<capability>/spec.md` |
-| Changes | `openspec/changes/<change>/`, excluding the archive, on the default branch and on open branches |
+| Changes | `openspec/changes/<change>/`, excluding the archive, on the default branch and in open pull requests |
 | Archive | `openspec/changes/archive/<change>/`, newest date prefix first |
 | Design decisions | The `### ` headings under `## Decisions` in each change's `design.md`, current and archived |
 
@@ -18,7 +18,9 @@ Paths are relative to the installation. On the Academy monorepo's Tartan project
 
 ## Changes in flight
 
-**Changes** also lists a change that a branch adds before it reaches the default branch, marked **Proposed on** with the branch name. Its files are read at that branch's tip, so a proposal can be read while it is under review. The tab checks up to 50 branches and skips branches at the default branch's commit. A change that exists on the default branch is always shown from there.
+**Changes** also lists a change that an open pull request adds before it reaches the default branch, with a link to the pull request. Its files are read at that branch's tip, so a proposal can be read while it is under review. A change that exists on the default branch is always shown from there.
+
+Without the Pull requests extension the tab looks at branches instead. It checks up to 50 of them, skips those at the default branch's commit and marks a change it finds **Proposed on** with the branch name.
 
 Each change shows how many items of its `tasks.md` checklist are done, such as `3/7`, beside its name and above its documents.
 
@@ -30,16 +32,31 @@ Each change shows how many items of its `tasks.md` checklist are done, such as `
 
 A change opens its proposal when present. Select a Markdown file such as `design.md` or `tasks.md`, or a delta under `specs/<capability>/spec.md`. Copy the page URL to share a selection. The tab reads one default-branch commit at a time. Reopen it to pick up new commits. A shared selection opens against the latest tip of its branch.
 
+## Reviewing a specification
+
+A pull request that touches files under `openspec/changes/` opens on **Specification**. **Pull request** switches to the usual page, with the conversation, the commits and the file diffs. The address remembers the choice, so a link opens the same view.
+
+The view compares each change in the pull request with its base:
+
+- **Reading order.** The proposal comes first, then the open decisions, the requirements, the design and the tasks. Links at the top jump to each part.
+- **Open decisions.** An `## Open Decisions` or `## Open Questions` section of the design is moved up. A table with the columns `Question`, `Suggested` and `Why` is shown as a list of questions, each with its suggested answer and the reason.
+- **Requirements.** Each requirement says whether it is added, changed, removed or renamed. A changed one is compared with the current specification, word by word, and so are its scenarios.
+- **Edits.** When the change was there before the pull request, the view marks what the pull request edits. **The whole change** shows it without the comparison.
+
+A file that doesn't follow OpenSpec's layout is shown as Markdown. Files outside the changes are only counted, and **Pull request** shows them. After a pull request lands, the view shows what landed.
+
 ## Install
 
-The forge and web client must support the `markdownLibrary` UI node. The local development script publishes the module. For other deployments, [build and publish the extension](/extensions/#building-and-publishing) from `extensions/openspec` and include `tartan.rawkode.academy/openspec@v0.2.0` in the deployment's modules.
+The forge and web client must support the `markdownLibrary` and `specReview` UI nodes. The local development script publishes the module. For other deployments, [build and publish the extension](/extensions/#building-and-publishing) from `extensions/openspec` and include `tartan.rawkode.academy/openspec@v0.3.0` in the deployment's modules.
 
 Add this entry to the repository's [configuration](/configuration/) or the [project configuration](/projects/#configuring-a-project) in the directory that contains `openspec/`.
 
 ```cue
 package tartan
 
-extensions: "openspec.tartan.rawkode.academy": {version: "0.2.0", settings: {}}
+extensions: "openspec.tartan.rawkode.academy": {version: "0.3.0", settings: {}}
 ```
+
+The specification view and the proposals need [Pull requests](/pulls/) on the repository. For the view, install OpenSpec on the repository as well, because a pull request belongs to the repository and not to a project. A repository without its own `openspec/` folder lists the projects that have the tab.
 
 Anyone with repository read access can use the tab. The reader uses the same Git API and Markdown sanitization as the code browser. It makes no edits and requires no OpenSpec CLI or background indexing.

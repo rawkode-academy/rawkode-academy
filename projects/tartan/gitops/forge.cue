@@ -27,6 +27,7 @@ modules: [
 	"tartan.rawkode.academy/kanban@v0.4.5",
 	"tartan.rawkode.academy/openspec@v0.1.0",
 	"tartan.rawkode.academy/openspec@v0.2.0",
+	"tartan.rawkode.academy/openspec@v0.3.0",
 	"tartan.rawkode.academy/adr@v0.1.0",
 	"tartan.rawkode.academy/reviews@v0.1.0",
 	"tartan.rawkode.academy/reviews@v0.1.1",

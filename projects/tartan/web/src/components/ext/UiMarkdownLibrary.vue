@@ -1,17 +1,19 @@
 <script setup lang="ts">
 /**
  * A collection of Markdown folders at one snapshot of the repository's default branch, with
- * optional folders proposed on open branches, checklist progress, and an outline of one
- * section's headings across folders.
+ * optional folders that open pull requests (or branches) propose, checklist progress, and an
+ * outline of one section's headings across folders. Without any of its own it can list the
+ * projects that have some.
  */
 import { computed, ref, shallowRef, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 import { css } from "styled-system/css";
 import { ApiError } from "../../lib/api.ts";
-import { client } from "../../lib/client.ts";
-import { repoParams, unscope } from "../../lib/paths.ts";
+import { client, registry } from "../../lib/client.ts";
+import { basePath, entityPath } from "../../lib/contributions.ts";
+import { repoParams, scopeOf, unscope } from "../../lib/paths.ts";
+import { compareProjects, projectLabel } from "../../lib/projects.ts";
 import { useResource } from "../../lib/resource.ts";
-import type { RefHead } from "../../lib/code.ts";
 import { headingText, mapLimit, sectionHeadings, taskProgress } from "../../lib/markdown-library.ts";
 import type { MarkdownCollection, NodeOf } from "../../lib/tartan-ui.ts";
 import { useUiContext } from "../../lib/ui-context.ts";
@@ -70,27 +72,47 @@ const text = async (at: string, path: string, signal: AbortSignal) => {
 	}
 };
 
+/** The entity, such as a pull request, that proposes a folder. */
+interface Proposal { kind: string; id: string; title: string }
+/** Where proposed folders are looked for: a branch, and what proposes to land it. */
+interface Source { name: string; sha: string; proposal?: Proposal }
 /** A folder on the default branch, or one that only an open branch has (`ref`). */
-interface Item { name: string; ref?: string; sha: string }
+interface Item { name: string; ref?: string; sha: string; proposal?: Proposal }
 const key = (i: Item) => i.ref ? i.name + "@" + i.ref : i.name;
+const string = (value: unknown) => typeof value === "string" ? value : "";
+/** The branches that may hold proposed folders. */
+const sourcesOf = async (c: MarkdownCollection, signal: AbortSignal): Promise<Source[]> => {
+	if (c.proposals) {
+		const { tool, entity } = c.proposals;
+		try {
+			const { items = [] } = await ui.tool<{ items?: Record<string, unknown>[] }>(tool, {}, signal);
+			return items.map(i => ({ name: string(i.ref), sha: string(i.sha),
+				proposal: { kind: entity, id: String(i.id), title: string(i.title) } })).filter(i => i.name && i.sha);
+		} catch (error) {
+			if (signal.aborted) throw error;
+			// Whatever lists them isn't installed or doesn't answer: the branches may still show some.
+		}
+	}
+	if (!c.branches) return [];
+	try {
+		return (await client.code.listRefs(ui.org, repo.value, "branches", { n: BRANCHES }, signal)).refs;
+	} catch (error) {
+		if (signal.aborted) throw error;
+		return [];
+	}
+};
 const items = useResource(async signal => {
 	const c = group.value;
 	const base = sha.value;
 	if (!c || !base) return [];
 	const own = await folderNames(c, base, signal);
 	const list: Item[] = own.map(name => ({ name, sha: base }));
-	if (c.branches) {
-		let branches: RefHead[] = [];
-		try {
-			branches = (await client.code.listRefs(ui.org, repo.value, "branches", { n: BRANCHES }, signal)).refs;
-		} catch (error) {
-			if (signal.aborted) throw error;
-		}
-		const others = branches.filter(b => b.name !== head.data.value?.name && b.sha !== base);
+	if (c.branches || c.proposals) {
+		const others = (await sourcesOf(c, signal)).filter(b => b.name !== head.data.value?.name && b.sha !== base);
 		const found = await mapLimit(others, PARALLEL, async b => {
 			try {
 				return (await folderNames(c, b.sha, signal)).filter(name => !own.includes(name))
-					.map(name => ({ name, ref: b.name, sha: b.sha }));
+					.map(name => ({ name, ref: b.name, sha: b.sha, proposal: b.proposal }));
 			} catch (error) {
 				if (signal.aborted) throw error;
 				return [];
@@ -101,6 +123,40 @@ const items = useResource(async signal => {
 	return list;
 }, [sha, group]);
 const all = computed(() => items.data.value ?? []);
+
+// What proposes a folder belongs to the repository, also when this is a project's page.
+watch(() => all.value.some(i => i.proposal), any => {
+	if (any) void registry.ensure(ui.org, repo.value);
+}, { immediate: true });
+const proposalLink = (p: Proposal) => entityPath(registry.get(ui.org, repo.value), ui.org, repo.value, p.kind, p.id);
+
+// A repository without documents of its own points to the projects that have some.
+const elsewhere = useResource(async signal => {
+	const holds = props.node.projects;
+	const base = sha.value;
+	if (!holds || !base || !items.data.value || items.data.value.length || unscope(ui.repo).project) return [];
+	const own = await mapLimit(props.node.collections, PARALLEL, c => folderNames(c, base, signal));
+	if (own.some(names => names.length)) return [];
+	const projects = (await client.listProjects(ui.org, repo.value, signal)).filter(p => p.root).sort(compareProjects);
+	const found = await mapLimit(projects, PARALLEL, async p => {
+		try {
+			return (await entries(base, p.root + "/" + holds, signal)).length > 0;
+		} catch (error) {
+			if (signal.aborted) throw error;
+			return false;
+		}
+	});
+	const having = projects.filter((_, i) => found[i]);
+	// The addresses of their own pages, for those that have this extension.
+	return Promise.all(having.map(async p => {
+		const scope = scopeOf(repo.value, p.name);
+		const installed = p.installations.some(i => i.extension_id === ui.extension);
+		if (installed) await registry.ensure(ui.org, scope);
+		return { name: p.name, label: projectLabel(p), root: p.root, to: installed
+			? basePath(registry.get(ui.org, scope), ui.org, scope, ui.extension)
+			: { name: "code-tree", params: { ...repoParams(ui.org, repo.value), rest: [base, ...p.root.split("/"), ...holds.split("/")] } } };
+	}));
+}, [items.data]);
 const label = (name: string) => name.replace(/^(\d{4}-\d{2}-\d{2})-/, "$1 · ").replace(/(?<!\d)-|-(?!\d)|_/g, " ");
 const fileLabel = (name: string) => {
 	const parts = name.split("/");
@@ -110,7 +166,7 @@ const matches = (...texts: (string | undefined)[]) => {
 	const want = label(filter.value.trim()).toLowerCase();
 	return texts.some(t => t != null && label(t).toLowerCase().includes(want));
 };
-const visible = computed(() => all.value.filter(i => matches(i.name, i.ref)));
+const visible = computed(() => all.value.filter(i => matches(i.name, i.ref, i.proposal?.title)));
 const refQuery = computed(() => typeof route.query.ref === "string" ? route.query.ref : undefined);
 const current = computed(() => route.query.folder == null ? all.value[0]
 	: all.value.find(i => i.name === route.query.folder && i.ref === refQuery.value));
@@ -274,7 +330,16 @@ const panel = css({
 	</template>
 	<ProblemAlert v-else-if="items.error.value" :error="items.error.value" @retry="items.reload()" />
 	<Skeleton v-else-if="head.loading.value || items.loading.value" :rows="4" />
-	<p v-else-if="!all.length || !group" :class="panel">No documents found in {{ group?.path }} on the default branch{{ group?.branches ? " or open branches" : "" }}.</p>
+	<Skeleton v-else-if="!all.length && elsewhere.loading.value" :rows="4" />
+	<section v-else-if="elsewhere.data.value?.length" :class="[panel, css({ mt: '4' })]" aria-label="Projects">
+		<p>This repository’s own documents are in its projects.</p>
+		<ul :class="css({ display: 'grid', gap: '1' })">
+			<li v-for="p in elsewhere.data.value" :key="p.name">
+				<RouterLink :to="p.to" :class="item"><Icon name="folder" :size="15" /> {{ p.label }} <span :class="muted">{{ p.root }}</span></RouterLink>
+			</li>
+		</ul>
+	</section>
+	<p v-else-if="!all.length || !group" :class="panel">No documents found in {{ group?.path }} on the default branch{{ group?.proposals ? " or in open pull requests" : group?.branches ? " or open branches" : "" }}.</p>
 	<div v-else :class="layout">
 		<aside :class="sidebar">
 			<input v-model="filter" type="search" :class="control" :placeholder="'Filter ' + group.label.toLowerCase()"
@@ -289,7 +354,7 @@ const panel = css({
 					<Icon :name="i.ref ? 'branch' : group.nested ? 'folder' : 'file'" :size="15" />
 					<span :class="css({ display: 'grid', minW: '0', flex: '1' })">
 						<span>{{ label(i.name) }}</span>
-						<span v-if="i.ref" :class="[muted, css({ fontSize: 'xs', fontWeight: 'normal' })]" data-testid="proposed">Proposed on {{ i.ref }}</span>
+						<span v-if="i.ref" :class="[muted, css({ fontSize: 'xs', fontWeight: 'normal' })]" data-testid="proposed">{{ i.proposal ? `Proposed in ${i.proposal.id}` : `Proposed on ${i.ref}` }}</span>
 					</span>
 					<span v-if="progressOf(i)" :class="[muted, css({ fontSize: 'xs', fontVariantNumeric: 'tabular-nums' })]"
 						:title="progressLabel(progressOf(i)!)" :aria-label="progressLabel(progressOf(i)!)">{{ progressOf(i)!.done }}/{{ progressOf(i)!.total }}</span>
@@ -303,7 +368,13 @@ const panel = css({
 			<Skeleton v-else-if="files.loading.value" :rows="3" />
 			<template v-else>
 				<p v-if="current?.ref" :class="[muted, row]" data-testid="proposed-note">
-					<Icon name="branch" :size="14" /> Proposed on {{ current.ref }}. Not on the default branch yet.
+					<template v-if="current.proposal">
+						<Icon name="pull" :size="14" />
+						<span>Proposed in
+							<RouterLink v-if="proposalLink(current.proposal)" :to="proposalLink(current.proposal)!" :class="css({ color: 'accent.fg', textDecoration: 'underline' })">{{ current.proposal.title }} ({{ current.proposal.id }})</RouterLink>
+							<template v-else>{{ current.proposal.title }} ({{ current.proposal.id }})</template>. Not on the default branch yet.</span>
+					</template>
+					<template v-else><Icon name="branch" :size="14" /> Proposed on {{ current.ref }}. Not on the default branch yet.</template>
 				</p>
 				<div v-if="progressOf(current)" :class="[row, muted]">
 					<progress :value="progressOf(current)!.done" :max="progressOf(current)!.total"

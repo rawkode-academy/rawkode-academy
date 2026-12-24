@@ -441,5 +441,6 @@ export const renderers = (): Record<NodeType, Component> => (table ??= {
 	split: UiSplit,
 	compose: UiCompose,
 	accessChanges: defineAsyncComponent(() => import("./UiAccessChanges.vue")),
+	specReview: defineAsyncComponent(() => import("./UiSpecReview.vue")),
 	decisionLog: defineAsyncComponent(() => import("./UiDecisionLog.vue")),
 });

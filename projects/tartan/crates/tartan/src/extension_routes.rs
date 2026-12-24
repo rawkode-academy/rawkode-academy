@@ -543,6 +543,9 @@ pub(crate) struct ContributionView {
     title: Option<String>,
     icon: Option<String>,
     right: Right,
+    /// The globs an entity's changed files are matched with, for a view that names any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    paths: Vec<String>,
     page: Option<PageView>,
     /// The name to post to `…/extensions/{extension}/render/{render}`.
     render: String,
@@ -704,6 +707,7 @@ fn merge_contributions(rights: Vec<String>, installed: &[Installed]) -> Contribu
                 title: slot.title.clone().or_else(|| page.map(|p| p.title.clone())),
                 icon: slot.icon.clone(),
                 right: slot.right,
+                paths: slot.paths.clone(),
                 page: page.map(|p| PageView {
                     id: p.id.clone(),
                     route: p.route.clone(),

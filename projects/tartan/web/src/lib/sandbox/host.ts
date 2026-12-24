@@ -34,6 +34,7 @@ interface SlotDecl {
 	title?: string;
 	icon?: string;
 	badge?: string;
+	paths?: string[];
 	right?: Right;
 }
 interface ActionDecl {
@@ -733,8 +734,8 @@ export class RepositoryHost {
 		}
 		// As the forge's `view_context`: a slot's context fields are required, an entity must be
 		// the slot's kind, and a file renderer sees only the files its glob matches.
-		const kind = target.slot.startsWith("entity.panel:")
-			? target.slot.slice("entity.panel:".length)
+		const kind = /^entity\.(?:panel|view):/.test(target.slot)
+			? target.slot.slice(target.slot.indexOf(":") + 1)
 			: target.slot === "change.panel"
 				? "change"
 				: null;
@@ -838,6 +839,7 @@ export class RepositoryHost {
 					title: slot.title ?? page?.title ?? null,
 					icon: slot.icon ?? null,
 					right,
+					...(slot.paths?.length ? { paths: slot.paths } : {}),
 					page: page ? { id: page.id, route: page.route ?? "", title: page.title } : null,
 					render: page ? page.id : slot.id,
 					...(slot.badge ? { badge: badges?.[slot.badge] ?? null } : {}),

@@ -962,6 +962,16 @@
 							"exclude": { "type": "string" },
 							"newestFirst": { "type": "boolean" },
 							"branches": { "type": "boolean" },
+							"proposals": {
+								"type": "object",
+								"additionalProperties": false,
+								"required": ["tool", "entity"],
+								"description": "Also list folders that proposed commits add. The read tool answers {\"items\": [{\"id\", \"title\", \"ref\", \"sha\"}]}: an entity of this kind, the branch it proposes and its commit. When the tool fails, open branches are read instead.",
+								"properties": {
+									"tool": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" },
+									"entity": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" }
+								}
+							},
 							"progress": { "type": "string", "minLength": 1 }
 						}
 					}
@@ -976,6 +986,11 @@
 						"section": { "type": "string", "minLength": 1 },
 						"from": { "type": "array", "items": { "type": "string" } }
 					}
+				},
+				"projects": {
+					"type": "string",
+					"minLength": 1,
+					"description": "A directory such as `openspec`. When the collections are empty, the page lists the repository's projects that have it."
 				}
 			}
 		},
@@ -1650,6 +1665,17 @@
 				"base": { "type": "string" }
 			}
 		},
+		"specReview": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["t", "tool"],
+			"description": "The OpenSpec changes that one commit adds or edits, compared with the specifications of another. The read tool answers {\"title\", \"state\", \"ref\", \"base\", \"head\"}: the two commits, and the branch the head is on. The web reads the files with the viewer's permissions.",
+			"properties": {
+				"t": { "const": "specReview" },
+				"tool": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" },
+				"args": { "type": "object" }
+			}
+		},
 		"decisionLog": {
 			"type": "object",
 			"additionalProperties": false,
@@ -1885,6 +1911,9 @@
 				},
 				{
 					"$ref": "#/$defs/accessChanges"
+				},
+				{
+					"$ref": "#/$defs/specReview"
 				}
 			],
 			"description": "A tartan-ui@2 node, by its t."

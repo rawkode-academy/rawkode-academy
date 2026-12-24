@@ -1,10 +1,10 @@
 ## 1. Read
 
-- [ ] 1.1 Slot `entity.view:<kind>` with path patterns, in the catalogue, the contributions list and the entity page's switch
-- [ ] 1.2 Read the parts of a change, its requirements, scenarios and open decisions; test it on every change in this repository
-- [ ] 1.3 Node `specReview`: the comparison with the base, reading order, phone layout, plain Markdown for what doesn't parse
-- [ ] 1.4 A project's calls reach read tools of the repository's extension when the project has none
-- [ ] 1.5 OpenSpec 0.3.0: the view, proposals from open pull requests instead of the first 50 branches, links both ways, a repository tab that lists projects
+- [x] 1.1 Slot `entity.view:<kind>` with path patterns, in the catalogue, the contributions list and the entity page's switch
+- [x] 1.2 Read the parts of a change, its requirements, scenarios and open decisions; test it on every change in this repository
+- [x] 1.3 Node `specReview`: the comparison with the base, reading order, phone layout, plain Markdown for what doesn't parse
+- [x] 1.4 A project's calls reach read tools of the repository's extension when the project has none
+- [x] 1.5 OpenSpec 0.3.0: the view, proposals from open pull requests instead of the first 50 branches, links both ways, a repository tab that lists projects
 - [ ] 1.6 Install OpenSpec on the monorepo
 
 ## 2. Answer and approve

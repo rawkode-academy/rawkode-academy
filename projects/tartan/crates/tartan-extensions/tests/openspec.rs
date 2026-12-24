@@ -6,8 +6,8 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use serde_json::Value;
 use tartan_extensions::{
-    CallEnvironment, CallLimits, ExtensionPackage, ExtensionRuntime, InstallMode, SlotContext,
-    SqlBackend, SqlRows, SqlValue,
+    CallEnvironment, CallLimits, EntityRef, ExtensionPackage, ExtensionRuntime, InstallMode,
+    SlotContext, SqlBackend, SqlRows, SqlValue,
 };
 
 struct NoStorage;
@@ -76,6 +76,11 @@ async fn openspec_tab_renders_the_repository_layout() -> Result<()> {
     assert_eq!(groups[1]["exclude"], "archive");
     assert_eq!(groups[1]["nested"]["index"], "spec.md");
     assert_eq!(groups[1]["branches"], true);
+    assert_eq!(
+        groups[1]["proposals"],
+        serde_json::json!({"tool": "proposals", "entity": "pull"})
+    );
+    assert_eq!(doc["root"]["projects"], "openspec");
     assert_eq!(groups[1]["progress"], "tasks.md");
     assert_eq!(groups[2]["path"], "openspec/changes/archive");
     assert_eq!(groups[2].get("branches"), None);
@@ -103,6 +108,29 @@ async fn openspec_tab_renders_the_repository_layout() -> Result<()> {
     assert_eq!(
         doc["root"]["outline"]["from"][1],
         "projects/tartan/openspec/changes/archive"
+    );
+    // A project has its own documents, so it lists no other projects.
+    assert_eq!(doc["root"].get("projects"), None);
+
+    let view = package
+        .manifest
+        .contributes
+        .render_target("spec")
+        .expect("view");
+    assert_eq!(view.slot, "entity.view:pull");
+    context.slot = Some(view.slot);
+    context.contribution = Some(view.contribution);
+    context.entity = Some(EntityRef {
+        kind: "pull".into(),
+        id: "118".into(),
+    });
+    let page = component
+        .render(env(), &view.renderer, &context, "{}")
+        .await?;
+    let doc: Value = serde_json::from_str(&page.result.expect("specification view"))?;
+    assert_eq!(
+        doc["root"],
+        serde_json::json!({"t": "specReview", "tool": "review", "args": {"number": 118}})
     );
     Ok(())
 }

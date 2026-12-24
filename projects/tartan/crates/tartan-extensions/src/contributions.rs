@@ -202,6 +202,15 @@ pub const SLOTS: &[SlotSpec] = &[
         placement: "A panel on an entity's page (an issue, a change), below its own content.",
     },
     SlotSpec {
+        name: "entity.view",
+        parameter: Some(SlotParameter::EntityKind),
+        scope: SlotScope::Repo,
+        kind: SlotKind::Render,
+        context: &[Entity],
+        min_right: Right::Read,
+        placement: "A view of an entity (a pull request), one switch away from its page's own content.",
+    },
+    SlotSpec {
         name: "file.renderer",
         parameter: Some(SlotParameter::FileGlob),
         scope: SlotScope::Repo,
@@ -338,6 +347,9 @@ pub struct Page {
     pub render: Option<String>,
 }
 
+/// The most path patterns one `entity.view` may name.
+const MAX_VIEW_PATHS: usize = 16;
+
 /// A contribution to a slot of the catalogue.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -361,6 +373,10 @@ pub struct SlotContribution {
     /// A key of the object `badges` returns, shown as a count beside the title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub badge: Option<String>,
+    /// Globs of repository paths: an `entity.view` is offered only for an entity that changes a
+    /// file one of them matches. Empty: for every entity of its kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
     /// The right a principal needs to see it and render it.
     #[serde(default = "read")]
     pub right: Right,
@@ -558,6 +574,15 @@ impl Contributes {
                         "commands are declared in contributes.commands".to_owned()
                     ));
                 }
+            }
+            if !slot.paths.is_empty() && parsed.spec.name != "entity.view" {
+                return Err(at(format!("slot {} takes no paths", parsed.spec.name)));
+            }
+            if slot.paths.len() > MAX_VIEW_PATHS {
+                return Err(at(format!("at most {MAX_VIEW_PATHS} paths")));
+            }
+            for pattern in &slot.paths {
+                valid_glob(pattern).map_err(|e| at(format!("path {pattern:?}: {e}")))?;
             }
             if let Some(title) = &slot.title {
                 check_title(title).map_err(at)?;
@@ -869,7 +894,7 @@ fn valid_glob(pattern: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// Whether `path` matches the `file.renderer` glob `pattern`: `*` stays within a directory and
+/// Whether `path` matches the glob `pattern` of a `file.renderer` or an `entity.view`: `*` stays within a directory and
 /// `**` crosses them; a pattern without `/` matches the file name in any directory.
 pub fn glob_matches(pattern: &str, path: &str) -> bool {
     let Ok(compiled) = glob::Pattern::new(pattern) else {
@@ -1448,6 +1473,29 @@ mod tests {
     }
 
     #[test]
+    fn a_view_of_an_entity_names_the_paths_it_is_for() {
+        let view = with(
+            with(good(), &["slots", "1", "slot"], json!("entity.view:pull")),
+            &["slots", "1", "paths"],
+            json!(["**/openspec/changes/**"]),
+        );
+        let parsed = Contributes::parse(Some(&view)).expect("valid");
+        assert_eq!(parsed.slots[1].paths, ["**/openspec/changes/**"]);
+        let every = with(good(), &["slots", "1", "slot"], json!("entity.view:pull"));
+        assert!(Contributes::parse(Some(&every)).is_ok());
+        for path in [
+            "openspec/changes/a/proposal.md",
+            "projects/tartan/openspec/changes/a/specs/b/spec.md",
+        ] {
+            assert!(glob_matches(&parsed.slots[1].paths[0], path), "{path}");
+        }
+        assert!(!glob_matches(
+            &parsed.slots[1].paths[0],
+            "openspec/specs/a/spec.md"
+        ));
+    }
+
+    #[test]
     fn each_bad_declaration_is_refused() {
         let cases: Vec<(&str, Value)> = vec![
             (
@@ -1469,6 +1517,30 @@ mod tests {
             (
                 "escaping glob",
                 with(good(), &["slots", "2", "slot"], json!("file.renderer:../x")),
+            ),
+            (
+                "paths on a slot that isn't a view",
+                with(good(), &["slots", "1", "paths"], json!(["docs/**"])),
+            ),
+            (
+                "view without a kind",
+                with(good(), &["slots", "1", "slot"], json!("entity.view")),
+            ),
+            (
+                "view with an escaping path",
+                with(
+                    with(good(), &["slots", "1", "slot"], json!("entity.view:pull")),
+                    &["slots", "1", "paths"],
+                    json!(["../x"]),
+                ),
+            ),
+            (
+                "view with too many paths",
+                with(
+                    with(good(), &["slots", "1", "slot"], json!("entity.view:pull")),
+                    &["slots", "1", "paths"],
+                    json!(vec!["docs/**"; 17]),
+                ),
             ),
             (
                 "missing page",

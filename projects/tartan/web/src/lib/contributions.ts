@@ -28,6 +28,8 @@ export interface Contribution {
 	title: string | null;
 	icon: string | null;
 	right: Right;
+	/** The globs an entity's changed files are matched with; absent when a view is for every entity. */
+	paths?: string[];
 	/** What to post to `…/extensions/{extension}/render/{render}`. */
 	render: string;
 	page: { id: string; route: string; title: string } | null;
@@ -94,6 +96,10 @@ export const tabs = (all: Contributions | undefined): Contribution[] => inSlot(a
 /** The panels shown beside an entity of `kind`. */
 export const entityPanels = (all: Contributions | undefined, kind: string): Contribution[] =>
 	inSlot(all, `entity.panel:${kind}`);
+
+/** The views of an entity of `kind`, beside its page's own content. */
+export const entityViews = (all: Contributions | undefined, kind: string): Contribution[] =>
+	inSlot(all, `entity.view:${kind}`);
 
 /** The commands, with their extension's name. */
 export const commands = (all: Contributions | undefined): (CommandInfo & { extensionName: string })[] =>
@@ -179,7 +185,7 @@ const specificity = (c: Contribution): number =>
 
 /**
  * The entity a page shows, by convention: a page whose id names an entity kind that panels
- * are contributed for, and whose route has exactly one parameter, shows the entity of that
+ * or views are contributed for, and whose route has exactly one parameter, shows the entity of that
  * kind whose id is the parameter (Issues' `issue` page at `:number` shows issue 7).
  */
 export const pageEntity = (
@@ -189,7 +195,8 @@ export const pageEntity = (
 ): { kind: string; id: string } | null => {
 	const kind = page.page?.id;
 	const values = Object.values(params);
-	if (!kind || values.length !== 1 || entityPanels(all, kind).length === 0) return null;
+	if (!kind || values.length !== 1) return null;
+	if (entityPanels(all, kind).length === 0 && entityViews(all, kind).length === 0) return null;
 	return { kind, id: values[0]! };
 };
 

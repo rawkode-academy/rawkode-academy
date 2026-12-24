@@ -2,17 +2,62 @@
 	"schema": 1,
 	"id": "openspec.tartan.rawkode.academy",
 	"name": "OpenSpec",
-	"description": "Browse specifications, changes in flight on the default branch and open branches, their task progress, design decisions and archived changes.",
-	"version": "0.2.0",
+	"description": "Read a specification on its pull request, compared with the current one, and browse specifications, changes in flight, their task progress, design decisions and archived changes.",
+	"version": "0.3.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"storage": { "scope": "repo", "migrations": [] },
+	"permissions": { "calls": { "pulls.tartan.rawkode.academy": ["get", "list"] } },
 	"contributes": {
 		"pages": [
 			{ "id": "library", "route": "", "title": "OpenSpec", "render": "library" }
 		],
 		"slots": [
-			{ "slot": "repo.tab", "id": "specs", "page": "library", "icon": "file", "right": "read" }
+			{ "slot": "repo.tab", "id": "specs", "page": "library", "icon": "file", "right": "read" },
+			{
+				"slot": "entity.view:pull",
+				"id": "spec",
+				"render": "review",
+				"title": "Specification",
+				"icon": "file",
+				"paths": ["**/openspec/changes/**"],
+				"right": "read"
+			}
+		],
+		"tools": [
+			{
+				"name": "proposals",
+				"access": "read",
+				"description": "List the open pull requests whose branches may propose a change: their number, title, branch and commit.",
+				"input": { "type": "object", "additionalProperties": false, "properties": {} },
+				"output": {
+					"type": "object",
+					"properties": { "items": { "type": "array", "items": { "type": "object" } } },
+					"required": ["items"]
+				}
+			},
+			{
+				"name": "review",
+				"access": "read",
+				"description": "Get the two commits between which a pull request's specification is compared, with its title, state and branch.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": { "number": { "type": "integer", "minimum": 1 } },
+					"required": ["number"]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"title": { "type": "string" },
+						"state": { "type": "string" },
+						"ref": { "type": "string" },
+						"base": { "type": "string" },
+						"head": { "type": "string" }
+					},
+					"required": ["title", "state", "ref", "base", "head"]
+				}
+			}
 		]
 	}
 }

@@ -334,6 +334,21 @@ pub struct CallToolNested {
     pub call: CallTool,
     /// Installation IDs already active on this call chain.
     pub call_stack: Vec<String>,
+    /// Whether only a tool of access `read` may answer: a project's call that reaches the
+    /// repository's installation.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// Where a tool call comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Nesting {
+    /// The forge itself.
+    Outer,
+    /// Another installation of the same place.
+    Nested,
+    /// A project's installation, which may only read from the repository's.
+    ReadOnly,
 }
 
 impl Action for CallToolNested {
@@ -952,8 +967,10 @@ impl Extension {
         ctx: Ctx<Self>,
         action: CallTool,
         call_stack: Vec<String>,
-        nested: bool,
+        nesting: Nesting,
     ) -> Result<CallReply> {
+        let nested = nesting != Nesting::Outer;
+        let read_only = nesting == Nesting::ReadOnly;
         if nested {
             if call_stack.len() >= MAX_CALL_DEPTH {
                 return Ok(refusal(
@@ -1000,7 +1017,7 @@ impl Extension {
             // write lock with timeout avoids lock upgrade races; for read-only callers
             // (`reads_only(&action.rights) && !action.granted`), we ALREADY
             // know the call MUST be read-only (or denied) before even reading the manifest!
-            let definitely_read_only = !action.granted && reads_only(&action.rights);
+            let definitely_read_only = read_only || (!action.granted && reads_only(&action.rights));
             if definitely_read_only {
                 let Ok(guard) =
                     tokio::time::timeout(NESTED_LOCK_TIMEOUT, self.read_calls("call-tool")).await
@@ -1047,6 +1064,18 @@ impl Extension {
         let mut context = slot_context(&spec, &action.viewer);
         let manifest = &loaded.package.manifest;
         let (declared, allow) = declared_tool_access(manifest, &action.tool);
+        if read_only && declared != Right::Read {
+            return Ok(refusal(
+                "denied",
+                format!(
+                    "a project's extensions may only read from the repository's: {} {} is \
+                     declared access {}",
+                    spec.extension_id,
+                    action.tool,
+                    declared.as_str()
+                ),
+            ));
+        }
         // Keep the token's actual rights intact for nested calls. Augment only the
         // pinned outer tool after checking the immutable manifest under this lock.
         let mut local = action.rights.clone();
@@ -1662,7 +1691,8 @@ impl Handler<CallTool> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CallTool) -> Result<CallReply> {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, "extension", CallTool::NAME, async move {
-            self.handle_call_tool(ctx, action, Vec::new(), false).await
+            self.handle_call_tool(ctx, action, Vec::new(), Nesting::Outer)
+                .await
         })
         .await
     }
@@ -1672,7 +1702,12 @@ impl Handler<CallToolNested> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CallToolNested) -> Result<CallReply> {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, "extension", CallToolNested::NAME, async move {
-            self.handle_call_tool(ctx, action.call, action.call_stack, true)
+            let nesting = if action.read_only {
+                Nesting::ReadOnly
+            } else {
+                Nesting::Nested
+            };
+            self.handle_call_tool(ctx, action.call, action.call_stack, nesting)
                 .await
         })
         .await
@@ -2329,7 +2364,8 @@ fn check_outbound_call(
 
 /// Serves an installation's `calls` import: checks its manifest's `permissions.calls`, cycle and
 /// depth bounds, and that the target is on the caller's own repository, then calls the target
-/// installation's tool as the same principal.
+/// installation's tool as the same principal. A project without the extension reads from the
+/// repository's installation of it.
 struct InstallationCaller {
     client: rivetkit::client::Client,
     /// The repository's pool, which its installations' actors run in.
@@ -2383,12 +2419,18 @@ impl ToolCaller for InstallationCaller {
             [repo_id.as_str()],
             GetOptions::default(),
         )?;
-        let installation = target
-            .send(crate::InstallationQuery {
+        let find = |project: String| {
+            target.send(crate::InstallationQuery {
                 extension_id: extension.to_owned(),
-                project: self.project.clone(),
+                project,
             })
-            .await?;
+        };
+        let mut installation = find(self.project.clone()).await?;
+        let mut read_only = false;
+        if installation.is_none() && !self.project.is_empty() {
+            installation = find(String::new()).await?;
+            read_only = true;
+        }
         let Some(installation) = installation else {
             return Ok(Err(ExtensionError::NotFound(format!(
                 "{extension} on repository {repo_id}"
@@ -2420,6 +2462,7 @@ impl ToolCaller for InstallationCaller {
                     rights: self.rights.clone(),
                 },
                 call_stack: self.call_stack.clone(),
+                read_only,
             })
             .await?;
         Ok(match reply {

@@ -35,7 +35,7 @@ const props = defineProps<{
 	/** The props of the first render (a page shown in a dialog gets `{dialog: true}`). */
 	initialProps?: Record<string, unknown>;
 }>();
-const emit = defineEmits<{ doc: [doc: UiDocument | undefined] }>();
+const emit = defineEmits<{ doc: [doc: UiDocument | undefined]; failed: [] }>();
 const router = useRouter();
 
 const doc = shallowRef<UiDocument>();
@@ -68,7 +68,10 @@ const load = async ({ quiet = false } = {}) => {
 		error.value = undefined;
 	} catch (cause) {
 		if (controller !== current || (cause instanceof DOMException && cause.name === "AbortError")) return;
-		if (!quiet || !doc.value) error.value = cause;
+		if (!quiet || !doc.value) {
+			error.value = cause;
+			emit("failed");
+		}
 	}
 };
 

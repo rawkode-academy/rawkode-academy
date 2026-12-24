@@ -101,6 +101,8 @@ export interface MarkdownCollection {
 	newestFirst?: boolean;
 	/** Also list folders that open branches add, read at each branch's tip. */
 	branches?: boolean;
+	/** Also list folders that proposed commits add, from a read tool, instead of those on branches. */
+	proposals?: { tool: string; entity: string };
 	/** A Markdown checklist in each folder whose done and total items are shown. */
 	progress?: string;
 }
@@ -173,6 +175,21 @@ export interface DiffNode {
 	base?: string;
 	path?: string;
 	annotations?: { path: string; line: number; text: string; tone?: Tone }[];
+}
+/** The OpenSpec changes that one commit adds or edits, compared with another's specifications. */
+export interface SpecReviewNode {
+	t: "specReview";
+	/** A read tool that answers with [`SpecReviewRange`]. */
+	tool: string;
+	args?: Record<string, unknown>;
+}
+export interface SpecReviewRange {
+	title: string;
+	state: string;
+	/** The branch the head is on. */
+	ref: string;
+	base: string;
+	head: string;
 }
 export type QueryColumnKind = "text" | "number" | "date" | "person" | "link" | "badge" | "id" | "icon" | "chips";
 export type QueryPlace = "lead" | "title" | "aside" | "meta";
@@ -295,7 +312,7 @@ export type UiNode =
 	| TextareaNode
 	| SelectNode
 	| CheckboxNode
-	| { t: "markdownLibrary"; title: string; collections: MarkdownCollection[]; outline?: MarkdownOutline }
+	| { t: "markdownLibrary"; title: string; collections: MarkdownCollection[]; outline?: MarkdownOutline; projects?: string }
 	| BoardNode
 	| PropertyEditorNode
 	| MarkdownEditorNode
@@ -307,7 +324,8 @@ export type UiNode =
 	| SplitNode
 	| ComposeNode
 	| DecisionLogNode
-	| AccessChangesNode;
+	| AccessChangesNode
+	| SpecReviewNode;
 
 export type NodeType = UiNode["t"];
 export type NodeOf<T extends NodeType> = Extract<UiNode, { t: T }>;
@@ -356,6 +374,7 @@ const NODE_TYPE_SET = {
 	compose: 1,
 	decisionLog: 1,
 	accessChanges: 1,
+	specReview: 1,
 } satisfies Record<NodeType, 1>;
 export const NODE_TYPES = Object.keys(NODE_TYPE_SET) as NodeType[];
 

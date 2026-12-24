@@ -377,6 +377,10 @@ pub struct Collection<'a> {
 	pub newest_first: bool,
 	/// Also list folders that open branches add, read at each branch's tip.
 	pub branches: bool,
+	/// Also list folders that proposed commits add, instead of those on open branches: one of
+	/// the extension's read tools and the entity kind it lists. The tool answers
+	/// `{"items": [{"id", "title", "ref", "sha"}]}`. When it fails, branches are read.
+	pub proposals: Option<(&'a str, &'a str)>,
 	/// A Markdown checklist in each folder whose done and total items are shown.
 	pub progress: Option<&'a str>,
 }
@@ -409,6 +413,9 @@ pub fn markdown_library_with_outline(title: &str, collections: &[Collection<'_>]
 		if c.branches {
 			group["branches"] = json!(true);
 		}
+		if let Some((tool, entity)) = c.proposals {
+			group["proposals"] = json!({ "tool": tool, "entity": entity });
+		}
 		if let Some(file) = c.progress {
 			group["progress"] = json!(file);
 		}
@@ -422,6 +429,20 @@ pub fn markdown_library_with_outline(title: &str, collections: &[Collection<'_>]
 		));
 	}
 	node("markdownLibrary", fields)
+}
+
+/// Lists the repository's projects that have the directory `holds` when a [`markdown_library`]
+/// finds nothing of its own.
+pub fn or_projects(mut library: Node, holds: &str) -> Node {
+	library["projects"] = json!(holds);
+	library
+}
+
+/// The OpenSpec changes that one commit adds or edits, compared with the specifications of
+/// another. `tool`, one of the extension's read tools, answers with `args`
+/// `{"title", "state", "ref", "base", "head"}`: the two commits and the branch the head is on.
+pub fn spec_review(tool: &str, args: Value) -> Node {
+	node("specReview", vec![("tool", json!(tool)), ("args", args)])
 }
 
 /// A board column.
@@ -1145,7 +1166,7 @@ mod tests {
 				markdown_library("Docs", &[Collection { label: "Guides", path: "docs", index: "intro.md", ..Default::default() }]),
 				markdown_library_with_outline(
 					"Specs",
-					&[Collection { label: "Changes", path: "changes", index: "proposal.md", branches: true, progress: Some("tasks.md"), ..Default::default() }],
+					&[Collection { label: "Changes", path: "changes", index: "proposal.md", branches: true, proposals: Some(("proposals", "pull")), progress: Some("tasks.md"), ..Default::default() }],
 					Some(&Outline { label: "Decisions", file: "design.md", section: "Decisions", from: &["changes"] }),
 				),
 				board(
@@ -1176,6 +1197,11 @@ mod tests {
 				diff("main", Some("src/lib.rs"), &[("src/lib.rs", 3, "here")]),
 				diff_range("main", "topic"),
 				access_changes("main", "topic"),
+				spec_review("review", json!({ "number": 1 })),
+				or_projects(
+					markdown_library("Docs", &[Collection { label: "Guides", path: "docs", index: "intro.md", ..Default::default() }]),
+					"docs",
+				),
 				query(
 					"list",
 					json!({ "state": "open" }),
