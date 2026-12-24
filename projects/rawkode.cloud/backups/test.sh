@@ -45,18 +45,25 @@ bucket() { docker exec -i "$name" sh -c "cd /tmp && $1"; }
 no_note() { ! bucket "test -e notes/$1" || fail "there is a note for $1"; }
 has_note() { [[ "$(bucket "cat notes/$1")" =~ ^[0-9]{10}$ ]] || fail "no note for $1"; }
 
+# What the engines do on the hour. Again before each backup, in case an hour begins during the test.
+archives() {
+	local engine
+	for engine in 0 1 2; do
+		bucket "mkdir -p tartan/engine-disks/tartan-engine-$engine"
+		tar -C "$(dirname "$0")" -c backups.sh | bucket "cat > tartan/engine-disks/tartan-engine-$engine/$(date -u +%H).tar"
+	done
+}
+
 step "a store and what the services keep"
 until bucket "mkdir -p store tartan/engine-disks tartan/git/packs tartan/move warpgate notes" 2>/dev/null; do sleep 0.2; done
 must init
-for engine in 0 1 2; do
-	bucket "mkdir -p tartan/engine-disks/tartan-engine-$engine"
-	tar -C "$(dirname "$0")" -c backups.sh | bucket "cat > tartan/engine-disks/tartan-engine-$engine/$(date -u +%H).tar"
-done
+archives
 bucket 'for i in 1 2 3; do head -c 50000 /dev/urandom > "tartan/git/packs/pack $i.pack"; done; echo old > tartan/move/leftover; echo x > tartan/config'
 
 if [[ "$part" == tartan ]]; then
 
 step "a clean backup of Tartan"
+archives
 must tartan
 has_note backup/tartan
 must plakar ls >"$dir/list"
@@ -67,6 +74,7 @@ grep -q '/config$' "$dir/files" || fail "the bucket's files aren't there"
 ! grep -q 'move\|engine-disks' "$dir/files" || fail "it holds what it should leave out: $(cat "$dir/files")"
 
 step "it can be restored, and the check covers every backup of the week"
+archives
 must tartan
 must prove tartan
 has_note proof/tartan
@@ -78,10 +86,10 @@ must_fail "differs" prove tartan
 no_note proof/tartan
 
 step "an old archive doesn't count"
+archives
 bucket "rm notes/backup/tartan; touch -d '2020-01-01 00:00' tartan/engine-disks/tartan-engine-1/*.tar"
 must_fail "from this hour" tartan
 no_note backup/tartan
-bucket "touch tartan/engine-disks/tartan-engine-1/*.tar"
 
 step "the alarm"
 alarm() { in_image -v "$(cd "$(dirname "$0")" && pwd)/check-notes.sh:/check-notes.sh:ro" --entrypoint bash "$image" /check-notes.sh tartan >"$dir/log" 2>&1; }
