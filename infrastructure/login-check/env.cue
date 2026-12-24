@@ -28,6 +28,38 @@ ci: pipelines: check: {
 	tasks: [_t.check]
 }
 
+// The same for the identities that infrastructure plans and applies use. Those
+// read real credentials, so these only sign in and read nothing.
+ci: pipelines: {
+	checkApply: {
+		providers: ["tartan"]
+		environment: "infrastructure"
+		when: manual: true
+		tasks: [_t.signIn]
+	}
+	checkPlan: {
+		providers: ["tartan"]
+		environment: "infrastructure-plan"
+		when: manual: true
+		tasks: [_t.signIn]
+	}
+}
+
+#SignIn: schema.#ExecSecret & {
+	#identity: string
+	command:   "nix"
+	args: [
+		"shell", _nixpkgs + "#curl", _nixpkgs + "#jq", "-c",
+		"sh", "infrastructure/login-check/infisical-secret.sh", #identity,
+	]
+}
+
+// The github-read-write and github-read-only identities. The IDs are not secrets.
+env: environment: {
+	infrastructure: SIGN_IN:        #SignIn & {#identity: "f04d0192-b44f-413a-b40f-d893a74ad13a"}
+	"infrastructure-plan": SIGN_IN: #SignIn & {#identity: "06da1f2e-95a8-4669-a388-c2abe4f407f0"}
+}
+
 // cuenv runs the command from the repository root, with the job's identity.
 env: environment: production: LOGIN_CHECK: schema.#ExecSecret & {
 	command: "nix"
@@ -40,6 +72,19 @@ env: environment: production: LOGIN_CHECK: schema.#ExecSecret & {
 		"/projects/login-check",
 		"LOGIN_CHECK",
 	]
+}
+
+tasks: signIn: schema.#Task & {
+	description: "Sign in to Infisical without reading a secret"
+	hermetic:    false
+	command:     "sh"
+	args: ["-c", """
+		if [ "$SIGN_IN" != "signed in" ]; then
+		  echo "Not signed in to Infisical"
+		  exit 1
+		fi
+		echo "The login works"
+		"""]
 }
 
 tasks: check: schema.#Task & {

@@ -3,6 +3,8 @@
 #
 #   infisical-secret.sh <identity id> <folder> <secret name>
 #
+# With only an identity, it signs in, reads nothing and prints "signed in".
+#
 # For schema.#ExecSecret, until a cuenv release signs Tartan's jobs in itself.
 # cuenv hides this script's error output, because it could hold a secret, and
 # shows only the exit status:
@@ -14,8 +16,8 @@
 set -eu
 
 identity=$1
-folder=$2
-name=$3
+folder=${2:-}
+name=${3:-}
 api=https://app.infisical.com
 project=6575a392d7a5ef0555ade86b
 
@@ -36,6 +38,11 @@ access=$(printf '{"identityId":"%s","jwt":"%s"}' "$identity" "$jwt" |
 	request --header 'Content-Type: application/json' --data @- \
 		"$api/api/v1/auth/jwt-auth/login" |
 	jq --exit-status --raw-output .accessToken) || exit 12
+
+if [ -z "$name" ]; then
+	echo "signed in"
+	exit 0
+fi
 
 printf 'Authorization: Bearer %s' "$access" |
 	request --header @- --get \
