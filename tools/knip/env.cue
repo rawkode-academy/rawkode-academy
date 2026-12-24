@@ -24,14 +24,32 @@ ci: pipelines: {
 }
 
 tasks: {
+	// Tartan CI runs `cuenv ci` without the workspace's Bun install, and the
+	// generated package.json files are not committed, so the task materialises
+	// them and installs the workspace itself before knip runs. Install scripts
+	// stay off: knip only reads the packages.
+	//
+	// Only `cuenv sync codegen -A` runs, not `cuenv sync -A`: the full sync ends
+	// by installing infrastructure provider types from registry.terraform.io,
+	// which Tartan's build machines cannot reach, and knip does not read them.
+	// Codegen stays strict, so any failure to generate fails the task.
 	check: schema.#Task & {
 		hermetic: false
 		dir: from: "module"
-		command: "bun"
-		args: ["run", "knip", "--max-issues", "884"]
+		command: "bash"
+		args: ["-euo", "pipefail", "-c", """
+			cuenv sync codegen -A
+			bun install --frozen-lockfile --ignore-scripts
+			bun run knip --max-issues 884
+			"""]
 
+		// Everything knip reads: the workspace's packages and projects, the
+		// root and infrastructure sources it also scans, and its own config.
 		inputs: [
-			schema.#ModuleFiles & {paths: ["bun.lock", "knip.json", "package.json", "packages/**", "projects/**"]},
+			schema.#ModuleFiles & {paths: [
+				"bun.lock", "knip.json", "package.json", "env.cue",
+				"packages/**", "projects/**", "infrastructure/**", "content/**", "presentations/**",
+			]},
 			"env.cue",
 		]
 	}
