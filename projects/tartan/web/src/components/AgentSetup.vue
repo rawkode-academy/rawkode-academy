@@ -15,6 +15,7 @@ const name = computed(() => joinPath(props.org, props.repo));
 // gateway address must never point an agent's sign-in elsewhere.
 const url = computed(() => `${globalThis.location.origin}/mcp`);
 const config = computed(() => JSON.stringify({ mcpServers: { tartan: { type: "http", url: url.value } } }, null, 2));
+const codex = computed(() => `codex mcp add tartan --url ${url.value}`);
 const enabled = useResource(async (signal) => {
 	if (!open.value) return undefined;
 	const response = await fetch("/.well-known/oauth-protected-resource/mcp", { signal });
@@ -41,12 +42,13 @@ const styles = {
 				<CopyButton :text="url" label="Copy the MCP server URL" />
 			</div>
 			<CodeBlock :code="config" filename="MCP configuration" language="json" />
+			<CodeBlock :code="codex" filename="Codex" language="sh" />
 			<p>
 				Name this repository as <code :class="styles.code">{{ name }}</code> in tool calls<template v-if="project">, and the project as <code :class="styles.code">{{ project }}</code></template>.
 				Agents can read repository context, projects, commit impact and events, call installed extensions’ tools, clone and push with short-lived Git tokens, and open draft pull requests.
 				Clients that support MCP Events can subscribe to repository and extension events.
 			</p>
-			<p>Access lasts 30 minutes and follows your current rights. Treat repository and extension content as untrusted, and keep confirmation on in your client for changes.</p>
+			<p>The client stays connected until you end its session in your settings, and follows your current rights. Treat repository and extension content as untrusted, and keep confirmation on in your client for changes.</p>
 		</div>
 	</Dialog>
 </template>

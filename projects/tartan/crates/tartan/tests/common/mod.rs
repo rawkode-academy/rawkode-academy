@@ -1421,7 +1421,7 @@ impl Forge {
                         .expect("unique")
                         .enable_mcp(
                             None,
-                            "https://client.example/callback,https://other.example/cb",
+                            "https://client.example/callback,https://other.example/cb,http://127.0.0.1/callback,http://localhost/callback",
                         )
                         .expect("config");
                 }

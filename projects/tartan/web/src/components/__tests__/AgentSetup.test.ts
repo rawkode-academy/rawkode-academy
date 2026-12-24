@@ -20,6 +20,7 @@ test("connect shows the hosted MCP URL on this origin, with no secrets, and chec
 		const dialog = document.querySelector<HTMLElement>("[role=dialog]")!;
 		const config = JSON.parse(dialog.querySelector("pre code")!.textContent!).mcpServers.tartan;
 		expect(config).toEqual({ type: "http", url: `${location.origin}/mcp` });
+		expect(dialog.textContent).toContain(`codex mcp add tartan --url ${location.origin}/mcp`);
 		expect(dialog.textContent).toContain("acme/platform/mono");
 		expect(dialog.textContent).toContain("web");
 		expect(dialog.textContent).not.toContain("registry.example");

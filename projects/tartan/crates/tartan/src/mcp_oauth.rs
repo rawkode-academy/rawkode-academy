@@ -229,7 +229,7 @@ impl OAuthGrantStore for InMemoryGrantStore {
 
 pub(crate) struct Server {
     pub(crate) repo: Option<NodePath>,
-    redirects: Vec<reqwest::Url>,
+    redirects: Vec<Callback>,
     grants: Arc<dyn OAuthGrantStore>,
     register_limit: RateLimiter,
     authorize_limit: RateLimiter,
@@ -237,31 +237,63 @@ pub(crate) struct Server {
     mcp_limit: RateLimiter,
 }
 
+/// Whether `url` leads to the person's own computer: a loopback address, or `localhost`, which
+/// Claude Code, Cursor and Gemini CLI listen on although RFC 8252 section 8.3 advises against it.
+fn is_local(url: &reqwest::Url) -> bool {
+    url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+}
+
+/// An address the deployment lets a sign-in return to.
+struct Callback(reqwest::Url);
+
+impl Callback {
+    fn parse(address: &str) -> anyhow::Result<Self> {
+        let url = reqwest::Url::parse(address)?;
+        anyhow::ensure!(
+            url.as_str() == address
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+                && url.query().is_none()
+                && url.port() != Some(0)
+                && (url.scheme() == "https" || is_local(&url)),
+            "invalid MCP redirect URI"
+        );
+        Ok(Self(url))
+    }
+
+    /// Whether `redirect` is this address. A local one without a port admits every port, because
+    /// a program on the person's computer listens on whichever is free (RFC 8252 section 7.3);
+    /// everything else about the address is still compared exactly.
+    fn admits(&self, redirect: &str) -> bool {
+        if self.0.as_str() == redirect {
+            return true;
+        }
+        if !is_local(&self.0) || self.0.port().is_some() {
+            return false;
+        }
+        let Ok(mut url) = reqwest::Url::parse(redirect) else {
+            return false;
+        };
+        // Only the spelling a browser keeps: 127.1 or an encoded path is another address here.
+        url.as_str() == redirect
+            && url.port().is_some_and(|port| port != 0)
+            && url.set_port(None).is_ok()
+            && url == self.0
+    }
+}
+
 impl Access {
-    /// Enable MCP OAuth with an optional repository restriction and the exact, trusted public-client
-    /// callbacks, separated by commas or whitespace.
+    /// Enable MCP OAuth with an optional repository restriction and the trusted public-client
+    /// callbacks, separated by commas or whitespace. Each is matched exactly, except that a local
+    /// one without a port admits any port.
     pub fn enable_mcp(&mut self, repo: Option<&str>, redirects: &str) -> anyhow::Result<()> {
         let path = repo.map(str::parse).transpose()?;
         let urls = redirects
             .split(|c: char| c == ',' || c.is_whitespace())
             .filter(|r| !r.is_empty())
-            .map(|redirect| {
-                let url = reqwest::Url::parse(redirect)?;
-                anyhow::ensure!(
-                    url.as_str() == redirect
-                        && url.has_host()
-                        && url.username().is_empty()
-                        && url.password().is_none()
-                        && url.fragment().is_none()
-                        && url.query().is_none()
-                        && (url.scheme() == "https"
-                            || (url.scheme() == "http"
-                                && url.host_str() == Some("127.0.0.1")
-                                && url.port().is_some())),
-                    "invalid MCP redirect URI"
-                );
-                Ok(url)
-            })
+            .map(Callback::parse)
             .collect::<anyhow::Result<Vec<_>>>()?;
         anyhow::ensure!(
             !urls.is_empty(),
@@ -415,7 +447,7 @@ pub(crate) fn is_valid_oauth_token(secret: &str, prefix: &str) -> bool {
 
 impl Server {
     fn allows(&self, redirect: &str) -> bool {
-        self.redirects.iter().any(|r| r.as_str() == redirect)
+        self.redirects.iter().any(|r| r.admits(redirect))
     }
 
     fn insert(
@@ -739,8 +771,9 @@ struct Registration {
     grant_types: Option<Vec<String>>,
 }
 
-// This gateway admits one public client. Registering the same approved
-// callback again returns the same public identifier, with no client secret.
+// This gateway admits one public client. Registering an approved callback
+// again returns the same public identifier, with no client secret, so nothing
+// is stored and authorization checks the callback against the same list.
 // Never fetch supplied metadata URLs or render caller-supplied branding.
 async fn register(
     State(state): State<GatewayState>,
@@ -758,14 +791,14 @@ async fn register(
         "oauth/register",
         "too many OAuth registration requests; retry later",
     )?;
-    let allowed = &auth.redirects;
-    if req.redirect_uris.is_empty()
-        || req.redirect_uris.len() > 8
-        || !req
-            .redirect_uris
-            .iter()
-            .all(|uri| allowed.iter().any(|a| a.as_str() == uri))
-    {
+    // Cursor and VS Code register local and web callbacks together: the answer names those the
+    // client may use (RFC 7591 section 3.2.1).
+    let redirects: Vec<&String> = req
+        .redirect_uris
+        .iter()
+        .filter(|uri| auth.allows(uri))
+        .collect();
+    if redirects.is_empty() || req.redirect_uris.len() > 8 {
         span.record("outcome", "invalid_redirect_uri");
         tartan_telemetry::metrics().record_mcp_request(
             "oauth/register",
@@ -799,7 +832,7 @@ async fn register(
         StatusCode::CREATED,
         Json(json!({
             "client_id":CLIENT,
-            "redirect_uris":req.redirect_uris,
+            "redirect_uris":redirects,
             "token_endpoint_auth_method":"none",
             "grant_types":["authorization_code",REFRESH],
             "response_types":["code"],
@@ -885,14 +918,13 @@ async fn consent(
         } else {
             "read, clone and call read-only extension tools"
         };
-        let account = principal
-            .account
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
+        let account = escape(&principal.account);
+        let redirect = reqwest::Url::parse(&q.redirect_uri).map_err(|_| invalid())?;
+        let (who, warning) = requester(&redirect);
         let page = format!(
-            r#"<!doctype html><title>Connect Tartan</title><main><h1>Connect Tartan MCP</h1>
-    <p>As {account}, allow {CLIENT} to {rights} in <strong>{}</strong>? It stays connected until you end its session in your settings.</p>
+            r#"<!doctype html><title>Connect to Tartan</title><main><h1>{who} wants access to Tartan</h1>
+    <p>As {account}, allow it to {rights} in <strong>{}</strong>? It stays connected until you end its session in your settings.</p>
+    <p>{warning}</p>
     <form method="post"><button name="decision" value="allow">Allow</button>
     <button name="decision" value="deny">Deny</button></form></main>"#,
             auth.repo.as_ref().map_or_else(
@@ -924,12 +956,44 @@ async fn restriction(
     })
 }
 
-/// How the session list names an MCP session: by the host of the client's callback.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Who the consent page says is asking, and what to check before allowing it. Only the callback
+/// is known: the name a client registers is its own claim, so the page never shows it.
+fn requester(redirect: &reqwest::Url) -> (String, String) {
+    let host = escape(redirect.host_str().unwrap_or_default());
+    if !is_local(redirect) {
+        return (
+            host.clone(),
+            format!(
+                "Access goes to <strong>{host}</strong>. Allow it only if you started this sign-in there."
+            ),
+        );
+    }
+    let port = redirect.port_or_known_default().unwrap_or_default();
+    (
+        "A program on your computer".to_owned(),
+        format!(
+            "Access goes to <strong>{host}, port {port}</strong>. Tartan can't check which program \
+             this is. Allow it only if you started this sign-in just now."
+        ),
+    )
+}
+
+/// How the session list names an MCP session: by where the client's callback leads.
 fn device(redirect: &str) -> String {
-    let host = reqwest::Url::parse(redirect)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .unwrap_or_else(|| "unknown client".to_owned());
+    let url = reqwest::Url::parse(redirect).ok();
+    if url.as_ref().is_some_and(is_local) {
+        return "Program on your computer".to_owned();
+    }
+    let host = url
+        .as_ref()
+        .and_then(reqwest::Url::host_str)
+        .unwrap_or("unknown client");
     format!("MCP connector ({host})")
 }
 
@@ -1466,6 +1530,114 @@ mod tests {
             &format!("{MCP_PREFIX}{}!", "a".repeat(42)),
             MCP_PREFIX
         ));
+    }
+
+    #[test]
+    fn a_local_callback_without_a_port_admits_any_port_and_nothing_else() {
+        let local = Callback::parse("http://127.0.0.1/callback").expect("local");
+        for admitted in [
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:1/callback",
+            "http://127.0.0.1:40575/callback",
+            "http://127.0.0.1:65535/callback",
+        ] {
+            assert!(local.admits(admitted), "{admitted}");
+        }
+        for refused in [
+            "http://127.0.0.1:0/callback",
+            "http://127.0.0.1:40575/",
+            "http://127.0.0.1:40575/callback/",
+            "http://127.0.0.1:40575/callback/x",
+            "http://127.0.0.1:40575/x/../callback",
+            "http://127.0.0.1:40575/%63allback",
+            "http://127.0.0.1:40575/callback?next=x",
+            "http://127.0.0.1:40575/callback#x",
+            "http://me@127.0.0.1:40575/callback",
+            "http://me:pw@127.0.0.1:40575/callback",
+            "https://127.0.0.1:40575/callback",
+            "http://127.1:40575/callback",
+            "http://2130706433:40575/callback",
+            "http://127.0.0.2:40575/callback",
+            "http://0.0.0.0:40575/callback",
+            "http://localhost:40575/callback",
+            "http://[::1]:40575/callback",
+            "http://192.168.1.2:40575/callback",
+            "http://127.0.0.1.evil.example:40575/callback",
+            "http://127.0.0.1@evil.example:40575/callback",
+            "http://evil.example/callback",
+            "cursor://anysphere.cursor-mcp/oauth/callback",
+            " http://127.0.0.1:40575/callback",
+            "",
+        ] {
+            assert!(!local.admits(refused), "{refused}");
+        }
+        for (listed, admitted, refused) in [
+            (
+                "http://localhost/oauth/callback",
+                "http://localhost:7777/oauth/callback",
+                "http://localhost.evil.example:7777/oauth/callback",
+            ),
+            (
+                "http://[::1]/callback",
+                "http://[::1]:7777/callback",
+                "http://[::2]:7777/callback",
+            ),
+            (
+                "http://127.0.0.1/",
+                "http://127.0.0.1:33418/",
+                "http://127.0.0.1:33418/callback",
+            ),
+            // With a port, or on the web, only the address itself.
+            (
+                "http://127.0.0.1:5555/callback",
+                "http://127.0.0.1:5555/callback",
+                "http://127.0.0.1:5556/callback",
+            ),
+            (
+                "https://client.example/callback",
+                "https://client.example/callback",
+                "https://client.example:8443/callback",
+            ),
+        ] {
+            let callback = Callback::parse(listed).expect(listed);
+            assert!(callback.admits(admitted), "{admitted}");
+            assert!(!callback.admits(refused), "{refused}");
+        }
+    }
+
+    #[test]
+    fn only_web_and_local_callbacks_can_be_listed() {
+        for refused in [
+            "http://client.example/callback",
+            "http://127.0.0.2/callback",
+            "http://localhost:0/callback",
+            "http://localhost.evil.example/callback",
+            "http://127.0.0.1/callback?x=y",
+            "http://me@localhost/callback",
+            "cursor://anysphere.cursor-mcp/oauth/callback",
+            "http://localhost",
+        ] {
+            assert!(Callback::parse(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_consent_page_says_where_access_goes() {
+        let url = |address| reqwest::Url::parse(address).expect("a URL");
+        let (who, warning) = requester(&url("https://claude.ai/api/mcp/auth_callback"));
+        assert_eq!(who, "claude.ai");
+        assert!(warning.contains("claude.ai"), "{warning}");
+        let (who, warning) = requester(&url("http://localhost:63801/callback"));
+        assert_eq!(who, "A program on your computer");
+        assert!(warning.contains("localhost, port 63801"), "{warning}");
+        assert_eq!(
+            device("http://[::1]:7/callback"),
+            "Program on your computer"
+        );
+        assert_eq!(
+            device("https://claude.ai/api/mcp/auth_callback"),
+            "MCP connector (claude.ai)"
+        );
     }
 
     #[derive(Debug)]

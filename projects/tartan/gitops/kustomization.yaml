@@ -23,7 +23,8 @@ configMapGenerator:
       - TARTAN_OAUTH_KEYS_FILE=/var/lib/tartan/oauth-keys.json
       - TARTAN_CI_OIDC_KEY_FILE=/var/lib/tartan/ci-oidc-key.json
       # Stable callbacks of ChatGPT and Claude for OAuth servers that identify the issuer (RFC 9207).
-      - TARTAN_MCP_REDIRECT_URI=https://chatgpt.com/connector_platform_oauth_redirect,https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback
+      # The local ones admit any port, for Codex, Claude Code, Cursor, Gemini CLI and VS Code.
+      - TARTAN_MCP_REDIRECT_URI=https://chatgpt.com/connector_platform_oauth_redirect,https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback,http://127.0.0.1/callback,http://[::1]/callback,http://localhost/callback,http://localhost/oauth/callback,http://127.0.0.1/
       # Cilium's gateway connects from inside the cluster.
       - TARTAN_TRUSTED_PROXIES=10.0.0.0/8
       - RIVET_ENDPOINT=http://tartan-engine:6420

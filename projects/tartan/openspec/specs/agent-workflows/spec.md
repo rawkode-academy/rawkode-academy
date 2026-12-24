@@ -153,6 +153,24 @@ repository reads, extension renders and extension tool calls through the tree AP
 account's current rights narrowed to the granted scope and never administration. The server
 SHOULD offer MCP Events with poll delivery over the repository and extension event feeds.
 
+A sign-in MUST use PKCE and return only to an address the deployment lists. A listed local address
+(`http` on `127.0.0.1`, `[::1]` or `localhost`) without a port MUST admit any port and MUST match
+exactly otherwise. The consent page MUST say where access goes and MUST NOT show the name a client
+claims.
+
+#### Scenario: A program on the person's computer signs in
+
+- **GIVEN** a deployment that lists `http://127.0.0.1/callback`
+- **WHEN** a client asks to return to `http://127.0.0.1:40575/callback`
+- **THEN** the consent page says that access goes to a program on the person's computer, and its port
+- **AND** the code is redeemed only with that same address and the client's PKCE verifier
+
+#### Scenario: A client registers several addresses
+
+- **WHEN** a client registers local, app-link and web addresses together
+- **THEN** the answer holds only those the deployment lists
+- **AND** the forge refuses the registration when none is listed
+
 #### Scenario: A read grant calls a write tool
 
 - **GIVEN** a client granted `repo:read`

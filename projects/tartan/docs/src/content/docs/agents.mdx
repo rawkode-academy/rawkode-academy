@@ -19,7 +19,13 @@ Open a repository or a project and choose **Connect agent** to copy the URL. Add
 }
 ```
 
-The client opens Tartan in your browser. Sign in, check the account and the requested access, and choose **Allow**. Request `repo:read` to read, clone and call read tools. Add `repo:write` to push, open draft pull requests and call participate or write tools. The connection is an MCP connector session: it follows your current rights, stays connected while the client uses it at least once every 30 days, survives Tartan restarts, and ends when you end it under **Settings → Sessions**. The client holds a refresh token and swaps it for a new 30-minute access token as needed. There is no secret to paste or store.
+For Codex, run this command instead. It signs in at once, and `codex mcp login tartan` signs in again later.
+
+```sh
+codex mcp add tartan --url https://code.rawkode.academy/mcp
+```
+
+The client opens Tartan in your browser. Sign in, check the account, the requested access and where access goes, and choose **Allow**. For a program on your own computer, such as Codex or Claude Code, the page can't tell which program is asking, so allow it only if you started the sign-in just now. Request `repo:read` to read, clone and call read tools. Add `repo:write` to push, open draft pull requests and call participate or write tools. The connection is an MCP connector session: it follows your current rights, stays connected while the client uses it at least once every 30 days, survives Tartan restarts, and ends when you end it under **Settings → Sessions**. The client holds a refresh token and swaps it for a new 30-minute access token as needed. There is no secret to paste. A program on your computer keeps the refresh token there, so end its session if you lose the computer.
 
 ## Start with evidence
 
