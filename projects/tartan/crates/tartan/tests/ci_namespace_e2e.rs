@@ -918,7 +918,7 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
         clock.clone(),
     )
     .expect("build ci runtime");
-    assert!(ci_runtime.enabled);
+    assert!(ci_runtime.runner.availability().is_enabled());
     assert_eq!(ci_runtime.runner.name(), "namespace");
     assert!(ci_runtime.self_issuer_public.is_some());
 

@@ -26,8 +26,6 @@ pub struct CiRuntime {
     pub job_signer: Option<Arc<JobSigner>>,
     /// Default attempt deadline in seconds (passed to the orphan sweeper).
     pub default_deadline_secs: u64,
-    /// Whether an active external runner backend is enabled (drives orphan sweeper startup).
-    pub enabled: bool,
 }
 
 /// Builds the CI runner backend and optional `self_issuer` public discovery/JWKS state from
@@ -114,7 +112,6 @@ pub fn build_ci_runtime(
                 self_issuer_public,
                 job_signer,
                 default_deadline_secs: cfg.default_deadline_secs,
-                enabled: true,
             })
         }
     }
@@ -126,6 +123,41 @@ fn disabled_runtime(default_deadline_secs: u64) -> CiRuntime {
         self_issuer_public: None,
         job_signer: None,
         default_deadline_secs,
-        enabled: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tartan_forge::SystemClock;
+    use tartan_forge::ci::{FakeRunnerBackend, RunnerAvailability};
+
+    #[test]
+    fn execution_policy_is_independent_of_configuration_presence_and_label() -> Result<()> {
+        let configured = CiDeploymentConfig {
+            default_deadline_secs: 1_234,
+            ..Default::default()
+        };
+        for config in [None, Some(&configured)] {
+            let runtime = build_ci_runtime(
+                "test",
+                "https://forge.test",
+                config,
+                &|_| None,
+                Arc::new(SystemClock),
+            )?;
+            assert_eq!(runtime.runner.availability(), RunnerAvailability::Disabled);
+            assert_eq!(
+                runtime.default_deadline_secs,
+                if config.is_some() {
+                    1_234
+                } else {
+                    DEFAULT_CI_DEADLINE_SECS
+                }
+            );
+        }
+        let renamed = FakeRunnerBackend::new().with_name(DisabledRunnerBackend.name());
+        assert_eq!(renamed.availability(), RunnerAvailability::Enabled);
+        Ok(())
     }
 }

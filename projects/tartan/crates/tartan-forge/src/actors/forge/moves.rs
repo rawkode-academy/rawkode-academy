@@ -396,7 +396,7 @@ async fn hold_builds(client: &Client, nodes: &[NodeInfo], hold: Option<bool>) ->
         let existing = existing_ci_ledger_handle(client, &repo.id)?;
         let ledger = if existing.exists().await? {
             existing
-        } else if hold == Some(true) && services()?.ci_runner.name() != "disabled" {
+        } else if hold == Some(true) && services()?.ci_runner.availability().is_enabled() {
             // Its first build would start while the others are waited for.
             ci_ledger_handle(client, &repo.id, repo.pool.clone())?
         } else {

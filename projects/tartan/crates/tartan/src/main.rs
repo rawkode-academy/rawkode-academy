@@ -211,7 +211,7 @@ async fn run(tasks: &mut supervisor::Background) -> Result<()> {
         clock.clone(),
     )
     .map_err(|error| refuse(format!("CI backend configuration error: {error:#}")))?;
-    if ci_runtime.enabled {
+    if ci_runtime.runner.availability().is_enabled() {
         tracing::info!(
             backend = ci_runtime.runner.name(),
             self_issuer = ci_runtime.self_issuer_public.is_some(),
@@ -304,7 +304,7 @@ async fn run(tasks: &mut supervisor::Background) -> Result<()> {
         refused_crawlers: deployment.refused_crawlers.clone().into(),
         files,
     };
-    let orphan_sweeper = if ci_runtime.enabled {
+    let orphan_sweeper = if ci_runtime.runner.availability().is_enabled() {
         Some(tartan::ci_sweeper::spawn_orphan_sweeper(
             ci_runtime.runner.clone(),
             client.clone(),

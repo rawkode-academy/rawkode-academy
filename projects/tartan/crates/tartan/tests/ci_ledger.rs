@@ -293,7 +293,8 @@ async fn m1_ci_ledger_end_to_end() {
     ));
     let identity = common::IdentityWorld::start().await;
     let clock = Arc::new(common::TestClock::default());
-    let fake = Arc::new(FakeRunnerBackend::new());
+    // Exercise manual, automatic and recovery paths with a misleading telemetry label.
+    let fake = Arc::new(FakeRunnerBackend::new().with_name("disabled"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");

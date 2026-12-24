@@ -175,10 +175,30 @@ pub enum BackendError {
     Permanent(String),
 }
 
+/// Execution policy of the configured runner, independent of its diagnostic name.
+/// A transient failure of an enabled runner does not change this policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunnerAvailability {
+    /// Record CI state without launching or polling instances.
+    Disabled,
+    /// Dispatch, poll and sweep runner instances.
+    Enabled,
+}
+
+impl RunnerAvailability {
+    /// Whether instance lifecycle work should run.
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
 /// Backend interface for creating, observing, cancelling, and reaping ephemeral CI runner instances.
 #[async_trait]
 pub trait RunnerBackend: Send + Sync + fmt::Debug {
-    /// Backend name (`"disabled"`, `"fake"`, `"namespace"`, ...).
+    /// Execution policy. Decorators must forward this to the wrapped backend.
+    fn availability(&self) -> RunnerAvailability;
+
+    /// Diagnostic name (`"disabled"`, `"fake"`, `"namespace"`, ...).
     fn name(&self) -> &'static str;
 
     /// Launches a new runner instance labelled with `req.attempt_id`.
@@ -229,6 +249,10 @@ pub struct DisabledRunnerBackend;
 
 #[async_trait]
 impl RunnerBackend for DisabledRunnerBackend {
+    fn availability(&self) -> RunnerAvailability {
+        RunnerAvailability::Disabled
+    }
+
     fn name(&self) -> &'static str {
         "disabled"
     }
@@ -421,6 +445,7 @@ struct FakeState {
 /// Deterministic, fault-injecting [`RunnerBackend`] for testing every M1 invariant.
 #[cfg(any(test, feature = "test-utils"))]
 pub struct FakeRunnerBackend {
+    name: &'static str,
     state: Mutex<FakeState>,
 }
 
@@ -443,8 +468,15 @@ impl FakeRunnerBackend {
     /// Creates a new fake backend whose default script is a valid passing run.
     pub fn new() -> Self {
         Self {
+            name: "fake",
             state: Mutex::new(FakeState::default()),
         }
+    }
+
+    /// Changes the diagnostic label while keeping execution enabled.
+    pub fn with_name(mut self, name: &'static str) -> Self {
+        self.name = name;
+        self
     }
 
     /// Sets the fallback script used when no queued or per-SHA script matches.
@@ -520,8 +552,12 @@ impl FakeRunnerBackend {
 #[cfg(any(test, feature = "test-utils"))]
 #[async_trait]
 impl RunnerBackend for FakeRunnerBackend {
+    fn availability(&self) -> RunnerAvailability {
+        RunnerAvailability::Enabled
+    }
+
     fn name(&self) -> &'static str {
-        "fake"
+        self.name
     }
 
     async fn create(&self, req: &CreateInstanceRequest) -> Result<InstanceHandle, BackendError> {

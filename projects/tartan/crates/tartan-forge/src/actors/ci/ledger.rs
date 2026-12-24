@@ -1379,7 +1379,7 @@ impl CiLedger {
     fn is_repo_allowed(&self, is_manual: bool) -> Result<bool> {
         let svc = services()?;
         let Some(cfg) = svc.ci_config.as_ref() else {
-            return Ok(is_manual || svc.ci_runner.name() != "disabled");
+            return Ok(is_manual || svc.ci_runner.availability().is_enabled());
         };
         Ok(cfg.is_repo_allowed(&self.repo_id))
     }
@@ -1776,7 +1776,7 @@ impl CiLedger {
             if schedule_reconcile
                 && services()
                     .ok()
-                    .is_some_and(|s| s.ci_runner.name() != "disabled")
+                    .is_some_and(|s| s.ci_runner.availability().is_enabled())
             {
                 let _ = self.ensure_reconcile_at(ctx, now_ms()).await;
             }
@@ -3060,7 +3060,7 @@ impl CiLedger {
     async fn dispatch_queued(&self, ctx: &Ctx<Self>) -> Result<Dispatched> {
         let backend = services()?.ci_runner.clone();
         let mut dispatched = Dispatched::default();
-        if backend.name() == "disabled" {
+        if !backend.availability().is_enabled() {
             return Ok(dispatched);
         }
         let Ok(client) = ctx.client() else {
@@ -4330,7 +4330,7 @@ impl CiLedger {
         if self.has_active_attempts(ctx).await.unwrap_or(false)
             && services()
                 .ok()
-                .is_some_and(|s| s.ci_runner.name() != "disabled")
+                .is_some_and(|s| s.ci_runner.availability().is_enabled())
         {
             let poll = if self
                 .has_more_to_do(ctx, dispatched.held)
@@ -4732,7 +4732,7 @@ impl Handler<RerunCiRun> for CiLedger {
             self.outbox.flush_later(&ctx, SubscriberSource::Forge);
             if services()
                 .ok()
-                .is_some_and(|s| s.ci_runner.name() != "disabled")
+                .is_some_and(|s| s.ci_runner.availability().is_enabled())
             {
                 let _ = self.ensure_reconcile_at(&ctx, now_ms()).await;
             }

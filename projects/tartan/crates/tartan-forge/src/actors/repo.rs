@@ -1008,7 +1008,7 @@ impl Repo {
     pub(crate) fn wake_ci_later(&self, ctx: &Ctx<Self>) {
         if !services()
             .ok()
-            .is_some_and(|s| s.ci_config.is_some() || s.ci_runner.name() != "disabled")
+            .is_some_and(|s| s.ci_config.is_some() || s.ci_runner.availability().is_enabled())
         {
             return;
         }

@@ -20,7 +20,7 @@ use tartan_config::deployment::{MAX_CI_DEADLINE_SECS, NamespaceBackendConfig, Ru
 use tartan_forge::Clock;
 use tartan_forge::ci::{
     BackendError, CreateInstanceRequest, ExitDiagnostics, InstanceHandle, InstanceObservation,
-    InstancePhase, RunnerBackend,
+    InstancePhase, RunnerAvailability, RunnerBackend,
 };
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -684,6 +684,10 @@ impl NamespaceRunnerBackend {
 
 #[async_trait]
 impl RunnerBackend for NamespaceRunnerBackend {
+    fn availability(&self) -> RunnerAvailability {
+        RunnerAvailability::Enabled
+    }
+
     fn name(&self) -> &'static str {
         "namespace"
     }

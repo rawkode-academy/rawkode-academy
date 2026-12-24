@@ -6,7 +6,7 @@ pub mod report;
 
 pub use backend::{
     BackendError, CreateInstanceRequest, DisabledRunnerBackend, ExitDiagnostics, InstanceHandle,
-    InstanceObservation, InstancePhase, RunnerBackend,
+    InstanceObservation, InstancePhase, RunnerAvailability, RunnerBackend,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use backend::{FakeRunnerBackend, FakeScript, FakeTaskResult};
