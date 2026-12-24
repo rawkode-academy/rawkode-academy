@@ -923,6 +923,7 @@ async fn test_duplicate_and_out_of_order_ref_events(env: &CiTestEnv) {
             project_name: "web".into(),
             project_root: ".".into(),
             pipeline_name: "ci".into(),
+            inputs: Default::default(),
         })
         .await
         .expect("ingest newer")
@@ -939,6 +940,7 @@ async fn test_duplicate_and_out_of_order_ref_events(env: &CiTestEnv) {
             project_name: "web".into(),
             project_root: ".".into(),
             pipeline_name: "ci".into(),
+            inputs: Default::default(),
         })
         .await
         .expect("dup")
@@ -960,6 +962,7 @@ async fn test_duplicate_and_out_of_order_ref_events(env: &CiTestEnv) {
             project_name: "web".into(),
             project_root: ".".into(),
             pipeline_name: "ci".into(),
+            inputs: Default::default(),
         })
         .await
         .expect("ingest older")
@@ -1038,6 +1041,7 @@ async fn test_branches_are_compared_with_main(env: &CiTestEnv) {
                 project_name: "web".into(),
                 project_root: ".".into(),
                 pipeline_name: "ci".into(),
+                inputs: Default::default(),
             })
             .await
             .expect("ingest")
@@ -1597,6 +1601,31 @@ async fn test_stop_and_drain_admissions_switch(env: &CiTestEnv) {
         .expect("still queued");
     assert_eq!(still_queued.run.state, "queued");
 
+    // A push to the same ref starts its own run and leaves the one somebody asked for queued.
+    let pushed = ci_ledger_handle(&env.client, &env.repo_id, None)
+        .expect("ledger")
+        .send(IngestRefUpdate {
+            host_seq: 20,
+            ref_name: "refs/heads/paused-branch".into(),
+            old_sha: SHA_B.into(),
+            new_sha: SHA_A.into(),
+            project_name: "web".into(),
+            project_root: ".".into(),
+            pipeline_name: "ci".into(),
+            inputs: Default::default(),
+        })
+        .await
+        .expect("ingests")
+        .expect("a run");
+    assert_ne!(pushed.run.run_id, queued.run.run_id);
+    let asked_for: CiRunDetail = env
+        .get_run(&env.writer_token, &queued.run.run_id)
+        .await
+        .json()
+        .await
+        .expect("asked for");
+    assert_eq!(asked_for.run.state, "queued");
+
     // Re-enable admissions -> queued run dispatches and passes!
     let resume = env
         .set_admissions(&env.owner_token, true, false, Some(2))
@@ -1627,6 +1656,7 @@ async fn test_stale_success_fencing_out_of_order_completion(env: &CiTestEnv) {
             project_name: "web".into(),
             project_root: ".".into(),
             pipeline_name: "ci".into(),
+            inputs: Default::default(),
         })
         .await
         .expect("run_a")
@@ -1645,6 +1675,7 @@ async fn test_stale_success_fencing_out_of_order_completion(env: &CiTestEnv) {
             project_name: "web".into(),
             project_root: ".".into(),
             pipeline_name: "ci".into(),
+            inputs: Default::default(),
         })
         .await
         .expect("run_b")
@@ -1783,6 +1814,7 @@ async fn test_image_lane_quarantine_and_promotion(env: &CiTestEnv) {
             project_name: "web".into(),
             project_root: ".".into(),
             pipeline_name: "ci".into(),
+            inputs: Default::default(),
         })
         .await
         .expect("run")
@@ -1962,6 +1994,7 @@ async fn test_jobs_get_a_signed_identity(env: &CiTestEnv) {
             project_name: "web".into(),
             project_root: "projects/web".into(),
             pipeline_name: "ci".into(),
+            inputs: Default::default(),
         })
         .await
         .expect("run")
@@ -2318,6 +2351,7 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv) {
             project_name: "web".into(),
             project_root: ".".into(),
             pipeline_name: "ci".into(),
+            inputs: Default::default(),
         })
         .await
         .expect("push")
@@ -2405,6 +2439,7 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv) {
             project_name: "web".into(),
             project_root: ".".into(),
             pipeline_name: "ci".into(),
+            inputs: Default::default(),
         })
         .await
         .expect("promo run")

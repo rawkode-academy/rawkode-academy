@@ -12,16 +12,19 @@ Each has a suggested answer, and the rest of this change is written as if it wer
 
 ## The jobs this is for
 
-Read from the monorepo's GitHub workflows on 24 December 2026.
+Read from the workflows on GitHub on 24 December 2026. All of them run on Linux.
 
 | Job | Starts | Needs from this change | Needs besides |
 | --- | --- | --- | --- |
 | Dern and Sough Google Play release | Push, by hand | Inputs | Hosts for Google, its own build number |
-| YouTube sync, YouTube analytics and video updates monitors | Hourly or daily | The issue | Nothing |
-| Website speed check | Daily | The issue | `PAGESPEED_API_KEY` in Infisical |
+| YouTube sync, YouTube analytics and video updates monitors | Hourly or daily | The issue | Nothing. They must move before issues are turned off on GitHub |
+| Website speed check | Daily | The issue | `PAGESPEED_API_KEY`, which isn't set anywhere today, so it fails every day |
 | Telemetry retention, Rawkode Chat | Daily | The issue, if wanted | Its secrets from Infisical |
 | Dern and Sough advisories | Daily | The issue, if wanted | Nothing |
-| Dern on Android devices | Daily | The issue, if wanted | A machine that can run emulators. Not known yet |
+| Dern on Android devices | Daily | The issue, if wanted | More than an hour, which no build here gets, and a machine that can run emulators |
+| cuenv advisories and fuzzing, Apsides nightly | Daily | The issue, if wanted | Builds of those repositories on Tartan. Apsides needs Docker |
+| YouTube apply | By hand | Nothing | An environment, so that two runs take turns and none is cut off |
+| Release of the Today app (`rawkode`) | By hand | Inputs | Its signing keys from GitHub to Infisical |
 
 ## Decisions
 
@@ -76,7 +79,7 @@ extensions: "cuenv-build.tartan.rawkode.academy": settings: scheduleIssues: true
 ```
 
 ### D9 No run number
-Google Play needs a number that only grows, and today's jobs use GitHub's run number. Dern's release script already asks Play for the highest number it has seen, so it can take the next one, and Sough's can do the same. That is a change to the two scripts, not to Tartan.
+Google Play needs a number that only grows, and today's jobs use GitHub's run number. Dern's release script already asks Play for the highest number it has seen, so it can take the next one, and Sough's can do the same. It then never falls below the numbers that GitHub's runs used. That is a change to the two scripts, not to Tartan.
 
 ## How a run gets its secrets
 
@@ -98,6 +101,7 @@ Going back to an older Cuenv Build hides the form. A pipeline whose inputs all h
 
 ## Limits
 
+- A build may take an hour at most. Dern's Android device tests ran for five hours on GitHub on 23 December and failed, so they need a smaller job first.
 - Two scheduled runs of a pipeline can overlap when one takes longer than its interval, unless it names an environment. No job above does.
 - If Tartan is down, no schedule runs and no issue tells of it. Watching Tartan itself stays outside Tartan.
 - The HTTP dispatch takes no inputs, because it names its own commit and can't use an environment.

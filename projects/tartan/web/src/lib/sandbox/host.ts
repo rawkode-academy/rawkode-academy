@@ -530,6 +530,7 @@ export class RepositoryHost {
 					if (level === "error" || level === "warn") console.warn(`[${installation.id}] ${message}`);
 				},
 				config: () => installation.settings,
+				installation: () => JSON.stringify({ repositoryPath: this.path, project: null }),
 				nowMs: () => BigInt(this.clock ?? Date.now()),
 				random: (length: number) => crypto.getRandomValues(new Uint8Array(length)),
 				ulid,

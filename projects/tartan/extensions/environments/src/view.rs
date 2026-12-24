@@ -9,7 +9,7 @@ use crate::model::{self, Attempt, Environment, short_ref};
 use crate::store::{self, Listed};
 
 const EXAMPLE: &str = r#"extensions: "environments.tartan.rawkode.academy": {
-	version: "0.1.0"
+	version: "0.2.0"
 	settings: environments: production: hosts: ["api.cloudflare.com"]
 }"#;
 
@@ -83,6 +83,13 @@ fn waiting(base: Option<&str>, listed: &Listed, buttons: bool) -> Value {
         commit(base, attempt),
         ui::text_toned(attempt.detail.as_deref().unwrap_or("queued"), Tone::Muted),
     ];
+    // What a person approves includes what somebody chose for the run.
+    row.extend(
+        attempt
+            .inputs
+            .iter()
+            .map(|(name, value)| ui::mono(format!("{name}: {value}"))),
+    );
     if buttons && listed.undecided() {
         let payload = Some(json!({"attempt": attempt.attempt_id}));
         row.push(ui::button(

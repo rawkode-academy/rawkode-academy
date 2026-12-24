@@ -3,7 +3,7 @@
 	"id": "cuenv-build.tartan.rawkode.academy",
 	"name": "Cuenv Build",
 	"description": "Every cuenv CI run of the repository, queued, running, failed or passed: each attempt, why it failed, and the task graph cuenv ran with each task's state, cache result, time and output, live. Starts pipelines on their schedule or when somebody asks.",
-	"version": "0.7.2",
+	"version": "0.8.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
@@ -12,7 +12,8 @@
 		"migrations": [
 			"migrations/0001_builds.sql",
 			"migrations/0002_attempt_streams.sql",
-			"migrations/0003_pipelines.sql"
+			"migrations/0003_pipelines.sql",
+			"migrations/0004_failing_schedules.sql"
 		]
 	},
 	"subscribe": [
@@ -49,6 +50,12 @@
 				"render": "pipelines"
 			},
 			{
+				"id": "run",
+				"route": "pipelines/:project/:pipeline",
+				"title": "Run a pipeline",
+				"render": "pipelines"
+			},
+			{
 				"id": "build",
 				"route": ":run/:task?",
 				"title": "Build",
@@ -74,6 +81,15 @@
 				"right": "write",
 				"allow": [
 					"builds.read"
+				]
+			},
+			{
+				"slot": "repo.page",
+				"id": "run-page",
+				"page": "run",
+				"right": "write",
+				"allow": [
+					"builds.run"
 				]
 			},
 			{
@@ -171,7 +187,7 @@
 				"allow": [
 					"builds.read"
 				],
-				"description": "Get one CI run and its attempts, newest first, with each attempt's state, exit code, summary and failure reason.",
+				"description": "Get one CI run, with the values of its inputs, and its attempts, newest first, with each attempt's state, exit code, summary and failure reason.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -256,7 +272,7 @@
 				"allow": [
 					"builds.read"
 				],
-				"description": "List the pipelines the default branch declares: their schedules (cron, UTC) and when each runs next, whether people may start them, their environment, and how the last start went.",
+				"description": "List the pipelines the default branch declares: their schedules (cron, UTC) and when each runs next, whether people may start them and with which inputs, their environment, and how the last start went.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -283,7 +299,7 @@
 				"allow": [
 					"builds.run"
 				],
-				"description": "Start a pipeline on the default branch, at the commit it has now. Only one that `pipelines` lists as manual. `pipelines` then shows its run, or why there is none.",
+				"description": "Start a pipeline on the default branch, at the commit it has now. Only one that `pipelines` lists as manual. `inputs` gives values, by name, for the inputs that `pipelines` lists; the others get their defaults. Everybody who may see builds sees them, so never pass a secret. `pipelines` then shows its run, or why there is none.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -297,6 +313,14 @@
 							"type": "string",
 							"minLength": 1,
 							"maxLength": 128
+						},
+						"inputs": {
+							"type": "object",
+							"maxProperties": 64,
+							"additionalProperties": {
+								"type": "string",
+								"maxLength": 1024
+							}
 						}
 					},
 					"required": [
@@ -331,10 +355,9 @@
 				"allow": [
 					"builds.run"
 				],
-				"description": "Start a pipeline on the default branch, if its `when` has `manual`.",
+				"description": "Start a pipeline on the default branch, if its `when` has `manual`. From the form of one with inputs, `fields` names them and `input_<place>` has the value of each.",
 				"input": {
 					"type": "object",
-					"additionalProperties": false,
 					"properties": {
 						"project": {
 							"type": "string",
@@ -345,6 +368,13 @@
 							"type": "string",
 							"minLength": 1,
 							"maxLength": 128
+						},
+						"fields": {
+							"type": "array",
+							"maxItems": 64,
+							"items": {
+								"type": "string"
+							}
 						}
 					},
 					"required": [

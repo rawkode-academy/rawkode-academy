@@ -462,7 +462,7 @@ pub fn shown_properties(stored: &Map<String, Value>, defs: &[PropertyDef]) -> Ma
 }
 
 /// A checked `create` input.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NewIssue {
 	pub title: String,
 	pub body: String,
@@ -477,6 +477,14 @@ pub struct Change {
 	pub properties: Map<String, Value>,
 	pub state: Option<State>,
 	pub expected_version: Option<u32>,
+}
+
+/// The change that opens or closes an issue.
+pub fn state_change(state: State) -> Change {
+	Change {
+		state: Some(state),
+		..Change::default()
+	}
 }
 
 fn title_of(value: &Value) -> Result<String, Error> {
@@ -737,10 +745,19 @@ pub fn author_of(actor: Option<&Actor>) -> Result<Author, Error> {
 	})
 }
 
+/// How an author is shown who is not a person of this forge: one from another forge, or Cuenv
+/// Build for the issue of a failing schedule.
+fn author_name(a: &Author) -> Option<String> {
+	crate::import::imported_name(a).or_else(|| crate::schedules::reporter_name(a))
+}
+
 fn author_json(a: &Author) -> Value {
 	let mut v = json!({ "kind": a.kind, "id": a.id });
 	if let Some(user) = &a.on_behalf_of {
 		v["onBehalfOf"] = json!(user);
+	}
+	if let Some(name) = author_name(a) {
+		v["name"] = json!(name);
 	}
 	v
 }
@@ -834,7 +851,7 @@ fn person_node(id: &str) -> ui::Node {
 /// The author: the person, or an agent as the person it acts for, marked
 /// `(agent)`.
 fn author_node(a: &Author) -> ui::Node {
-	if let Some(name) = crate::import::imported_name(a) {
+	if let Some(name) = author_name(a) {
 		return ui::text(name);
 	}
 	match (a.kind.as_str(), &a.on_behalf_of) {
@@ -1130,7 +1147,7 @@ pub fn new_doc(defs: &[PropertyDef], access: Access, in_dialog: bool) -> Value {
 /// it acts for), and words to add after the verb, such as `(agent)`. An author stored before
 /// authors were people has no person; their id is named in the words instead.
 fn timeline_actor(a: &Author) -> (Option<String>, String) {
-	if let Some(name) = crate::import::imported_name(a) {
+	if let Some(name) = author_name(a) {
 		return (None, format!(" by {name}"));
 	}
 	match (a.kind.as_str(), &a.on_behalf_of) {

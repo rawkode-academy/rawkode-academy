@@ -1,12 +1,15 @@
 //! Cuenv Build starts a pipeline on the default branch when its schedule comes round, once even
 //! though it is installed on the project and on the repository, and when a person asks for one
-//! that they may start. A push starts neither.
+//! that they may start. A push starts neither. A person sets the inputs that a pipeline declares, and
+//! a schedule that fails gets an issue.
 //!
-//! Needs `RIVET_ENGINE_BINARY_PATH`, `TARTAN_CUENV_BUILD_PACKAGE`, `TARTAN_MODULE_SOURCE` and
+//! Needs `RIVET_ENGINE_BINARY_PATH`, `TARTAN_CUENV_BUILD_PACKAGE`, `TARTAN_ISSUES_PACKAGE`,
+//! `TARTAN_MODULE_SOURCE` and
 //! `CUE_BIN` (see `scripts/e2e.sh`).
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,14 +17,16 @@ use common::{Forge, package};
 use serde_json::{Value, json};
 use tartan_config::deployment::Readers;
 use tartan_forge::ci::registry::{identity_secret, result_secret};
-use tartan_forge::ci::{FakeRunnerBackend, FakeScript};
+use tartan_forge::ci::{CreateInstanceRequest, FakeRunnerBackend, FakeScript};
 use tartan_forge::{
     CiRunSummary, IdentifyAttempt, IdentifyAttemptReply, ListCiRuns, ReconcileCi,
-    RecordRunnerEvents, RunOrigin, ci_ledger_handle,
+    RecordRunnerEvents, RerunCiRun, RunOrigin, ci_ledger_handle,
 };
 
 const EXTENSION: &str = "cuenv-build.tartan.rawkode.academy";
+const ISSUES: &str = "issues.tartan.rawkode.academy";
 const REPO: &str = "acme/mono";
+const ALERTS: &str = "acme/alerts";
 const MODULE: &str = "module: \"example.com/mono\"\nlanguage: version: \"v0.14.1\"\n";
 
 const PIPELINES: &str = r#"package cuenv
@@ -37,13 +42,142 @@ ci: {
 }
 "#;
 
+const WITH_INPUTS: &str = r#"package cuenv
+
+name: "web"
+ci: {
+	providers: ["tartan"]
+	pipelines: {
+		nightly: when: scheduled: "* * * * *"
+		release: when: {
+			branch: "main"
+			manual: {
+				track: {
+					description: "Google Play track"
+					type:        "choice"
+					options: ["internal", "beta"]
+					default: "internal"
+				}
+				"dry-run": type: "boolean"
+			}
+		}
+		announce: when: manual: to: required: true
+		deploy: when: manual: target: type: "environment"
+	}
+}
+"#;
+
 struct World {
     forge: Forge,
     runner: Arc<FakeRunnerBackend>,
     repo_id: String,
+    repo: &'static str,
 }
 
 impl World {
+    /// A forge with Cuenv Build published and an empty repository, and Cuenv Build's version.
+    async fn start() -> (World, String) {
+        let runner = Arc::new(FakeRunnerBackend::new());
+        runner.set_default_script(FakeScript::Hanging);
+        let forge = Forge::start_with_runner("schedules", runner.clone()).await;
+        let build = package("TARTAN_CUENV_BUILD_PACKAGE");
+        let version = build.manifest.version.clone();
+        forge.publish(&build, &build.manifest.raw).await;
+        forge
+            .ok("/-/api/tree", json!({"kind": "group", "slug": "acme"}))
+            .await;
+        let repo = forge
+            .ok("/-/api/tree/acme", json!({"kind": "repo", "slug": "mono"}))
+            .await;
+        let world = World {
+            repo_id: repo["id"].as_str().expect("id").to_owned(),
+            runner,
+            forge,
+            repo: REPO,
+        };
+        (world, version)
+    }
+
+    /// The same forge, now with the new empty repository `repo` of the group.
+    async fn in_new_repo(self, repo: &'static str) -> World {
+        let slug = repo.rsplit('/').next().expect("a slug");
+        let made = self
+            .forge
+            .ok("/-/api/tree/acme", json!({"kind": "repo", "slug": slug}))
+            .await;
+        World {
+            repo_id: made["id"].as_str().expect("id").to_owned(),
+            repo,
+            ..self
+        }
+    }
+
+    /// The first attempt of `run`, as the runner was asked for it.
+    fn request(&self, run: &CiRunSummary) -> CreateInstanceRequest {
+        self.runner
+            .create_calls()
+            .into_iter()
+            .find(|request| request.run_id == run.run_id)
+            .expect("the run started")
+    }
+
+    /// Ends the attempt of `run` that is under way.
+    fn end(&self, run: &str, script: FakeScript) {
+        let request = self
+            .runner
+            .create_calls()
+            .into_iter()
+            .rfind(|request| request.run_id == run)
+            .expect("the run started");
+        assert!(self.runner.complete_attempt(&request.attempt_id, script));
+    }
+
+    /// Waits until `run` is in `state` in its attempt `number`.
+    async fn until(&self, run: &str, number: u32, state: &str) {
+        let start = Instant::now();
+        loop {
+            let runs = self.runs().await;
+            let found = runs.iter().find(|item| item.run_id == run);
+            if found.is_some_and(|run| run.latest_attempt == number && run.state == state) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(45), "{found:#?}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Runs `run` again as attempt `number` and ends that with `script`, in `state`.
+    async fn again(&self, run: &str, number: u32, script: FakeScript, state: &str) {
+        ci_ledger_handle(&self.forge.client, &self.repo_id, None)
+            .expect("ledger")
+            .send(RerunCiRun {
+                run_id: run.to_owned(),
+                requested_by: "acct_owner".into(),
+            })
+            .await
+            .expect("runs again");
+        self.until(run, number, "running").await;
+        self.end(run, script);
+        self.until(run, number, state).await;
+    }
+
+    /// Every issue, newest first, once there are `count` and `done` holds for the newest.
+    async fn issues(&self, count: usize, done: impl Fn(&Value) -> bool) -> Vec<Value> {
+        let list = format!("/-/api/tree/{}/-/extensions/{ISSUES}/tools/list", self.repo);
+        let start = Instant::now();
+        loop {
+            let (status, listed) = self.forge.post(&list, json!({"state": "all"})).await;
+            let issues = listed["issues"].as_array().cloned().unwrap_or_default();
+            if issues.len() == count && issues.first().is_some_and(&done) {
+                return issues;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(45),
+                "{status} {listed:#}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
     async fn runs(&self) -> Vec<CiRunSummary> {
         let ledger = ci_ledger_handle(&self.forge.client, &self.repo_id, None).expect("ledger");
         ledger
@@ -156,7 +290,10 @@ impl World {
     async fn tool(&self, tool: &str, args: Value) -> (u16, Value) {
         self.forge
             .post(
-                &format!("/-/api/tree/{REPO}/-/extensions/{EXTENSION}/tools/{tool}"),
+                &format!(
+                    "/-/api/tree/{}/-/extensions/{EXTENSION}/tools/{tool}",
+                    self.repo
+                ),
                 args,
             )
             .await
@@ -182,7 +319,10 @@ impl World {
                 .status()
                 .as_u16()
         };
-        for node in [format!("{REPO}/-"), format!("{REPO}/-/projects/web")] {
+        for node in [
+            format!("{}/-", self.repo),
+            format!("{}/-/projects/web", self.repo),
+        ] {
             let base = format!("/-/api/tree/{node}/extensions/{EXTENSION}");
             let pages = [
                 ("builds", json!({})),
@@ -233,25 +373,9 @@ impl World {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs TARTAN_CUENV_BUILD_PACKAGE, the module source and a Rivet engine; run scripts/e2e.sh"]
+#[ignore = "needs TARTAN_CUENV_BUILD_PACKAGE, TARTAN_ISSUES_PACKAGE, the module source and a Rivet engine; run scripts/e2e.sh"]
 async fn a_pipeline_starts_on_its_schedule_or_when_asked() {
-    let runner = Arc::new(FakeRunnerBackend::new());
-    runner.set_default_script(FakeScript::Hanging);
-    let forge = Forge::start_with_runner("schedules", runner.clone()).await;
-    let build = package("TARTAN_CUENV_BUILD_PACKAGE");
-    let version = build.manifest.version.clone();
-    forge.publish(&build, &build.manifest.raw).await;
-    forge
-        .ok("/-/api/tree", json!({"kind": "group", "slug": "acme"}))
-        .await;
-    let repo = forge
-        .ok("/-/api/tree/acme", json!({"kind": "repo", "slug": "mono"}))
-        .await;
-    let world = World {
-        repo_id: repo["id"].as_str().expect("id").to_owned(),
-        runner,
-        forge,
-    };
+    let (world, version) = World::start().await;
     let installed = format!(
         "package tartan\n\nlet build = extensions.\"{EXTENSION}\"\n\nextensions: \"{EXTENSION}\": {{\n\tversion: \"{version}\"\n\tsettings: {{}}\n}}\n\nprojects: extensions: \"{EXTENSION}\": build\n"
     );
@@ -373,5 +497,171 @@ async fn a_pipeline_starts_on_its_schedule_or_when_asked() {
             found["manual"] == true && found["next_ms"].is_null()
         })
         .await;
+
+    let world = world.in_new_repo(ALERTS).await;
+    inputs_and_failing_schedules(&world, &version).await;
     world.forge.stop().await;
+}
+
+/// A start takes the inputs its pipeline declares, a push gets their defaults, and Issues keeps one
+/// issue for a schedule that fails.
+async fn inputs_and_failing_schedules(world: &World, version: &str) {
+    let issues = package("TARTAN_ISSUES_PACKAGE");
+    world.forge.publish(&issues, &issues.manifest.raw).await;
+    let installed = format!(
+        "package tartan\n\nextensions: {{\n\t\"{EXTENSION}\": {{\n\t\tversion: \"{version}\"\n\t\tsettings: scheduleIssues: true\n\t}}\n\t\"{ISSUES}\": {{\n\t\tversion: \"{}\"\n\t\tsettings: {{}}\n\t}}\n}}\n",
+        issues.manifest.version
+    );
+    // The second push starts what the first one declared.
+    let mut sha = String::new();
+    for _ in 0..2 {
+        sha = world
+            .forge
+            .push_files(
+                ALERTS,
+                &[
+                    ("cue.mod/module.cue", MODULE),
+                    ("web/env.cue", WITH_INPUTS),
+                    ("tartan.cue", &installed),
+                ],
+            )
+            .await;
+        world
+            .forge
+            .git
+            .mains
+            .lock()
+            .expect("never poisoned")
+            .insert(ALERTS.into(), sha.clone());
+        world
+            .forge
+            .until_installed(
+                ALERTS,
+                &[
+                    &format!("{EXTENSION}@{version}"),
+                    &format!("{ISSUES}@{}", issues.manifest.version),
+                ],
+            )
+            .await;
+        world.pipeline("release", |_| true).await;
+    }
+
+    // A push gets the defaults.
+    let pushed = world.started("release", &sha).await;
+    let track = |value: &str| BTreeMap::from([("track".to_owned(), value.to_owned())]);
+    assert_eq!(pushed[0].inputs, track("internal"));
+    assert_eq!(world.request(&pushed[0]).inputs, track("internal"));
+
+    // The page and the tool say what each pipeline takes.
+    let release = world.pipeline("release", |_| true).await;
+    assert_eq!(release["inputs"][0]["name"], "track", "{release:#}");
+    assert_eq!(release["inputs"][0]["default"], "internal");
+    let deploy = world.pipeline("deploy", |_| true).await;
+    assert!(
+        deploy["inputs_problem"]
+            .as_str()
+            .is_some_and(|problem| problem.contains("environment")),
+        "{deploy:#}"
+    );
+    let render = format!("/-/api/tree/{ALERTS}/-/extensions/{EXTENSION}/render/run");
+    let form = world
+        .forge
+        .ok(&render, json!({"route": "pipelines/web/release"}))
+        .await;
+    assert!(form.to_string().contains("Google Play track"), "{form:#}");
+
+    // What the declaration doesn't allow is refused with the input's name.
+    for (pipeline, inputs, named) in [
+        ("release", json!({"track": "internal; rm -rf /"}), "track"),
+        ("release", json!({"trak": "beta"}), "trak"),
+        ("release", json!({"dry-run": "maybe"}), "dry-run"),
+        ("announce", json!({}), "to"),
+        ("deploy", json!({}), "target"),
+    ] {
+        let (status, body) = world
+            .tool(
+                "start",
+                json!({"project": "web", "pipeline": pipeline, "inputs": inputs}),
+            )
+            .await;
+        assert_eq!(status, 400, "{pipeline} {inputs}: {body}");
+        assert!(body.to_string().contains(named), "{pipeline}: {body}");
+    }
+
+    // The form's fields, as the web sends them.
+    let start = format!("/-/api/tree/{ALERTS}/-/extensions/{EXTENSION}/actions/start");
+    world
+        .forge
+        .ok(
+            &start,
+            json!({"payload": {
+                "project": "web", "pipeline": "release", "fields": ["dry-run", "track"],
+                "input_0": true, "input_1": "beta",
+            }}),
+        )
+        .await;
+    let release = world
+        .pipeline("release", |found| found["last_start"]["run_id"].is_string())
+        .await;
+    let run_id = release["last_start"]["run_id"].as_str().expect("a run");
+    world.until(run_id, 1, "running").await;
+    let runs = world.runs().await;
+    let chosen = runs.iter().find(|run| run.run_id == run_id).expect("it");
+    let mut inputs = track("beta");
+    inputs.insert("dry-run".into(), "true".into());
+    assert_eq!(chosen.inputs, inputs);
+    assert_eq!(world.request(chosen).inputs, inputs);
+    let (_, shown) = world.tool("get", json!({"run_id": run_id})).await;
+    assert_eq!(shown["build"]["run"]["inputs"]["track"], "beta");
+
+    // Running it again uses the same values.
+    let failure = || FakeScript::TaskFailure {
+        exit_code: 1,
+        report_bytes: None,
+    };
+    world.end(run_id, failure());
+    world.until(run_id, 1, "failed").await;
+    world.again(run_id, 2, failure(), "failed").await;
+    let again = world.runner.create_calls();
+    let again = again.iter().rfind(|request| request.run_id == run_id);
+    assert_eq!(again.expect("it ran again").inputs, inputs);
+
+    // A schedule that fails gets an issue; the person's failed run above got none.
+    let nightly = world.started("nightly", &sha).await;
+    let nightly = &nightly.last().expect("a run").run_id;
+    world.end(nightly, failure());
+    let open = world.issues(1, |issue| issue["state"] == "open").await;
+    assert_eq!(open[0]["author"]["name"], "Cuenv Build", "{open:#?}");
+    assert_eq!(
+        open[0]["title"],
+        "Scheduled pipeline web / nightly is failing"
+    );
+    let number = open[0]["number"].clone();
+    let get = format!("/-/api/tree/{ALERTS}/-/extensions/{ISSUES}/tools/get");
+    let issue = world.forge.ok(&get, json!({"number": number})).await;
+    assert!(
+        issue["issue"]["body"]
+            .as_str()
+            .is_some_and(|body| body.contains(&format!("/{ALERTS}/-/x/{EXTENSION}/{nightly}"))),
+        "{issue:#}"
+    );
+
+    // Failing again adds nothing within the day, and passing closes it.
+    world.again(nightly, 2, failure(), "failed").await;
+    world
+        .again(nightly, 3, FakeScript::default(), "passed")
+        .await;
+    world.issues(1, |issue| issue["state"] == "closed").await;
+    let issue = world.forge.ok(&get, json!({"number": number})).await;
+    let comments = issue["comments"].as_array().expect("comments");
+    assert_eq!(comments.len(), 1, "{issue:#}");
+    assert!(
+        comments[0]["body"]
+            .as_str()
+            .is_some_and(|body| body.contains("passed on"))
+    );
+
+    // The next failure is a new issue.
+    world.again(nightly, 4, failure(), "failed").await;
+    world.issues(2, |issue| issue["state"] == "open").await;
 }

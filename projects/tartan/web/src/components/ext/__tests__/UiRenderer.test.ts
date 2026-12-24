@@ -225,6 +225,19 @@ describe("display", () => {
 		expect(chips[2]!.attributes("data-hue")).toBe("neutral");
 	});
 
+	test.each(["list", "table"] as const)("a %s query shows an author who isn't a person by its name", async (layout) => {
+		const author = { kind: "ext", id: "cuenv-build.tartan.rawkode.academy", name: "Cuenv Build" };
+		const tool = async () => ({ issues: [{ number: 8, title: "nightly keeps failing", author }] });
+		const columns = [
+			{ key: "title", title: "Title" },
+			{ key: "author", title: "Author", kind: "person" as const },
+		];
+		const w = renderDoc({ t: "query", tool: "list", items: "issues", layout, columns }, fakeContext({ tool: tool as never }));
+		await flushPromises();
+		expect(w.text()).toContain("Cuenv Build");
+		expect(w.text()).not.toContain(author.id);
+	});
+
 	test("a button the caller may not run is hidden", () => {
 		const w = renderDoc({ t: "button", text: "Ping", action }, fakeContext({ may: () => false }));
 		expect(w.find("button").exists()).toBe(false);

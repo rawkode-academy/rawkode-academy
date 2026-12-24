@@ -18,7 +18,7 @@ Checks are **strictly advisory** (`advisory: true`). Native CI itself never bloc
 - **Explicit base semantics**: every run records full lowercase `head_sha` and **mutually exclusive** `base_sha` or `no_base_reason` (never both, never neither).
 - **Branches are compared with `main`**: a push to a branch uses the tip of `main` as its base, whether the branch is new or not, so a check covers the whole branch and not only its last push. A push to `main` or a tag uses the last commit of that ref that passed the pipeline, and runs everything if none has, so work that failed or was replaced in the queue is never skipped.
 - **Commits from other repositories wait for approval**: a [pull request from a fork](/pulls/#propose-a-branch-of-another-repository) starts nothing until somebody with `builds.run` approves its commit. That moves `refs/pulls/<number>/checks`, the only ref under `refs/pulls/` that CI follows. It is compared with `main` like a branch, its runs have the trust tier `untrusted`, and their images are never promoted. A branch pushed by somebody without the [`builds.trusted`](/access/#what-ci-does-with-their-branches) permission runs without approval, but in the same tier, until the branch is deleted.
-- **Outdated runs stop**: deleting a branch cancels its queued and running runs. A new push to a branch replaces its queued runs and cancels the running one. A run of `main` that has started always finishes.
+- **Outdated runs stop**: deleting a branch cancels its queued and running runs. A new push to a branch replaces its queued runs and cancels the running one. A run of `main` that has started always finishes, and a push never replaces a queued run that a person started.
 - **Idempotent ingestion and out-of-order safety**: push and manual runs deduplicate on `dedupe_key`. Older push sequence numbers (`host_seq <= ci_checks.head_seq`) never regress `ci_checks` or overwrite newer checks.
 - **Dropped-wake recovery**: `Repo` wakes `CiLedger` fire-and-forget after recording ref events; `CiLedger` also reconciles against `Repo`'s event log from `last_repo_event_seq` so dropped wakes recover automatically.
 - **Persist-before-create**: before invoking a runner backend's `create`, `CiLedger` commits `state = 'dispatching'`, `attempt_id`, `lease_token`, and `lease_expires_at_ms`. On crash or ambiguous create recovery, reconciliation always calls `find_by_attempt(attempt_id)` before retrying or failing.
@@ -195,6 +195,8 @@ pipelines: {
 	release: when: manual: true
 }
 ```
+
+`manual` can also declare [inputs](/cuenv-build/#inputs), which the run gets as `TARTAN_INPUT_<NAME>`. A rerun gets the same values.
 
 A pipeline that names an `environment` also needs an extension that decides about it. See [Environments](/environments/).
 

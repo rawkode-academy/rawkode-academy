@@ -4,16 +4,18 @@
 //! One timer covers every schedule and is set for the first that is due. A time that passed while
 //! nothing ran starts its pipeline once, late.
 
-use tartan_ext::builds::{self, Pipeline, StartRequest};
+use tartan_ext::builds::{self, Pipeline, PipelineInputs, StartRequest};
 use tartan_ext::serde_json::{self, Value, json};
 use tartan_ext::sql::{self, Row, params};
 use tartan_ext::ui::{self, Tone};
 use tartan_ext::{Error, Event, SlotContext, context, effects, host, may, parse_json};
 
-use crate::{cron, installed_project};
+use crate::{cron, failures, form, installed_project, segment};
 
 /// The timer for the schedules.
 pub const TIMER: &str = "schedules";
+/// Where the Pipelines page is, below this extension's own.
+pub const ROUTE: &str = "pipelines";
 /// How long a schedule may be overdue before a new timer is set for it.
 const LATE_MS: i64 = 10 * 60 * 1000;
 
@@ -105,6 +107,7 @@ pub fn on_timer() -> Result<(), Error> {
             project,
             pipeline,
             by: None,
+            inputs: &[],
             at_ms: due,
         })?;
     }
@@ -123,16 +126,26 @@ struct Start<'a> {
     project: &'a str,
     pipeline: &'a str,
     by: Option<&'a str>,
+    /// What the person chose.
+    inputs: &'a [(String, String)],
     at_ms: i64,
 }
 
 fn start(start: &Start<'_>) -> Result<(), Error> {
-    let job = format!("{}/{}@{}", start.project, start.pipeline, start.at_ms);
-    builds::start(&StartRequest {
+    let mut job = format!("{}/{}@{}", start.project, start.pipeline, start.at_ms);
+    if start.by.is_some() {
+        // Two people who start it at the same moment each get their own run.
+        job.push_str(&format!("-{}", host::ulid()));
+    }
+    let request = StartRequest {
         job: job.clone(),
         project: start.project.to_owned(),
         pipeline: start.pipeline.to_owned(),
-    })?;
+    };
+    match start.by {
+        Some(_) => builds::start_with(&request, start.inputs)?,
+        None => builds::start(&request)?,
+    }
     sql::execute(
         "INSERT INTO starts (project, pipeline, job, started_by, at_ms) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT (project, pipeline) DO UPDATE SET job = excluded.job,
@@ -166,6 +179,7 @@ pub fn start_for(ctx: &SlotContext, args: &Value) -> Result<(String, String), Er
         project,
         pipeline,
         by: Some(account),
+        inputs: &form::given(args)?,
         at_ms: now_ms(),
     })?;
     Ok((found.project, found.name))
@@ -182,18 +196,31 @@ pub fn on_started(event: &Event) -> Result<(), Error> {
             data["job"].as_str()
         ],
     )?;
+    if data["ok"] == false {
+        failures::not_started(data["job"].as_str().unwrap_or_default())?;
+    }
     Ok(())
 }
 
 /// One pipeline as the page and the tool show it.
 struct Listed {
     pipeline: Pipeline,
+    /// What people may set, if it declares something.
+    inputs: Option<PipelineInputs>,
     next_ms: Option<i64>,
     problem: Option<String>,
     last: Option<Row>,
 }
 
+/// What people may set when they start `pipeline` of `project`, if it declares something.
+fn inputs_of(all: &[PipelineInputs], project: &str, pipeline: &str) -> Option<PipelineInputs> {
+    all.iter()
+        .find(|declared| declared.project == project && declared.pipeline == pipeline)
+        .cloned()
+}
+
 fn listed() -> Result<Vec<Listed>, Error> {
+    let inputs = builds::inputs()?;
     builds::pipelines()?
         .into_iter()
         .map(|pipeline| {
@@ -211,6 +238,7 @@ fn listed() -> Result<Vec<Listed>, Error> {
                 next_ms: schedule.as_ref().and_then(|row| row.int("next_ms")),
                 problem: schedule.and_then(|row| row.text("problem").map(str::to_owned)),
                 last,
+                inputs: inputs_of(&inputs, &pipeline.project, &pipeline.name),
                 pipeline,
             })
         })
@@ -227,6 +255,8 @@ pub fn list() -> Result<Value, Error> {
                 "pipeline": item.pipeline.name,
                 "schedules": item.pipeline.schedules,
                 "manual": item.pipeline.manual,
+                "inputs": item.inputs.as_ref().map(form::json).unwrap_or_else(|| json!([])),
+                "inputs_problem": item.inputs.as_ref().and_then(|declared| declared.problem.as_deref()),
                 "environment": item.pipeline.environment,
                 "next_ms": item.next_ms,
                 "problem": item.problem,
@@ -291,8 +321,22 @@ pub fn page(ctx: &SlotContext) -> Result<Value, Error> {
                 (None, None) if schedules.is_empty() => ui::text(""),
                 (None, None) => ui::text_toned(schedules.join(", "), Tone::Muted),
             };
-            let run = if *manual && may_run {
-                ui::button(
+            let run = match &item.inputs {
+                Some(PipelineInputs {
+                    problem: Some(problem),
+                    ..
+                }) => ui::text_toned(format!("Can't be started by hand: {problem}"), Tone::Danger),
+                _ if !*manual || !may_run => ui::text(""),
+                Some(declared) if !declared.inputs.is_empty() => ui::in_dialog(
+                    ui::link_button(
+                        "Run",
+                        format!("{ROUTE}/{}/{}", segment(project), segment(name)),
+                        None,
+                        false,
+                    ),
+                    None,
+                ),
+                _ => ui::button(
                     "Run",
                     ui::action(
                         "start",
@@ -302,9 +346,7 @@ pub fn page(ctx: &SlotContext) -> Result<Value, Error> {
                         )),
                     ),
                     None,
-                )
-            } else {
-                ui::text("")
+                ),
             };
             vec![
                 ui::text(format!("{project} / {name}")),
@@ -320,4 +362,44 @@ pub fn page(ctx: &SlotContext) -> Result<Value, Error> {
         rows,
     ));
     Ok(ui::stack(nodes))
+}
+
+/// The page that starts a pipeline with inputs: a field for each, with its default.
+pub fn run_page(project: &str, pipeline: &str, in_dialog: bool) -> Result<Value, Error> {
+    let name = format!("{project} / {pipeline}");
+    let declared = builds::pipelines()?
+        .iter()
+        .any(|found| found.manual && found.project == project && found.name == pipeline);
+    if !declared {
+        return Err(Error::not_found(format!("pipeline {name}")));
+    }
+    let inputs = inputs_of(&builds::inputs()?, project, pipeline);
+    let form = match &inputs {
+        Some(PipelineInputs {
+            problem: Some(problem),
+            ..
+        }) => ui::alert(
+            Tone::Danger,
+            &format!("{name} can't be started by hand"),
+            Some(ui::text(problem)),
+        ),
+        _ => form::form(
+            project,
+            pipeline,
+            inputs
+                .map(|declared| declared.inputs)
+                .unwrap_or_default()
+                .as_slice(),
+        ),
+    };
+    if in_dialog {
+        return Ok(form);
+    }
+    let mut back = ui::link("Pipelines", ROUTE);
+    back["icon"] = json!("arrow-left");
+    Ok(ui::stack(vec![
+        ui::row(vec![back]),
+        ui::heading(&format!("Run {name}"), 2),
+        form,
+    ]))
 }

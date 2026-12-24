@@ -14,4 +14,4 @@ Property values: text as strings (`longtext` is Markdown), `date` as `YYYY-MM-DD
 
 Over MCP `project` is taken as written: it is not checked against the project graph or a project's switch.
 
-The author of an issue or a comment is the caller (for an agent, the user it acts for is recorded too).
+The author of an issue or a comment is the caller (for an agent, the user it acts for is recorded too). Issues itself opens, comments on and closes an issue for a scheduled pipeline that fails, when Cuenv Build is set to report those; its author is `{"kind": "ext", "name": "Cuenv Build"}`.

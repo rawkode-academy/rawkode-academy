@@ -11,8 +11,8 @@ import { joinPath } from "./paths.ts";
 /** The module versions the example pins. */
 export const MODULE_VERSIONS = {
 	types: "v0.2.1",
-	issues: "v0.12.0",
-	kanban: "v0.4.5",
+	issues: "v0.13.0",
+	kanban: "v0.4.6",
 } as const;
 
 /** `cue.mod/module.cue` for a repository. */

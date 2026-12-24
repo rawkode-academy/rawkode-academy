@@ -34,7 +34,10 @@ ci: {
 		deploy: environment: "production"
 		guarded: {
 			environment: "guarded"
-			when: branch: "main"
+			when: {
+				branch: "main"
+				manual: track: default: "internal"
+			}
 		}
 	}
 }
@@ -43,7 +46,7 @@ ci: {
 const RULES: &str = r#"package tartan
 
 extensions: "environments.tartan.rawkode.academy": {
-	version: "0.1.0"
+	version: "0.2.0"
 	settings: environments: {
 		production: hosts: ["api.example.com"]
 		guarded: approval: true
@@ -288,10 +291,12 @@ async fn a_run_starts_in_an_environment_only_when_it_may() {
     );
 
     // Running the earlier commit's deploy again takes it back.
+    let identity = &world.forge.identity;
+    let owner = common::account(&world.forge.base, &identity.devnet, &identity.owner).await;
     ledger
         .send(RerunCiRun {
             run_id: running.run_id.clone(),
-            requested_by: "acct_owner".into(),
+            requested_by: owner.clone(),
         })
         .await
         .expect("runs again");
@@ -303,7 +308,7 @@ async fn a_run_starts_in_an_environment_only_when_it_may() {
     world
         .listed(|listed| {
             listed["live"][0]["sha"] == ruled.as_str()
-                && listed["live"][0]["requested_by"] == "acct_owner"
+                && listed["live"][0]["requested_by"] == owner.as_str()
         })
         .await;
 
@@ -312,6 +317,19 @@ async fn a_run_starts_in_an_environment_only_when_it_may() {
         .until_held("guarded", &next, "waits for approval")
         .await;
     world.listed(|_| true).await;
+    // Whoever approves it sees the values that the run has.
+    world
+        .forge
+        .until(
+            "the run's inputs",
+            async || {
+                let tab =
+                    format!("/-/api/tree/{REPO}/-/extensions/{EXTENSION}/render/environments");
+                world.forge.ok(&tab, json!({})).await
+            },
+            |tab| tab.to_string().contains("track: internal"),
+        )
+        .await;
     let (status, body) = world.decide(&world.forge.token, "approve", &guarded).await;
     assert_eq!(status, 403, "{body}");
     let person = common::cli_session(&world.forge, &world.forge.identity.owner).await;

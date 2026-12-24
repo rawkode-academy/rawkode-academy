@@ -30,7 +30,9 @@ mod package;
 mod runtime;
 mod sql;
 
-pub use crate::bindings::builds::{Pipeline as BuildPipeline, StartRequest as BuildStart};
+pub use crate::bindings::builds::{
+    Input as BuildInput, Pipeline as BuildPipeline, PipelineInputs as BuildInputs,
+};
 pub use crate::bindings::git::{
     ApproveRequest as GitApproval, Commit as GitCommit, CommitList as GitCommitList,
     CommitQuery as GitCommitQuery, FetchRequest as GitFetch, PushMode as GitPushMode,
@@ -43,6 +45,7 @@ pub use crate::bindings::types::{
 };
 pub use crate::contributions::{Contributes, Right, SLOT_CATALOGUE};
 pub use crate::held::{FALLBACK_PERMISSION, Held};
+pub use crate::host_state::BuildStart;
 pub use crate::host_state::{CallKind, Effect};
 pub use crate::migrations::apply_migrations;
 pub use crate::package::{

@@ -7,7 +7,10 @@ use crate::branch_updates::{BranchOutcome, RefusalCode, RunStartRequest};
 use crate::clients::{ci_ledger_handle, existing_repo_handle};
 use crate::{ListProjects, ProjectInfo, ProjectQuery, StartCiReply, StartCiRun};
 use tartan_config::access::BUILDS_RUN;
-use tartan_extensions::{BuildAccess, BuildPermission, BuildPipeline, BuildStart, Manifest};
+use tartan_config::inputs::{self, PipelineInput};
+use tartan_extensions::{
+    BuildAccess, BuildInput, BuildInputs, BuildPermission, BuildPipeline, BuildStart, Manifest,
+};
 
 /// For whom a call may start a pipeline.
 pub(super) enum Starter<'a> {
@@ -31,18 +34,32 @@ struct RepoBuilds {
 #[async_trait]
 impl BuildAccess for RepoBuilds {
     async fn pipelines(&self) -> Result<Vec<BuildPipeline>> {
-        if !self.may_read {
-            bail!("the manifest does not declare permissions.builds read");
-        }
-        let repo = existing_repo_handle(&self.client, &self.repo_id)?;
-        let projects = match &self.project {
-            Some(name) => {
-                let project = ProjectQuery { name: name.clone() };
-                repo.send(project).await?.into_iter().collect()
-            }
-            None => repo.send(ListProjects {}).await?,
-        };
-        Ok(projects.into_iter().flat_map(pipelines).collect())
+        Ok(self
+            .projects()
+            .await?
+            .into_iter()
+            .flat_map(pipelines)
+            .collect())
+    }
+
+    async fn inputs(&self) -> Result<Vec<BuildInputs>> {
+        Ok(self
+            .projects()
+            .await?
+            .into_iter()
+            .flat_map(declared)
+            .collect())
+    }
+
+    async fn inputs_refusal(&self, start: &BuildStart) -> Result<Option<String>> {
+        let declared = self
+            .projects()
+            .await?
+            .into_iter()
+            .find(|project| project.name == start.project)
+            .and_then(|mut project| project.ci_inputs.remove(&start.pipeline))
+            .unwrap_or_default();
+        Ok(inputs::chosen(&declared, start.inputs.iter().cloned().collect()).err())
     }
 
     fn start_refusal(&self, project: &str) -> Option<String> {
@@ -51,6 +68,45 @@ impl BuildAccess for RepoBuilds {
             .clone()
             .or_else(|| (!reaches).then(|| "project".to_owned()))
     }
+}
+
+impl RepoBuilds {
+    /// The projects whose pipelines the installation may see.
+    async fn projects(&self) -> Result<Vec<ProjectInfo>> {
+        if !self.may_read {
+            bail!("the manifest does not declare permissions.builds read");
+        }
+        let repo = existing_repo_handle(&self.client, &self.repo_id)?;
+        Ok(match &self.project {
+            Some(name) => {
+                let project = ProjectQuery { name: name.clone() };
+                repo.send(project).await?.into_iter().collect()
+            }
+            None => repo.send(ListProjects {}).await?,
+        })
+    }
+}
+
+/// What `project`'s pipelines declare, for those that declare something.
+fn declared(project: ProjectInfo) -> Vec<BuildInputs> {
+    let input = |input: PipelineInput| BuildInput {
+        name: input.name,
+        description: input.description,
+        kind: input.kind,
+        default: input.default,
+        required: input.required,
+        options: input.options,
+    };
+    project
+        .ci_inputs
+        .into_iter()
+        .map(|(pipeline, declared)| BuildInputs {
+            project: project.name.clone(),
+            pipeline,
+            problem: inputs::problem(&declared),
+            inputs: declared.into_iter().map(input).collect(),
+        })
+        .collect()
 }
 
 fn pipelines(mut project: ProjectInfo) -> Vec<BuildPipeline> {
@@ -96,6 +152,7 @@ pub(super) fn requested_start(start: BuildStart, viewer: Option<&Caller>) -> Run
         project: start.project,
         pipeline: start.pipeline,
         principal: viewer.map(principal),
+        inputs: start.inputs.into_iter().collect(),
     }
 }
 
@@ -141,6 +198,7 @@ impl Extension {
                 project: start.project.clone(),
                 pipeline: start.pipeline.clone(),
                 principal: start.principal.clone(),
+                inputs: start.inputs.clone(),
             })
             .await?;
         Ok(match reply {

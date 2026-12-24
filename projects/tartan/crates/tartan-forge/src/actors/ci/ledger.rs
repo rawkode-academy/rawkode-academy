@@ -17,6 +17,7 @@ use rivetkit::{Handler, SqliteTransaction, action};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use tartan_config::inputs;
 use tartan_extensions::contributions::glob_matches;
 
 use crate::actors::ci::control::{AcquireCiSlot, ReleaseCiSlot, RenewCiSlot, SlotAcquireResult};
@@ -89,6 +90,8 @@ struct Pipelines {
     environments: BTreeMap<String, String>,
     /// The globs of the refs a pipeline runs for; one that is not here runs for all.
     refs: BTreeMap<String, Vec<String>>,
+    /// What each pipeline's inputs are when nobody chose any.
+    defaults: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Pipelines {
@@ -100,6 +103,11 @@ impl Pipelines {
             names,
             environments: project.ci_environments,
             refs: project.ci_refs,
+            defaults: project
+                .ci_inputs
+                .into_iter()
+                .map(|(pipeline, declared)| (pipeline, inputs::defaults(&declared)))
+                .collect(),
         }
     }
 
@@ -108,7 +116,13 @@ impl Pipelines {
             names: FALLBACK_PIPELINES.iter().map(|p| (*p).to_owned()).collect(),
             environments: BTreeMap::new(),
             refs: BTreeMap::new(),
+            defaults: BTreeMap::new(),
         }
+    }
+
+    /// The values that the inputs of `pipeline` have when nobody chose any.
+    fn defaults(&self, pipeline: &str) -> BTreeMap<String, String> {
+        self.defaults.get(pipeline).cloned().unwrap_or_default()
     }
 
     /// The pipelines a push to `ref_name` runs.
@@ -389,6 +403,9 @@ pub struct CiRunSummary {
     /// What started it, for a run that [`StartCiRun`] made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<RunOrigin>,
+    /// The values of the inputs its pipeline declares: a person's choice, or the defaults.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, String>,
 }
 
 /// What started a run of a declared pipeline on the default branch, other than a push.
@@ -593,6 +610,9 @@ pub struct StartCiRun {
     pub pipeline: String,
     /// The person who asked, or `None` for a schedule.
     pub principal: Option<String>,
+    /// What the person chose for the inputs the pipeline declares.
+    #[serde(default)]
+    pub inputs: BTreeMap<String, String>,
 }
 
 impl Action for StartCiRun {
@@ -629,6 +649,7 @@ struct NewRun {
     deadline_secs: u64,
     requested_by: Option<String>,
     origin: Option<RunOrigin>,
+    inputs: BTreeMap<String, String>,
     schedule_reconcile: bool,
 }
 
@@ -662,6 +683,9 @@ pub struct IngestRefUpdate {
     pub project_root: String,
     /// Pipeline name.
     pub pipeline_name: String,
+    /// The values of its inputs, which are the defaults.
+    #[serde(default)]
+    pub inputs: BTreeMap<String, String>,
 }
 
 impl Action for IngestRefUpdate {
@@ -1042,6 +1066,7 @@ impl Actor for CiLedger {
         add_column(ctx.sql(), "ci_attempts", "runner_log_read_at_ms", "INTEGER").await?;
         add_column(ctx.sql(), "ci_attempts", "refused_since_ms", "INTEGER").await?;
         add_column(ctx.sql(), "ci_runs", "origin", "TEXT").await?;
+        add_column(ctx.sql(), "ci_runs", "inputs", "TEXT").await?;
         for column in ["environment", "extra_hosts", "requested_by"] {
             add_column(ctx.sql(), "ci_attempts", column, "TEXT").await?;
         }
@@ -1116,6 +1141,8 @@ struct ActiveAttemptRow {
     requested_by: Option<String>,
     /// What started the run, if [`StartCiRun`] made it.
     origin: Option<RunOrigin>,
+    /// The values of the run's inputs.
+    inputs: BTreeMap<String, String>,
 }
 
 impl ActiveAttemptRow {
@@ -1347,7 +1374,7 @@ impl CiLedger {
                         base_sha, no_base_reason, project_name, project_root, pipeline_name,
                         policy_revision, runner_image, cuenv_pin, trust_tier, deadline_secs,
                         state, latest_attempt, created_at_ms, updated_at_ms, requested_by,
-                        origin
+                        origin, inputs
                  FROM ci_runs WHERE run_id = ?",
                 Some(vec![param_text(run_id)]),
             )
@@ -1446,7 +1473,7 @@ impl CiLedger {
                         r.project_name, r.project_root, r.pipeline_name,
                         r.runner_image, r.cuenv_pin, r.trust_tier, r.deadline_secs,
                         a.failure_reason, a.runner_result, a.events_seq, a.runner_log_read_at_ms,
-                        a.extra_hosts, a.requested_by, r.origin
+                        a.extra_hosts, a.requested_by, r.origin, r.inputs
                  FROM ci_attempts a
                  JOIN ci_runs r ON r.run_id = a.run_id
                  WHERE a.state = ?
@@ -1486,6 +1513,7 @@ impl CiLedger {
                     .unwrap_or_default(),
                 requested_by: optional_text(row, 24)?,
                 origin: optional_text(row, 25)?.and_then(|stored| RunOrigin::parse(&stored)),
+                inputs: stored_inputs(optional_text(row, 26)?)?,
             });
         }
         Ok(out)
@@ -1507,6 +1535,7 @@ impl CiLedger {
             deadline_secs,
             requested_by,
             origin,
+            inputs,
             schedule_reconcile,
         } = run;
         let unread = self.unread_mark(ctx, &ref_name).await?;
@@ -1598,8 +1627,8 @@ impl CiLedger {
                             head_sha, base_sha, no_base_reason, project_name, project_root,
                             pipeline_name, policy_revision, runner_image, cuenv_pin,
                             trust_tier, deadline_secs, state, latest_attempt,
-                            created_at_ms, updated_at_ms, requested_by, origin
-                         ) VALUES (?, ?, ?, 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 1, ?, ?, ?, ?)",
+                            created_at_ms, updated_at_ms, requested_by, origin, inputs
+                         ) VALUES (?, ?, ?, 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 1, ?, ?, ?, ?, ?)",
                         Some(vec![
                             param_text(run_id.as_str()),
                             param_text(repo_id.as_str()),
@@ -1621,6 +1650,7 @@ impl CiLedger {
                             param_integer(now),
                             param_optional_text(requested_by.clone()),
                             param_optional_text(origin.map(|origin| origin.as_str().to_owned())),
+                            param_optional_text(inputs_to_store(&inputs)),
                         ]),
                     )
                     .await?;
@@ -1882,12 +1912,13 @@ impl CiLedger {
                         return Ok((Self::load_run_detail_tx(&tx, &run_id).await?, true));
                     }
 
-                    // Mark older queued runs/attempts for the same check key as superseded.
+                    // Mark older queued runs/attempts for the same check key as superseded, but for
+                    // what a person started: they chose it, and may have chosen its inputs.
                     let superseded = tx
                         .execute(
                             "SELECT run_id FROM ci_runs
                              WHERE state = 'queued' AND ref_name = ? AND project_name = ?
-                               AND pipeline_name = ?",
+                               AND pipeline_name = ? AND (trigger_kind = 'push' OR origin = 'schedule')",
                             Some(vec![
                                 param_text(input.ref_name.as_str()),
                                 param_text(input.project_name.as_str()),
@@ -1904,6 +1935,7 @@ impl CiLedger {
                          WHERE state = 'queued' AND run_id IN (
                              SELECT run_id FROM ci_runs
                              WHERE ref_name = ? AND project_name = ? AND pipeline_name = ?
+                               AND (trigger_kind = 'push' OR origin = 'schedule')
                          )",
                         Some(vec![
                             param_integer(now),
@@ -1915,7 +1947,8 @@ impl CiLedger {
                     .await?;
                     tx.execute(
                         "UPDATE ci_runs SET state = 'superseded', updated_at_ms = ?
-                         WHERE state = 'queued' AND ref_name = ? AND project_name = ? AND pipeline_name = ?",
+                         WHERE state = 'queued' AND ref_name = ? AND project_name = ? AND pipeline_name = ?
+                           AND (trigger_kind = 'push' OR origin = 'schedule')",
                         Some(vec![
                             param_integer(now),
                             param_text(input.ref_name.as_str()),
@@ -1935,8 +1968,8 @@ impl CiLedger {
                             head_sha, base_sha, no_base_reason, project_name, project_root,
                             pipeline_name, policy_revision, runner_image, cuenv_pin,
                             trust_tier, deadline_secs, state, latest_attempt,
-                            created_at_ms, updated_at_ms, requested_by
-                         ) VALUES (?, ?, ?, 'push', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 1, ?, ?, NULL)",
+                            created_at_ms, updated_at_ms, requested_by, inputs
+                         ) VALUES (?, ?, ?, 'push', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 1, ?, ?, NULL, ?)",
                         Some(vec![
                             param_text(run_id.as_str()),
                             param_text(repo_id.as_str()),
@@ -1956,6 +1989,7 @@ impl CiLedger {
                             param_integer(i64::try_from(deadline_secs)?),
                             param_integer(now),
                             param_integer(now),
+                            param_optional_text(inputs_to_store(&input.inputs)),
                         ]),
                     )
                     .await?;
@@ -2373,6 +2407,7 @@ impl CiLedger {
                                     project_name: project_name.clone(),
                                     project_root: project_root.clone(),
                                     pipeline_name: pipeline_name.clone(),
+                                    inputs: pipelines.defaults(pipeline_name),
                                 },
                             )
                             .await?;
@@ -3374,6 +3409,7 @@ impl CiLedger {
             pool: self.pool(ctx),
             runner_result: attempt.runner_result.clone(),
             extra_hosts: attempt.extra_hosts.clone(),
+            inputs: attempt.inputs.clone(),
         })
     }
 
@@ -4261,6 +4297,7 @@ impl Handler<ManualDispatchCi> for CiLedger {
                     deadline_secs,
                     requested_by: Some(action.requested_by),
                     origin: None,
+                    inputs: BTreeMap::new(),
                     schedule_reconcile: action.schedule_reconcile,
                 },
             )
@@ -4289,14 +4326,26 @@ impl Handler<StartCiRun> for CiLedger {
                 Some(_) => RunOrigin::Person,
                 None => RunOrigin::Schedule,
             };
+            let refused = |reason: &str| {
+                StartCiReply::Refused(format!("{}/{} {reason}", action.project, action.pipeline))
+            };
             let project = match startable(found, &action.pipeline, origin) {
                 Ok(project) => project,
-                Err(reason) => {
-                    return Ok(StartCiReply::Refused(format!(
-                        "{}/{} {reason}",
-                        action.project, action.pipeline
-                    )));
-                }
+                Err(reason) => return Ok(refused(reason)),
+            };
+            let declared = project
+                .ci_inputs
+                .get(&action.pipeline)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let inputs = match origin {
+                RunOrigin::Person => match inputs::chosen(declared, action.inputs.clone()) {
+                    Ok(values) => values,
+                    Err(reason) => {
+                        return Ok(refused(&format!("can't be started by hand: {reason}")));
+                    }
+                },
+                RunOrigin::Schedule => inputs::defaults(declared),
             };
             let location = repo.send(RepoStatusQuery {}).await?.git_location;
             let (owner, name) = location
@@ -4325,6 +4374,7 @@ impl Handler<StartCiRun> for CiLedger {
                         deadline_secs: Self::default_deadline_secs(),
                         requested_by: action.principal,
                         origin: Some(origin),
+                        inputs,
                         schedule_reconcile: true,
                     },
                 )
@@ -4573,7 +4623,7 @@ impl Handler<ListCiRuns> for CiLedger {
                             base_sha, no_base_reason, project_name, project_root, pipeline_name,
                             policy_revision, runner_image, cuenv_pin, trust_tier, deadline_secs,
                             state, latest_attempt, created_at_ms, updated_at_ms, requested_by,
-                            origin
+                            origin, inputs
                      FROM ci_runs
                      WHERE (? IS NULL OR ref_name = ?)
                        AND (? IS NULL OR project_name = ?)
@@ -5160,6 +5210,18 @@ fn is_zero_sha(sha: &str) -> bool {
     !sha.is_empty() && sha.bytes().all(|b| b == b'0')
 }
 
+/// The values of a run's inputs as its row holds them, or `None` when it has none.
+fn inputs_to_store(inputs: &BTreeMap<String, String>) -> Option<String> {
+    (!inputs.is_empty()).then(|| json!(inputs).to_string())
+}
+
+fn stored_inputs(stored: Option<String>) -> Result<BTreeMap<String, String>> {
+    Ok(stored
+        .map(|inputs| serde_json::from_str(&inputs))
+        .transpose()?
+        .unwrap_or_default())
+}
+
 fn row_to_run_summary(row: &[rivetkit::ColumnValue]) -> Result<CiRunSummary> {
     Ok(CiRunSummary {
         run_id: text(row, 0)?,
@@ -5185,6 +5247,7 @@ fn row_to_run_summary(row: &[rivetkit::ColumnValue]) -> Result<CiRunSummary> {
         updated_at_ms: integer(row, 20)?,
         requested_by: optional_text(row, 21)?,
         origin: optional_text(row, 22)?.and_then(|stored| RunOrigin::parse(&stored)),
+        inputs: stored_inputs(optional_text(row, 23)?)?,
     })
 }
 
@@ -5290,6 +5353,7 @@ mod tests {
     fn a_push_runs_the_pipelines_its_ref_triggers() {
         let pipelines = Pipelines {
             environments: BTreeMap::new(),
+            defaults: BTreeMap::new(),
             names: vec!["image".into(), "release".into(), "test".into()],
             refs: BTreeMap::from([
                 ("image".into(), vec!["refs/heads/main".into()]),

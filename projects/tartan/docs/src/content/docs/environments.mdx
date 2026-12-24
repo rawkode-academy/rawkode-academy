@@ -26,7 +26,7 @@ Then add the rules to the repository's own `tartan.cue`. They cover every projec
 package tartan
 
 extensions: "environments.tartan.rawkode.academy": {
-	version: "0.1.0"
+	version: "0.2.0"
 	settings: environments: {
 		production: hosts: ["api.cloudflare.com"]
 		infrastructure: approval: true
@@ -49,7 +49,7 @@ Both the rules and the pipeline's `environment` are read from the default branch
 - **It waits**, and its build says why, while it needs an approval or while an earlier run of the same pipeline is still in the environment. Two deploys of one pipeline never overlap, so an older commit can't land on top of a newer one. The forge asks again at least every 30 seconds.
 - **It is cancelled** when its branch may not use the environment, when `tartan.cue` doesn't have the environment, or when somebody rejects it.
 
-A newer push to the same branch replaces a run that still waits.
+A newer push to the same branch replaces a run that still waits, unless a person started that one.
 
 Without this extension, or while it can't answer, a pipeline that names an environment waits. It never starts by default. A dispatch through the [HTTP API](/ci/#http-api) can't use an environment, because it names its own ref and commit. A schedule or a [manual start](/cuenv-build/#schedules-and-manual-starts) can: it runs what the default branch has.
 
@@ -57,7 +57,7 @@ Without this extension, or while it can't answer, a pipeline that names an envir
 
 Each environment shows its rules, the runs that wait, what is live (the last run of each pipeline that passed) and its history, with who approved or repeated each run.
 
-People with write access, or the `environments.approve` [permission](/access/), see **Approve** and **Reject** on a run that waits for approval. Only a signed-in person can decide. An access token or an agent can't, even one with every right.
+People with write access, or the `environments.approve` [permission](/access/), see **Approve** and **Reject** on a run that waits for approval, beside the [inputs](/cuenv-build/#inputs) it has. Only a signed-in person can decide. An access token or an agent can't, even one with every right.
 
 The `list` tool answers the same to people and agents with `builds.read`.
 

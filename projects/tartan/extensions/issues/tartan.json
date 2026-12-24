@@ -3,7 +3,7 @@
 	"id": "issues.tartan.rawkode.academy",
 	"name": "Issues",
 	"description": "Per-repository issues and comments with typed properties (tartan.rawkode.academy/types), optionally filed against a project; every write emits the issue as x.issues.tartan.rawkode.academy.issue.created or .updated, so other extensions can build on them",
-	"version": "0.12.0",
+	"version": "0.13.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"storage": {
@@ -14,9 +14,15 @@
 			"migrations/0003_fields.sql",
 			"migrations/0004_properties.sql",
 			"migrations/0005_comments.sql",
-			"migrations/0006_moves.sql"
+			"migrations/0006_moves.sql",
+			"migrations/0007_schedules.sql"
 		]
 	},
+	"subscribe": [
+		{
+			"event": "x.cuenv-build.tartan.rawkode.academy.schedule.*"
+		}
+	],
 	"permissions": {},
 	"access": {
 		"manage": {
@@ -285,6 +291,10 @@
 											},
 											"onBehalfOf": {
 												"type": "string"
+											},
+											"name": {
+												"type": "string",
+												"description": "How to show an author who is not a person of this forge"
 											}
 										}
 									},
@@ -480,6 +490,10 @@
 										},
 										"onBehalfOf": {
 											"type": "string"
+										},
+										"name": {
+											"type": "string",
+											"description": "How to show an author who is not a person of this forge"
 										}
 									}
 								},
@@ -556,6 +570,10 @@
 											},
 											"onBehalfOf": {
 												"type": "string"
+											},
+											"name": {
+												"type": "string",
+												"description": "How to show an author who is not a person of this forge"
 											}
 										}
 									},
@@ -672,6 +690,10 @@
 										},
 										"onBehalfOf": {
 											"type": "string"
+										},
+										"name": {
+											"type": "string",
+											"description": "How to show an author who is not a person of this forge"
 										}
 									}
 								},
@@ -799,6 +821,10 @@
 										},
 										"onBehalfOf": {
 											"type": "string"
+										},
+										"name": {
+											"type": "string",
+											"description": "How to show an author who is not a person of this forge"
 										}
 									}
 								},
@@ -926,6 +952,10 @@
 										},
 										"onBehalfOf": {
 											"type": "string"
+										},
+										"name": {
+											"type": "string",
+											"description": "How to show an author who is not a person of this forge"
 										}
 									}
 								},
@@ -1087,6 +1117,10 @@
 										},
 										"onBehalfOf": {
 											"type": "string"
+										},
+										"name": {
+											"type": "string",
+											"description": "How to show an author who is not a person of this forge"
 										}
 									}
 								},
@@ -1203,6 +1237,10 @@
 										},
 										"onBehalfOf": {
 											"type": "string"
+										},
+										"name": {
+											"type": "string",
+											"description": "How to show an author who is not a person of this forge"
 										}
 									}
 								},
@@ -1579,6 +1617,10 @@
 										},
 										"onBehalfOf": {
 											"type": "string"
+										},
+										"name": {
+											"type": "string",
+											"description": "How to show an author who is not a person of this forge"
 										}
 									}
 								},
@@ -1636,6 +1678,10 @@
 													},
 													"onBehalfOf": {
 														"type": "string"
+													},
+													"name": {
+														"type": "string",
+														"description": "How to show an author who is not a person of this forge"
 													}
 												}
 											},
@@ -1746,6 +1792,10 @@
 										},
 										"onBehalfOf": {
 											"type": "string"
+										},
+										"name": {
+											"type": "string",
+											"description": "How to show an author who is not a person of this forge"
 										}
 									}
 								},

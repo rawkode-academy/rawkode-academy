@@ -1,5 +1,7 @@
 //! A run as the ledger's `ci.run.updated` reports it, and how each state reads.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use tartan_ext::serde_json::{Value, json};
 use tartan_ext::ui::{self, Moment, Tone};
@@ -32,6 +34,9 @@ pub struct RunRecord {
     /// `schedule` or `person`, when the forge started it on the default branch without a push.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// The values the run has for its pipeline's inputs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, String>,
     #[serde(flatten)]
     pub rest: tartan_ext::serde_json::Map<String, Value>,
 }

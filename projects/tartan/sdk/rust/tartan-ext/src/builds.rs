@@ -4,7 +4,7 @@
 use crate::Error;
 use crate::bindings::tartan::ext::builds as raw;
 
-pub use raw::{Pipeline, StartRequest};
+pub use raw::{Input, Pipeline, PipelineInputs, StartRequest};
 
 /// The pipelines the default branch declares, sorted by project and name; the project's own for
 /// a project's installation.
@@ -18,4 +18,15 @@ pub fn pipelines() -> Result<Vec<Pipeline>, Error> {
 /// without subscribing: `{job, project, pipeline, ok, runId | code, message}`.
 pub fn start(request: &StartRequest) -> Result<(), Error> {
 	raw::start(request)
+}
+
+/// What people may set when they start a pipeline, for each one that declares something.
+pub fn inputs() -> Result<Vec<PipelineInputs>, Error> {
+	raw::inputs()
+}
+
+/// Like [`start`], for a person, with what they chose for the pipeline's inputs. An error names
+/// the input whose value the declaration doesn't allow.
+pub fn start_with(request: &StartRequest, inputs: &[(String, String)]) -> Result<(), Error> {
+	raw::start_with(request, inputs)
 }

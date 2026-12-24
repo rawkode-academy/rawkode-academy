@@ -23,7 +23,7 @@ A repository that is one project installs Cuenv Build on the repository. Its **B
 package tartan
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.7.2"
+	version: "0.8.0"
 	settings: {}
 }
 ```
@@ -38,7 +38,7 @@ package tartan
 let build = extensions."cuenv-build.tartan.rawkode.academy"
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.7.2"
+	version: "0.8.0"
 	settings: {}
 }
 
@@ -55,7 +55,7 @@ The extension subscribes to two events:
 - `ci.attempt.events`. These are the events cuenv reports while an attempt runs (see [What cuenv reports while it runs](/ci/#what-cuenv-reports-while-it-runs)).
 
 - **Builds** lists runs newest first. On the repository of a monorepo, filter by **Project**. Filter by **In progress** (queued, starting, running, cancelling), **Failed** (failed, invalid report, timed out, infrastructure error) or **Passed**. Each row shows the project and pipeline, the outcome, the ref, the commit, how long the run took and the first line of the latest attempt's failure. The tab's badge counts runs in progress.
-- **A run** shows its ref, commit, trigger, project root, runner image, cuenv pin and deadline. Its attempts appear as a timeline: queued, started on which runner instance, and how each ended, with its exit code, summary and full failure reason.
+- **A run** shows its ref, commit, trigger, [inputs](#inputs), project root, runner image, cuenv pin and deadline. Its attempts appear as a timeline: queued, started on which runner instance, and how each ended, with its exit code, summary and full failure reason.
 - **Tasks** on a run's page shows what cuenv reported for its newest attempt, as it happens:
   - how many tasks passed, came from the cache, failed or are running;
   - the CI context, how many files changed and how many projects cuenv found;
@@ -71,9 +71,62 @@ The pages refresh when a new `ci.run.updated` or `ci.attempt.events` arrives, so
 The **Pipelines** page, linked from **Builds**, lists the pipelines that the default branch declares, with their environment, when each runs next and how its last start went.
 
 - **Schedules.** A pipeline whose `when` has `scheduled` starts at those times. Each is a cron expression with five fields, in UTC, as in GitHub Actions: `*`, lists, ranges, steps and the names `JAN` to `DEC` and `SUN` to `SAT`. When both day fields are restricted, a day needs to match only one of them. A time that passes while the forge is down starts the pipeline once, when it is back. A time that comes round while the last scheduled run is still queued adds no second one.
-- **Manual starts.** A pipeline whose `when` has `manual` gets a **Run** button for whoever has the `builds.run` permission. Inputs that `manual` declares aren't supported yet.
+- **Manual starts.** A pipeline whose `when` has `manual` gets a **Run** button for whoever has the `builds.run` permission. If `manual` declares [inputs](#inputs), the button opens a form with them.
 
 Both run the default branch at the commit it has at that moment, and run every task, since there is no earlier commit to compare with. Such a run is trusted like one that a push to that branch started: it can use an [environment](/environments/) and gets an [identity](/ci/). If you install Cuenv Build on a project and on its repository, a schedule still starts one run.
+
+### Inputs
+
+A pipeline can ask whoever starts it for values. Declare them under `manual`, in the form cuenv has for them:
+
+```cue
+release: when: manual: {
+	track: {
+		description: "Google Play track"
+		type:        "choice"
+		options: ["internal", "production"]
+		default: "internal"
+	}
+	notes: required: true
+}
+```
+
+| Field | Does |
+| --- | --- |
+| `description` | Says in the form what the input is for |
+| `type` | `string` (the default), `boolean` or `choice`. A pipeline with another type, such as GitHub's `environment`, can't be started by hand, and the **Pipelines** page says why |
+| `options` | The values of a `choice` |
+| `default` | The value when nobody gives one |
+| `required` | A start without a value is refused |
+
+A task reads an input as the variable `TARTAN_INPUT_` and its name in capitals, with `-` as `_`. It takes the ones it names:
+
+```cue
+tasks: release: env: TARTAN_INPUT_TRACK: cuenvPassthrough: true
+```
+
+- **Where they come from.** Only what the default branch declares counts. Tartan refuses an unknown input, a value the type doesn't allow, one with control characters and one of more than 1,024 characters, and names the input.
+- **Pushes and schedules.** Their runs get the defaults. An input with no value sets no variable.
+- **Run again.** A rerun uses the run's own values.
+- **Who sees them.** Whoever may see builds, and whoever approves the run in its [environment](/environments/). Don't put a secret in one.
+- **Not replaced.** A push replaces a queued run that an earlier push or a schedule started, never one that a person started.
+
+### Issues for failing schedules
+
+Set `scheduleIssues` and install [Issues](/issues/) in the same place, on the repository or on the project:
+
+```cue
+extensions: "cuenv-build.tartan.rawkode.academy": {
+	version: "0.8.0"
+	settings: scheduleIssues: true
+}
+```
+
+When a scheduled run ends in any way but passing, or can't start, Issues opens an issue for its pipeline. It closes the issue when a run of that pipeline on the default branch passes, whoever started that one. See [Issues](/issues/#failing-schedules).
+
+Set it in one place only: a repository and its project both see the project's runs and would each report them.
+
+Cuenv Build itself only emits `x.cuenv-build.tartan.rawkode.academy.schedule.failed` and `.passed`, with `project`, `pipeline`, `outcome`, `at_ms` and `run_id`, which is null when no run started. The outcome is the run's state, or `not_started`. Nothing that a run printed is in them, because more people read issues than builds. If Tartan is down, no schedule runs and no issue says so.
 
 ## Tools
 
@@ -82,9 +135,9 @@ Members' agents can use five tools through [MCP](/agents/). `start` needs the `b
 | Tool | Input | Output |
 | --- | --- | --- |
 | `list` | optional `outcome` (`all`, `active`, `failed`, `passed`), `project`, `ref`, `sha`, `limit` (1 to 100), `before` | `builds`, newest first, and `nextBefore` for the next page |
-| `get` | `run_id` | `build`: the run and its attempts, newest first |
+| `get` | `run_id` | `build`: the run with its inputs, and its attempts, newest first |
 | `tasks` | `run_id`, optional `task` and `lines` (1 to 2000, default 200) | `attempt`: the newest attempt's task graph, each task's state, cache result, time, exit code and error; `output`: the last `lines` of the named task's output, or of every failed task (the runner's own steps, such as `tartan:runner-log`, included) |
-| `pipelines` | none | `pipelines`: each one's schedules, next time, environment, whether people may start it, and its last start |
-| `start` | `pipeline`, and `project` unless it is installed on one | `project`, `pipeline` and `started`; `pipelines` then shows the run, or why there is none |
+| `pipelines` | none | `pipelines`: each one's schedules, next time, environment, whether people may start it and with which inputs, and its last start |
+| `start` | `pipeline`, `project` unless it is installed on one, and `inputs`, an object of names and texts | `project`, `pipeline` and `started`; `pipelines` then shows the run, or why there is none |
 
 Rerunning or cancelling a run still uses the [CI HTTP API](/ci/#http-api).

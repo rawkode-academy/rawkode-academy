@@ -13,6 +13,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::inputs::PipelineInput;
 use crate::{
     Config, ConfigError, ConfigFiles, LANGUAGE_VERSION, MODULE_FILE, PACKAGE, check, classify,
     evaluate_module_package, language_version, newer, write,
@@ -85,6 +86,13 @@ pub struct Project {
     /// Those pipelines whose `when` has `manual`: people may start them.
     #[serde(default, rename = "ciManual", skip_serializing_if = "Vec::is_empty")]
     pub ci_manual: Vec<String>,
+    /// What people may set when they start one of those, where it declares something.
+    #[serde(
+        default,
+        rename = "ciInputs",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub ci_inputs: BTreeMap<String, Vec<PipelineInput>>,
 }
 
 /// The cuenv CI provider that marks a pipeline the forge runs itself.
@@ -116,18 +124,26 @@ fn schedules(pipeline: &dyn rscue_core::ValueView) -> Vec<String> {
         .collect()
 }
 
-/// Whether a pipeline's `when` has `manual`, plain or with inputs.
-fn manual(pipeline: &dyn rscue_core::ValueView) -> bool {
-    use rscue_core::{ValueKind, ValueView};
+/// The inputs of a pipeline whose `when` has `manual`, none when that is plain, or `None` when
+/// people may not start it.
+fn manual(pipeline: &dyn rscue_core::ValueView) -> Option<Vec<PipelineInput>> {
+    use rscue_core::{ValueKind, ValueView, ValueViewExt};
     fn concrete(value: &dyn ValueView) -> &dyn ValueView {
         value.default_view().unwrap_or(value)
     }
-    pipeline
+    let value = pipeline
         .lookup_field("when")
         .map(concrete)
         .and_then(|when| when.lookup_field("manual"))
-        .map(concrete)
-        .is_some_and(|value| value.as_bool() == Some(true) || value.kind() == ValueKind::Struct)
+        .map(concrete)?;
+    if value.kind() == ValueKind::Struct {
+        let inputs = value
+            .iter_fields()
+            .filter(|(info, _)| !info.is_definition && !info.is_hidden)
+            .map(|(info, declared)| PipelineInput::read(info.label, concrete(declared)));
+        return Some(inputs.collect());
+    }
+    (value.as_bool() == Some(true)).then(Vec::new)
 }
 
 /// The refs a pipeline's `when` names, or `None` when it names none and so runs for all.
@@ -177,7 +193,7 @@ fn trigger_refs(pipeline: &dyn rscue_core::ValueView) -> Option<Vec<String>> {
 struct NativePipeline {
     refs: Option<Vec<String>>,
     schedules: Vec<String>,
-    manual: bool,
+    manual: Option<Vec<PipelineInput>>,
     environment: Option<String>,
 }
 
@@ -221,7 +237,7 @@ fn native_pipelines(project: &dyn rscue_core::ValueView) -> BTreeMap<String, Nat
             let found = NativePipeline {
                 // One that names only other ways to start runs for no push.
                 refs: trigger_refs(pipeline)
-                    .or_else(|| (manual || !schedules.is_empty()).then(Vec::new)),
+                    .or_else(|| (manual.is_some() || !schedules.is_empty()).then(Vec::new)),
                 schedules,
                 manual,
                 environment: pipeline
@@ -333,8 +349,14 @@ fn discover_blocking(
                             .collect(),
                         ci_manual: pipelines
                             .iter()
-                            .filter(|(_, found)| found.manual)
+                            .filter(|(_, found)| found.manual.is_some())
                             .map(|(name, _)| name.clone())
+                            .collect(),
+                        ci_inputs: pipelines
+                            .iter()
+                            .filter_map(|(name, found)| Some((name, found.manual.as_ref()?)))
+                            .filter(|(_, inputs)| !inputs.is_empty())
+                            .map(|(name, inputs)| (name.clone(), inputs.clone()))
                             .collect(),
                         ci_environments: pipelines
                             .into_iter()
@@ -528,6 +550,7 @@ mod tests {
                     ci_environments: BTreeMap::from([("image".into(), "production".into())]),
                     ci_schedules: BTreeMap::new(),
                     ci_manual: Vec::new(),
+                    ci_inputs: BTreeMap::new(),
                 },
                 Project {
                     name: "web-site".into(),
@@ -539,6 +562,7 @@ mod tests {
                     ci_environments: BTreeMap::new(),
                     ci_schedules: BTreeMap::new(),
                     ci_manual: Vec::new(),
+                    ci_inputs: BTreeMap::new(),
                 },
             ]
         );
@@ -559,7 +583,13 @@ mod tests {
 	when?: {
 		branch?: string | [...string]
 		scheduled?: string | [...string]
-		manual?: bool | {[string]: string}
+		manual?: bool | {[string]: {
+			description!: string
+			required?:    bool
+			default?:     string
+			type?:        "string" | "boolean" | "choice" | "environment"
+			options?: [...string]
+		}}
 	}
 }
 name: "chat"
@@ -572,7 +602,18 @@ ci: pipelines: {
 		scheduled: ["0 6 * * 1", "0 6 * * 4"]
 		manual: true
 	}
-	hand: when: manual: reason: "why"
+	hand: when: manual: {
+		track: {
+			description: "Where it goes"
+			type:        "choice"
+			default:     "internal"
+			options: ["internal", "beta"]
+		}
+		reason: {
+			description: "Why"
+			required:    true
+		}
+	}
 	push: when: branch: "main"
 }
 "#,
@@ -588,6 +629,25 @@ ci: pipelines: {
             ])
         );
         assert_eq!(project.ci_manual, ["both", "hand"]);
+        let track = PipelineInput {
+            name: "track".into(),
+            description: "Where it goes".into(),
+            kind: "choice".into(),
+            default: Some("internal".into()),
+            required: false,
+            options: vec!["internal".into(), "beta".into()],
+        };
+        let reason = PipelineInput {
+            name: "reason".into(),
+            description: "Why".into(),
+            kind: "string".into(),
+            required: true,
+            ..PipelineInput::default()
+        };
+        assert_eq!(
+            project.ci_inputs,
+            BTreeMap::from([("hand".into(), vec![track, reason])])
+        );
         // Without a branch, no push runs them.
         assert_eq!(
             project.ci_refs,

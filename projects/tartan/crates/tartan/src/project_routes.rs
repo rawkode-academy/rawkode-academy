@@ -165,6 +165,7 @@ mod tests {
             ci_environments: Default::default(),
             ci_schedules: Default::default(),
             ci_manual: Default::default(),
+            ci_inputs: Default::default(),
             open_issues: 0,
             installations: vec![],
         }

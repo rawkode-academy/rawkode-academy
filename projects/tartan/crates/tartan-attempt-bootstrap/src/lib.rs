@@ -39,6 +39,11 @@ pub const IDENTITY_SECRET_ENV_VAR: &str = "TARTAN_BOOTSTRAP_IDENTITY_SECRET";
 pub const ID_TOKEN_URL_ENV_VAR: &str = "TARTAN_ID_TOKEN_URL";
 /// The bearer secret `cuenv ci` presents to [`ID_TOKEN_URL_ENV_VAR`].
 pub const ID_TOKEN_SECRET_ENV_VAR: &str = "TARTAN_ID_TOKEN_SECRET";
+/// Environment variable carrying the variables of the run's inputs, a JSON object (never in CLI
+/// argv). `cuenv ci` gets each of them.
+pub const INPUTS_ENV_VAR: &str = "TARTAN_BOOTSTRAP_INPUTS";
+/// What the variable of an input starts with. Nothing else is taken from [`INPUTS_ENV_VAR`].
+const INPUT_VARIABLE_PREFIX: &str = "TARTAN_INPUT_";
 /// Largest envelope pushed to the forge; a larger one is pushed without its report.
 pub const MAX_PUSHED_RESULT_BYTES: usize = 960 * 1024;
 /// How long the bootstrap keeps retrying a result push the forge has not yet accepted.
@@ -407,6 +412,8 @@ pub struct BootstrapOptions {
     /// Where `cuenv ci` gets a signed identity token, when the forge gave the attempt a secret
     /// for one.
     pub identity: Option<IdentitySource>,
+    /// The variables of the run's inputs, which `cuenv ci` gets.
+    pub inputs: BTreeMap<String, String>,
 }
 
 /// Where a job gets a signed token that says which job it is, and the secret it presents.
@@ -440,6 +447,22 @@ impl IdentitySource {
     }
 }
 
+/// Reads the variables in [`INPUTS_ENV_VAR`].
+pub fn input_variables(json: &str) -> Result<BTreeMap<String, String>, String> {
+    if json.trim().is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let variables: BTreeMap<String, String> =
+        serde_json::from_str(json).map_err(|error| format!("the run's inputs: {error}"))?;
+    match variables
+        .keys()
+        .find(|name| !name.starts_with(INPUT_VARIABLE_PREFIX))
+    {
+        Some(name) => Err(format!("{name} is not the variable of an input")),
+        None => Ok(variables),
+    }
+}
+
 impl Default for BootstrapOptions {
     fn default() -> Self {
         Self {
@@ -459,6 +482,7 @@ impl Default for BootstrapOptions {
             allow_local_clone_url: false,
             events: None,
             identity: None,
+            inputs: BTreeMap::new(),
         }
     }
 }
@@ -785,6 +809,7 @@ fn run_attempt_inner(
         child_env.insert(ID_TOKEN_URL_ENV_VAR.to_owned(), identity.url.clone());
         child_env.insert(ID_TOKEN_SECRET_ENV_VAR.to_owned(), identity.secret.clone());
     }
+    child_env.extend(opts.inputs.clone());
 
     // 6. Create zero-unsafe inherited report pipe (FD >= 3, FD_CLOEXEC cleared via POSIX F_DUPFD).
     let cuenv_started = Instant::now();

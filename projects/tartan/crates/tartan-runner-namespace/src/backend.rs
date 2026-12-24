@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tartan_attempt_bootstrap::{
     BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, IDENTITY_SECRET_ENV_VAR,
-    MAX_REPORT_BYTES, REGISTRY_GRANT_ENV_VAR, RESULT_TOKEN_ENV_VAR, RegistryLogin,
+    INPUTS_ENV_VAR, MAX_REPORT_BYTES, REGISTRY_GRANT_ENV_VAR, RESULT_TOKEN_ENV_VAR, RegistryLogin,
     UnresolvableBasePolicy,
 };
 use tartan_config::deployment::{MAX_CI_DEADLINE_SECS, NamespaceBackendConfig, RunnerPlacement};
@@ -132,6 +132,8 @@ struct LaunchPlan {
     /// The secret the job presents for a signed identity token
     /// ([`tartan_forge::ci::registry::identity_secret`]).
     identity_secret: String,
+    /// The variables of the run's inputs.
+    inputs: BTreeMap<String, String>,
     /// The runner image the attempt runs from (in a container) or is prepared from (on a VM).
     runner_image: String,
 }
@@ -311,6 +313,7 @@ impl NamespaceRunnerBackend {
                 &req.attempt_id,
                 &req.lease_token,
             ),
+            inputs: tartan_config::inputs::variables(&req.inputs),
             runner_image: req.runner_image.clone(),
         })
     }
@@ -331,6 +334,11 @@ impl NamespaceRunnerBackend {
             IDENTITY_SECRET_ENV_VAR.to_owned(),
             plan.identity_secret.clone(),
         );
+        if !plan.inputs.is_empty() {
+            let inputs = serde_json::to_string(&plan.inputs)
+                .map_err(|err| BackendError::Permanent(format!("serialize inputs: {err}")))?;
+            env.insert(INPUTS_ENV_VAR.to_owned(), inputs);
+        }
         if let Some(registry) = cli_spec.registry.as_mut()
             && !registry.grant.is_empty()
         {
@@ -1471,6 +1479,7 @@ mod tests {
             pool: None,
             runner_result: None,
             extra_hosts: Default::default(),
+            inputs: Default::default(),
         }
     }
 

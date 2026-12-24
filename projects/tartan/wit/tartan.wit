@@ -387,6 +387,34 @@ interface builds {
   // `build.started`, at least once per job: {job, project, pipeline, ok: true, runId} or {job,
   // project, pipeline, ok: false, code, message}, where `code` is `refused` or `failed`.
   start: func(request: start-request) -> result<_, error>;
+
+  // Something that a person may set when they start a pipeline: a field of its `when.manual`.
+  record input {
+    name: string,
+    description: string,
+    // `string`, `boolean` or `choice`, or what else was written there.
+    kind: string,
+    default: option<string>,
+    required: bool,
+    // Of a `choice`.
+    options: list<string>,
+  }
+
+  record pipeline-inputs {
+    project: string,
+    pipeline: string,
+    inputs: list<input>,
+    // Why nobody can start the pipeline, when the declaration can't be used.
+    problem: option<string>,
+  }
+
+  // The inputs of each pipeline that declares some. Sorted and offered like `pipelines`.
+  inputs: func() -> result<list<pipeline-inputs>, error>;
+
+  // Like `start`, for a person, with a value for each input they chose; the others get their
+  // defaults. `invalid` names the input when the declaration doesn't allow the values, which is
+  // checked again when the run is created.
+  start-with: func(request: start-request, inputs: list<tuple<string, string>>) -> result<_, error>;
 }
 
 world extension {

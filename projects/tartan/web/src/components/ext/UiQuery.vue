@@ -144,6 +144,12 @@ const toneOf = (column: QueryColumn, value: unknown): Tone | undefined => {
 	return isTone(tone) ? tone : undefined;
 };
 
+/** The name of an actor who is not a person of this forge, such as an extension. */
+const nameOf = (value: unknown): string | null => {
+	const name = typeof value === "object" && value !== null ? (value as { name?: unknown }).name : undefined;
+	return typeof name === "string" && name !== "" ? name : null;
+};
+
 /** A person cell: an account id or DID, or an actor `{id, kind?, onBehalfOf?}`. */
 const actorOf = (value: unknown): { id: string; agent: boolean; forWhom?: string } | null => {
 	if (typeof value === "string") return { id: value, agent: false };
@@ -337,7 +343,8 @@ const styles = {
 						/>
 						<span v-else-if="kindOf(column) === 'person' && actorOf(row[column.key])" :class="styles.metaCell">
 							<template v-if="column.prefix">{{ column.prefix }}&nbsp;</template>
-							<PersonDisplay :did="actorOf(row[column.key])!.id" :agent="actorOf(row[column.key])!.agent" />
+							<template v-if="nameOf(row[column.key])">{{ nameOf(row[column.key]) }}</template>
+							<PersonDisplay v-else :did="actorOf(row[column.key])!.id" :agent="actorOf(row[column.key])!.agent" />
 							<template v-if="actorOf(row[column.key])!.forWhom">
 								&nbsp;for&nbsp;<PersonDisplay :did="actorOf(row[column.key])!.forWhom" />
 							</template>
@@ -407,6 +414,7 @@ const styles = {
 								:values="valuesOf(row[column.key])"
 								:limit="column.limit ?? 6"
 							/>
+							<template v-else-if="kindOf(column) === 'person' && nameOf(row[column.key])">{{ nameOf(row[column.key]) }}</template>
 							<PersonDisplay
 								v-else-if="kindOf(column) === 'person' && actorOf(row[column.key])"
 								:did="actorOf(row[column.key])!.id"

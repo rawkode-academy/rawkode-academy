@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 use tartan_attempt_bootstrap::{
     BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, BootstrapOptions,
     DEFAULT_EXECUTION_TIMEOUT_SECS, DEFAULT_GIT_TIMEOUT_SECS, IDENTITY_SECRET_ENV_VAR,
-    IdentitySource, PushOutcome, REGISTRY_GRANT_ENV_VAR, RESULT_PUSH_WINDOW, RESULT_TOKEN_ENV_VAR,
-    UnresolvableBasePolicy, push_result, pushable_result, run_attempt,
+    INPUTS_ENV_VAR, IdentitySource, PushOutcome, REGISTRY_GRANT_ENV_VAR, RESULT_PUSH_WINDOW,
+    RESULT_TOKEN_ENV_VAR, UnresolvableBasePolicy, input_variables, push_result, pushable_result,
+    run_attempt,
 };
 
 #[derive(Debug, Parser)]
@@ -211,8 +212,8 @@ impl Cli {
         Ok(spec)
     }
 
-    fn options(&self) -> BootstrapOptions {
-        BootstrapOptions {
+    fn options(&self) -> anyhow::Result<BootstrapOptions> {
+        Ok(BootstrapOptions {
             work_dir: self.work_dir.clone(),
             control_dir: self.control_dir.clone(),
             runtime_dir: self.runtime_dir.clone(),
@@ -239,7 +240,9 @@ impl Cli {
                     std::env::var(IDENTITY_SECRET_ENV_VAR).unwrap_or_default(),
                 )
             }),
-        }
+            inputs: input_variables(&std::env::var(INPUTS_ENV_VAR).unwrap_or_default())
+                .map_err(anyhow::Error::msg)?,
+        })
     }
 }
 
@@ -370,6 +373,7 @@ fn detach() -> ExitCode {
         RESULT_TOKEN_ENV_VAR,
         REGISTRY_GRANT_ENV_VAR,
         IDENTITY_SECRET_ENV_VAR,
+        INPUTS_ENV_VAR,
         "RUST_LOG",
     ]
     .into_iter()
@@ -532,8 +536,11 @@ fn main() -> ExitCode {
             None
         }
     };
-    let envelope = match cli.resolve_spec() {
-        Ok(spec) => run_attempt(&spec, &cli.options()),
+    let resolved = cli
+        .resolve_spec()
+        .and_then(|spec| Ok((spec, cli.options()?)));
+    let envelope = match resolved {
+        Ok((spec, options)) => run_attempt(&spec, &options),
         Err(error) => BootstrapEnvelope {
             exit_code: 2,
             signal: None,

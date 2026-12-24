@@ -26,21 +26,24 @@
 //! - rights: `list`, `get` and `properties` read; `create` and `comment` (tools
 //!   and actions) need `participate`, so a forge's participants open issues
 //!   and comment, though `create` refuses their property values; the rest need
-//!   `write`.
+//!   `write`;
+//! - failing schedules: Cuenv Build beside it, when set to, reports scheduled runs that fail, and
+//!   Issues keeps one issue per pipeline (`schedules`).
 //!
 //! It needs no permission: everything lives in its own SQLite, one database
 //! per repository (`storage.scope: "repo"`), and the author of an issue is
-//! the actor the host gives the call.
+//! the actor the host gives the call, or Cuenv Build for a failing schedule.
 
 pub mod import;
 pub mod issue;
+pub mod schedules;
 pub mod store;
 
 use serde_json::{json, Value};
 use tartan_ext::serde_json;
-use tartan_ext::{export, parse_json, route_param, Actor, Error, Extension, Json, SlotContext};
+use tartan_ext::{export, parse_json, route_param, Actor, Error, Event, Extension, Json, SlotContext};
 
-use issue::{Access, Change, Issue, PropertyDef, State, COMMENTS_SHOWN, CREATE_ACTION};
+use issue::{state_change, Access, Change, Issue, PropertyDef, State, COMMENTS_SHOWN, CREATE_ACTION};
 
 fn not_found(number: u32) -> Error {
 	Error::not_found(format!("issue #{number}"))
@@ -63,13 +66,6 @@ fn change(args: &Value, change: &Change, defs: &[PropertyDef]) -> Result<Value, 
 	let number = scoped(args)?.number;
 	let (issue, changed) = store::apply(number, change)?.ok_or_else(|| not_found(number))?;
 	Ok(json!({ "issue": issue::issue_json(&issue, false, defs), "changed": changed }))
-}
-
-fn state_change(state: State) -> Change {
-	Change {
-		state: Some(state),
-		..Change::default()
-	}
 }
 
 /// A tool call; `actor` is the caller and `access` what it may do. The host has already
@@ -160,6 +156,10 @@ pub fn tool(name: &str, args: &Value, actor: Option<&Actor>, access: Access) -> 
 struct Issues;
 
 impl Extension for Issues {
+	fn on_event(event: Event) -> Result<(), Error> {
+		schedules::on_event(&event)
+	}
+
 	fn render(renderer: String, ctx: SlotContext, props: Json) -> Result<Json, Error> {
 		let props = parse_json(&props)?;
 		let access = Access::of(&ctx.rights);

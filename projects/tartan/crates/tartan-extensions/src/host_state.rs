@@ -50,9 +50,44 @@ pub enum Effect {
     /// Let CI run for a fetched commit, then deliver `git.approved`.
     GitApprove(git::ApproveRequest),
     /// Start a pipeline on the default branch, then deliver `build.started`.
-    BuildStart(builds::StartRequest),
+    BuildStart(BuildStart),
 }
 
+/// A pipeline to start, as `builds.start` and `builds.start-with` ask for it.
+#[derive(Clone, Debug)]
+pub struct BuildStart {
+    /// The extension's name for it.
+    pub job: String,
+    /// The cuenv project.
+    pub project: String,
+    /// Its pipeline.
+    pub pipeline: String,
+    /// What the person chose for its inputs. The CI ledger checks them.
+    pub inputs: Vec<(String, String)>,
+}
+
+impl From<builds::StartRequest> for BuildStart {
+    fn from(request: builds::StartRequest) -> Self {
+        Self {
+            job: request.job,
+            project: request.project,
+            pipeline: request.pipeline,
+            inputs: Vec::new(),
+        }
+    }
+}
+
+impl BuildStart {
+    fn inputs_bytes(&self) -> usize {
+        self.inputs
+            .iter()
+            .map(|(name, value)| name.len() + value.len())
+            .sum()
+    }
+}
+
+/// The most bytes the inputs of one start may have together.
+const BUILD_INPUTS_MAX_BYTES: usize = 64 * 1024;
 /// The largest buffer `host.random` returns.
 const RANDOM_MAX: u32 = 4096;
 /// The most keys `kv.list-keys` returns.
@@ -601,12 +636,15 @@ fn check_job(job: &str) -> Result<(), String> {
 
 /// What is wrong with a start, before anything runs. Whether there is such a pipeline is known
 /// when it starts.
-fn check_start(request: &builds::StartRequest) -> Result<(), String> {
+fn check_start(request: &BuildStart) -> Result<(), String> {
     check_job(&request.job)?;
     for name in [&request.project, &request.pipeline] {
         if name.is_empty() || name.len() > GIT_NAME_MAX_BYTES {
             return Err(format!("{name:?} names no project or pipeline"));
         }
+    }
+    if request.inputs_bytes() > BUILD_INPUTS_MAX_BYTES {
+        return Err("the inputs are too large".to_owned());
     }
     Ok(())
 }
@@ -819,24 +857,73 @@ impl builds::Host for HostState {
             .map_err(|error| types::Error::Unavailable(format!("{error:#}"))))
     }
 
+    async fn inputs(
+        &mut self,
+    ) -> wasmtime::Result<Result<Vec<builds::PipelineInputs>, types::Error>> {
+        let Some(access) = self.builds.clone() else {
+            return Ok(Err(types::Error::Denied("grant".to_owned())));
+        };
+        Ok(access
+            .inputs()
+            .await
+            .map_err(|error| types::Error::Unavailable(format!("{error:#}"))))
+    }
+
     async fn start(
         &mut self,
         request: builds::StartRequest,
     ) -> wasmtime::Result<Result<(), types::Error>> {
+        let start = BuildStart::from(request);
+        Ok(self
+            .check_build(&start)
+            .and_then(|()| self.start_build(start)))
+    }
+
+    async fn start_with(
+        &mut self,
+        request: builds::StartRequest,
+        inputs: Vec<(String, String)>,
+    ) -> wasmtime::Result<Result<(), types::Error>> {
+        let start = BuildStart {
+            inputs,
+            ..BuildStart::from(request)
+        };
+        if let Err(refused) = self.check_build(&start) {
+            return Ok(Err(refused));
+        }
+        // Again in the CI ledger, which decides. Here the person learns of it at once.
+        if let Some(access) = self.builds.clone() {
+            match access.inputs_refusal(&start).await {
+                Ok(None) => {}
+                Ok(Some(problem)) => return Ok(Err(types::Error::Invalid(problem))),
+                Err(error) => {
+                    return Ok(Err(types::Error::Unavailable(format!("{error:#}"))));
+                }
+            }
+        }
+        Ok(self.start_build(start))
+    }
+}
+
+impl HostState {
+    /// Whether this call may start pipelines, and `start` names one.
+    fn check_build(&self, start: &BuildStart) -> Result<(), types::Error> {
         if self.read_only() {
-            return Ok(Err(types::Error::Denied("read-only".to_owned())));
+            return Err(types::Error::Denied("read-only".to_owned()));
         }
         let refusal = match &self.builds {
-            Some(access) => access.start_refusal(&request.project),
+            Some(access) => access.start_refusal(&start.project),
             None => Some("grant".to_owned()),
         };
         if let Some(reason) = refusal {
-            return Ok(Err(types::Error::Denied(reason)));
+            return Err(types::Error::Denied(reason));
         }
-        if let Err(problem) = check_start(&request) {
-            return Ok(Err(types::Error::Invalid(problem)));
-        }
-        Ok(self.push_git(Effect::BuildStart(request), 3 * GIT_NAME_MAX_BYTES))
+        check_start(start).map_err(types::Error::Invalid)
+    }
+
+    fn start_build(&mut self, start: BuildStart) -> Result<(), types::Error> {
+        let size = 3 * GIT_NAME_MAX_BYTES + start.inputs_bytes();
+        self.push_git(Effect::BuildStart(start), size)
     }
 }
 

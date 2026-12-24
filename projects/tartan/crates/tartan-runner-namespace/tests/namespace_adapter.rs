@@ -22,7 +22,8 @@ use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature, VerifyingKey};
 use serde_json::{Value, json};
 use tartan_attempt_bootstrap::{
-    BootstrapEnvelope, IDENTITY_SECRET_ENV_VAR, REGISTRY_GRANT_ENV_VAR, RESULT_TOKEN_ENV_VAR,
+    BootstrapEnvelope, IDENTITY_SECRET_ENV_VAR, INPUTS_ENV_VAR, REGISTRY_GRANT_ENV_VAR,
+    RESULT_TOKEN_ENV_VAR,
 };
 use tartan_config::deployment::{
     NamespaceAuthConfig, NamespaceBackendConfig, OidcHttpMethod, OidcTokenProviderConfig,
@@ -837,6 +838,14 @@ async fn create_observe_find_reap_wire_contract_and_error_classification() {
         !cmd_args.iter().any(|a| a.contains(&identity)) && !spec_raw.contains(&identity),
         "the identity secret must never appear in argv"
     );
+    assert_eq!(
+        env_var(INPUTS_ENV_VAR),
+        json!(r#"{"TARTAN_INPUT_RELEASE_TRACK":"beta"}"#)
+    );
+    assert!(
+        !cmd_args.iter().any(|a| a.contains("beta")) && !spec_raw.contains("beta"),
+        "an input must never appear in argv"
+    );
 
     // Calling observe() a second time BEFORE ack_result()/reap() MUST still return the same
     // completed Exited phase (never pop/lose the result before SQLite + S3 persist!).
@@ -892,6 +901,7 @@ fn sample_request() -> CreateInstanceRequest {
         pool: Some("eu-west".to_owned()),
         runner_result: None,
         extra_hosts: Default::default(),
+        inputs: [("release-track".to_owned(), "beta".to_owned())].into(),
     }
 }
 
@@ -1314,6 +1324,7 @@ JSON
         pool: None,
         runner_result: None,
         extra_hosts: Default::default(),
+        inputs: Default::default(),
     };
 
     let handle = backend.create(&req).await.expect("create");

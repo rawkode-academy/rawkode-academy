@@ -203,8 +203,9 @@ Who may browse the repository may read its files. Storing them takes `branches.p
 
 The `builds` import lists the pipelines that the default branch declares, and starts them there. The manifest asks for what it needs in `permissions.builds`:
 
-- `read` for `pipelines`: each pipeline's project, name, schedules, environment, and whether people may start it by hand.
+- `read` for `pipelines`: each pipeline's project, name, schedules, environment, and whether people may start it by hand. `inputs` lists what each one's `manual` declares.
 - `start` for `start`: from a timer, a pipeline that has a schedule. From a tool or an action, one whose `when` has `manual`, for a person with the `write` right or the `builds.run` permission. Never from an event, a gate or a page.
+- `start_with` does the same for a person, with a value for each input they chose. It refuses at once a value that the declaration doesn't allow.
 
 The extension names a pipeline but no commit: the forge takes the one that the default branch has. It answers with `build.started`, which has the `job`, `project`, `pipeline` and `ok`, and then the `runId`, or a refusal `code` and `message`. A project's installation reaches only the project's own pipelines.
 

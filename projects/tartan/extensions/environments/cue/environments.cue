@@ -12,7 +12,7 @@ package environments
 // An installation of Environments on a repository.
 #Extension: {
 	id:       "environments.tartan.rawkode.academy"
-	version:  "0.1.0"
+	version:  "0.2.0"
 	settings: #Settings
 }
 

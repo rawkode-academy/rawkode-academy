@@ -43,6 +43,7 @@ pub mod deployment;
 pub mod did;
 mod files;
 pub mod identity_ref;
+pub mod inputs;
 mod projects;
 mod providers;
 pub mod remotes;

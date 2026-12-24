@@ -2,6 +2,8 @@
 //! of it, and who carries it out. Pushes to other Git hosts ([`crate::remotes`]) wait in the same
 //! queue.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -119,6 +121,9 @@ pub struct RunStartRequest {
     pub pipeline: String,
     /// The account that asked, or `None` when a timer did.
     pub principal: Option<String>,
+    /// What it chose for the pipeline's inputs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, String>,
 }
 
 impl CiApproval {

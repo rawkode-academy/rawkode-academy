@@ -84,6 +84,12 @@ pub trait BuildAccess: Send + Sync {
     /// project's installation.
     async fn pipelines(&self) -> Result<Vec<crate::BuildPipeline>>;
 
+    /// What people may set when they start one of those, for each that declares something.
+    async fn inputs(&self) -> Result<Vec<crate::BuildInputs>>;
+
+    /// Why `start` can't have the inputs it has, or `None` when it can.
+    async fn inputs_refusal(&self, start: &crate::BuildStart) -> Result<Option<String>>;
+
     /// Why this call may not start `project`'s pipelines, or `None` when it may.
     fn start_refusal(&self, project: &str) -> Option<String>;
 }

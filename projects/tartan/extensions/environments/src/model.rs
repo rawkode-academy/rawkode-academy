@@ -147,6 +147,8 @@ pub struct Run {
     pub head_sha: String,
     pub project_name: String,
     pub pipeline_name: String,
+    #[serde(default)]
+    pub inputs: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -173,6 +175,9 @@ pub struct Attempt {
     #[serde(rename = "ref")]
     pub ref_name: String,
     pub sha: String,
+    /// The values the run has for its pipeline's inputs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, String>,
     pub number: u32,
     pub state: String,
     pub requested_by: Option<String>,
@@ -194,6 +199,7 @@ impl Report {
                 pipeline: run.pipeline_name.clone(),
                 ref_name: run.ref_name.clone(),
                 sha: run.head_sha.clone(),
+                inputs: run.inputs.clone(),
                 number: attempt.attempt_number,
                 state: attempt.state,
                 requested_by: attempt.requested_by,
@@ -314,7 +320,8 @@ mod tests {
     fn a_report_keeps_the_attempts_with_an_environment() {
         let report: Report = serde_json::from_value(json!({
             "run": {"run_id": "run_1", "ref_name": "refs/heads/main", "head_sha": "a",
-                "project_name": "web", "pipeline_name": "deploy", "state": "queued"},
+                "project_name": "web", "pipeline_name": "deploy", "state": "queued",
+                "inputs": {"track": "beta"}},
             "attempts": [
                 {"attempt_id": "att_2", "attempt_number": 2, "state": "queued",
                     "environment": "production", "summary": "waits", "created_at_ms": 2,
@@ -328,5 +335,6 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].attempt_id, "att_2");
         assert_eq!(kept[0].detail.as_deref(), Some("waits"));
+        assert_eq!(kept[0].inputs["track"], "beta");
     }
 }

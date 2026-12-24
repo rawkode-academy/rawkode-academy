@@ -12,7 +12,8 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tartan_attempt_bootstrap::{
     BaseCompareMode, BootstrapEnvelope, BootstrapLaunchSpec, IDENTITY_SECRET_ENV_VAR,
-    MAX_REPORT_BYTES, REGISTRY_GRANT_ENV_VAR, RegistryLogin, UnresolvableBasePolicy,
+    INPUTS_ENV_VAR, MAX_REPORT_BYTES, REGISTRY_GRANT_ENV_VAR, RegistryLogin,
+    UnresolvableBasePolicy,
 };
 use tempfile::TempDir;
 
@@ -1028,6 +1029,7 @@ printf '{{"ok":true}}' >&"$RFD"
         ])
         .env(REGISTRY_GRANT_ENV_VAR, &grant_secret)
         .env(IDENTITY_SECRET_ENV_VAR, "identity-secret")
+        .env(INPUTS_ENV_VAR, r#"{"TARTAN_INPUT_TRACK":"a b; $c"}"#)
         .output()
         .expect("run bootstrap");
     assert!(
@@ -1052,6 +1054,8 @@ printf '{{"ok":true}}' >&"$RFD"
         "TARTAN_ID_TOKEN_URL={forge}/-/ci/attempts/att_reg/identity"
     )));
     assert!(dumped.contains("TARTAN_ID_TOKEN_SECRET=identity-secret"));
+    assert!(dumped.contains("TARTAN_INPUT_TRACK=a b; $c"));
+    assert!(!dumped.contains(INPUTS_ENV_VAR));
     assert!(!dumped.contains(&grant_secret));
 }
 
@@ -1156,4 +1160,14 @@ exit 0
         "expected git timeout error, got {:?}",
         env.report_error
     );
+}
+
+#[test]
+fn only_the_variables_of_inputs_are_taken() {
+    use tartan_attempt_bootstrap::input_variables;
+    assert!(input_variables("").expect("none").is_empty());
+    let found = input_variables(r#"{"TARTAN_INPUT_TRACK":"beta"}"#).expect("one");
+    assert_eq!(found["TARTAN_INPUT_TRACK"], "beta");
+    assert!(input_variables(r#"{"PATH":"/tmp"}"#).is_err());
+    assert!(input_variables("[").is_err());
 }

@@ -5,6 +5,8 @@
 //! (the newest snapshot) and shows queued, running, failed and passed runs alike.
 
 mod cron;
+mod failures;
+mod form;
 mod pipelines;
 mod run;
 mod stream;
@@ -53,6 +55,7 @@ fn on_run_updated(event: &Event) -> Result<(), Error> {
     }
     let snapshot: Run = decode(parse_json(&event.data)?)?;
     let r = &snapshot.run;
+    failures::on_run(event, &snapshot)?;
     sql::execute(
         "INSERT INTO builds (run_id,seq,state,project_name,pipeline_name,ref_name,head_sha,snapshot)
          VALUES (?,?,?,?,?,?,?,?)
@@ -348,8 +351,16 @@ fn build_doc(ctx: &SlotContext, run_id: &str) -> Result<Value, Error> {
         ),
         ("Run".to_owned(), ui::mono(&r.run_id)),
     ];
+    if !r.inputs.is_empty() {
+        let inputs = r
+            .inputs
+            .iter()
+            .map(|(name, value)| (name.clone(), ui::mono(value)))
+            .collect();
+        facts.insert(3, ("Inputs".to_owned(), ui::kv(inputs)));
+    }
     if state.active {
-        facts.remove(3);
+        facts.retain(|(name, _)| name != "Took");
     }
     let mut nodes = vec![
         ui::row(vec![back]),
@@ -430,8 +441,7 @@ fn tasks_nodes(run_id: &str, stream: &stream::Stream, active: bool) -> Vec<Value
             .iter()
             .map(|task| {
                 let (label, tone) = stream::task_status(&task.state);
-                let mut name =
-                    ui::link(&task.name, format!("{run_id}/{}", task_segment(&task.name)));
+                let mut name = ui::link(&task.name, format!("{run_id}/{}", segment(&task.name)));
                 if !task.selected {
                     name = ui::row(vec![name, ui::text_toned("dependency", Tone::Muted)]);
                 }
@@ -474,13 +484,13 @@ fn tasks_nodes(run_id: &str, stream: &stream::Stream, active: bool) -> Vec<Value
     nodes
 }
 
-/// A task's name as one path segment: a task of another project may have `/` in its name.
-fn task_segment(name: &str) -> String {
+/// A name as one path segment: a task of another project may have `/` in its name.
+fn segment(name: &str) -> String {
     name.replace('%', "%25").replace('/', "%2F")
 }
 
-/// The task a path segment names (see [`task_segment`]).
-fn task_name(segment: &str) -> String {
+/// The name in a path segment (see [`segment`]).
+fn segment_name(segment: &str) -> String {
     segment
         .replace("%2F", "/")
         .replace("%2f", "/")
@@ -532,7 +542,7 @@ fn task_doc(ctx: &SlotContext, run_id: &str, name: &str) -> Result<Value, Error>
             ui::row(
                 task.depends_on
                     .iter()
-                    .map(|dep| ui::link(dep, format!("{run_id}/{}", task_segment(dep))))
+                    .map(|dep| ui::link(dep, format!("{run_id}/{}", segment(dep))))
                     .collect(),
             ),
         ));
@@ -691,11 +701,24 @@ impl Extension for CuenvBuild {
         if action != "start" {
             return Err(Error::not_found(format!("action {action}")));
         }
-        let (project, pipeline) = pipelines::start_for(&ctx, &parse_json(&payload)?)?;
-        Ok(ui::result::and(
+        let payload = parse_json(&payload)?;
+        let (project, pipeline) = match pipelines::start_for(&ctx, &payload) {
+            Ok(started) => started,
+            // The form stays as it was filled in.
+            Err(Error::Invalid(problem)) => {
+                return Ok(ui::result::toast(Tone::Danger, &problem).to_string());
+            }
+            Err(error) => return Err(error),
+        };
+        let started = ui::result::and(
             ui::result::toast(Tone::Success, &format!("{project} / {pipeline} starts")),
             ui::result::invalidate(&["pipelines-page"]),
-        )
+        );
+        Ok(if form::is_form(&payload) {
+            ui::result::and(started, ui::result::navigate(pipelines::ROUTE))
+        } else {
+            started
+        }
         .to_string())
     }
 
@@ -738,12 +761,24 @@ impl Extension for CuenvBuild {
         let props = props_of(&props);
         let content = match renderer.as_str() {
             "builds" => match (route_param(&ctx, "run"), route_param(&ctx, "task")) {
-                (Some(run_id), Some(task)) => task_doc(&ctx, run_id, &task_name(task))?,
+                (Some(run_id), Some(task)) => task_doc(&ctx, run_id, &segment_name(task))?,
                 (Some(run_id), None) => build_doc(&ctx, run_id)?,
                 (None, _) => builds_doc(&ctx, &props)?,
             },
             "change" => change_doc(&ctx)?,
-            "pipelines" => pipelines::page(&ctx)?,
+            "pipelines" => match (route_param(&ctx, "project"), route_param(&ctx, "pipeline")) {
+                (Some(project), Some(pipeline)) => {
+                    if !may(&ctx, "builds.run") {
+                        return Err(Error::denied("starting a pipeline needs builds.run"));
+                    }
+                    pipelines::run_page(
+                        &segment_name(project),
+                        &segment_name(pipeline),
+                        props["dialog"] == true,
+                    )?
+                }
+                _ => pipelines::page(&ctx)?,
+            },
             other => return Err(Error::not_found(format!("renderer {other}"))),
         };
         Ok(ui::doc_refreshing(
@@ -764,14 +799,14 @@ impl Extension for CuenvBuild {
 
 #[cfg(test)]
 mod tests {
-    use super::{task_name, task_segment};
+    use super::{segment, segment_name};
 
     #[test]
-    fn a_task_name_survives_its_path_segment() {
+    fn a_segment_name_survives_its_path_segment() {
         for name in ["build", "image.push", "//projects/web:build", "100%"] {
-            let segment = task_segment(name);
+            let segment = segment(name);
             assert!(!segment.contains('/'), "{segment}");
-            assert_eq!(task_name(&segment), name);
+            assert_eq!(segment_name(&segment), name);
         }
     }
 }

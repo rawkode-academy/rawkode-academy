@@ -17,7 +17,7 @@ module: "example.com/acme-api"
 language: version: "v0.14.1"
 deps: {
 	"tartan.rawkode.academy/types@v0": v:  "v0.2.1"
-	"tartan.rawkode.academy/issues@v0": v: "v0.12.0"
+	"tartan.rawkode.academy/issues@v0": v: "v0.13.0"
 }
 ```
 
@@ -65,7 +65,7 @@ A value is checked when it is written: one that does not fit its property is ref
 
 A `person` value is a forge account id (`acct_` and a lowercase ULID) or a DID, never a handle or an email address: those change, account ids and DIDs do not. Account ids are what the forge stores for people who sign in; a DID names someone by their ATProto identity, whether or not they have an account. The web interface lets you type an account id, a handle (`alice.bsky.social` or `@alice.bsky.social`) or a DID. It asks the forge to resolve a handle (`POST /-/api/people/resolve`, checked both ways) and stores the account that linked that DID, or the DID itself when no account linked it. It shows the person by name or `@handle`, or a shortened id until the forge knows them. Over the API or MCP, send the account id or DID. Anything else, such as `admin`, is refused with `invalid`. Person values stored by Issues before 0.7.0 (bare ids such as `admin`) are kept and shown as plain text, and the next edit of that property must set an account id or DID.
 
-Every issue's `author` is whoever called `create`: a signed-in person is `{"kind": "user", "id": <their account id>}`, and an access token is an agent acting for its person, `{"kind": "agent", "id": "token:<id>", "onBehalfOf": <their account id>}`, shown with `(agent)`. Issues' own views show people with `person` nodes (`ui::person`), which the interface resolves to names and handles.
+Every issue's `author` is whoever called `create`: a signed-in person is `{"kind": "user", "id": <their account id>}`, and an access token is an agent acting for its person, `{"kind": "agent", "id": "token:<id>", "onBehalfOf": <their account id>}`, shown with `(agent)`. An author who isn't a person of this forge also has a `name` to show: one from another forge, or Cuenv Build for a [failing schedule](#failing-schedules). Issues' own views show people with `person` nodes (`ui::person`), which the interface resolves to names and handles.
 
 ## Tools
 
@@ -93,6 +93,17 @@ The forge's participants (`participants` in [the deployment configuration](/depl
 ## Moving issues
 
 The forge moves an issue between the repository's Issues and its projects' with `export`, `import` and `moved`: **Move to…** on the issue page, or `POST …/-/issues/<number>/move`. See [Projects](/projects/#moving-issues).
+
+## Failing schedules
+
+With [Cuenv Build](/cuenv-build/#issues-for-failing-schedules) beside it and set to `scheduleIssues`, Issues keeps one issue per scheduled pipeline that fails:
+
+- **It opens** at the first failure, with the pipeline, how the run ended, when, and a link to the run. It has none of the run's output.
+- **A further failure** adds a comment, at most one in 24 hours.
+- **It closes** when the pipeline passes again, with a comment that links to that run.
+- **If a person closes it**, it stays closed, and the next failure opens a new one. Everything else works as for any issue.
+
+Its author is `{"kind": "ext", "id": "cuenv-build.tartan.rawkode.academy", "name": "Cuenv Build"}`, shown as Cuenv Build.
 
 ## Events
 

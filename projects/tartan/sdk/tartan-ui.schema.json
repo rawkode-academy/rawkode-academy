@@ -1431,7 +1431,7 @@
 					"description": "table (default): a header and one cell per column. list: two-line rows: lead, title and aside on the first line, meta below it (see columns' place)."
 				}
 			},
-			"description": "Rows from a read tool of the same extension, which the web calls (and pages through) itself. A person cell is an account id or DID, or an actor {id, kind?, onBehalfOf?}; a chips cell is an object of property values."
+			"description": "Rows from a read tool of the same extension, which the web calls (and pages through) itself. A person cell is an account id or DID, or an actor {id, kind?, onBehalfOf?, name?}, where a name is shown as it is; a chips cell is an object of property values."
 		},
 		"timeline": {
 			"type": "object",
