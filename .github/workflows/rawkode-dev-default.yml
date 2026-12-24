@@ -30,6 +30,7 @@ on:
     - projects/rawkode.dev/package.json/**
     - projects/rawkode.dev/panda.config.ts
     - projects/rawkode.dev/panda.config.ts/**
+    - projects/rawkode.dev/patches/**
     - projects/rawkode.dev/postcss.config.cjs
     - projects/rawkode.dev/postcss.config.cjs/**
     - projects/rawkode.dev/public/**

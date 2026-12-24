@@ -1,0 +1,67 @@
+diff --git a/src/lib/appview/proxy.ts b/src/lib/appview/proxy.ts
+index c20159e..57cc88b 100644
+--- a/src/lib/appview/proxy.ts
++++ b/src/lib/appview/proxy.ts
+@@ -33,6 +33,10 @@ const FORWARDED_HEADERS = [
+   'user-agent',
+ ];
+ 
++// Clients address the proxied service with headers in this namespace, so the
++// whole prefix passes through, as in the reference PDS.
++const PASSTHROUGH_HEADER_PREFIX = 'x-atproto-';
++
+ // Endpoints where read-after-write freshness matters: dropping conditionals on
+ // the viewer's own requests avoids 304s that hide content they just wrote.
+ const RAW_SENSITIVE_METHODS: ReadonlySet<string> = new Set([
+@@ -170,6 +174,9 @@ export async function proxyAppView({
+     const value = request.headers.get(header);
+     if (value) headers.set(header, value);
+   }
++  request.headers.forEach((value, name) => {
++    if (name.startsWith(PASSTHROUGH_HEADER_PREFIX)) headers.set(name, value);
++  });
+ 
+   if (RAW_SENSITIVE_METHODS.has(lxm)) {
+     const viewerDid = auth.claims.sub;
+diff --git a/src/lib/cors.ts b/src/lib/cors.ts
+index e0f3ef7..f9023ee 100644
+--- a/src/lib/cors.ts
++++ b/src/lib/cors.ts
+@@ -5,19 +5,6 @@ const CORS_EXEMPT_PREFIXES: readonly string[] = [
+ 
+ export const CORS_ALLOW_METHODS = 'GET, POST, PUT, DELETE, HEAD, OPTIONS';
+ 
+-export const CORS_ALLOW_HEADERS = [
+-  'Authorization',
+-  'DPoP',
+-  'Accept-Signature',
+-  'Signature',
+-  'Signature-Input',
+-  'Atproto-Space-Audience',
+-  'Content-Type',
+-  'Atproto-Proxy',
+-  'Atproto-Accept-Labelers',
+-  'Atproto-Accept-Personalized-Feed',
+-].join(', ');
+-
+ const AUTO_EXPOSED_RESPONSE_HEADERS: readonly (readonly [string, string])[] = [
+   ['DPoP-Nonce', 'DPoP-Nonce'],
+   ['Atproto-Space-Commit', 'atproto-space-commit'],
+@@ -86,9 +73,16 @@ export function createCorsPreflightResponse(request: Request): Response {
+   const headers = new Headers({
+     'Access-Control-Allow-Origin': '*',
+     'Access-Control-Allow-Methods': CORS_ALLOW_METHODS,
+-    'Access-Control-Allow-Headers': CORS_ALLOW_HEADERS,
+     'Access-Control-Max-Age': '86400',
++    Vary: 'Access-Control-Request-Headers',
+   });
++  // Clients add request headers without notice, and one header missing from a
++  // fixed list blocks every call. Echo what the browser asks for, as the
++  // reference PDS does. A `*` would not do: browsers exclude Authorization from it.
++  const requestedHeaders = request.headers.get('Access-Control-Request-Headers');
++  if (requestedHeaders) {
++    headers.set('Access-Control-Allow-Headers', requestedHeaders);
++  }
+   return new Response(null, { status: 204, headers });
+ }
+ 
