@@ -59,6 +59,10 @@ const RECONCILE_POLL_MS: i64 = 5_000;
 const HELD_POLL_MS: i64 = 30_000;
 /// How long after a failed reconcile the next one is due.
 const RECONCILE_RETRY_MS: i64 = 30_000;
+/// How long queued attempts wait after the runner backend had no machine for one of them.
+const NO_MACHINE_RETRY_MS: i64 = 30_000;
+/// An attempt fails when there has been no machine at all for this long: then somebody has to look.
+const NO_MACHINE_GIVE_UP_MS: i64 = 2 * 60 * 60 * 1000;
 /// How often the ledger looks whether it has to delete old build output. The two builds that may
 /// run at once can print 32 MiB, far less than is left when it starts deleting.
 const TRIM_EVERY_MS: i64 = 10 * 60 * 1000;
@@ -226,6 +230,8 @@ pub struct CiLedger {
     schedule_lock: tokio::sync::Mutex<()>,
     /// When the ledger last looked whether it has to delete old build output, in milliseconds.
     trimmed_at: AtomicI64,
+    /// The runner backend had no machine to give: none is asked for before this.
+    no_machine_until: AtomicI64,
 }
 
 const SCHEMA: &str = "
@@ -1034,6 +1040,7 @@ impl Actor for CiLedger {
         )
         .await?;
         add_column(ctx.sql(), "ci_attempts", "runner_log_read_at_ms", "INTEGER").await?;
+        add_column(ctx.sql(), "ci_attempts", "refused_since_ms", "INTEGER").await?;
         add_column(ctx.sql(), "ci_runs", "origin", "TEXT").await?;
         for column in ["environment", "extra_hosts", "requested_by"] {
             add_column(ctx.sql(), "ci_attempts", column, "TEXT").await?;
@@ -1057,6 +1064,7 @@ impl Actor for CiLedger {
             driving: tokio::sync::Mutex::new(()),
             schedule_lock: tokio::sync::Mutex::new(()),
             trimmed_at: AtomicI64::new(0),
+            no_machine_until: AtomicI64::new(0),
         })
     }
 
@@ -1138,7 +1146,7 @@ enum Cleared {
 #[derive(Clone, Copy, Debug, Default)]
 struct Dispatched {
     started: u32,
-    /// Attempts an environment holds, which nothing in the ledger moves on.
+    /// Attempts that wait for an environment or a machine, which nothing in the ledger moves on.
     held: u32,
 }
 
@@ -2431,19 +2439,7 @@ impl CiLedger {
                                     .await?;
                             }
                             Err(BackendError::QuotaExceeded(msg)) => {
-                                self.commit_attempt_outcome(
-                                    ctx,
-                                    &attempt,
-                                    AttemptOutcome::InfraError {
-                                        reason: format!("quota_exceeded: {msg}"),
-                                    },
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                )
-                                .await?;
-                                self.release_slot(ctx, &attempt.lease_token).await;
+                                self.wait_for_machine(ctx, &attempt, &msg).await?;
                             }
                             Err(BackendError::Permanent(msg) | BackendError::NotFound(msg)) => {
                                 self.commit_attempt_outcome(
@@ -2894,6 +2890,10 @@ impl CiLedger {
         if attempts.is_empty() || self.is_held(ctx).await? {
             return Ok(dispatched);
         }
+        if now_ms() < self.no_machine_until.load(Ordering::Acquire) {
+            dispatched.held = u32::try_from(attempts.len())?;
+            return Ok(dispatched);
+        }
         let native = match self.native_pipelines(ctx, &client).await {
             Ok(native) => native,
             Err(error) => {
@@ -2907,7 +2907,8 @@ impl CiLedger {
             }
         };
 
-        for attempt in attempts {
+        let queued = attempts.len();
+        for (place, attempt) in attempts.into_iter().enumerate() {
             if attempt.is_declared()
                 && let Some(native) = &native
                 && !native
@@ -3005,19 +3006,10 @@ impl CiLedger {
                         .await?;
                 }
                 Err(BackendError::QuotaExceeded(msg)) => {
-                    self.commit_attempt_outcome(
-                        ctx,
-                        &attempt,
-                        AttemptOutcome::InfraError {
-                            reason: format!("quota_exceeded: {msg}"),
-                        },
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .await?;
-                    self.release_slot(ctx, &attempt.lease_token).await;
+                    self.wait_for_machine(ctx, &attempt, &msg).await?;
+                    // The others would be refused as well.
+                    dispatched.held += u32::try_from(queued - place)?;
+                    break;
                 }
                 Err(BackendError::Permanent(msg) | BackendError::NotFound(msg)) => {
                     self.commit_attempt_outcome(
@@ -3184,6 +3176,135 @@ impl CiLedger {
         if changed {
             self.outbox.flush_later(ctx, SubscriberSource::Forge);
         }
+        Ok(())
+    }
+
+    /// Queues `attempt` again, because the runner backend had no machine for it. A refusal starts
+    /// nothing, and others may use the same account, so it says nothing about the attempt: it
+    /// keeps its place, shows why it waits, and gives its slot back. After
+    /// [`NO_MACHINE_GIVE_UP_MS`] without a machine for anything here, it fails.
+    async fn wait_for_machine(
+        &self,
+        ctx: &Ctx<Self>,
+        attempt: &ActiveAttemptRow,
+        refusal: &str,
+    ) -> Result<()> {
+        self.no_machine_until.store(
+            now_ms().saturating_add(NO_MACHINE_RETRY_MS),
+            Ordering::Release,
+        );
+        tracing::warn!(
+            repo_id = %self.repo_id,
+            attempt_id = %attempt.attempt_id,
+            error = %refusal,
+            "no machine for an attempt; it waits in the queue"
+        );
+        let attempt_id = attempt.attempt_id.clone();
+        let refused_for = crate::sql::run_tx(ctx.sql(), "refused_machine", move |tx| async move {
+            let now = now_ms();
+            // The refusal holds for every attempt in the queue.
+            tx.execute(
+                "UPDATE ci_attempts SET refused_since_ms = ?1
+                 WHERE refused_since_ms IS NULL AND (state = 'queued' OR attempt_id = ?2)",
+                Some(vec![param_integer(now), param_text(attempt_id.as_str())]),
+            )
+            .await?;
+            let since = tx
+                .execute(
+                    "SELECT refused_since_ms FROM ci_attempts WHERE attempt_id = ?",
+                    Some(vec![param_text(attempt_id.as_str())]),
+                )
+                .await?;
+            let since = since.rows.first().map(|row| integer(row, 0)).transpose()?;
+            Ok(now.saturating_sub(since.unwrap_or(now)))
+        })
+        .await?;
+        if refused_for >= NO_MACHINE_GIVE_UP_MS {
+            let hours = NO_MACHINE_GIVE_UP_MS / (60 * 60 * 1000);
+            self.commit_attempt_outcome(
+                ctx,
+                attempt,
+                AttemptOutcome::InfraError {
+                    reason: format!("quota_exceeded: no machine for {hours} hours: {refusal}"),
+                },
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+            self.release_slot(ctx, &attempt.lease_token).await;
+            return Ok(());
+        }
+        let source = self.source();
+        let repo_id = self.repo_id.clone();
+        let row = attempt.clone();
+        let reason = format!("waiting for a machine: {refusal}");
+        crate::sql::run_tx(ctx.sql(), "wait_for_machine", move |tx| async move {
+            let now = now_ms();
+            let updated = tx
+                .execute(
+                    "UPDATE ci_attempts
+                     SET state = 'queued', lease_expires_at_ms = 0, dispatched_at_ms = NULL,
+                         summary = ?, updated_at_ms = ?
+                     WHERE attempt_id = ? AND state = 'dispatching' AND lease_token = ?",
+                    Some(vec![
+                        param_text(reason.as_str()),
+                        param_integer(now),
+                        param_text(row.attempt_id.as_str()),
+                        param_text(row.lease_token.as_str()),
+                    ]),
+                )
+                .await?;
+            if updated.changes != 1 {
+                // Cancelled meanwhile.
+                return Ok(());
+            }
+            tx.execute(
+                "UPDATE ci_runs SET state = 'queued', updated_at_ms = ?
+                 WHERE run_id = ? AND latest_attempt = ?",
+                Some(vec![
+                    param_integer(now),
+                    param_text(row.run_id.as_str()),
+                    param_integer(i64::from(row.attempt_number)),
+                ]),
+            )
+            .await?;
+            let check = tx
+                .execute(
+                    "UPDATE ci_checks SET state = 'queued', updated_at_ms = ?
+                     WHERE active_attempt_id = ? AND state = 'dispatching'",
+                    Some(vec![
+                        param_integer(now),
+                        param_text(row.attempt_id.as_str()),
+                    ]),
+                )
+                .await?;
+            Self::append_run_snapshot(&tx, &source, &row.run_id).await?;
+            if check.changes > 0 {
+                append(
+                    &tx,
+                    &source,
+                    "ci.check.updated",
+                    json!({
+                        "repo_id": repo_id,
+                        "ref_name": row.ref_name,
+                        "project_name": row.project_name,
+                        "pipeline_name": row.pipeline_name,
+                        "head_sha": row.head_sha,
+                        "run_id": row.run_id,
+                        "attempt_id": row.attempt_id,
+                        "state": "queued",
+                        "advisory": true,
+                    }),
+                )
+                .await?;
+            }
+            Ok(())
+        })
+        .await?;
+        self.release_slot(ctx, &attempt.lease_token).await;
+        self.outbox.flush_later(ctx, SubscriberSource::Forge);
         Ok(())
     }
 
@@ -3439,6 +3560,12 @@ impl CiLedger {
                 return Ok(());
             }
 
+            // There are machines again.
+            tx.execute(
+                "UPDATE ci_attempts SET refused_since_ms = NULL WHERE refused_since_ms IS NOT NULL",
+                None,
+            )
+            .await?;
             tx.execute(
                 "UPDATE ci_runs SET state = 'running', updated_at_ms = ?
                          WHERE run_id = ? AND latest_attempt = ?",

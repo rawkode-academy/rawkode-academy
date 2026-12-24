@@ -19,9 +19,9 @@ use tartan_config::deployment::{CiBackendConfig, CiDeploymentConfig, Readers};
 use tartan_forge::ci::{FakeRunnerBackend, FakeScript, FakeTaskResult};
 use tartan_forge::{
     AcquireCiSlot, CiAdmissionsStatus, CiCheckView, CiRunDetail, CiRunSummary, DispatchCiReply,
-    Extensions, GitHost, IngestRefUpdate, ManualDispatchCi, ReadEvents, ReconcileCi,
-    RecordRefEvents, RefEvent, ReleaseCiSlot, Services, SlotAcquireResult, ci_control_handle,
-    ci_ledger_handle, install_services, register_actors, repo_handle,
+    Extensions, GetCiAdmissions, GitHost, IngestRefUpdate, ManualDispatchCi, ReadEvents,
+    ReconcileCi, RecordRefEvents, RefEvent, ReleaseCiSlot, Services, SlotAcquireResult,
+    ci_control_handle, ci_ledger_handle, install_services, register_actors, repo_handle,
 };
 use tartan_identity_api::TokenScope;
 
@@ -334,7 +334,8 @@ async fn m1_ci_ledger_end_to_end() {
     test_normal_pass_stored_report_and_events(&env).await;
     test_explicit_passed_no_work(&env).await;
     test_report_validation_failures(&env).await;
-    test_task_failure_and_quota_error(&env).await;
+    test_task_failure(&env).await;
+    test_waits_for_a_machine(&env).await;
     test_crash_during_dispatch_recovers_via_find_by_attempt(&env).await;
     test_duplicate_and_out_of_order_ref_events(&env).await;
     test_dropped_wake_cursor_reconciliation(&env).await;
@@ -667,7 +668,7 @@ async fn test_report_validation_failures(env: &CiTestEnv) {
     }
 }
 
-async fn test_task_failure_and_quota_error(env: &CiTestEnv) {
+async fn test_task_failure(env: &CiTestEnv) {
     // Non-zero exit -> failed.
     env.fake.push_script(FakeScript::TaskFailure {
         exit_code: 2,
@@ -696,36 +697,128 @@ async fn test_task_failure_and_quota_error(env: &CiTestEnv) {
         .expect("done");
     assert_eq!(done.run.state, "failed");
     assert_eq!(done.attempts[0].exit_code, Some(2));
+}
 
-    // Quota failure -> infra_error and no leaked instance.
-    env.fake
-        .push_script(FakeScript::QuotaFailure("tenant quota reached".into()));
-    let resp = env
-        .dispatch_manual(
-            &env.writer_token,
-            json!({
-                "project": "web",
-                "pipeline": "ci",
-                "ref_name": "refs/heads/quota-branch",
-                "head_sha": SHA_B,
-                "no_base_reason": "manual",
-            }),
-        )
-        .await;
-    let detail: CiRunDetail = resp.json().await.expect("detail");
+/// When the runner backend has no machine, the queue waits, in its order, and asks again later.
+async fn test_waits_for_a_machine(env: &CiTestEnv) {
+    let creates = || env.fake.create_calls().len();
+    let state = async |run_id: &str| {
+        let detail: CiRunDetail = env
+            .get_run(&env.writer_token, run_id)
+            .await
+            .json()
+            .await
+            .expect("run");
+        assert_eq!(detail.attempts.len(), 1, "the same attempt all along");
+        (detail.run.state, detail.attempts[0].summary.clone())
+    };
+    let before = creates();
+    for _ in 0..2 {
+        env.fake
+            .push_script(FakeScript::QuotaFailure("instance limit".into()));
+    }
+    let mut runs = Vec::new();
+    for branch in [
+        "refs/heads/no-machine-1",
+        "refs/heads/no-machine-2",
+        "refs/heads/no-machine-3",
+        "refs/heads/no-machine-4",
+    ] {
+        // Started by the test's own reconciles, so that all are queued at the first refusal.
+        let reply = ci_ledger_handle(&env.client, &env.repo_id, None)
+            .expect("ledger")
+            .send(ManualDispatchCi {
+                project: "web".into(),
+                project_root: None,
+                pipeline: "ci".into(),
+                ref_name: branch.into(),
+                head_sha: SHA_B.into(),
+                base_sha: None,
+                no_base_reason: Some("manual".into()),
+                idempotency_key: None,
+                deadline_secs: None,
+                policy_revision: None,
+                trust_tier: None,
+                requested_by: "alice".into(),
+                schedule_reconcile: false,
+            })
+            .await
+            .expect("dispatch");
+        let DispatchCiReply::Created(detail) = reply else {
+            panic!("not queued: {reply:?}");
+        };
+        runs.push(detail.run.run_id);
+    }
+
     env.reconcile(&env.repo_id, false).await;
-    let done: CiRunDetail = env
-        .get_run(&env.writer_token, &detail.run.run_id)
+    assert_eq!(creates(), before + 1, "one refusal answers for the queue");
+    let (first, reason) = state(&runs[0]).await;
+    assert_eq!(first, "queued");
+    assert_eq!(
+        reason.as_deref(),
+        Some("waiting for a machine: instance limit")
+    );
+    assert_eq!(state(&runs[1]).await.0, "queued");
+    let check = env
+        .list_checks(&env.reader_token)
+        .await
+        .into_iter()
+        .find(|check| check.ref_name == "refs/heads/no-machine-1")
+        .expect("check");
+    assert_eq!(check.state, "queued");
+    let slots: CiAdmissionsStatus = ci_control_handle(&env.client)
+        .expect("control")
+        .send(GetCiAdmissions {})
+        .await
+        .expect("admissions");
+    assert_eq!(slots.active_slots, 0, "a waiting attempt holds no slot");
+
+    // Not asked again at once, then refused once more.
+    env.reconcile(&env.repo_id, false).await;
+    assert_eq!(creates(), before + 1);
+    env.clock.advance(Duration::from_secs(31));
+    env.reconcile(&env.repo_id, false).await;
+    assert_eq!(creates(), before + 2);
+    assert_eq!(state(&runs[0]).await.0, "queued");
+
+    // None for two hours: the first one fails, and so does the next, which waited as long.
+    for _ in 0..2 {
+        env.fake
+            .push_script(FakeScript::QuotaFailure("instance limit".into()));
+    }
+    env.clock.advance(Duration::from_secs(2 * 60 * 60));
+    env.reconcile(&env.repo_id, false).await;
+    let failed: CiRunDetail = env
+        .get_run(&env.writer_token, &runs[0])
         .await
         .json()
         .await
-        .expect("done");
-    assert_eq!(done.run.state, "infra_error");
-    assert!(
-        done.attempts[0]
-            .failure_reason
-            .as_deref()
-            .is_some_and(|r| r.contains("quota_exceeded"))
+        .expect("run");
+    assert_eq!(failed.run.state, "infra_error");
+    assert_eq!(
+        failed.attempts[0].failure_reason.as_deref(),
+        Some("quota_exceeded: no machine for 2 hours: instance limit")
+    );
+    assert_eq!(state(&runs[1]).await.0, "queued");
+    env.clock.advance(Duration::from_secs(31));
+    env.reconcile(&env.repo_id, false).await;
+    assert_eq!(state(&runs[1]).await.0, "infra_error");
+
+    // There are machines again: the others run, in their order.
+    env.clock.advance(Duration::from_secs(31));
+    for _ in 0..4 {
+        env.reconcile(&env.repo_id, false).await;
+    }
+    for run in &runs[2..] {
+        assert_eq!(state(run).await.0, "passed");
+    }
+    let started: Vec<String> = env.fake.create_calls()[before..]
+        .iter()
+        .map(|call| call.run_id.clone())
+        .collect();
+    assert_eq!(
+        started,
+        [0, 0, 0, 1, 2, 3].map(|run: usize| runs[run].clone())
     );
 }
 

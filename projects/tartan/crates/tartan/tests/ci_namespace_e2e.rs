@@ -9,7 +9,7 @@
 //!   - ambiguous `CreateInstance` -> `find_by_attempt` recovery
 //!   - cancel
 //!   - deadline timeout
-//!   - quota failure
+//!   - no machine to give
 //!   - oversized / corrupt / tampered report rejection (`report_invalid`)
 //!   - orphan sweeper reaping unknown, terminal, and expired instances while preserving live ones
 //!   - stop/drain failback leaving 0 active slots and 0 managed instances.
@@ -1148,18 +1148,23 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
     assert_eq!(done3.run.state, "passed");
     assert!(ns_state.live_instance_ids().await.is_empty());
 
-    // 5. Quota failure -> infra_error (`quota_exceeded`), slot released.
+    // 5. Namespace has no machine -> the run waits in the queue, then passes.
     ns_state.push_behavior(MockRunBehavior::QuotaExceeded).await;
     let run4 = dispatch("k-quota", SHA_A, SHA_B, None).await;
-    let done4 = harness
-        .wait_for_run_state(&run4.run.run_id, &["infra_error"])
+    let waiting = harness
+        .wait_for_run_state(&run4.run.run_id, &["queued"])
         .await;
     assert!(
-        done4.attempts[0]
-            .failure_reason
+        waiting.attempts[0]
+            .summary
             .as_deref()
-            .is_some_and(|r| r.contains("quota_exceeded"))
+            .is_some_and(|summary| summary.contains("pilot quota reached"))
     );
+    assert!(ns_state.live_instance_ids().await.is_empty());
+    clock.advance(Duration::from_secs(31));
+    harness
+        .wait_for_run_state(&run4.run.run_id, &["passed"])
+        .await;
     assert!(ns_state.live_instance_ids().await.is_empty());
 
     // 6. Oversized, corrupt, and tampered-SHA report rejection -> all `report_invalid`!
