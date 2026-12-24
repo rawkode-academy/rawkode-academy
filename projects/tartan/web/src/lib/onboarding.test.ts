@@ -30,6 +30,7 @@ test("the configuration binds Kanban to the repository's Issues entry", () => {
 
 test("the push uses the Git host token and the registry", () => {
 	const text = pushCommands({
+		forge: "http://127.0.0.1:8080",
 		cloneUrl: "http://127.0.0.1:9200/acme/api.git",
 		repo: "api",
 		registry: cueRegistry("http://127.0.0.1:8080"),
@@ -40,10 +41,17 @@ test("the push uses the Git host token and the registry", () => {
 	expect(cueRegistry("https://forge.example.com")).toBe("forge.example.com");
 });
 
-test("without a Git host token the push uses the person's own access token", () => {
-	const text = pushCommands({ cloneUrl: "https://git.example.com/acme/api.git", repo: "api", registry: "r", gitToken: "" });
-	expect(text).toContain('git -c http.extraHeader="Authorization: Bearer $TARTAN_TOKEN" push origin HEAD:main\n');
-	expect(text).toContain("Settings, Access tokens");
+test("without a Git host token Git uses the person's own sign-in", () => {
+	const text = pushCommands({
+		forge: "https://git.example.com",
+		cloneUrl: "https://git.example.com/acme/api.git",
+		repo: "api",
+		registry: "r",
+		gitToken: "",
+	});
+	expect(text).toContain("tt login --forge https://git.example.com\n");
+	expect(text).toContain("\ngit push origin HEAD:main\n");
+	expect(text).not.toContain("Authorization");
 });
 
 // With CUE_BIN and CUE_REGISTRY pointing at a registry serving the types, Issues and Kanban

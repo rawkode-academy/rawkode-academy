@@ -87,7 +87,7 @@ Everybody else's work reaches `main` through a [pull request](/pulls/), whatever
 
 A pull request that changes `access` says at its top who gets or loses which permission. The forge compares the evaluated configurations, so this also shows what a new version of an imported module changes. Landing it needs `access.change` as well as `pulls.land`.
 
-A token or an agent never has `access.change`, even one that acts for an owner. So once a repository has an `access`, tokens can't push to its `main` either. Push from a `tt` session, or open a pull request and land it in the browser.
+A token or an agent never has `access.change`, even one that acts for an owner. So once a repository has an `access`, tokens can't push to its `main` either. Run [`tt allow-main`](/tt/#pushing-to-a-protected-main) and push with Git, or open a pull request and land it in the browser.
 
 ## What CI does with their branches
 

@@ -11,13 +11,20 @@ sidebar:
 
 Creating a repository through the forge creates it on walgit, as `tartan/<repository id>`, and returns its clone URL, `<TARTAN_PUBLIC_URL>/<path>.git`. The gateway forwards Git requests at that URL to walgit (see [Groups and repositories](/tree/)).
 
-Push with your own access token (Settings, Access tokens; it needs `write`), as a bearer header or as the password Git asks for:
+Sign in once with [`tt login`](/tt/#git-with-your-sign-in), and plain Git works, without a token of your own:
+
+```sh
+tt login --forge https://forge.example
+git clone https://forge.example/acme/api.git
+```
+
+A script or a CI job can push with an [access token](/tokens/) instead (it needs `write`), as a bearer header or as the password Git asks for:
 
 ```sh
 git -c http.extraHeader="Authorization: Bearer $TARTAN_TOKEN" push http://127.0.0.1:8080/acme/api.git main
 ```
 
-The gateway checks the token: pushing needs the [permissions](/access/#permissions) for the branches and tags it moves, fetching a private repository needs to be let into it, and a token limited to some repositories reaches only those. It then forwards the request with the forge's own Git host token and names your account in `X-Walgit-Principal`, so walgit records you as the pusher: every `push.accepted` and `ref.updated` event, and the repository's Activity, carry your account. walgit must trust the forge's token to name people, with its principal in `server.auth.trusted_forwarders`:
+The gateway checks who it is from: pushing needs the [permissions](/access/#permissions) for the branches and tags it moves, fetching a private repository needs to be let into it, and a token limited to some repositories reaches only those. It then forwards the request with the forge's own Git host token and names your account in `X-Walgit-Principal`, so walgit records you as the pusher: every `push.accepted` and `ref.updated` event, and the repository's Activity, carry your account. walgit must trust the forge's token to name people, with its principal in `server.auth.trusted_forwarders`:
 
 ```toml
 [server.auth]
@@ -25,7 +32,9 @@ tokens = [{ principal = "tartan", token_env = "TARTAN_GIT_HOST_TOKEN", write = t
 trusted_forwarders = ["tartan"]
 ```
 
-A wrong Tartan credential is answered 401 with a Basic challenge, so Git asks again. Any other credential, such as the Git host token itself, is forwarded unchanged; pushes made with it are recorded as the Git host token's principal, not a person.
+`tt` gets its Git tokens from `POST /-/oauth/token` by [token exchange](https://www.rfc-editor.org/rfc/rfc8693): the CLI session is the `subject_token`, the clone URL the `resource`, and `repo:read`, or `repo:read repo:write`, the `scope`. The answer is a `tartan_git_` token for that repository, which lasts five minutes and carries no administration. The `scope` in the answer is `repo:read` when you may not push there. The gateway keeps these tokens in memory, so a restart ends them and `tt` gets another. The CLI session itself is not accepted as a Git credential.
+
+A missing, wrong or expired Tartan credential is answered 401 with a Basic challenge, so Git asks its credential helper. A second, Bearer challenge names the scope the request needs. Any other credential, such as the Git host token itself, is forwarded unchanged; pushes made with it are recorded as the Git host token's principal, not a person.
 
 Anonymous reads are allowed.
 

@@ -231,6 +231,15 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			if (!signedIn()) throw new Refusal(401, "unauthorized");
 			return json(200, { redirect: `http://127.0.0.1:${String(body.port)}/forge?code=sandbox&state=${String(body.state)}` });
 		}
+		if (path === "/-/auth/allow-main/request") {
+			if (!signedIn()) throw new Refusal(401, "unauthorized");
+			if (url.searchParams.get("request") !== "sandbox") throw notFound("that request");
+			return json(200, { repo: "acme/platform/api", device: "laptop", minutes: 10 });
+		}
+		if (path === "/-/auth/allow-main/answer" && method === "POST") {
+			if (!signedIn()) throw new Refusal(401, "unauthorized");
+			return json(204, undefined);
+		}
 		if (path === "/-/api/notifications" || path === "/-/api/notifications/read") {
 			if (!signedIn()) throw new Refusal(401, "unauthorized");
 			const unread = () => state.notifications.filter((n) => !n.read).length;

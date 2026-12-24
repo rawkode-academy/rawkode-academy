@@ -44,6 +44,8 @@ pub enum Command {
     Events(EventsArgs),
     /// Resolve and verify ATProto identities.
     Identity(IdentityArgs),
+    /// Let Git push to a protected main for ten minutes, once you allow it in your browser.
+    AllowMain(AllowMainArgs),
     /// Configure Git signing and flush queued signature records.
     Git(GitArgs),
     /// Revoke or recheck ATProto Git signatures.
@@ -263,10 +265,25 @@ pub enum IdentityCommand {
     },
 }
 
+/// `tt allow-main`.
+#[derive(Debug, Args)]
+pub struct AllowMainArgs {
+    /// The repository's path, such as `acme/platform/api` (default: the one this checkout's
+    /// remote names).
+    pub repo: Option<String>,
+    /// The forge (default: this checkout's remote, or `TT_FORGE` and then the default forge when
+    /// a repository is given).
+    #[arg(long)]
+    pub forge: Option<String>,
+    /// Print the URL to open instead of opening a browser.
+    #[arg(long)]
+    pub no_open: bool,
+}
+
 /// `tt git`.
 #[derive(Debug, Args)]
 pub struct GitArgs {
-    /// The git signing management command.
+    /// The Git command.
     #[command(subcommand)]
     pub command: GitCommand,
 }
@@ -280,6 +297,12 @@ pub enum GitCommand {
     Undo(GitUndoArgs),
     /// Publish queued signature records to your PDS.
     Flush(GitFlushArgs),
+    /// Git's credential helper, which `tt login` sets up: Git runs it, not people.
+    #[command(hide = true)]
+    Credential {
+        /// `get`, `store`, `erase`, or an operation a later Git adds.
+        operation: String,
+    },
 }
 
 /// `tt git setup`.
@@ -494,6 +517,7 @@ mod tests {
                 "repo",
                 "events",
                 "identity",
+                "allow-main",
                 "git",
                 "signature",
                 "admin"

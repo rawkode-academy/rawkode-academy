@@ -34,6 +34,7 @@ pub mod engine_pool;
 mod extension_routes;
 mod gateway;
 mod git_proxy;
+mod git_sign_in;
 mod http_metrics;
 pub mod import;
 pub mod jetstream;

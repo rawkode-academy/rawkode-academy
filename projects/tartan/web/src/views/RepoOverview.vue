@@ -34,6 +34,7 @@ const { org, repo, info, extensions, contributions, refreshExtensions } = useRep
 const registry = computed(() => cueRegistry(gatewayOrigin()));
 const commands = computed(() =>
 	pushCommands({
+		forge: gatewayOrigin(),
 		cloneUrl: info.data.value?.clone_url ?? `<clone URL of ${org.value}/${repo.value}>`,
 		repo: repo.value,
 		registry: registry.value,

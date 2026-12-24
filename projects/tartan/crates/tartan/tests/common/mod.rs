@@ -415,6 +415,31 @@ pub async fn cli_session_at(base: &str, devnet: &Devnet, client: &Client, who: &
         .secret
 }
 
+/// Exchanges a CLI session for a Git token for the repository cloned from `url`, as `tt` does:
+/// the status and the forge's answer.
+pub async fn git_token(base: &str, session: &str, url: &str, scope: &str) -> (u16, Value) {
+    let response = browser()
+        .post(format!("{base}/-/oauth/token"))
+        .form(&[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", session),
+            (
+                "subject_token_type",
+                "urn:ietf:params:oauth:token-type:access_token",
+            ),
+            ("resource", url),
+            ("scope", scope),
+        ])
+        .send()
+        .await
+        .expect("answers");
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap_or(Value::Null))
+}
+
 /// Every token scope.
 pub fn all_scopes() -> Vec<TokenScope> {
     vec![TokenScope::Read, TokenScope::Write, TokenScope::Admin]

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tartan_forge::ci::FakeRunnerBackend;
 
 use super::pulls::{CONFIG, World};
-use super::{DEADLINE, run};
+use super::{DEADLINE, common, run};
 
 const ID: &str = "pulls.tartan.rawkode.academy";
 const REPO: &str = "/-/api/tree/acme/proposals/-";
@@ -17,6 +17,8 @@ const REPO: &str = "/-/api/tree/acme/proposals/-";
 /// The sessions of an owner and of two people the repository lets in.
 pub(super) struct Sessions {
     pub alice: String,
+    /// Alice's session in her browser.
+    pub alice_browser: String,
     pub bob: String,
     pub carol: String,
 }
@@ -53,14 +55,21 @@ impl Person<'_> {
         self.send(reqwest::Method::POST, &path, Some(body)).await
     }
 
-    /// Git's exit and what it said.
+    /// Git's exit and what it said, with an access token or a Git token for the CLI session.
     async fn git(&self, args: &[&str]) -> (bool, String) {
+        let secret = if self.session.starts_with("tartan_pat_") {
+            self.session.to_owned()
+        } else {
+            let (_, answer) =
+                common::git_token(self.base, self.session, self.url, "repo:read repo:write").await;
+            match answer["access_token"].as_str() {
+                Some(secret) => secret.to_owned(),
+                None => return (false, answer.to_string()),
+            }
+        };
         let output = tokio::process::Command::new("git")
             .arg("-c")
-            .arg(format!(
-                "http.extraHeader=Authorization: Bearer {}",
-                self.session
-            ))
+            .arg(format!("http.extraHeader=Authorization: Bearer {secret}"))
             .args(args)
             .current_dir(self.work)
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -99,6 +108,18 @@ impl Person<'_> {
             );
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
+    }
+
+    /// Allows this person's Git to push to the protected main, from their browser.
+    async fn allows_main(&self, browser: &str) {
+        let ask = json!({"repo": "acme/proposals", "device": "laptop"});
+        let (status, asked) = self
+            .send(reqwest::Method::POST, "/-/auth/allow-main", Some(ask))
+            .await;
+        assert_eq!(status, 200, "{asked}");
+        let request = asked["request"].as_str().expect("a request");
+        let status = common::tt::answer_allow_main(self.base, browser, request, true).await;
+        assert_eq!(status, 204);
     }
 
     async fn until_hidden(&self) {
@@ -179,7 +200,7 @@ pub(super) async fn contributors(
         base,
         work: &work,
         url: url.clone(),
-        auth: format!("http.extraHeader=Authorization: Bearer {}", sessions.alice),
+        auth: format!("http.extraHeader=Authorization: Bearer {owner_token}"),
     };
 
     run(&work, "git", &["init", "--quiet", "-b", "main"]).await;
@@ -193,6 +214,7 @@ pub(super) async fn contributors(
     world
         .commit("tartan.cue", &private_config(), "make it private")
         .await;
+    alice.allows_main(&sessions.alice_browser).await;
     alice.pushes(&["main"]).await;
     bob.until_hidden().await;
     assert!(matches!(

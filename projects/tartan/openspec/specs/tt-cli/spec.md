@@ -10,7 +10,7 @@ The workspace SHALL build a `tt` binary (crate `crates/tt`, AGPL-3.0-or-later) a
 
 #### Scenario: Command list
 - **WHEN** someone runs `tt --help`
-- **THEN** it lists `login`, `logout`, `status`, `token`, `identity`, `sign` and `admin`
+- **THEN** it lists `login`, `logout`, `status`, `token`, `identity`, `allow-main`, `git`, `signature` and `admin`
 
 #### Scenario: Server binary
 - **WHEN** an operator runs `tartan token create`
@@ -113,6 +113,32 @@ Once the CLI session is stored, unless `--no-signing` is given or a signing sess
 - **WHEN** a CI job pipes a read token into `tt login --with-token --forge https://forge.example`
 - **THEN** `tt status` shows the token's principal and `tt token create` exits with an error saying a session is needed
 
+### Requirement: Git uses the sign-in
+`tt login` SHALL make `tt` the credential helper of the person's Git for that forge alone, leaving out the helpers for every site, and SHALL print the settings when it cannot write them. As the helper, `tt` SHALL exchange the CLI session for a token that lasts five minutes and works for the one repository Git names, asking to write only when the forge's challenge asks for it or Git passes none. It SHALL NOT store that token, and SHALL mark it as not to be stored. `tt logout` SHALL remove the settings.
+
+#### Scenario: Plain Git
+- **WHEN** a person who ran `tt login` runs `git clone`, `git fetch` and `git push` of a branch with the forge's clone URL
+- **THEN** they succeed without a prompt, and no file under the person's home holds the token
+
+#### Scenario: Sign-in ended, nobody there
+- **WHEN** the CLI session has ended and Git runs without a terminal or with `GIT_TERMINAL_PROMPT=0`
+- **THEN** no browser opens, and Git fails with a message naming `tt login`
+
+#### Scenario: Sign-in ended, at a terminal
+- **WHEN** the CLI session has ended and Git runs at a terminal
+- **THEN** `tt` opens the browser to sign in, once for helpers that run at the same time, and Git carries on
+
+### Requirement: Pushing to a protected main takes a click
+`tt allow-main` SHALL open the forge's `/-/allow-main` page for the repository of the current checkout or the one named, and wait for the answer. An allowance SHALL be given only from the browser session of the owner who asked, Origin-checked, SHALL count only for that CLI session and repository, and SHALL end after ten minutes.
+
+#### Scenario: Allowed
+- **WHEN** an owner's push to a protected `main` is refused, they run `tt allow-main` and select Allow
+- **THEN** the same push succeeds
+
+#### Scenario: No click
+- **WHEN** a program holding the CLI session posts the answer itself
+- **THEN** the forge answers 401 and `main` stays protected
+
 ### Requirement: Login from a remote shell
 `tt login` and `tt sign --login` SHALL accept `--no-open`, printing the URL to open instead of opening a browser, and `--port <n>`, fixing the loopback port so it can be forwarded over SSH.
 
@@ -121,11 +147,11 @@ Once the CLI session is stored, unless `--no-signing` is given or a signing sess
 - **THEN** opening the printed URL on their laptop completes the login on the server, and the signing login that follows reuses port 8765 and prints its own URL
 
 ### Requirement: Credentials are kept private
-`tt` SHALL keep forge secrets, OAuth refresh tokens and DPoP private keys in the operating system's credential store, or, where none is available or `TT_CREDENTIAL_STORE=file`, in files under `$XDG_STATE_HOME/tt` with mode 0600. It SHALL never write them to Git configuration or its own configuration file, and SHALL refuse a credential file readable by group or others.
+`tt` SHALL keep forge secrets, OAuth refresh tokens and DPoP private keys in the operating system's credential store, or, with `TT_CREDENTIAL_STORE=file`, in files under `$XDG_STATE_HOME/tt` with mode 0600. It SHALL never write them to Git configuration or its own configuration file, and SHALL refuse a credential file readable by group or others.
 
 #### Scenario: Headless Linux
 - **WHEN** `tt login` runs where no Secret Service is reachable
-- **THEN** the credentials are written to a mode 0600 file and `tt` says where
+- **THEN** it fails naming `TT_CREDENTIAL_STORE=file`, and with that set the credentials are written to a mode 0600 file and `tt` says where
 
 #### Scenario: Loosened permissions
 - **WHEN** a credential file's mode is changed to 0644

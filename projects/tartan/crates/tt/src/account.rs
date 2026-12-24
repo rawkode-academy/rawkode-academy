@@ -20,6 +20,7 @@ use crate::config::{Config, Offered};
 use crate::credentials::Store;
 use crate::ctx::Ctx;
 use crate::forge::{self, Forge, ForgeCredential, Me};
+use crate::git_sign_in;
 use crate::loopback::{self, Loopback};
 use crate::oauth::{self, ClientSpec, SigningSession, Who};
 use crate::queue::Queue;
@@ -45,7 +46,7 @@ pub(crate) fn percent(text: &str) -> String {
 }
 
 /// The device name the approval page shows: the host name, at most 64 characters.
-fn device_name() -> String {
+pub(crate) fn device_name() -> String {
     let name = gethostname::gethostname().to_string_lossy().into_owned();
     let name: String = name
         .chars()
@@ -84,70 +85,13 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> Result<i32> {
         return login_with_token(ctx, &mut config, &origin, args.set_default).await;
     }
 
-    // 1. The loopback hand-off.
-    let listener = Loopback::bind(args.port).await?;
-    let state_value = random_base64url(32)?;
-    let verifier = random_base64url(32)?;
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let device = device_name();
-    let url = format!(
-        "{origin}/-/cli-login?port={}&state={state_value}&challenge={challenge}&device={}",
-        listener.port(),
-        percent(&device)
-    );
-    loopback::present(&url, &format!("approve tt on {device}"), args.no_open);
-    let query = listener
-        .wait(
-            "/forge",
-            &state_value,
-            &loopback::page("tt is signed in to the forge."),
-        )
-        .await?;
-    drop(listener);
-    if query.get("state") != Some(&state_value) {
-        bail!("the forge's redirect carried the wrong state; nothing was stored");
-    }
-    if let Some(error) = query.get("error") {
-        bail!("the sign-in was not approved ({error})");
-    }
-    let code = query
-        .get("code")
-        .ok_or_else(|| anyhow!("the forge's redirect carried no code"))?;
-
-    // 2. The code exchange.
-    let anonymous = Forge::with_credential(&origin, None)?;
-    let session = anonymous
-        .send(
-            Method::POST,
-            "/-/auth/cli/token",
-            Some(&json!({"code": code, "code_verifier": verifier})),
-        )
-        .await
-        .map_err(|error| anyhow!("exchanging the sign-in code: {error}"))?;
-    let secret = session["session"]
-        .as_str()
-        .filter(|secret| secret.starts_with(CLI_SESSION_PREFIX))
-        .ok_or_else(|| anyhow!("the forge answered no CLI session"))?
-        .to_owned();
-    let expires_at = session["expires_at"].as_i64();
-    let credential = ForgeCredential {
-        kind: "cli".to_owned(),
-        secret,
-    };
-    let signed_in = Forge::with_credential(&origin, Some(credential.clone()))?;
-    let me = signed_in
-        .me()
-        .await
-        .map_err(|error| anyhow!("asking the forge who this is: {error}"))?;
-    if me.account.is_none() {
-        bail!("the forge does not recognise the new session");
-    }
-    let written = forge::store(ctx, &origin, &credential, &me, expires_at)?;
+    let (me, written) = forge_sign_in(ctx, &origin, args.port, args.no_open).await?;
     println!("Signed in to {origin} as {}.", me.describe());
     eprintln!("The forge session is stored {}.", Store::describe(&written));
     report_default_forge(&mut config, &origin, args.set_default)?;
+    git_sign_in::set_up(&origin)?;
 
-    // 3. First run: the signing login for the DID linked to the account.
+    // First run: the signing login for the DID linked to the account.
     if args.no_signing {
         return Ok(0);
     }
@@ -188,6 +132,76 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> Result<i32> {
             Ok(1)
         }
     }
+}
+
+/// Signs in to the forge at `origin` through the browser and stores the session. Prints only to
+/// standard error: Git reads the standard output of its credential helper.
+pub(crate) async fn forge_sign_in(
+    ctx: &Ctx,
+    origin: &str,
+    port: Option<u16>,
+    no_open: bool,
+) -> Result<(Me, crate::credentials::Written)> {
+    // 1. The loopback hand-off.
+    let listener = Loopback::bind(port).await?;
+    let state_value = random_base64url(32)?;
+    let verifier = random_base64url(32)?;
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let device = device_name();
+    let url = format!(
+        "{origin}/-/cli-login?port={}&state={state_value}&challenge={challenge}&device={}",
+        listener.port(),
+        percent(&device)
+    );
+    loopback::present(&url, &format!("approve tt on {device}"), no_open);
+    let query = listener
+        .wait(
+            "/forge",
+            &state_value,
+            &loopback::page("tt is signed in to the forge."),
+        )
+        .await?;
+    drop(listener);
+    if query.get("state") != Some(&state_value) {
+        bail!("the forge's redirect carried the wrong state; nothing was stored");
+    }
+    if let Some(error) = query.get("error") {
+        bail!("the sign-in was not approved ({error})");
+    }
+    let code = query
+        .get("code")
+        .ok_or_else(|| anyhow!("the forge's redirect carried no code"))?;
+
+    // 2. The code exchange.
+    let anonymous = Forge::with_credential(origin, None)?;
+    let session = anonymous
+        .send(
+            Method::POST,
+            "/-/auth/cli/token",
+            Some(&json!({"code": code, "code_verifier": verifier})),
+        )
+        .await
+        .map_err(|error| anyhow!("exchanging the sign-in code: {error}"))?;
+    let secret = session["session"]
+        .as_str()
+        .filter(|secret| secret.starts_with(CLI_SESSION_PREFIX))
+        .ok_or_else(|| anyhow!("the forge answered no CLI session"))?
+        .to_owned();
+    let expires_at = session["expires_at"].as_i64();
+    let credential = ForgeCredential {
+        kind: "cli".to_owned(),
+        secret,
+    };
+    let signed_in = Forge::with_credential(origin, Some(credential.clone()))?;
+    let me = signed_in
+        .me()
+        .await
+        .map_err(|error| anyhow!("asking the forge who this is: {error}"))?;
+    if me.account.is_none() {
+        bail!("the forge does not recognise the new session");
+    }
+    let written = forge::store(ctx, origin, &credential, &me, expires_at)?;
+    Ok((me, written))
 }
 
 fn report_default_forge(config: &mut Config, origin: &str, set_default: bool) -> Result<()> {
@@ -234,6 +248,7 @@ async fn login_with_token(
     );
     eprintln!("The token is stored {}.", Store::describe(&written));
     report_default_forge(config, origin, set_default)?;
+    git_sign_in::set_up(origin)?;
     Ok(0)
 }
 
@@ -335,6 +350,7 @@ pub async fn logout(ctx: &Ctx, args: LogoutArgs) -> Result<i32> {
                 }
             }
             forge::forget(ctx, &origin)?;
+            git_sign_in::undo(&origin)?;
         }
     }
 

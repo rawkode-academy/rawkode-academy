@@ -17,6 +17,8 @@ mod mirrors;
 mod pulls;
 #[path = "git/releases.rs"]
 mod releases;
+#[path = "git/sign_in.rs"]
+mod sign_in;
 
 use std::net::TcpListener as StdListener;
 use std::path::{Path, PathBuf};
@@ -1258,8 +1260,18 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     let session = async |user: &str| {
         common::cli_session_at(&base, &identity.devnet, &client, &common::subject_ref(user)).await
     };
+    let user = async |user: &str| common::sign_in_oidc(&base, user, "/", None).await.session();
+    let alice_browser = user("alice").await;
+    sign_in::sign_in(
+        &base,
+        identity.devnet.url(),
+        &alice_browser,
+        &user("bob").await,
+    )
+    .await;
     let sessions = contributors::Sessions {
         alice: session("alice").await,
+        alice_browser,
         bob: session("bob").await,
         carol: session("carol").await,
     };

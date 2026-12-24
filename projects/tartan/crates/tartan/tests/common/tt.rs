@@ -36,6 +36,8 @@ pub fn tt_binary() -> PathBuf {
 pub struct Machine {
     pub tt: PathBuf,
     pub home: tempfile::TempDir,
+    /// Where commands run: the home, until a test moves into a checkout.
+    pub cwd: PathBuf,
     devnet_url: String,
     rivet: Vec<(String, String)>,
 }
@@ -48,9 +50,11 @@ impl Machine {
     /// A machine whose `tt` uses the devnet at `devnet_url` and, for `tt admin`, the test
     /// engine's forge `forge_id`.
     pub fn on_network(tt: &Path, devnet_url: &str, forge_id: &str) -> Self {
+        let home = tempfile::tempdir().expect("temp");
         Machine {
             tt: tt.to_owned(),
-            home: tempfile::tempdir().expect("temp"),
+            cwd: home.path().to_path_buf(),
+            home,
             devnet_url: devnet_url.to_owned(),
             rivet: vec![
                 ("RIVET_ENDPOINT".into(), "http://127.0.0.1:6420".into()),
@@ -86,7 +90,7 @@ impl Machine {
             .env_clear()
             .envs(self.envs())
             .args(args)
-            .current_dir(self.home.path())
+            .current_dir(&self.cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(if stdin.is_some() {
@@ -161,7 +165,7 @@ impl Machine {
             .env_clear()
             .envs(self.envs())
             .args(args)
-            .current_dir(self.home.path())
+            .current_dir(&self.cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -219,6 +223,12 @@ pub enum Answer<'a> {
         session: &'a str,
         approve: bool,
     },
+    /// The page of `tt allow-main`: allow it (or not) as the browser session.
+    AllowMain {
+        base: &'a str,
+        session: &'a str,
+        allow: bool,
+    },
     /// The authorization server's page: follow it with a plain HTTP client, adding `extra`.
     Follow { extra: &'a str },
 }
@@ -264,6 +274,18 @@ impl Answer<'_> {
                 };
                 let _ = browser().get(redirect).send().await;
             }
+            Answer::AllowMain {
+                base,
+                session,
+                allow,
+            } => {
+                let request = url
+                    .split_once("/-/allow-main?request=")
+                    .expect("an allow-main URL")
+                    .1;
+                let status = answer_allow_main(base, session, request, *allow).await;
+                assert_eq!(status, 204);
+            }
             Answer::Follow { extra } => {
                 let mut next = format!("{url}{extra}");
                 for _ in 0..5 {
@@ -282,6 +304,20 @@ impl Answer<'_> {
             }
         }
     }
+}
+
+/// Answers a request of `tt allow-main` as its page does, with the browser session's cookie.
+pub async fn answer_allow_main(base: &str, session: &str, request: &str, allow: bool) -> u16 {
+    browser()
+        .post(format!("{base}/-/auth/allow-main/answer"))
+        .header("cookie", format!("tartan_session={session}"))
+        .header("origin", base)
+        .json(&json!({"request": request, "allow": allow}))
+        .send()
+        .await
+        .expect("answers")
+        .status()
+        .as_u16()
 }
 
 pub fn text(output: &Output) -> String {

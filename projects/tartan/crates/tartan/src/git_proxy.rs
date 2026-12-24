@@ -7,8 +7,9 @@
 //! creation) is never reachable through the forge. Bodies stream both ways with no timeout, so
 //! a long push is not cut off. Cookies are dropped and credentials are never logged.
 //!
-//! A client that presents a Tartan access token or CLI session (as the Basic password, the way
-//! Git sends credentials, or as a bearer) is a person: the gateway checks what they may do in the
+//! A client that presents a Tartan access token, or the short-lived Git token that `tt` gets for its
+//! sign-in ([`crate::git_sign_in`]), as the Basic password, the way Git sends credentials, or as a
+//! bearer, is a person: the gateway checks what they may do in the
 //! repository (push branches or tags, or read it) and the token's repository limits, then forwards
 //! with the forge's own Git host credential and names the account in `X-Walgit-Principal`, so
 //! the Git host records who pushed. The Git host must list the forge's credential among its
@@ -28,8 +29,10 @@ use tartan_config::access::{BRANCHES_PUSH, BUILDS_TRUSTED, TAGS_PUSH};
 use tartan_forge::{NodeInfo, NodePath, forwarded_pusher, git_host_forwarding_token, git_host_url};
 use tartan_identity_api::{CLI_SESSION_PREFIX, TOKEN_PREFIX};
 
+use crate::ApiError;
 use crate::access::{Principal, PrincipalKind};
 use crate::gateway::{GatewayState, HttpClientFactory};
+use crate::git_sign_in::GIT_PREFIX;
 use crate::push_gate;
 use crate::tree_routes::repos_cover;
 
@@ -115,12 +118,21 @@ fn is_push(suffix: &str, query: Option<&str>) -> bool {
             && query.is_some_and(|q| q.split('&').any(|pair| pair == "service=git-receive-pack")))
 }
 
-/// A Git client must be asked for credentials with a Basic challenge.
-fn challenge(message: &str) -> Response {
+/// A Git client must be asked for credentials with a Basic challenge. The second, Bearer challenge
+/// names the scope a credential helper should ask for (RFC 6750); Git passes both to helpers.
+fn challenge(message: &str, push: bool) -> Response {
     let mut response = (StatusCode::UNAUTHORIZED, format!("{message}\n")).into_response();
     response.headers_mut().insert(
         header::WWW_AUTHENTICATE,
         header::HeaderValue::from_static("Basic realm=\"Tartan\""),
+    );
+    response.headers_mut().append(
+        header::WWW_AUTHENTICATE,
+        header::HeaderValue::from_static(if push {
+            "Bearer realm=\"Tartan\", scope=\"repo:read repo:write\""
+        } else {
+            "Bearer realm=\"Tartan\", scope=\"repo:read\""
+        }),
     );
     response
 }
@@ -135,6 +147,17 @@ pub(crate) enum Refusal {
     Unknown,
     /// The check itself failed.
     Failed(Box<Response>),
+}
+
+impl From<ApiError> for Refusal {
+    fn from(error: ApiError) -> Self {
+        match error {
+            ApiError::Unauthorized => {
+                Refusal::Challenge("this Git token has expired, or its sign-in has ended")
+            }
+            error => Refusal::Failed(Box::new(error.into_response())),
+        }
+    }
 }
 
 /// What pushing to a repository's Git takes, any of them; [`push_gate`] then looks at each ref.
@@ -160,7 +183,7 @@ pub(crate) async fn tartan_person(
         let principal =
             crate::mcp_oauth::git(state, &secret, &repo.path, &repo.id, write.is_some())
                 .await
-                .map_err(|error| Refusal::Failed(Box::new(error.into_response())))?;
+                .map_err(Refusal::from)?;
         return admitted(state, &principal, repo, write).await.map(Some);
     }
     if !secret.starts_with(TOKEN_PREFIX) && !secret.starts_with(CLI_SESSION_PREFIX) {
@@ -206,6 +229,33 @@ async fn admitted(
     }
 }
 
+/// [`tartan_person`] for Git itself, which also takes the Git tokens of `tt` and not the CLI
+/// session behind them: that one lasts for weeks and administers the forge.
+async fn git_person(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    repo: &NodeInfo,
+    write: Option<&[&str]>,
+) -> Result<Option<Principal>, Refusal> {
+    let secret = presented_secret(headers).unwrap_or_default();
+    if secret.starts_with(CLI_SESSION_PREFIX) {
+        return Err(Refusal::Challenge(
+            "Git takes no tt session; run `tt login` with a current tt, which sets Git up",
+        ));
+    }
+    if !secret.starts_with(GIT_PREFIX) || headers.get_all(header::AUTHORIZATION).iter().count() > 1
+    {
+        return tartan_person(state, headers, repo, write).await;
+    }
+    let person = crate::git_sign_in::person(state, &secret, repo).await?;
+    let here = admitted(state, &person, repo, write).await?;
+    Ok(Some(if here.rights.admin {
+        here
+    } else {
+        here.without_access_change()
+    }))
+}
+
 /// Who a Git request is from, when it is a Tartan person, once their rights on
 /// `repo` admit the request. `Ok(None)` for any other credential, which is forwarded unchanged.
 async fn person(
@@ -214,11 +264,11 @@ async fn person(
     repo: &NodeInfo,
     push: bool,
 ) -> Result<Option<Principal>, Box<Response>> {
-    tartan_person(state, headers, repo, push.then_some(&PUSH))
+    git_person(state, headers, repo, push.then_some(&PUSH))
         .await
         .map_err(|refusal| {
             Box::new(match refusal {
-                Refusal::Challenge(message) => challenge(message),
+                Refusal::Challenge(message) => challenge(message, push),
                 Refusal::Forbidden(message) => {
                     (StatusCode::FORBIDDEN, format!("{message}\n")).into_response()
                 }
@@ -266,12 +316,12 @@ pub(crate) async fn git_smart_http(
         };
         if push {
             if !trusted_forwarder {
-                return challenge("sign in to push to this repository");
+                return challenge("sign in to push to this repository", push);
             }
         } else {
             match crate::tree_routes::is_private(&state, &repo).await {
                 Ok(true) if !trusted_forwarder => {
-                    return challenge("sign in to access this repository");
+                    return challenge("sign in to access this repository", push);
                 }
                 Ok(_) => {}
                 Err(error) => return error.into_response(),

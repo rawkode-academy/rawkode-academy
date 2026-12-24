@@ -16,6 +16,7 @@ describe("isGatewayPath", () => {
 		["/-/sign-in?problem=denied", false],
 		["/-/settings", false],
 		["/-/cli-login?port=1", false],
+		["/-/allow-main?request=x", false],
 		["/-/healthy", false],
 		["/v2ish", false],
 		["/acme/api/-/issues", false],

@@ -76,6 +76,9 @@ pub async fn run_git(ctx: &Ctx, args: GitArgs) -> Result<i32> {
             Ok(0)
         }
         GitCommand::Flush(flush_args) => flush(ctx, flush_args.hook).await,
+        GitCommand::Credential { operation } => {
+            crate::git_sign_in::credential(ctx, &operation).await
+        }
     }
 }
 

@@ -6,11 +6,22 @@ Git repositories are hosted by walgit in an object store; the forge turns walgit
 ## Requirements
 
 ### Requirement: Git over smart HTTP
-Clients SHALL clone, fetch and push over smart HTTP at the repository's clone URL. A push SHALL send the Git host token as `Authorization: Bearer <token>` (for example with `git -c http.extraHeader=…`); anonymous reads are allowed only for public repositories.
+Clients SHALL clone, fetch and push over smart HTTP at the repository's clone URL. A person's push SHALL carry a Tartan access token or a Git token exchanged for their `tt` session, as the Basic password or a bearer; the `tt` session itself SHALL be refused. Anonymous reads are allowed only for public repositories.
 
 #### Scenario: Round trip
 - **WHEN** a client pushes `main`, creates and deletes a branch, and clones
 - **THEN** the clone's `HEAD` is the last pushed commit
+
+### Requirement: Git tokens for one repository
+`POST /-/oauth/token` SHALL exchange a CLI session (RFC 8693) for a Git token bound to the repository whose clone URL is the `resource`, valid for five minutes, on a forge without MCP too. The token SHALL only read when the person may not push there, SHALL carry no administration unless its owner allowed pushes to that repository's `main`, SHALL be no credential for the forge's API, and SHALL end with the CLI session.
+
+#### Scenario: Another repository
+- **WHEN** a Git token for one repository is presented to another
+- **THEN** the forge answers 403
+
+#### Scenario: Signed out
+- **WHEN** a person runs `tt logout` and a Git token of that session is presented
+- **THEN** the forge answers 401 with a Basic challenge
 
 ### Requirement: The object store is the repository
 Any walgit host pointed at the bucket SHALL serve the repository, including one with an empty cache.

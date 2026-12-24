@@ -36,7 +36,7 @@ extensions: "pulls.tartan.rawkode.academy": {
 
 List a branch in `protected` and the forge refuses every push to it, whoever makes it. `git push` shows the reason. Creating and deleting the branch are refused too.
 
-People who administer the forge may still push, so that a mistake in the configuration on `main` can be fixed. Set `admins_may_push` to `false` to hold them to the rule as well. An agent signed in through MCP never counts as an administrator, even when it acts for one. A token without the `admin` scope doesn't either.
+People who administer the forge may still push, so that a mistake in the configuration on `main` can be fixed. Set `admins_may_push` to `false` to hold them to the rule as well. An agent signed in through MCP never counts as an administrator, even when it acts for one. A token without the `admin` scope doesn't either. Nor does Git with the sign-in of `tt`, until you run [`tt allow-main`](/tt/#pushing-to-a-protected-main) and allow it in your browser.
 
 ## Require checks
 

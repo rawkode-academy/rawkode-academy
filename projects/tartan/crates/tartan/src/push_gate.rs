@@ -6,6 +6,9 @@
 //! push depends on their permissions in the repository's `access`. Then the installations that
 //! gate `ref.update` are asked.
 //!
+//! An owner's push with the sign-in of `tt` does not administer the forge until they allow it
+//! ([`crate::git_sign_in`]). When that is all that stands in the way, the refusal says so.
+//!
 //! A push that an extension could not check is refused, except for people who administer the
 //! forge: the configuration that installs a broken extension lives on `main`, so somebody has to
 //! be able to push the fix.
@@ -30,6 +33,8 @@ use crate::gateway::GatewayState;
 const COMMANDS_MAX: usize = 4 * 1024 * 1024;
 /// The branch that only the forge's owners push to, whose configuration applies.
 const MAIN: &str = "refs/heads/main";
+/// What an owner does to push to a protected `main` with the sign-in of `tt`.
+const ALLOW_MAIN: &str = "run `tt allow-main`, then push again";
 const NO_COMMIT: &str = "0000000000000000000000000000000000000000";
 
 /// The ref commands of a push, and what its client understands.
@@ -90,12 +95,19 @@ async fn against_rules(
         };
         return Ok(against_permissions(&pusher.permissions, changes, &mirrored));
     }
-    // An agent never changes who has access. Whether this push would is known only once its
-    // commits have arrived, so it goes through a pull request, where that is checked.
-    let agent = matches!(pusher.kind, PrincipalKind::Token { .. });
+    // An agent never changes who has access, and nor does a push that its owner did not allow.
+    // Whether this push would is known only once its commits have arrived, so it goes through a
+    // pull request, where that is checked.
+    let agent = matches!(pusher.kind, PrincipalKind::Token { .. }) || !pusher.rights.admin;
     let refused = agent
         && changes.iter().any(|change| change.ref_name == MAIN)
         && !handle()?.send(RepoStatusQuery {}).await?.access.is_empty();
+    if refused && pusher.may_allow_main() {
+        return Ok(Some(format!(
+            "main says who has access to this repository, so an owner allows a push to it first: \
+             {ALLOW_MAIN}"
+        )));
+    }
     Ok(refused.then(|| {
         "main says who has access to this repository, so a token does not push to it; push a \
          branch and open a pull request"
@@ -112,7 +124,8 @@ pub(crate) async fn ask(
     body: Body,
 ) -> Result<Body, Box<Response>> {
     let failed = |error: anyhow::Error| Box::new(ApiError::Unavailable(error).into_response());
-    let ruled = !pusher.owner || matches!(pusher.kind, PrincipalKind::Token { .. });
+    let ruled =
+        !pusher.owner || !pusher.rights.admin || matches!(pusher.kind, PrincipalKind::Token { .. });
     let gates = match ref_gates(&state.client, &repo.id).await {
         Ok(gates) if gates.is_empty() && !ruled => return Ok(body),
         Ok(gates) => gates,
@@ -154,7 +167,7 @@ pub(crate) async fn ask(
         }
     }
     if !commands.changes.is_empty() && !gates.is_empty() {
-        let request = GateRefs {
+        let mut request = GateRefs {
             plan: None,
             changes: commands.changes.clone(),
             via: RefVia::Push,
@@ -173,7 +186,15 @@ pub(crate) async fn ask(
                 (!pusher.rights.admin).then(|| "an extension could not check this push".to_owned())
             }
         };
-        if let Some(message) = refused {
+        if let Some(mut message) = refused {
+            if pusher.may_allow_main() {
+                // Would the same push land once its owner allows it?
+                request.rights = pusher.with_main_allowed().told();
+                let allowed = ask_ref_gates(&state.client, &gated, &gates, &request).await;
+                if matches!(allowed, Ok(None) | Err(_)) {
+                    message = format!("{message}; or {ALLOW_MAIN}");
+                }
+            }
             drain(rest).await;
             return Err(Box::new(refusal(&commands, &message)));
         }

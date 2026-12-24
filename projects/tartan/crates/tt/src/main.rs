@@ -14,6 +14,7 @@ mod credentials;
 mod ctx;
 mod forge;
 mod git;
+mod git_sign_in;
 mod gpg;
 mod loopback;
 mod oauth;
@@ -125,6 +126,7 @@ async fn run(args: Vec<String>) -> i32 {
         Command::Identity(identity) => match identity.command {
             IdentityCommand::Resolve { who } => account::resolve(&ctx, &who).await,
         },
+        Command::AllowMain(args) => git_sign_in::allow_main(&ctx, args).await,
         Command::Git(git) => signcmd::run_git(&ctx, git).await,
         Command::Signature(signature) => signcmd::run_signature(&ctx, signature).await,
         Command::Admin(_) => Ok(0),

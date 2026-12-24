@@ -5,15 +5,19 @@ sidebar:
   order: 6.7
 ---
 
-`tt` is Tartan's only command-line tool. It signs you in to a forge from a terminal, manages your access tokens, resolves ATProto identities, signs and verifies Git commits and tags as Git's signing program, and holds the few operator commands that work without anyone signed in. The forge server itself (`tartan`) takes no commands: `tartan token create` exits naming `tt admin token create`.
+`tt` is Tartan's only command-line tool. It signs you in to a forge from a terminal, lets Git use that sign-in, manages your access tokens, resolves ATProto identities, signs and verifies Git commits and tags as Git's signing program, and holds the few operator commands that work without anyone signed in. The forge server itself (`tartan`) takes no commands: `tartan token create` exits naming `tt admin token create`.
 
 ## Installing
 
-`tt` is a single binary built from the `crates/tt` crate:
+`tt` is a single binary. With Nix, on NixOS, other Linux or macOS:
 
 ```sh
-cargo install --path crates/tt
+nix profile install "git+https://code.rawkode.dev/rawkode-academy/monorepo.git?dir=projects/tartan#tt"
 ```
+
+Without Nix, download the newest build for [Linux on x86-64](https://github.com/rawkode-academy/rawkode-academy/releases/download/tt/tt-linux-x86_64.tar.gz), [Linux on ARM](https://github.com/rawkode-academy/rawkode-academy/releases/download/tt/tt-linux-aarch64.tar.gz) or [macOS on Apple silicon](https://github.com/rawkode-academy/rawkode-academy/releases/download/tt/tt-macos-aarch64.tar.gz), and unpack `tt` from it. Beside each file is its `.sha256`. The Linux builds need glibc 2.35 or later.
+
+From a checkout, `cargo install --path crates/tt` builds it.
 
 Put it on your `PATH`. Git runs it by name when `gpg.x509.program` is `tt`, so a package upgrade or a profile switch keeps working; `tt sign --setup` writes the absolute path instead when the `tt` on your `PATH` is not the one you ran.
 
@@ -22,9 +26,10 @@ Put it on your `PATH`. Git runs it by name when `gpg.x509.program` is `tt`, so a
 | Command | What it does |
 | --- | --- |
 | `tt events <repository> [--project <name>] [--extension <id>] [--latest] [--limit <n>]` | Read an [event page](/agents/#read-and-resume-events). Resume with `--source` and `--after`. |
-| `tt login [--forge <url>] [--set-default] [--no-open] [--port <n>] [--client localhost] [--no-signing]` | Sign in to a forge from this terminal, then (first run) set up signing for the same account. |
+| `tt login [--forge <url>] [--set-default] [--no-open] [--port <n>] [--client localhost] [--no-signing]` | Sign in to a forge from this terminal, [let Git use the sign-in](#git-with-your-sign-in), then (first run) set up signing for the same account. |
+| `tt allow-main [<repository>] [--forge <url>] [--no-open]` | [Allow Git on this machine](#pushing-to-a-protected-main) to push to a protected `main` for ten minutes, with a click in your browser. |
 | `tt login --with-token [--forge <url>] [--set-default]` | Act with an access token read from standard input, for CI and remote machines. |
-| `tt logout [--forge <url>] [--did <DID>]` | End the forge session (when a forge is configured or named), revoke every stored signing session at its authorization server (only that DID's with `--did`), and delete local credentials, even when the forge is down. No forge is needed to end signing sessions. |
+| `tt logout [--forge <url>] [--did <DID>]` | End the forge session (when a forge is configured or named), revoke every stored signing session at its authorization server (only that DID's with `--did`), take `tt` out of Git's configuration for that forge, and delete local credentials, even when the forge is down. No forge is needed to end signing sessions. |
 | `tt status [--json]` | The forge you are signed in to (account, linked handle and DID, rights), each signing session with its client and when it ends, queued signature records and paused windows, records reported by a drain, and the last signing failure. |
 | `tt token create --name <n> --scopes <list> [--repos <list>] --expires-in-days <d>` | Create an access token (see [Access tokens](/tokens/)); the secret is printed once. |
 | `tt token grant <repository> <extension/tool> --name <n> [--project <name>] [--pin <pin>] [--expires-in-days <d>]` | Grant [one pinned tool](/tokens/#granting-one-tool) on a repository read token. Defaults to one day. |
@@ -44,10 +49,11 @@ Every error names the command that fixes it, such as "run `tt login`".
 
 ## Signing in: the first run
 
-`tt login --forge https://forge.example` does two things the first time:
+`tt login --forge https://forge.example` does three things the first time:
 
 1. **The forge sign-in.** `tt` listens on a loopback port and opens the forge's approval page in your browser. If you are not signed in to the forge there, it sends you to sign in first and brings you back. The page asks "Allow tt on *your machine* to act as @you?". Approve, and the forge hands `tt` a CLI session through the loopback port. `tt` shows who it is signed in as.
-2. **The signing consent.** Unless you pass `--no-signing`, or a signing session for that DID already exists, `tt` then runs `tt sign --login` for the DID your forge account linked (when it linked none, `tt` says to link one in the forge's Settings first): your authorization server (your PDS, or its entryway) asks you to let `tt` create `academy.rawkode.tartan.signature` records in your repository. The consent screen names the forge whose `tt` client is asking, such as `tt (forge.example)`. The second step reuses `--port`, `--no-open` and `--client`.
+2. **Git.** `tt` adds itself to your Git configuration as the credential helper for this forge, so `git clone`, `git fetch` and `git push` work from now on. See [Git with your sign-in](#git-with-your-sign-in).
+3. **The signing consent.** Unless you pass `--no-signing`, or a signing session for that DID already exists, `tt` then runs `tt sign --login` for the DID your forge account linked (when it linked none, `tt` says to link one in the forge's Settings first): your authorization server (your PDS, or its entryway) asks you to let `tt` create `academy.rawkode.tartan.signature` records in your repository. The consent screen names the forge whose `tt` client is asking, such as `tt (forge.example)`. This step reuses `--port`, `--no-open` and `--client`.
 
 If you cancel the consent, or your server refuses it, the forge session is kept and `tt` exits non-zero with "signing is not set up: run `tt sign --login`" and the cause. Run `tt sign --login` when you are ready.
 
@@ -64,6 +70,43 @@ If you cancel the consent, or your server refuses it, the forge session is kept 
 `--forge` and `TT_FORGE` override the default forge for one command. `tt login` with no forge at all fails before contacting anything, naming `--forge`.
 
 `config.toml` also holds `sign.offline` (`"queue"` by default, or `"fail"`; see [Offline signing](#offline-signing-and-the-queue)). It never holds a secret.
+
+## Git with your sign-in
+
+After `tt login`, plain Git works with the forge's HTTPS addresses. You create no access token and no SSH key:
+
+```sh
+git clone https://forge.example/acme/api.git
+```
+
+Each time Git needs a credential, it runs `tt`. `tt` exchanges your sign-in for a token that lasts five minutes and works for that one repository, only to read it unless Git is pushing. Git gets the token directly, and nothing stores it. Ending the sign-in, with `tt logout` or from your sessions in Settings, ends these tokens too.
+
+When the sign-in has ended and you are at a terminal, `tt` opens your browser so you can sign in, and Git then carries on. Scripts, agents and editors that fetch in the background get an error naming `tt login` instead. So does Git with `GIT_TERMINAL_PROMPT=0`, or with `credential.interactive` set to `false`.
+
+This is what `tt login` writes to your Git configuration:
+
+```ini
+[credential "https://forge.example"]
+	helper =
+	helper = !tt git credential
+	useHttpPath = true
+```
+
+The empty `helper` leaves out the helpers you have for every site, such as a keychain, for this forge only. `useHttpPath` has Git say which repository it needs. If your Git configuration can't be written, for example because Nix manages it, `tt login` prints these lines for you to add.
+
+If you signed in with `tt login --with-token`, Git gets that access token, with the scopes and repositories you gave it.
+
+### Pushing to a protected main
+
+Git can't tell you from an agent on your machine, so what it gets from `tt` never makes you an administrator of the forge. When a push to a [protected](/pulls/#protect-a-branch) `main` is refused for that reason, the refusal says so. Run this in the checkout:
+
+```sh
+tt allow-main
+```
+
+Your browser asks whether Git on this machine may push to `main` of this repository. Select **Allow**, then push again within ten minutes. Only the forge's owners can allow it, and only in the browser. A repository that sets `admins_may_push` to `false` still refuses the push.
+
+The same goes for a repository whose `main` says [who has access](/access/).
 
 ## Signing Git objects
 
@@ -129,7 +172,7 @@ A forge on `http://127.0.0.1` (a forge on your own machine) is accepted for the 
 
 `tt` keeps three kinds of secret: the forge credential (`tartan_cli_` from `tt login`, or `tartan_pat_` from `--with-token`) per forge, and per signing DID the OAuth session (refresh and access tokens and the DPoP private key). They go to your operating system's credential store (macOS Keychain, Windows Credential Manager, or the Secret Service over D-Bus), service `tt`.
 
-When no credential store is reachable (a headless Linux machine, a container), or with `TT_CREDENTIAL_STORE=file`, they go to `$XDG_STATE_HOME/tt/credentials/` with mode 0600 in a 0700 directory, and `tt` says so. `tt` refuses a credential file or directory that group or others can read, naming it, as ssh does.
+On a machine without a credential store (a headless Linux machine, a container), set `TT_CREDENTIAL_STORE=file` in your shell's profile, so that Git's runs of `tt` see it too. They then go to `$XDG_STATE_HOME/tt/credentials/` with mode 0600 in a 0700 directory, and `tt` says so. Without it, `tt` fails instead of writing secrets to disk. `tt` refuses a credential file or directory that group or others can read, naming it, as ssh does.
 
 Secrets never go to Git configuration, `config.toml`, logs or error messages; `tt status` shows expiries, never secrets. The signing queue holds records, not secrets, but is also mode 0600.
 

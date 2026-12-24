@@ -100,19 +100,21 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
 ${includeDelivery ? deliveryExtensions : ""}`;
 
 export interface PushCommandsInput {
+	/** The forge's origin, which `tt` signs in to. */
+	forge: string;
 	cloneUrl: string;
 	repo: string;
 	registry: string;
 	/**
-	 * The development Git host's token; empty pushes with the person's own access token, which
-	 * the forge checks and records as the pusher.
+	 * The development Git host's token; empty pushes with the person's own sign-in, which the
+	 * forge checks and records as the pusher.
 	 */
 	gitToken: string;
 }
 
 /** The shell steps from clone to push. */
-export const pushCommands = ({ cloneUrl, repo, registry, gitToken }: PushCommandsInput): string =>
-	`git clone ${cloneUrl}
+export const pushCommands = ({ forge, cloneUrl, repo, registry, gitToken }: PushCommandsInput): string =>
+	`${gitToken ? "" : `# once on this machine: lets Git use your sign-in\ntt login --forge ${forge}\n\n`}git clone ${cloneUrl}
 cd ${repo}
 mkdir -p cue.mod
 # write cue.mod/module.cue and tartan.cue (above), then check them:
@@ -124,7 +126,6 @@ git commit -m "Configure Tartan"
 ${
 		gitToken
 			? `git -c http.extraHeader="Authorization: Bearer ${gitToken}" push origin HEAD:main`
-			: `# TARTAN_TOKEN: an access token with write, from Settings, Access tokens
-git -c http.extraHeader="Authorization: Bearer $TARTAN_TOKEN" push origin HEAD:main`
+			: "git push origin HEAD:main"
 	}
 `;

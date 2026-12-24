@@ -51,6 +51,7 @@ export const routes: RouteRecordRaw[] = [
 		meta: { public: true },
 	},
 	{ path: "/-/cli-login", name: "cli-login", meta: { requiresAuth: true }, component: () => import("./views/CliLoginView.vue") },
+	{ path: "/-/allow-main", name: "allow-main", meta: { requiresAuth: true }, component: () => import("./views/AllowMainView.vue") },
 	// Settings of a group or a repository, which `NodeView` tells apart.
 	{
 		path: `/:org(${SLUG})*/:repo(${SLUG})/-/settings`,

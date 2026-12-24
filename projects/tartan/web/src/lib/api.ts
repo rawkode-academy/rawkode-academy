@@ -104,6 +104,13 @@ export class ApiError extends Error {
 	}
 }
 
+/** A request to let one device's Git push to a repository's protected `main` for a while. */
+export interface AllowMainRequest {
+	repo: string;
+	device: string;
+	minutes: number;
+}
+
 export interface ClientOptions {
 	/** Prefixed to every path; empty means the page's own origin. */
 	baseUrl?: string;
@@ -506,6 +513,11 @@ export const createClient = (options: ClientOptions) => {
 		/** Approves `tt login`: answers the loopback address that hands `tt` its one-time code. */
 		approveCli: (approval: { port: number; state: string; challenge: string; device: string }) =>
 			request<{ redirect: string }>("POST", "/-/auth/cli/approve", approval),
+		/** What `tt allow-main` asks for. Answers 404 once the request is answered or has expired. */
+		allowMainRequest: (id: string, signal?: AbortSignal) =>
+			request<AllowMainRequest>("GET", `/-/auth/allow-main/request${query({ request: id })}`, undefined, signal),
+		answerAllowMain: (id: string, allow: boolean) =>
+			request<void>("POST", "/-/auth/allow-main/answer", { request: id, allow }),
 		/** Which project roots contain this commit's changed paths. */
 		impact: (org: string, repo: string, sha: string, signal?: AbortSignal) =>
 			request<ProjectImpact>("GET", `${repoPath(org, repo)}/commits/${segment(sha)}/impact`, undefined, signal),

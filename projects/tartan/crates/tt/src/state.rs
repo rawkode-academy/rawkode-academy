@@ -22,7 +22,7 @@ use crate::paths::{self, Dirs};
 pub const SIGNING_SESSION_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 
 /// A forge credential, as indexed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForgeEntry {
     /// `cli` (a `tt login` session) or `token` (`tt login --with-token`).
     pub kind: String,

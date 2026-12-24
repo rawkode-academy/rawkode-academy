@@ -4,6 +4,7 @@
 //! client's refresh token: it survives restarts and deploys, slides its expiry on use and ends
 //! when its person ends it from their session list. Authorization codes and the access, API and
 //! Git tokens are short-lived and in memory: a restart revokes them, and the client refreshes.
+use crate::git_sign_in;
 use crate::repo_rights::known_repo;
 use crate::{
     Access, ApiError, GatewayState, Principal,
@@ -37,9 +38,9 @@ use tracing::Instrument as _;
 const CLIENT: &str = "tartan-mcp";
 const EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const REFRESH: &str = "refresh_token";
-const ACCESS: &str = "urn:ietf:params:oauth:token-type:access_token";
-const READ: &str = "repo:read";
-const WRITE: &str = "repo:write";
+pub(crate) const ACCESS: &str = "urn:ietf:params:oauth:token-type:access_token";
+pub(crate) const READ: &str = "repo:read";
+pub(crate) const WRITE: &str = "repo:write";
 /// The prefix of the short-lived API tokens the MCP OAuth token exchange issues.
 pub(crate) const API_PREFIX: &str = "tartan_oauth_api_";
 /// The prefix of the MCP access tokens clients present to `/mcp`.
@@ -492,7 +493,7 @@ impl Server {
     }
 }
 
-async fn authenticate(
+pub(crate) async fn authenticate(
     state: &GatewayState,
     session: &str,
     kind: CredentialKind,
@@ -1040,6 +1041,21 @@ async fn token(
     headers: HeaderMap,
     Form(req): Form<Token>,
 ) -> Result<Response, ApiError> {
+    // `tt` exchanges its own sign-in for a Git token, on a forge without MCP too.
+    if req.grant_type == EXCHANGE
+        && let Some(subject) = req.subject_token.as_deref()
+        && git_sign_in::is_cli_session(subject)
+    {
+        if req.subject_token_type.as_deref() != Some(ACCESS) {
+            return Ok(error("invalid_request"));
+        }
+        let asked = git_sign_in::Exchange {
+            subject,
+            resource: req.resource.as_deref(),
+            scope: req.scope.as_deref(),
+        };
+        return git_sign_in::exchange(&state, &client_key(&state, peer, &headers), asked).await;
+    }
     let started = Instant::now();
     let grant_label = match req.grant_type.as_str() {
         "authorization_code" => "authorization_code",

@@ -142,6 +142,8 @@ pub(crate) type ManifestKey = (String, String, String);
 /// The gateway's sign-in and access state.
 pub struct Access {
     pub(crate) mcp: Option<crate::mcp_oauth::Server>,
+    /// The Git tokens of people signed in with `tt login`.
+    pub(crate) git_sign_in: crate::git_sign_in::GitSignIn,
     pub(crate) config: AccessConfig,
     cache: Mutex<CredentialCache>,
     cache_max_entries: usize,
@@ -182,6 +184,7 @@ impl Access {
         Self {
             config,
             mcp: None,
+            git_sign_in: crate::git_sign_in::GitSignIn::new(clock.clone()),
             cache: Mutex::new(CredentialCache::default()),
             cache_max_entries: CACHE_MAX_ENTRIES,
             sign_ins: RateLimiter::new(30, 6_000, clock.clone()),

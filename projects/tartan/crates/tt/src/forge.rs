@@ -257,6 +257,63 @@ impl Forge {
         })
     }
 
+    /// Exchanges the stored CLI session for a Git token for the repository cloned from `url`
+    /// (RFC 8693), to read it or also to push to it.
+    pub async fn git_token(&self, url: &str, push: bool) -> Result<GitToken, ExchangeError> {
+        const ACCESS: &str = "urn:ietf:params:oauth:token-type:access_token";
+        let session = self.require_credential().map_err(ExchangeError::Failed)?;
+        let body = [
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", &session.secret),
+            ("subject_token_type", ACCESS),
+            ("resource", url),
+            (
+                "scope",
+                if push {
+                    "repo:read repo:write"
+                } else {
+                    "repo:read"
+                },
+            ),
+        ];
+        let response = self
+            .http
+            .post(format!("{}/-/oauth/token", self.origin))
+            .form(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                ExchangeError::Failed(anyhow!(
+                    "the forge {} could not be reached: {}",
+                    self.origin,
+                    without_url(&error)
+                ))
+            })?;
+        let status = response.status();
+        let answer: Value = response.json().await.unwrap_or(Value::Null);
+        if status.is_success() {
+            return serde_json::from_value(answer).map_err(|error| {
+                ExchangeError::Failed(anyhow!(
+                    "the forge's token answer is not understood: {error}"
+                ))
+            });
+        }
+        if answer["error"] == "invalid_grant" {
+            return Err(ExchangeError::Ended);
+        }
+        let detail = ["error_description", "message", "error"]
+            .iter()
+            .find_map(|key| answer[key].as_str())
+            .unwrap_or("no reason given");
+        Err(ExchangeError::Failed(anyhow!(
+            "the forge {} gave no Git token ({status}): {detail}",
+            self.origin
+        )))
+    }
+
     /// `GET /-/api/me`.
     pub async fn me(&self) -> Result<Me, ForgeError> {
         let value = self.send(Method::GET, "/-/api/me", None).await?;
@@ -266,6 +323,25 @@ impl Forge {
             retry_after: None,
         })
     }
+}
+
+/// A Git token for one repository.
+#[derive(Deserialize)]
+pub struct GitToken {
+    /// The secret.
+    #[serde(rename = "access_token")]
+    pub secret: String,
+    /// Its lifetime in seconds.
+    pub expires_in: i64,
+}
+
+/// Why there is no Git token.
+#[derive(Debug)]
+pub enum ExchangeError {
+    /// The sign-in has ended: signing in again helps.
+    Ended,
+    /// Anything else.
+    Failed(anyhow::Error),
 }
 
 fn without_url(error: &reqwest::Error) -> String {

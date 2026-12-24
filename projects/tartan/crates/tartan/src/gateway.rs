@@ -144,6 +144,7 @@ pub fn router(state: GatewayState) -> Router {
         .merge(crate::oidc::routes(state.clone()))
         .merge(crate::ci_oidc::routes())
         .merge(crate::cli_auth::routes(state.clone()))
+        .merge(crate::git_sign_in::routes(state.clone()))
         .merge(crate::mcp_oauth::routes())
         .layer(middleware::from_fn(security_headers));
     // Webhooks and the OCI registry stay outside `authenticate`: walgit signs its webhooks, and
