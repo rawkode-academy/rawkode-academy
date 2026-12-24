@@ -2931,12 +2931,16 @@ fn batch_len(items: &[BatchItem], max: usize) -> usize {
 /// Whether a result stops [`Engine::import_items`], rather than being about
 /// the one entry.
 fn ends_import(result: &Result<BatchWrite>) -> bool {
-    result.as_ref().is_err_and(|e| {
-        !matches!(
-            e,
-            Error::Protocol(_) | Error::Malformed { .. } | Error::UnresolvedConflict { .. }
-        )
-    })
+    result.as_ref().is_err_and(|e| !concerns_one_entry(e))
+}
+
+/// Whether an error of [`Engine::import_items`] is about its one entry, so
+/// the import goes on.
+pub(super) fn concerns_one_entry(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Protocol(_) | Error::Malformed { .. } | Error::UnresolvedConflict { .. }
+    )
 }
 
 /// Records a write in `view`, so later ones build on it without a sync.

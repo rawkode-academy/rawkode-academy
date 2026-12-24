@@ -1690,6 +1690,41 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func vaultConflicts(vault: String) async throws  -> [VaultConflictEntry]
     
     /**
+     * Wipes the received passkeys. The other app still has them.
+     */
+    func discardReceivedPasskeys() 
+    
+    /**
+     * Saves each chosen passkey in its vault, as a new item, and says what
+     * became of each, in order. Saved ones and ones Dern already had are no
+     * longer held; every other one still is, so this can run again.
+     */
+    func importReceivedPasskeys(choices: [PasskeyChoice]) async throws  -> [PasskeyChoiceResult]
+    
+    /**
+     * Takes the passkeys of `document`, the FIDO CXF JSON another password
+     * manager sent, and holds them until the user has chosen vaults for them.
+     * Works while Dern is locked. Returns how many there are; the ones Dern
+     * can't keep count too, and [`Self::received_passkeys`] says why. A
+     * document without a passkey changes nothing.
+     *
+     * Passkeys still held from an earlier transfer are replaced.
+     */
+    func receivePasskeys(document: Data) async throws  -> UInt32
+    
+    /**
+     * How many received passkeys are waiting for a vault. Says nothing else
+     * about them, so it also answers while Dern is locked.
+     */
+    func receivedPasskeyCount()  -> UInt32
+    
+    /**
+     * The received passkeys, and which of them Dern already has. Needs Dern
+     * to be unlocked.
+     */
+    func receivedPasskeys() async throws  -> [ReceivedPasskey]
+    
+    /**
      * Signs a `WebAuthn` assertion for `params` (validating `rp_id` and `origin`,
      * honoring `allow_credentials_b64` and optional `client_data_hash_b64`, and
      * incrementing `signCount` when online and writable).
@@ -4243,6 +4278,96 @@ open func vaultConflicts(vault: String)async throws  -> [VaultConflictEntry]  {
             completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypeVaultConflictEntry.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Wipes the received passkeys. The other app still has them.
+     */
+open func discardReceivedPasskeys()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_dernclient_discard_received_passkeys(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Saves each chosen passkey in its vault, as a new item, and says what
+     * became of each, in order. Saved ones and ones Dern already had are no
+     * longer held; every other one still is, so this can run again.
+     */
+open func importReceivedPasskeys(choices: [PasskeyChoice])async throws  -> [PasskeyChoiceResult]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_import_received_passkeys(
+                        self.uniffiCloneHandle(),FfiConverterSequenceTypePasskeyChoice.lower(choices)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypePasskeyChoiceResult.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Takes the passkeys of `document`, the FIDO CXF JSON another password
+     * manager sent, and holds them until the user has chosen vaults for them.
+     * Works while Dern is locked. Returns how many there are; the ones Dern
+     * can't keep count too, and [`Self::received_passkeys`] says why. A
+     * document without a passkey changes nothing.
+     *
+     * Passkeys still held from an earlier transfer are replaced.
+     */
+open func receivePasskeys(document: Data)async throws  -> UInt32  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_receive_passkeys(
+                        self.uniffiCloneHandle(),FfiConverterData.lower(document)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_u32,
+            completeFunc: ffi_dern_mobile_rust_future_complete_u32,
+            freeFunc: ffi_dern_mobile_rust_future_free_u32,
+            liftFunc: FfiConverterUInt32.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * How many received passkeys are waiting for a vault. Says nothing else
+     * about them, so it also answers while Dern is locked.
+     */
+open func receivedPasskeyCount() -> UInt32  {
+    return try!  FfiConverterUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_dernclient_received_passkey_count(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The received passkeys, and which of them Dern already has. Needs Dern
+     * to be unlocked.
+     */
+open func receivedPasskeys()async throws  -> [ReceivedPasskey]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_received_passkeys(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeReceivedPasskey.lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -12259,6 +12384,144 @@ public func FfiConverterTypePasskeyAssertionResult_lift(_ buf: RustBuffer) throw
 
 
 /**
+ * Where to save a received passkey.
+ */
+public struct PasskeyChoice: Equatable, Hashable {
+    /**
+     * [`ReceivedPasskey::id`].
+     */
+    public var id: UInt32
+    /**
+     * The vault to save it in.
+     */
+    public var vault: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * [`ReceivedPasskey::id`].
+         */id: UInt32, 
+        /**
+         * The vault to save it in.
+         */vault: String) {
+        self.id = id
+        self.vault = vault
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension PasskeyChoice: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePasskeyChoice: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PasskeyChoice {
+        return
+            try PasskeyChoice(
+                id: FfiConverterUInt32.read(from: &buf), 
+                vault: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PasskeyChoice, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.id, into: &buf)
+        FfiConverterString.write(value.vault, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePasskeyChoice_lift(_ buf: RustBuffer) throws -> PasskeyChoice {
+    return try FfiConverterTypePasskeyChoice.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypePasskeyChoice_lower(_ value: PasskeyChoice) -> RustBuffer {
+    return FfiConverterTypePasskeyChoice.lower(value)
+}
+
+
+/**
+ * The outcome for one [`PasskeyChoice`].
+ */
+public struct PasskeyChoiceResult: Equatable, Hashable {
+    /**
+     * [`PasskeyChoice::id`].
+     */
+    public var id: UInt32
+    /**
+     * What became of it.
+     */
+    public var outcome: PasskeyChoiceOutcome
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * [`PasskeyChoice::id`].
+         */id: UInt32, 
+        /**
+         * What became of it.
+         */outcome: PasskeyChoiceOutcome) {
+        self.id = id
+        self.outcome = outcome
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension PasskeyChoiceResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePasskeyChoiceResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PasskeyChoiceResult {
+        return
+            try PasskeyChoiceResult(
+                id: FfiConverterUInt32.read(from: &buf), 
+                outcome: FfiConverterTypePasskeyChoiceOutcome.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PasskeyChoiceResult, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.id, into: &buf)
+        FfiConverterTypePasskeyChoiceOutcome.write(value.outcome, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePasskeyChoiceResult_lift(_ buf: RustBuffer) throws -> PasskeyChoiceResult {
+    return try FfiConverterTypePasskeyChoiceResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypePasskeyChoiceResult_lower(_ value: PasskeyChoiceResult) -> RustBuffer {
+    return FfiConverterTypePasskeyChoiceResult.lower(value)
+}
+
+
+/**
  * The client data of an assertion a provider makes for a caller that gave
  * no client data hash, such as a native Android app.
  */
@@ -13659,6 +13922,149 @@ public func FfiConverterTypeReauthTicket_lift(_ buf: RustBuffer) throws -> Reaut
 #endif
 @Sendable public func FfiConverterTypeReauthTicket_lower(_ value: ReauthTicket) -> RustBuffer {
     return FfiConverterTypeReauthTicket.lower(value)
+}
+
+
+/**
+ * A received passkey as the user sees it. It never holds a key.
+ */
+public struct ReceivedPasskey: Equatable, Hashable {
+    /**
+     * Names it in [`PasskeyChoice`], for as long as this transfer is held.
+     */
+    public var id: UInt32
+    /**
+     * The vaults or folders the other app kept it in, or empty when it
+     * didn't say.
+     */
+    public var collections: [String]
+    /**
+     * The other app's account, or empty.
+     */
+    public var account: String
+    /**
+     * The other app's title for it, or empty.
+     */
+    public var title: String
+    /**
+     * The website it signs in to, or empty.
+     */
+    public var rpId: String
+    /**
+     * The user name it signs in as, or empty.
+     */
+    public var userName: String
+    /**
+     * What Dern can do with it.
+     */
+    public var status: ReceivedPasskeyStatus
+    /**
+     * The name of the vault Dern already has it in.
+     */
+    public var storedIn: String?
+    /**
+     * Whether it carries secrets for extensions such as PRF, which Dern
+     * keeps but doesn't use yet.
+     */
+    public var hasExtensions: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Names it in [`PasskeyChoice`], for as long as this transfer is held.
+         */id: UInt32, 
+        /**
+         * The vaults or folders the other app kept it in, or empty when it
+         * didn't say.
+         */collections: [String], 
+        /**
+         * The other app's account, or empty.
+         */account: String, 
+        /**
+         * The other app's title for it, or empty.
+         */title: String, 
+        /**
+         * The website it signs in to, or empty.
+         */rpId: String, 
+        /**
+         * The user name it signs in as, or empty.
+         */userName: String, 
+        /**
+         * What Dern can do with it.
+         */status: ReceivedPasskeyStatus, 
+        /**
+         * The name of the vault Dern already has it in.
+         */storedIn: String?, 
+        /**
+         * Whether it carries secrets for extensions such as PRF, which Dern
+         * keeps but doesn't use yet.
+         */hasExtensions: Bool) {
+        self.id = id
+        self.collections = collections
+        self.account = account
+        self.title = title
+        self.rpId = rpId
+        self.userName = userName
+        self.status = status
+        self.storedIn = storedIn
+        self.hasExtensions = hasExtensions
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ReceivedPasskey: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeReceivedPasskey: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ReceivedPasskey {
+        return
+            try ReceivedPasskey(
+                id: FfiConverterUInt32.read(from: &buf), 
+                collections: FfiConverterSequenceString.read(from: &buf), 
+                account: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                rpId: FfiConverterString.read(from: &buf), 
+                userName: FfiConverterString.read(from: &buf), 
+                status: FfiConverterTypeReceivedPasskeyStatus.read(from: &buf), 
+                storedIn: FfiConverterOptionString.read(from: &buf), 
+                hasExtensions: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ReceivedPasskey, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.id, into: &buf)
+        FfiConverterSequenceString.write(value.collections, into: &buf)
+        FfiConverterString.write(value.account, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.rpId, into: &buf)
+        FfiConverterString.write(value.userName, into: &buf)
+        FfiConverterTypeReceivedPasskeyStatus.write(value.status, into: &buf)
+        FfiConverterOptionString.write(value.storedIn, into: &buf)
+        FfiConverterBool.write(value.hasExtensions, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReceivedPasskey_lift(_ buf: RustBuffer) throws -> ReceivedPasskey {
+    return try FfiConverterTypeReceivedPasskey.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeReceivedPasskey_lower(_ value: ReceivedPasskey) -> RustBuffer {
+    return FfiConverterTypeReceivedPasskey.lower(value)
 }
 
 
@@ -17834,6 +18240,112 @@ public func FfiConverterTypeOverrideConfirmation_lift(_ buf: RustBuffer) throws 
 
 
 /**
+ * What became of a passkey the user chose a vault for.
+ */
+
+public enum PasskeyChoiceOutcome: Equatable, Hashable {
+    
+    /**
+     * Saved in the vault.
+     */
+    case saved
+    /**
+     * Dern already had it, so nothing was written.
+     */
+    case alreadyStored
+    /**
+     * Another passkey in Dern has its credential id, so nothing was written.
+     */
+    case conflicting
+    /**
+     * The vault's rules don't allow it.
+     */
+    case refused
+    /**
+     * The vault could not be written to. The passkey is still held, so the
+     * user can try again.
+     */
+    case notSaved
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension PasskeyChoiceOutcome: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePasskeyChoiceOutcome: FfiConverterRustBuffer {
+    typealias SwiftType = PasskeyChoiceOutcome
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PasskeyChoiceOutcome {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .saved
+        
+        case 2: return .alreadyStored
+        
+        case 3: return .conflicting
+        
+        case 4: return .refused
+        
+        case 5: return .notSaved
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PasskeyChoiceOutcome, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .saved:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .alreadyStored:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .conflicting:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .refused:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .notSaved:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePasskeyChoiceOutcome_lift(_ buf: RustBuffer) throws -> PasskeyChoiceOutcome {
+    return try FfiConverterTypePasskeyChoiceOutcome.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypePasskeyChoiceOutcome_lower(_ value: PasskeyChoiceOutcome) -> RustBuffer {
+    return FfiConverterTypePasskeyChoiceOutcome.lower(value)
+}
+
+
+
+/**
  * Requested account operation. Recovery never creates a new identity.
  */
 
@@ -18241,6 +18753,122 @@ public func FfiConverterTypeReauthScope_lift(_ buf: RustBuffer) throws -> Reauth
 #endif
 @Sendable public func FfiConverterTypeReauthScope_lower(_ value: ReauthScope) -> RustBuffer {
     return FfiConverterTypeReauthScope.lower(value)
+}
+
+
+
+/**
+ * What Dern can do with a received passkey.
+ */
+
+public enum ReceivedPasskeyStatus: Equatable, Hashable {
+    
+    /**
+     * Dern doesn't have it yet.
+     */
+    case new
+    /**
+     * Dern already has this passkey, and keeps its own copy.
+     */
+    case stored
+    /**
+     * Another passkey in Dern has the same credential id. Dern keeps its own
+     * and never takes this one.
+     */
+    case conflicting
+    /**
+     * Its website is missing or is not one a passkey can belong to.
+     */
+    case badWebsite
+    /**
+     * Its private key is damaged or of a kind Dern can't sign with.
+     */
+    case badKey
+    /**
+     * Something else every passkey needs is missing or damaged.
+     */
+    case damaged
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ReceivedPasskeyStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeReceivedPasskeyStatus: FfiConverterRustBuffer {
+    typealias SwiftType = ReceivedPasskeyStatus
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ReceivedPasskeyStatus {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .new
+        
+        case 2: return .stored
+        
+        case 3: return .conflicting
+        
+        case 4: return .badWebsite
+        
+        case 5: return .badKey
+        
+        case 6: return .damaged
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ReceivedPasskeyStatus, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .new:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .stored:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .conflicting:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .badWebsite:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .badKey:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .damaged:
+            writeInt(&buf, Int32(6))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReceivedPasskeyStatus_lift(_ buf: RustBuffer) throws -> ReceivedPasskeyStatus {
+    return try FfiConverterTypeReceivedPasskeyStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeReceivedPasskeyStatus_lower(_ value: ReceivedPasskeyStatus) -> RustBuffer {
+    return FfiConverterTypeReceivedPasskeyStatus.lower(value)
 }
 
 
@@ -19997,6 +20625,56 @@ fileprivate struct FfiConverterSequenceTypeOutboxConflictEntry: FfiConverterRust
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypePasskeyChoice: FfiConverterRustBuffer {
+    typealias SwiftType = [PasskeyChoice]
+
+    public static func write(_ value: [PasskeyChoice], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypePasskeyChoice.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [PasskeyChoice] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [PasskeyChoice]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypePasskeyChoice.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypePasskeyChoiceResult: FfiConverterRustBuffer {
+    typealias SwiftType = [PasskeyChoiceResult]
+
+    public static func write(_ value: [PasskeyChoiceResult], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypePasskeyChoiceResult.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [PasskeyChoiceResult] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [PasskeyChoiceResult]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypePasskeyChoiceResult.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypePasskeySummary: FfiConverterRustBuffer {
     typealias SwiftType = [PasskeySummary]
 
@@ -20064,6 +20742,31 @@ fileprivate struct FfiConverterSequenceTypePlannedImportVaultInfo: FfiConverterR
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypePlannedImportVaultInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeReceivedPasskey: FfiConverterRustBuffer {
+    typealias SwiftType = [ReceivedPasskey]
+
+    public static func write(_ value: [ReceivedPasskey], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeReceivedPasskey.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ReceivedPasskey] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ReceivedPasskey]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeReceivedPasskey.read(from: &buf))
         }
         return seq
     }
@@ -20655,30 +21358,6 @@ public func validateTotpSecret(totp: String)throws  -> String  {
     )
 })
 }
-/**
- * Describes a credential transfer (CXF JSON) in words that hold no secret.
- * Nothing is kept: of one passkey it names the site, the key type and the
- * field names, and of several only how many there are.
- */
-public func passkeyTransferTestReport(json: Data) -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_dern_mobile_fn_func_passkey_transfer_test_report(
-        FfiConverterData.lower(json),uniffiCallStatus
-    )
-})
-}
-/**
- * The report on a passkey made here: shows that the reader works on this
- * device before another app is involved.
- */
-public func passkeyTransferTestSelfCheck() -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_dern_mobile_fn_func_passkey_transfer_test_self_check(uniffiCallStatus
-    )
-})
-}
 
 private enum InitializationResult {
     case ok
@@ -20747,12 +21426,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_validate_totp_secret() != 7482) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_dern_mobile_checksum_func_passkey_transfer_test_report() != 35974) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_dern_mobile_checksum_func_passkey_transfer_test_self_check() != 61957) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_account() != 62967) {
@@ -21038,6 +21711,21 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_vault_conflicts() != 48225) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_discard_received_passkeys() != 36620) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_import_received_passkeys() != 43174) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_receive_passkeys() != 39055) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_received_passkey_count() != 38639) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_received_passkeys() != 29025) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_assert_passkey() != 10490) {

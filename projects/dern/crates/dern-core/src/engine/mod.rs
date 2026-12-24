@@ -43,7 +43,7 @@ pub use items::{
     BatchAttachment, BatchItem, BatchWrite, CompactionReport, ItemConflict, ItemInput,
     OutboxConflict, OutboxFlushReport, ResolvedItem, RichItemInput, VaultConfig,
 };
-pub use passkeys::PasskeyEntry;
+pub use passkeys::{PasskeyEntry, PasskeyImportOutcome, PasskeyPlacement, StoredPasskey};
 pub use sync::{
     DiscoveredInvite, SweepOutcome, UnopenedVaults, VaultInvitation, format_invite_link,
     parse_invite_link,
