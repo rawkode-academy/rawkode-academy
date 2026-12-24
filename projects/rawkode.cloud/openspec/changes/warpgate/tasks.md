@@ -8,10 +8,10 @@
 
 ## 2. Infrastructure
 
-- [ ] 2.1 The private bucket and a token for it alone
-- [ ] 2.2 The Infisical folder, its secrets, and the cluster's right to read it
-- [ ] 2.3 DNS for `rawkode.cloud` and `hubble.rawkode.cloud`, on both nodes and without Cloudflare's proxy
-- [ ] 2.4 David applies it (step 1)
+- [x] 2.1 The private bucket and a token for it alone
+- [x] 2.2 The Infisical folder, its secrets, and the cluster's right to read it
+- [x] 2.3 DNS for `rawkode.cloud` and `hubble.rawkode.cloud`, on both nodes and without Cloudflare's proxy
+- [x] 2.4 David applies it (step 1)
 
 ## 3. Academy
 

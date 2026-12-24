@@ -49,7 +49,7 @@ The Gateway ends the public connection with a certificate from Let's Encrypt, as
 An app gets `<app>.rawkode.cloud`, with a DNS record, a listener and an entry in the file from D3. Browsers then keep apps apart from each other. Warpgate's sign-in covers all names under `rawkode.cloud`, so only apps behind Warpgate get one. Public websites use other domains.
 
 ### D7 Secrets have a folder of their own
-The cluster may read `/projects/rawkode-cloud/warpgate` in Infisical and not the folder above it, which holds the admin credentials. In it are the bucket's credentials, the encryption key and the Academy client's secret, all made by the apply.
+The cluster may read `/projects/rawkode-cloud/warpgate` in Infisical and not the folder above it, which holds the admin credentials. In it are the bucket's credentials, the encryption key and the Academy client's secret, all made by the apply. It is an infrastructure project of its own, `infrastructure/warpgate`, with its own Infisical identity for the cluster. Applying it can't change a server, which an apply in `projects/rawkode.cloud` can.
 
 The encryption key protects credentials that Warpgate stores, and the copy in R2 can't be used without it.
 
@@ -71,10 +71,10 @@ They need his credentials for 1Password, Cloudflare, the cluster or Academy. The
 
 | Step | What | Undo |
 | --- | --- | --- |
-| 1. Apply the infrastructure | `cuenv -e production i apply` in `projects/rawkode.cloud`, after reading its plan. It must show new resources only, and no change to a node | Apply the commit before. The bucket is kept |
-| 2. Give Academy the client's secret | One command that copies it from Infisical to the identity Worker | Delete the Worker secret. The client is then off |
+| 1. Apply the infrastructure | `cuenv i apply` in `infrastructure/warpgate`, after reading its plan. It must show new resources only | Apply the commit before. The bucket is kept |
+| 2. Give Academy the client's secret | `infrastructure/warpgate/academy.sh`, which copies it from Infisical to the identity Worker. It also prints the ID that the bundle needs | Delete the Worker secret. The client is then off |
 | 3. Give himself the role | `admin` for Warpgate, on Academy's access page | Remove the role |
-| 4. Release the bundle | `kubectl apply -f manifests/flux-sync.yaml`, then the apply of step 1 again so new nodes get the same digest | Apply the digest before |
+| 4. Release the bundle | `kubectl apply -f manifests/flux-sync.yaml`. New nodes get the same digest with the next apply in `projects/rawkode.cloud` | Apply the digest before |
 | 5. Sign in | At `https://rawkode.cloud`, then open Hubble | |
 
 ## The way back

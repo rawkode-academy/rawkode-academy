@@ -32,7 +32,8 @@ Nothing is built. Approving this also approves the suggested answers to the five
 
 ## Impact
 
-- `projects/rawkode.cloud`: manifests, two Gateway listeners, a bucket, secrets, the README and the workflow's Warpgate check. The OpenSpec tab, turned on by this pull request.
+- `infrastructure/warpgate`: a bucket, secrets and the cluster's right to read them. A project of its own, so applying it can't change a server.
+- `projects/rawkode.cloud`: manifests, two Gateway listeners, the README and the workflow's Warpgate check. The OpenSpec tab, turned on by this pull request.
 - `infrastructure/dns`: `rawkode.cloud` and `hubble.rawkode.cloud`. Merging applies them.
 - `projects/rawkode.academy/identity`: the callback address of the client `rawkode-cloud-warpgate`, and its roles. Merging deploys it.
 - Cost: a few megabytes in R2. In a trial Warpgate used 60 MB of memory and the copying 45 MB.
