@@ -9,14 +9,14 @@ use std::time::Duration;
 
 use anyhow::Result;
 use rivetkit::client::Client;
+use tartan_config::deployment::MAX_CI_DEADLINE_SECS;
 use tartan_forge::ci::{InstanceHandle, RunnerBackend};
-use tartan_forge::{Clock, GetCiRun, ci_ledger_handle};
+use tartan_forge::{CiRunDetail, Clock, GetCiRun, ci_ledger_handle};
 use tokio_util::sync::CancellationToken;
 
 /// Default interval between periodic orphan-reaping sweeps (60 seconds).
 pub const DEFAULT_ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
-/// Extra grace buffer past `default_deadline_secs` before reaping an instance whose ledger RPC
-/// could not be reached.
+/// Grace after the longest permitted attempt when neither deadline source is available.
 const UNREACHABLE_LEDGER_GRACE_MS: i64 = 60_000;
 
 /// One orphaned runner instance destroyed during a sweep.
@@ -58,6 +58,34 @@ pub async fn sweep_orphans_once(
     clock: &dyn Clock,
     default_deadline_secs: u64,
 ) -> Result<OrphanSweepReport> {
+    sweep_with_lookup(backend, clock, default_deadline_secs, client).await
+}
+
+/// The only ledger operation needed to reconcile one backend instance.
+trait RunLookup: Sync {
+    fn lookup(
+        &self,
+        handle: &InstanceHandle,
+    ) -> impl Future<Output = Result<Option<CiRunDetail>>> + Send;
+}
+
+impl RunLookup for Client {
+    async fn lookup(&self, handle: &InstanceHandle) -> Result<Option<CiRunDetail>> {
+        let ledger = ci_ledger_handle(self, &handle.repo_id, handle.pool.clone())?;
+        ledger
+            .send(GetCiRun {
+                run_id: handle.run_id.clone(),
+            })
+            .await
+    }
+}
+
+async fn sweep_with_lookup(
+    backend: &dyn RunnerBackend,
+    clock: &dyn Clock,
+    default_deadline_secs: u64,
+    lookup: &impl RunLookup,
+) -> Result<OrphanSweepReport> {
     let managed = backend.list_managed().await?;
     let now_ms = clock.now_ms();
     let mut report = OrphanSweepReport {
@@ -67,7 +95,7 @@ pub async fn sweep_orphans_once(
     };
 
     for handle in managed {
-        match classify_orphan(&handle, client, now_ms, default_deadline_secs).await {
+        match classify_orphan(&handle, lookup, now_ms, default_deadline_secs).await {
             OrphanDecision::Keep => {}
             OrphanDecision::SkipOnError => {
                 report.skipped_on_error += 1;
@@ -167,7 +195,7 @@ enum OrphanDecision {
 
 async fn classify_orphan(
     handle: &InstanceHandle,
-    client: &Client,
+    lookup: &impl RunLookup,
     now_ms: i64,
     default_deadline_secs: u64,
 ) -> OrphanDecision {
@@ -178,32 +206,11 @@ async fn classify_orphan(
         return OrphanDecision::Reap("missing Tartan repo/run/attempt labels".to_owned());
     }
 
-    if let Some(deadline_at_ms) = handle.deadline_at_ms
-        && now_ms >= deadline_at_ms
-    {
-        return OrphanDecision::Reap("instance exceeded backend deadline_at".to_owned());
+    if let Some(reason) = expired_deadline(handle, now_ms, None) {
+        return OrphanDecision::Reap(reason.to_owned());
     }
 
-    let ledger = match ci_ledger_handle(client, &handle.repo_id, handle.pool.clone()) {
-        Ok(h) => h,
-        Err(error) => {
-            tracing::warn!(
-                repo_id = %handle.repo_id,
-                pool = ?handle.pool,
-                instance_id = %handle.instance_id,
-                %error,
-                "could not open CiLedger handle during orphan sweep"
-            );
-            return fallback_expired_decision(handle, now_ms, default_deadline_secs);
-        }
-    };
-
-    match ledger
-        .send(GetCiRun {
-            run_id: handle.run_id.clone(),
-        })
-        .await
-    {
+    match lookup.lookup(handle).await {
         Ok(None) => OrphanDecision::Reap(format!("unknown run_id {}", handle.run_id)),
         Ok(Some(detail)) => {
             let Some(attempt) = detail
@@ -251,29 +258,129 @@ async fn classify_orphan(
                 %error,
                 "CiLedger query failed during orphan sweep"
             );
-            fallback_expired_decision(handle, now_ms, default_deadline_secs)
+            match expired_deadline(handle, now_ms, Some(default_deadline_secs)) {
+                Some(reason) => OrphanDecision::Reap(reason.to_owned()),
+                None => OrphanDecision::SkipOnError,
+            }
         }
     }
 }
 
-fn fallback_expired_decision(
+/// Only estimate an expiry on a failed lookup with no backend deadline.
+/// A manual run can outlive the deployment default.
+fn expired_deadline(
     handle: &InstanceHandle,
     now_ms: i64,
-    default_deadline_secs: u64,
-) -> OrphanDecision {
-    let max_age_ms = i64::try_from(default_deadline_secs)
-        .unwrap_or(900)
-        .saturating_mul(1000)
-        .saturating_add(UNREACHABLE_LEDGER_GRACE_MS);
-    if now_ms >= handle.created_at_ms.saturating_add(max_age_ms) {
-        OrphanDecision::Reap(
-            "instance exceeded fallback deadline while ledger unreachable".to_owned(),
-        )
-    } else {
-        OrphanDecision::SkipOnError
+    unreachable_default_secs: Option<u64>,
+) -> Option<&'static str> {
+    if let Some(deadline) = handle.deadline_at_ms {
+        return (now_ms >= deadline).then_some("instance exceeded backend deadline_at");
     }
+    let seconds = unreachable_default_secs?.max(MAX_CI_DEADLINE_SECS);
+    let max_age = i64::try_from(seconds)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000)
+        .saturating_add(UNREACHABLE_LEDGER_GRACE_MS);
+    (now_ms >= handle.created_at_ms.saturating_add(max_age))
+        .then_some("instance exceeded fallback deadline while ledger unreachable")
 }
 
 fn is_active_attempt_state(state: &str) -> bool {
     matches!(state, "queued" | "dispatching" | "running" | "cancelling")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tartan_forge::ci::{CreateInstanceRequest, FakeRunnerBackend};
+
+    #[derive(Debug)]
+    struct At(i64);
+
+    impl Clock for At {
+        fn now_ms(&self) -> i64 {
+            self.0
+        }
+    }
+
+    #[derive(Default)]
+    struct Unavailable(std::sync::atomic::AtomicUsize);
+
+    impl RunLookup for Unavailable {
+        async fn lookup(&self, _: &InstanceHandle) -> Result<Option<CiRunDetail>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            anyhow::bail!("unavailable")
+        }
+    }
+
+    #[test]
+    fn missing_deadline_waits_for_the_longest_allowed_run_and_grace() {
+        let handle = InstanceHandle {
+            instance_id: "runner".into(),
+            run_id: "run".into(),
+            repo_id: "repo".into(),
+            attempt_id: "attempt".into(),
+            pool: None,
+            created_at_ms: 120_000,
+            deadline_at_ms: None,
+        };
+        let cutoff = handle.created_at_ms
+            + i64::try_from(MAX_CI_DEADLINE_SECS).expect("fits") * 1_000
+            + UNREACHABLE_LEDGER_GRACE_MS;
+        assert_eq!(expired_deadline(&handle, cutoff, None), None);
+        assert_eq!(expired_deadline(&handle, cutoff - 1, Some(900)), None);
+        assert!(expired_deadline(&handle, cutoff, Some(900)).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_lookup_failure_never_shortens_the_runners_deadline() -> Result<()> {
+        let backend = FakeRunnerBackend::new();
+        let ledger = Unavailable::default();
+        let handle = backend
+            .create(&CreateInstanceRequest {
+                repo_id: "repo".into(),
+                run_id: "run".into(),
+                attempt_id: "attempt".into(),
+                attempt_number: 1,
+                project_name: "project".into(),
+                project_root: ".".into(),
+                pipeline_name: "test".into(),
+                clone_url: String::new(),
+                ref_name: String::new(),
+                event: "manual".into(),
+                head_sha: "a".repeat(40),
+                base_sha: None,
+                no_base_reason: Some("manual".into()),
+                runner_image: "runner".into(),
+                cuenv_pin: "test".into(),
+                trust_tier: "test".into(),
+                deadline_secs: 1_800,
+                lease_token: "lease".into(),
+                pool: None,
+                runner_result: None,
+                extra_hosts: Default::default(),
+                inputs: Default::default(),
+            })
+            .await?;
+        let deadline = handle
+            .deadline_at_ms
+            .expect("fake records the backend deadline");
+        for now in [handle.created_at_ms + 1_020_000, deadline - 1] {
+            let report = sweep_with_lookup(&backend, &At(now), 900, &ledger).await?;
+            assert_eq!(report.skipped_on_error, 1);
+            assert!(backend.reaped_instances().is_empty());
+        }
+        for now in [deadline, deadline + 1] {
+            assert!(expired_deadline(&handle, now, Some(900)).is_some());
+        }
+        let report = sweep_with_lookup(&backend, &At(deadline), 900, &ledger).await?;
+        assert_eq!(
+            ledger.0.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "skip lookups for expired runners"
+        );
+        assert_eq!(report.reaped.len(), 1);
+        assert_eq!(backend.reaped_instances(), vec![handle.instance_id]);
+        Ok(())
+    }
 }
