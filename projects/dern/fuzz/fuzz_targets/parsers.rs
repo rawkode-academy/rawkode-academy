@@ -219,6 +219,12 @@ fn fuzz_passkey_parsers(rest: &[u8]) {
         let origin = parts.next().unwrap_or("");
         let _ = passkey::validate_rp_id(rp);
         let _ = passkey::validate_rp_and_origin(rp, origin);
+        // Every credential is read or refused on its own; a whole import
+        // succeeds only when none is refused.
+        if let Ok(read) = passkey::read_cxf_passkeys(s) {
+            let refused = read.iter().any(|p| p.credential.is_err());
+            assert!(!refused || passkey::import_cxf(s).is_err());
+        }
         if let Ok(creds) = passkey::import_cxf(s)
             && !creds.is_empty()
             && creds.len() <= 8

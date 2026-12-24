@@ -77,6 +77,8 @@ pub const DERN_AAGUID: [u8; 16] = [
 pub const DEFAULT_PUB_KEY_CRED_PARAMS: [i64; 2] = [-7, -8];
 
 const PASSKEY_METADATA_SECTION: &str = "Passkey Metadata";
+/// The custom field that holds [`PasskeyCredential::extensions`].
+const EXTENSIONS_LABEL: &str = "fido2Extensions";
 const MAX_CBOR_DEPTH: usize = 16;
 const MAX_CREDENTIAL_ID_LEN: usize = 1024;
 const MAX_USER_HANDLE_LEN: usize = 64;
@@ -267,6 +269,11 @@ pub struct PasskeyCredential {
     /// Whether the credential is currently backed up / synced (`BS=1` for Dern vaults).
     #[serde(default = "default_true")]
     pub backed_up: bool,
+    /// The CXF `fido2Extensions` object an imported passkey came with, as
+    /// JSON. It can hold secrets (`hmac-secret` / PRF seeds). Dern keeps it so
+    /// an import loses nothing, but doesn't answer extensions with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<String>,
 }
 
 impl fmt::Debug for PasskeyCredential {
@@ -286,6 +293,10 @@ impl fmt::Debug for PasskeyCredential {
             .field("updated_at", &self.updated_at)
             .field("backup_eligible", &self.backup_eligible)
             .field("backed_up", &self.backed_up)
+            .field(
+                "extensions",
+                &self.extensions.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -306,6 +317,7 @@ impl Zeroize for PasskeyCredential {
         self.updated_at.zeroize();
         self.backup_eligible.zeroize();
         self.backed_up.zeroize();
+        self.extensions.zeroize();
     }
 }
 
@@ -426,6 +438,7 @@ impl PasskeyCredential {
             updated_at: input.updated_at,
             backup_eligible: input.backup_eligible,
             backed_up: input.backed_up,
+            extensions: None,
         })
     }
 
@@ -499,25 +512,27 @@ impl PasskeyCredential {
                 label: self.rp_name.clone(),
             });
         }
+        let mut metadata = vec![
+            CustomField {
+                label: "algorithm".into(),
+                value: self.algorithm.name().into(),
+                kind: CustomFieldKind::Text,
+            },
+            CustomField {
+                label: "backupEligible".into(),
+                value: self.backup_eligible.to_string(),
+                kind: CustomFieldKind::Text,
+            },
+            CustomField {
+                label: "backedUp".into(),
+                value: self.backed_up.to_string(),
+                kind: CustomFieldKind::Text,
+            },
+        ];
+        metadata.extend(extensions_field(self));
         pt.sections.push(CustomSection {
             title: PASSKEY_METADATA_SECTION.into(),
-            fields: vec![
-                CustomField {
-                    label: "algorithm".into(),
-                    value: self.algorithm.name().into(),
-                    kind: CustomFieldKind::Text,
-                },
-                CustomField {
-                    label: "backupEligible".into(),
-                    value: self.backup_eligible.to_string(),
-                    kind: CustomFieldKind::Text,
-                },
-                CustomField {
-                    label: "backedUp".into(),
-                    value: self.backed_up.to_string(),
-                    kind: CustomFieldKind::Text,
-                },
-            ],
+            fields: metadata,
         });
         pt
     }
@@ -566,7 +581,7 @@ impl PasskeyCredential {
             _ => 0,
         };
 
-        let cred = Self::from_import(&PasskeyImport {
+        let mut cred = Self::from_import(&PasskeyImport {
             rp_id: rp_id.to_owned(),
             rp_name: item.fields.get("rpName").cloned(),
             credential_id,
@@ -581,6 +596,7 @@ impl PasskeyCredential {
             backup_eligible,
             backed_up,
         })?;
+        cred.extensions = meta_get(EXTENSIONS_LABEL).map(ToOwned::to_owned);
 
         if let Some(pub_b64) = item.fields.get("publicKey").filter(|s| !s.is_empty()) {
             let expected = unb64(pub_b64)?;
@@ -2357,6 +2373,7 @@ fn finish_created_credential(
         updated_at: now,
         backup_eligible: true,
         backed_up: true,
+        extensions: None,
     };
     let public_key_spki = credential.public_key_spki()?;
     let authenticator_attachment = match attachment {
@@ -2918,10 +2935,20 @@ fn passkey_section_from_credential(cred: &PasskeyCredential) -> CustomSection {
             kind: CustomFieldKind::Text,
         });
     }
+    fields.extend(extensions_field(cred));
     CustomSection {
         title: PASSKEY_SECTION_TITLE.into(),
         fields,
     }
+}
+
+/// The concealed field that keeps [`PasskeyCredential::extensions`].
+fn extensions_field(cred: &PasskeyCredential) -> Option<CustomField> {
+    cred.extensions.as_ref().map(|json| CustomField {
+        label: EXTENSIONS_LABEL.into(),
+        value: json.clone(),
+        kind: CustomFieldKind::Concealed,
+    })
 }
 
 fn credential_from_section(section: &CustomSection) -> Result<PasskeyCredential> {
@@ -2968,7 +2995,7 @@ fn credential_from_section(section: &CustomSection) -> Result<PasskeyCredential>
         _ => 0,
     };
 
-    let cred = PasskeyCredential::from_import(&PasskeyImport {
+    let mut cred = PasskeyCredential::from_import(&PasskeyImport {
         rp_id: rp_id.to_owned(),
         rp_name: get("rpName").map(ToOwned::to_owned),
         credential_id,
@@ -2983,6 +3010,7 @@ fn credential_from_section(section: &CustomSection) -> Result<PasskeyCredential>
         backup_eligible,
         backed_up,
     })?;
+    cred.extensions = get(EXTENSIONS_LABEL).map(ToOwned::to_owned);
     if let Some(pub_b64) = get("publicKey").filter(|s| !s.is_empty())
         && unb64(pub_b64)? != cred.public_key_cose.as_slice()
     {
@@ -3133,111 +3161,59 @@ pub fn mark_passkeys_for_rotation<'a>(
 
 // ── FIDO Alliance Credential Exchange Format (CXF/CXP) ───────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 struct CxfVersion {
     major: u16,
     minor: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CxfScope {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     urls: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CxfDocument {
     version: CxfVersion,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     exporter_rp_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     exporter_display_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     timestamp: Option<u64>,
     accounts: Vec<CxfAccount>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CxfAccount {
-    #[serde(default)]
     id: String,
-    #[serde(default)]
     username: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     full_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     email: Option<String>,
-    #[serde(default)]
     items: Vec<CxfItem>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CxfItem {
-    #[serde(default)]
     id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     creation_at: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     modified_at: Option<u64>,
-    #[serde(default)]
     title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     subtitle: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<CxfScope>,
-    #[serde(default)]
     credentials: Vec<serde_json::Value>,
 }
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CxfPasskeyCred {
-    #[serde(rename = "type")]
-    ty: String,
-    credential_id: String,
-    rp_id: String,
-    #[serde(default)]
-    rp_name: Option<String>,
-    #[serde(default)]
-    user_handle: Option<String>,
-    #[serde(default)]
-    user_name: Option<String>,
-    #[serde(default)]
-    user_display_name: Option<String>,
-    #[serde(alias = "privateKey")]
-    key: String,
-    #[serde(default)]
-    public_key: Option<String>,
-    #[serde(default)]
-    sign_count: Option<u32>,
-}
-
-impl Zeroize for CxfPasskeyCred {
-    fn zeroize(&mut self) {
-        self.ty.zeroize();
-        self.credential_id.zeroize();
-        self.rp_id.zeroize();
-        self.rp_name.zeroize();
-        self.user_handle.zeroize();
-        self.user_name.zeroize();
-        self.user_display_name.zeroize();
-        self.key.zeroize();
-        self.public_key.zeroize();
-        self.sign_count.zeroize();
-    }
-}
-
-impl Drop for CxfPasskeyCred {
-    fn drop(&mut self) {
-        self.zeroize();
-    }
-}
-
-impl ZeroizeOnDrop for CxfPasskeyCred {}
 
 /// Exports passkey credentials as a FIDO Alliance Credential Exchange Format (CXF)
 /// JSON document, compatible with 1Password, Apple Passwords, and Bitwarden.
@@ -3268,7 +3244,7 @@ pub fn export_cxf_for_account(
             "userHandle".to_owned(),
             serde_json::json!(b64(cred.user_handle.as_slice())),
         );
-        cred_map.insert("userName".to_owned(), serde_json::json!(cred.user_name));
+        cred_map.insert("username".to_owned(), serde_json::json!(cred.user_name));
         if let Some(display) = &cred.user_display_name {
             cred_map.insert("userDisplayName".to_owned(), serde_json::json!(display));
         }
@@ -3276,6 +3252,13 @@ pub fn export_cxf_for_account(
             "key".to_owned(),
             serde_json::json!(b64(cred.private_key.as_slice())),
         );
+        if let Some(extensions) = cred
+            .extensions
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+        {
+            cred_map.insert("fido2Extensions".to_owned(), extensions);
+        }
 
         let scope = (cred.rp_id != "localhost").then(|| CxfScope {
             urls: vec![format!("https://{}", cred.rp_id)],
@@ -3310,84 +3293,277 @@ pub fn export_cxf_for_account(
     Ok(Zeroizing::new(json))
 }
 
-/// Imports passkey credentials from a FIDO Alliance CXF JSON document.
+/// Why Dern can't keep a passkey from a CXF document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CxfPasskeyProblem {
+    /// A value every passkey needs is missing or isn't text.
+    Missing(&'static str),
+    /// A binary value isn't base64url, or has a length `WebAuthn` forbids.
+    Unreadable(&'static str),
+    /// The relying party is not a domain a passkey can belong to.
+    RelyingParty,
+    /// The private key is not a PKCS#8 key of an algorithm Dern signs with.
+    PrivateKey,
+    /// The document's public key is not the private key's.
+    PublicKeyMismatch,
+}
+
+impl fmt::Display for CxfPasskeyProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(field) => write!(f, "missing {field}"),
+            Self::Unreadable(field) => write!(f, "unreadable {field}"),
+            Self::RelyingParty => f.write_str("rpId is not a registrable domain"),
+            Self::PrivateKey => f.write_str("the private key is of a kind Dern can't use"),
+            Self::PublicKeyMismatch => f.write_str("publicKey does not match PKCS#8 private key"),
+        }
+    }
+}
+
+/// One passkey of a CXF document, with where the exporting app kept it.
+#[derive(Debug, Clone)]
+pub struct CxfPasskey {
+    /// The exporting account's username, e-mail address or name, or empty.
+    pub account: String,
+    /// The collections (vaults or folders) that held it, each with the
+    /// titles of the ones around it: `"Work / Servers"`.
+    pub collections: Vec<String>,
+    /// The exporting app's title for the item it was in.
+    pub title: String,
+    /// The relying party as the document says it, readable or not.
+    pub rp_id: String,
+    /// The credential, or why this one can't be kept.
+    pub credential: std::result::Result<PasskeyCredential, CxfPasskeyProblem>,
+}
+
+/// Wipes every string of a parsed JSON document.
+struct WipedJson(serde_json::Value);
+
+impl Drop for WipedJson {
+    fn drop(&mut self) {
+        wipe_json(&mut self.0);
+    }
+}
+
+fn wipe_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(values) => values.iter_mut().for_each(wipe_json),
+        serde_json::Value::Object(map) => map.values_mut().for_each(wipe_json),
+        _ => {}
+    }
+}
+
+/// The trimmed text at `key`, unless it is missing, not text or blank.
+fn json_text<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// The entries of the array at `key`; none when it isn't one.
+fn json_list<'a>(
+    value: &'a serde_json::Value,
+    key: &str,
+) -> impl Iterator<Item = &'a serde_json::Value> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// Decodes base64url, or the standard alphabet some exporters use instead.
+fn cxf_bytes(
+    field: &'static str,
+    text: &str,
+) -> std::result::Result<Zeroizing<Vec<u8>>, CxfPasskeyProblem> {
+    let url_safe = Zeroizing::new(text.replace('+', "-").replace('/', "_"));
+    unb64(&url_safe)
+        .map(Zeroizing::new)
+        .map_err(|_| CxfPasskeyProblem::Unreadable(field))
+}
+
+/// Which collections hold each item, by account id and item id.
+type CxfCollections = BTreeMap<(String, String), Vec<String>>;
+
+fn collect_cxf_collections(
+    out: &mut CxfCollections,
+    account_id: &str,
+    parent: &str,
+    collection: &serde_json::Value,
+) {
+    let title = json_text(collection, "title").unwrap_or_default();
+    let path = match (parent, title) {
+        ("", title) => title.to_owned(),
+        (parent, "") => parent.to_owned(),
+        (parent, title) => format!("{parent} / {title}"),
+    };
+    if !path.is_empty() {
+        for link in json_list(collection, "items") {
+            let Some(item) = json_text(link, "item") else {
+                continue;
+            };
+            let owner = json_text(link, "account").unwrap_or(account_id);
+            let titles = out.entry((owner.to_owned(), item.to_owned())).or_default();
+            if !titles.contains(&path) {
+                titles.push(path.clone());
+            }
+        }
+    }
+    for sub in json_list(collection, "subCollections") {
+        collect_cxf_collections(out, account_id, &path, sub);
+    }
+}
+
+fn read_cxf_credential(
+    account: &serde_json::Value,
+    item: &serde_json::Value,
+    raw: &serde_json::Value,
+) -> std::result::Result<PasskeyCredential, CxfPasskeyProblem> {
+    let required =
+        |field: &'static str| json_text(raw, field).ok_or(CxfPasskeyProblem::Missing(field));
+    let rp_id = required("rpId")?;
+    let rp_id =
+        validate_rp_id_allow_localhost(rp_id, true).map_err(|_| CxfPasskeyProblem::RelyingParty)?;
+    let credential_id = cxf_bytes("credentialId", required("credentialId")?)?;
+    if credential_id.is_empty() || credential_id.len() > MAX_CREDENTIAL_ID_LEN {
+        return Err(CxfPasskeyProblem::Unreadable("credentialId"));
+    }
+    let user_handle = match json_text(raw, "userHandle") {
+        Some(text) => cxf_bytes("userHandle", text)?,
+        None => Zeroizing::default(),
+    };
+    if user_handle.len() > MAX_USER_HANDLE_LEN {
+        return Err(CxfPasskeyProblem::Unreadable("userHandle"));
+    }
+    let key = json_text(raw, "key")
+        .or_else(|| json_text(raw, "privateKey"))
+        .ok_or(CxfPasskeyProblem::Missing("key"))?;
+    let key = cxf_bytes("key", key)?;
+    let display_name = json_text(raw, "userDisplayName");
+    // CXF says `username`; Dern exported `userName` once, and so may others.
+    // The name is only a label, so a passkey without one is still kept.
+    let user_name = json_text(raw, "username")
+        .or_else(|| json_text(raw, "userName"))
+        .or(display_name)
+        .or_else(|| json_text(item, "subtitle"))
+        .or_else(|| json_text(account, "username"))
+        .unwrap_or(&rp_id)
+        .to_owned();
+    let seconds = |field: &str| item.get(field).and_then(serde_json::Value::as_u64);
+    let created_at = seconds("creationAt").unwrap_or(0);
+    let mut credential = PasskeyCredential::from_import(&PasskeyImport {
+        rp_name: json_text(raw, "rpName").map(ToOwned::to_owned),
+        credential_id: Bytes(credential_id.to_vec()),
+        user_handle: Bytes(user_handle.to_vec()),
+        user_name,
+        user_display_name: display_name.map(ToOwned::to_owned),
+        algorithm: None,
+        private_key: Bytes(key.to_vec()),
+        sign_count: raw
+            .get("signCount")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0),
+        created_at,
+        updated_at: seconds("modifiedAt").unwrap_or(created_at),
+        backup_eligible: true,
+        backed_up: true,
+        rp_id,
+    })
+    // Everything else was checked above.
+    .map_err(|_| CxfPasskeyProblem::PrivateKey)?;
+    if let Some(public_key) = json_text(raw, "publicKey")
+        && *cxf_bytes("publicKey", public_key)? != credential.public_key_cose.as_slice()
+    {
+        return Err(CxfPasskeyProblem::PublicKeyMismatch);
+    }
+    credential.extensions = raw
+        .get("fido2Extensions")
+        .filter(|v| v.as_object().is_some_and(|map| !map.is_empty()))
+        .map(ToString::to_string);
+    Ok(credential)
+}
+
+/// Reads every passkey of a FIDO Alliance CXF JSON document on its own, so one
+/// that Dern can't keep never hides the others. Credentials of other types are
+/// left out, and so are unknown members. Fails only when the document itself
+/// can't be read.
 ///
-/// Non-passkey credentials inside mixed items (such as `basic-auth` or `totp`)
-/// are skipped cleanly. Every imported passkey validates its RP ID via `psl` and
-/// recomputes its `COSE_Key` public key directly from the PKCS#8 private key.
-pub fn import_cxf(json: &str) -> Result<Vec<PasskeyCredential>> {
+/// Every credential has a valid relying party, by the public suffix list, and
+/// a public key recomputed from its private key.
+pub fn read_cxf_passkeys(json: &str) -> Result<Vec<CxfPasskey>> {
     if json.len() > MAX_CXF_BYTES {
         return Err(Error::malformed("cxf", "document exceeds 16 MiB limit"));
     }
-    let doc: CxfDocument = serde_json::from_str(json).map_err(|e| Error::malformed("cxf", e))?;
-    if doc.version.major > 1 {
+    let doc = WipedJson(serde_json::from_str(json).map_err(|_| {
+        // serde_json's own text can quote the document.
+        Error::malformed("cxf", "not a JSON document")
+    })?);
+    let doc = &doc.0;
+    let major = doc
+        .get("version")
+        .and_then(|version| version.get("major"))
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| Error::malformed("cxf", "missing version"))?;
+    if major > 1 {
         return Err(Error::Protocol(format!(
-            "unsupported CXF major version {}",
-            doc.version.major
+            "unsupported CXF major version {major}"
         )));
     }
+    if !doc.get("accounts").is_some_and(serde_json::Value::is_array) {
+        return Err(Error::malformed("cxf", "missing accounts"));
+    }
+    let mut collections = CxfCollections::new();
+    for account in json_list(doc, "accounts") {
+        let id = json_text(account, "id").unwrap_or_default();
+        for collection in json_list(account, "collections") {
+            collect_cxf_collections(&mut collections, id, "", collection);
+        }
+    }
     let mut out = Vec::new();
-    for account in doc.accounts {
-        for item in account.items {
-            let created_at = item.creation_at.unwrap_or(0);
-            let updated_at = item.modified_at.unwrap_or(created_at);
-            for raw_cred in item.credentials {
-                if raw_cred.get("type").and_then(|v| v.as_str()) != Some("passkey") {
+    for account in json_list(doc, "accounts") {
+        let account_id = json_text(account, "id").unwrap_or_default();
+        let account_name = ["username", "email", "fullName"]
+            .iter()
+            .find_map(|key| json_text(account, key))
+            .unwrap_or_default();
+        for item in json_list(account, "items") {
+            let item_id = json_text(item, "id").unwrap_or_default();
+            for raw in json_list(item, "credentials") {
+                if json_text(raw, "type") != Some("passkey") {
                     continue;
                 }
-                let parsed: CxfPasskeyCred = serde_json::from_value(raw_cred)
-                    .map_err(|e| Error::malformed("cxf passkey", e))?;
-                let user_name = parsed
-                    .user_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        item.subtitle
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    })
-                    .or_else(|| {
-                        let u = account.username.trim();
-                        (!u.is_empty()).then_some(u)
-                    })
-                    .ok_or_else(|| Error::malformed("cxf passkey", "missing userName"))?
-                    .to_owned();
-                let credential_id = Bytes(unb64(&parsed.credential_id)?);
-                let user_handle = match parsed.user_handle.as_deref() {
-                    Some(s) if !s.is_empty() => Bytes(unb64(s)?),
-                    _ => Bytes(Vec::new()),
-                };
-                let key_bytes = Zeroizing::new(unb64(&parsed.key)?);
-                let cred = PasskeyCredential::from_import(&PasskeyImport {
-                    rp_id: parsed.rp_id.clone(),
-                    rp_name: parsed.rp_name.clone(),
-                    credential_id,
-                    user_handle,
-                    user_name,
-                    user_display_name: parsed.user_display_name.clone(),
-                    algorithm: None,
-                    private_key: Bytes(key_bytes.to_vec()),
-                    sign_count: parsed.sign_count.unwrap_or(0),
-                    created_at,
-                    updated_at,
-                    backup_eligible: true,
-                    backed_up: true,
-                })?;
-                if let Some(pub_b64) = parsed.public_key.as_deref().filter(|s| !s.is_empty())
-                    && unb64(pub_b64)? != cred.public_key_cose.as_slice()
-                {
-                    return Err(Error::malformed(
-                        "cxf passkey",
-                        "publicKey does not match PKCS#8 private key",
-                    ));
-                }
-                out.push(cred);
+                out.push(CxfPasskey {
+                    account: account_name.to_owned(),
+                    collections: collections
+                        .get(&(account_id.to_owned(), item_id.to_owned()))
+                        .cloned()
+                        .unwrap_or_default(),
+                    title: json_text(item, "title").unwrap_or_default().to_owned(),
+                    rp_id: json_text(raw, "rpId").unwrap_or_default().to_owned(),
+                    credential: read_cxf_credential(account, item, raw),
+                });
             }
         }
     }
     Ok(out)
+}
+
+/// Imports the passkeys of a FIDO Alliance CXF JSON document, all or none:
+/// [`read_cxf_passkeys`], failing on the first one that can't be kept.
+pub fn import_cxf(json: &str) -> Result<Vec<PasskeyCredential>> {
+    read_cxf_passkeys(json)?
+        .into_iter()
+        .map(|passkey| {
+            passkey
+                .credential
+                .map_err(|problem| Error::malformed("cxf passkey", problem))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -3857,9 +4033,163 @@ mod tests {
         let mixed_imported = import_cxf(&serde_json::to_string(&parsed).unwrap()).unwrap();
         assert_eq!(mixed_imported.len(), 2);
 
-        // Public-suffix rpId in CXF must be rejected.
+        // A public-suffix rpId in CXF must be rejected.
         parsed["accounts"][0]["items"][0]["credentials"][0]["rpId"] = serde_json::json!("co.uk");
         assert!(import_cxf(&serde_json::to_string(&parsed).unwrap()).is_err());
+    }
+
+    /// A document shaped as the CXF specification says, with the vault names
+    /// and member spellings Dern's own export does not have.
+    fn spec_shaped_cxf(count: usize) -> serde_json::Value {
+        let items: Vec<_> = (0..count)
+            .map(|n| {
+                let made = create_credential(&sample_create_req(vec![-7]), 1_700_000_111).unwrap();
+                serde_json::json!({
+                    "id": format!("item-{n}"),
+                    "creationAt": 1_700_000_111,
+                    "title": format!("Site {n}"),
+                    "unknownMember": {"a": [1, null]},
+                    "credentials": [{
+                        "type": "passkey",
+                        "credentialId": made.credential.credential_id_b64(),
+                        "rpId": format!("site{n}.example.com"),
+                        "username": format!("user{n}"),
+                        "userDisplayName": null,
+                        "userHandle": b64(&[7; 16]),
+                        "key": b64(made.credential.private_key.as_slice()),
+                    }, {"type": "basic-auth", "password": "x"}],
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "version": {"major": 1, "minor": 0},
+            "exporterRpId": "example.org",
+            "timestamp": 1_700_000_333,
+            "accounts": [{
+                "id": "account",
+                "username": "",
+                "email": "alice@example.com",
+                "collections": [
+                    {"id": "a", "title": "Personal", "items": [{"item": "item-0"}],
+                     "subCollections": [
+                        {"id": "b", "title": "Games", "items": [{"item": "item-1", "account": "account"}]}
+                    ]},
+                    {"id": "c", "title": "Work", "items": [{"item": "item-0"}, {"item": "gone"}]},
+                ],
+                "items": items,
+            }],
+        })
+    }
+
+    #[test]
+    fn one_unreadable_cxf_passkey_never_hides_the_others() {
+        let mut doc = spec_shaped_cxf(37);
+        {
+            let mut cred = |n: usize| doc["accounts"][0]["items"][n]["credentials"][0].take();
+            let mut broken: Vec<_> = (2..8).map(&mut cred).collect();
+            broken[0]["key"] = serde_json::json!("AAAA");
+            broken[1]["rpId"] = serde_json::json!("co.uk");
+            broken[2]["credentialId"] = serde_json::json!("not base64!");
+            broken[3].as_object_mut().unwrap().remove("key");
+            // A name is only a label: without one the passkey is still kept.
+            broken[4]["username"] = serde_json::json!("");
+            // Some exporters use the standard base64 alphabet, padded.
+            broken[5]["userHandle"] = serde_json::json!("+/+/+w==");
+            for (n, cred) in broken.into_iter().enumerate() {
+                doc["accounts"][0]["items"][n + 2]["credentials"][0] = cred;
+            }
+        }
+        let read = read_cxf_passkeys(&doc.to_string()).unwrap();
+        assert_eq!(read.len(), 37);
+        let problems: Vec<_> = read
+            .iter()
+            .enumerate()
+            .filter_map(|(n, p)| Some((n, *p.credential.as_ref().err()?)))
+            .collect();
+        assert_eq!(
+            problems,
+            [
+                (2, CxfPasskeyProblem::PrivateKey),
+                (3, CxfPasskeyProblem::RelyingParty),
+                (4, CxfPasskeyProblem::Unreadable("credentialId")),
+                (5, CxfPasskeyProblem::Missing("key")),
+            ]
+        );
+        assert_eq!(read[0].credential.as_ref().unwrap().user_name, "user0");
+        assert_eq!(
+            read[6].credential.as_ref().unwrap().user_name,
+            "site6.example.com"
+        );
+        assert_eq!(
+            read[7].credential.as_ref().unwrap().user_handle.as_slice(),
+            [0xfb, 0xff, 0xbf, 0xfb]
+        );
+        // Where each was kept, and by whom.
+        assert_eq!(read[0].collections, ["Personal", "Work"]);
+        assert_eq!(read[1].collections, ["Personal / Games"]);
+        assert_eq!(read[2].collections, Vec::<String>::new());
+        assert_eq!(read[3].rp_id, "co.uk");
+        assert_eq!(read[0].account, "alice@example.com");
+        // The all-or-none import still refuses the document.
+        assert!(import_cxf(&doc.to_string()).is_err());
+        assert_eq!(
+            import_cxf(&spec_shaped_cxf(3).to_string()).unwrap().len(),
+            3
+        );
+    }
+
+    #[test]
+    fn a_cxf_passkey_keeps_its_extensions_in_items_and_exports() {
+        let mut doc = spec_shaped_cxf(1);
+        let extensions = serde_json::json!({
+            "hmacCredentials": {"algorithm": "hmac-sha-256", "credWithUV": "c2VjcmV0"}
+        });
+        doc["accounts"][0]["items"][0]["credentials"][0]["fido2Extensions"] = extensions.clone();
+        let cred = import_cxf(&doc.to_string()).unwrap().remove(0);
+        assert!(!format!("{cred:?}").contains("c2VjcmV0"));
+
+        let mut item = cred.to_item_plaintext(None);
+        assert_eq!(PasskeyCredential::from_item_plaintext(&item).unwrap(), cred);
+        replace_passkey(&mut item, &cred).unwrap();
+        assert_eq!(PasskeyCredential::from_item_plaintext(&item).unwrap(), cred);
+        let mut login = ItemPlaintext::new("Site", ItemType::parse("#Login").unwrap());
+        attach_passkey(&mut login, &cred).unwrap();
+        assert_eq!(item_passkeys(&login).unwrap(), std::slice::from_ref(&cred));
+        assert!(
+            item.sections
+                .iter()
+                .chain(&login.sections)
+                .flat_map(|s| &s.fields)
+                .filter(|f| f.value.contains("c2VjcmV0"))
+                .all(|f| f.kind == CustomFieldKind::Concealed)
+        );
+
+        let exported = export_cxf(&[cred], 1).unwrap();
+        let exported: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(
+            exported["accounts"][0]["items"][0]["credentials"][0]["fido2Extensions"],
+            extensions
+        );
+    }
+
+    #[test]
+    fn a_cxf_document_that_is_not_one_is_refused_without_quoting_it() {
+        for text in [
+            "",
+            "{\"secret",
+            "[]",
+            "{\"accounts\":[]}",
+            "{\"version\":{\"major\":1},\"accounts\":\"secret\"}",
+            "{\"version\":{\"major\":2},\"accounts\":[]}",
+        ] {
+            let error = read_cxf_passkeys(text).unwrap_err().to_string();
+            assert!(!error.contains("secret"), "{error}");
+        }
+        assert!(
+            read_cxf_passkeys("{\"version\":{\"major\":1,\"minor\":0},\"accounts\":[]}")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

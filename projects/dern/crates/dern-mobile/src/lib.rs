@@ -62,6 +62,7 @@ mod import_export;
 mod introduce;
 mod items;
 mod outbox;
+mod passkey_transfer;
 mod passkeys;
 mod qr;
 mod reauth;
@@ -71,12 +72,15 @@ mod sponsor;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 mod totp;
-mod transfer_test;
 mod trusted_apps;
 mod unlock_attempts;
 mod vaults;
 mod watchtower;
 
+pub use passkey_transfer::{
+    PasskeyChoice, PasskeyChoiceOutcome, PasskeyChoiceResult, ReceivedPasskey,
+    ReceivedPasskeyStatus,
+};
 pub use passkeys::{
     AssetLinksResult, CallerInfo, PasskeyAssertionParams, PasskeyAssertionResult,
     PasskeyClientData, PasskeyCreateParams, PasskeyCreatedResult, PasskeySummary,
@@ -624,6 +628,9 @@ pub struct DernClient {
     autofill_overrides: std::sync::Mutex<fill::OverrideLog>,
     /// Website icons fetched while unlocked; emptied by every lock.
     icons: std::sync::Mutex<icons::IconCache>,
+    /// Passkeys another password manager sent, until they are saved. They
+    /// outlive a lock, for a bounded time.
+    passkey_transfer: Arc<passkey_transfer::TransferSlot>,
     /// Runs just before a secret result is checked against the lock
     /// generation, so tests can lock while the call is in flight.
     #[cfg(feature = "test-support")]
@@ -1591,6 +1598,7 @@ impl DernClient {
             reauth_tickets: std::sync::Mutex::new(dern_session::reauth::Tickets::new()),
             autofill_overrides: std::sync::Mutex::new(fill::OverrideLog::default()),
             icons: std::sync::Mutex::new(icons::IconCache::new()),
+            passkey_transfer: Arc::default(),
             #[cfg(feature = "test-support")]
             release_hook: std::sync::Mutex::new(None),
         }
@@ -1678,6 +1686,9 @@ impl DernClient {
     ///    round trip;
     /// 5. release every mutex, then call the lock listener.
     ///
+    /// Received passkeys that wait for a vault stay, with a countdown to
+    /// their wipe: see [`passkey_transfer`].
+    ///
     /// A legacy client keeps a pending sign-in across a lock: the Flutter
     /// app locks on every screen-off, also while set-up, re-authorization or
     /// the purge sign-in waits in the browser, and cancels a sign-in itself
@@ -1699,6 +1710,8 @@ impl DernClient {
         // override after it.
         self.icon_cache().clear();
         self.clear_autofill_overrides();
+        self.passkey_transfer
+            .locked(reason, self.transfer_clock().now().boot);
         if let Some(session) = &self.session {
             session.locked();
         }
@@ -1859,6 +1872,8 @@ impl DernClient {
                 return Err(locked());
             }
         }
+        self.passkey_transfer
+            .unlocked(self.transfer_clock().now().boot);
         Ok(info)
     }
 
@@ -1989,6 +2004,7 @@ impl DernClient {
                 // with it, as on any lock.
                 self.icon_cache().clear();
                 self.clear_autofill_overrides();
+                self.discard_received_passkeys();
             }
             self.wipe_clipboard_on_lock().await;
         }

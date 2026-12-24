@@ -1136,6 +1136,7 @@ mod tests {
             backed_up: true,
             created_at: 1,
             updated_at: 1,
+            extensions: None,
         });
         batch.push_item(pk_item);
 

@@ -7584,3 +7584,131 @@ async fn a_rotation_does_not_settle_a_conflict_unseen() {
         assert_eq!(view.latest[&id].plaintext.fields, branch.plaintext.fields);
     }
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario, read top to bottom
+async fn a_passkey_import_sorts_into_vaults_and_never_overwrites() {
+    use super::{PasskeyImportOutcome, PasskeyPlacement};
+    use crate::passkey::{PasskeyCreateRequest, PasskeyCredential, create_credential};
+
+    fn passkey(rp: &str) -> PasskeyCredential {
+        let request = PasskeyCreateRequest::new(
+            rp,
+            format!("https://{rp}"),
+            Bytes(vec![1, 2, 3]),
+            "alice",
+            Bytes(b"webauthn-create-challenge-32bytes!".to_vec()),
+        );
+        create_credential(&request, 1_700_000_000)
+            .unwrap()
+            .credential
+            .clone()
+    }
+    fn place(vault: &VaultRef, credential: &PasskeyCredential) -> PasskeyPlacement {
+        PasskeyPlacement {
+            vault: vault.clone(),
+            credential: credential.clone(),
+        }
+    }
+
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    let home = personal("did:plc:alice");
+    let work = alice
+        .create_vault("Work", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    let forbidden = bob
+        .create_vault("Private", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+
+    // Two accounts of one site get names of their own.
+    let first = passkey("one.example.com");
+    let second = passkey("one.example.com");
+    let third = passkey("two.example.com");
+    let outcomes = alice
+        .import_passkeys(&[
+            place(&work, &first),
+            place(&forbidden, &third),
+            place(&home, &third),
+            place(&work, &second),
+            place(&home, &first),
+        ])
+        .await
+        .unwrap();
+    let PasskeyImportOutcome::Saved { item_name } = &outcomes[3] else {
+        panic!("{outcomes:?}");
+    };
+    assert_ne!(item_name, "one.example.com (alice)");
+    assert!(
+        matches!(&outcomes[0], PasskeyImportOutcome::Saved { item_name }
+        if item_name == "one.example.com (alice)")
+    );
+    // One vault that can't be written to stops nothing else, not even the
+    // same passkey going elsewhere.
+    assert!(matches!(outcomes[1], PasskeyImportOutcome::NotSaved(_)));
+    assert!(matches!(outcomes[2], PasskeyImportOutcome::Saved { .. }));
+    // The second copy of one passkey is not written again.
+    assert!(matches!(&outcomes[4], PasskeyImportOutcome::Stored(s)
+        if s.same && s.vault_name == "Work"));
+    let in_work = alice.list_passkeys(Some(&work), false).await.unwrap();
+    assert_eq!(in_work.len(), 2);
+    assert!(
+        in_work
+            .iter()
+            .all(|p| p.credential.created_at == 1_700_000_000)
+    );
+
+    // Running it again only adds what is missing, and a passkey that borrows
+    // a stored credential id replaces nothing.
+    let fourth = passkey("three.example.com");
+    let mut hostile = passkey("evil.example.com");
+    hostile.credential_id = first.credential_id.clone();
+    let again = alice
+        .import_passkeys(&[
+            place(&home, &second),
+            place(&home, &hostile),
+            place(&home, &fourth),
+        ])
+        .await
+        .unwrap();
+    assert!(matches!(&again[0], PasskeyImportOutcome::Stored(s) if s.same));
+    assert!(matches!(&again[1], PasskeyImportOutcome::Stored(s) if !s.same));
+    assert!(matches!(again[2], PasskeyImportOutcome::Saved { .. }));
+    let found = alice
+        .find_stored_passkeys(&[&fourth, &hostile, &passkey("new.example.com")], false)
+        .await
+        .unwrap();
+    assert!(found[0].as_ref().unwrap().same);
+    assert!(!found[1].as_ref().unwrap().same);
+    assert!(found[2].is_none());
+
+    // A host that stops part-way: nothing is reported as saved, and the same
+    // import completes later.
+    let fifth = passkey("four.example.com");
+    net.set_refused_collection(nsid::ITEM, true);
+    let stopped = alice
+        .import_passkeys(&[place(&home, &fifth)])
+        .await
+        .unwrap();
+    assert!(matches!(stopped[0], PasskeyImportOutcome::NotSaved(_)));
+    net.set_refused_collection(nsid::ITEM, false);
+    let resumed = alice
+        .import_passkeys(&[place(&home, &fifth)])
+        .await
+        .unwrap();
+    assert!(matches!(resumed[0], PasskeyImportOutcome::Saved { .. }));
+
+    // One in the trash is not one Dern can sign in with.
+    alice
+        .trash_item(&home, "four.example.com (alice)")
+        .await
+        .unwrap();
+    let restored = alice
+        .import_passkeys(&[place(&work, &fifth)])
+        .await
+        .unwrap();
+    assert!(matches!(restored[0], PasskeyImportOutcome::Saved { .. }));
+}

@@ -7,8 +7,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::Engine;
 use super::items::{
-    RichItemInput, find_active_or_archived_by_name, find_user_item, item_data_of,
-    linked_active_item, linked_item, trusted_link,
+    BatchItem, RichItemInput, concerns_one_entry, find_active_or_archived_by_name, find_user_item,
+    item_data_of, linked_active_item, linked_item, trusted_link,
 };
 use crate::encoding::Bytes;
 use crate::export_auth::{ExportAuthorization, ExportFormat, verify_export_authorization};
@@ -67,6 +67,72 @@ impl Drop for PasskeyEntry {
 }
 
 impl ZeroizeOnDrop for PasskeyEntry {}
+
+/// A passkey to import, and the vault it goes to.
+#[derive(Debug, Clone)]
+pub struct PasskeyPlacement {
+    /// The vault to save it in.
+    pub vault: VaultRef,
+    /// The passkey.
+    pub credential: PasskeyCredential,
+}
+
+/// Where Dern already keeps a passkey.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPasskey {
+    /// The name of the vault it is in.
+    pub vault_name: String,
+    /// The name of the item that holds it.
+    pub item_name: String,
+    /// Whether it is the same passkey: the same relying party, user and key.
+    /// If not, another passkey has its credential id.
+    pub same: bool,
+}
+
+/// What [`Engine::import_passkeys`] did with one passkey.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasskeyImportOutcome {
+    /// Saved, as the item with this name.
+    Saved {
+        /// The item's name.
+        item_name: String,
+    },
+    /// Dern already has its credential id, so nothing was written. Dern's copy
+    /// stays as it is.
+    Stored(StoredPasskey),
+    /// The vault can't hold this passkey, and why.
+    Refused(String),
+    /// The vault could not be written to, and why. The write may still have
+    /// landed; importing it again finds it.
+    NotSaved(String),
+}
+
+/// Every passkey Dern has, by credential id, with the names of its vault and
+/// item.
+type StoredCredentials = BTreeMap<Vec<u8>, (String, String, PasskeyCredential)>;
+
+fn stored_match(stored: &StoredCredentials, cred: &PasskeyCredential) -> Option<StoredPasskey> {
+    let (vault_name, item_name, existing) = stored.get(cred.credential_id.as_slice())?;
+    Some(StoredPasskey {
+        vault_name: vault_name.clone(),
+        item_name: item_name.clone(),
+        same: is_same_credential(existing, cred),
+    })
+}
+
+/// Adds the passkeys of `view`'s active and archived items to `stored`.
+fn collect_stored(stored: &mut StoredCredentials, view: &VaultView) {
+    let items = view.latest.values().filter(|item| {
+        !item.plaintext.deleted && !item.plaintext.is_trashed() && item.plaintext.has_passkey()
+    });
+    for item in items {
+        for cred in passkey::item_passkeys(&item.plaintext).unwrap_or_default() {
+            stored
+                .entry(cred.credential_id.as_slice().to_vec())
+                .or_insert_with(|| (view.name.clone(), item.plaintext.name.clone(), cred));
+        }
+    }
+}
 
 /// Resolves cached target vaults for passkey listing using only [`TravelStore`]
 /// and [`VaultCacheStore`].
@@ -670,6 +736,142 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     ) -> Result<Zeroizing<String>> {
         verify_export_authorization(auth, ExportFormat::FidoCxf, self.clock.now())?;
         self.export_passkeys_cxf_inner(vault, cached).await
+    }
+
+    /// The passkeys of every vault that can be read. Trashed items don't
+    /// count: a passkey in the trash is not one Dern can sign in with.
+    async fn stored_credentials(&self, cached: bool) -> Result<StoredCredentials> {
+        let vaults = match resolve_passkey_target_vaults(&self.trust, None, cached).await? {
+            Some(known) => known,
+            None => self.list_vaults().await?,
+        };
+        let mut stored = StoredCredentials::new();
+        for vref in &vaults {
+            if let Ok(view) = self.read_vault_if(vref, cached).await {
+                collect_stored(&mut stored, &view);
+            }
+        }
+        Ok(stored)
+    }
+
+    /// For each of `creds`, whether Dern already has a passkey with its
+    /// credential id in any vault it can read, and where. Reads the local
+    /// verified cache first when `cached` is `true`.
+    pub async fn find_stored_passkeys(
+        &self,
+        creds: &[&PasskeyCredential],
+        cached: bool,
+    ) -> Result<Vec<Option<StoredPasskey>>> {
+        let stored = self.stored_credentials(cached).await?;
+        Ok(creds
+            .iter()
+            .map(|cred| stored_match(&stored, cred))
+            .collect())
+    }
+
+    /// Imports each passkey into the vault chosen for it, as a `#Passkey` item
+    /// with a name nothing in that vault has, and says what became of each, in
+    /// order. One that fails never stops the others.
+    ///
+    /// A passkey whose credential id is already in any vault is never written:
+    /// Dern's copy can be newer, and anyone who knows a credential id could
+    /// otherwise replace the stored key. So the same import can run again
+    /// after a failure, and only adds what is missing. Fails as a whole only
+    /// before anything is written.
+    pub async fn import_passkeys(
+        &self,
+        placements: &[PasskeyPlacement],
+    ) -> Result<Vec<PasskeyImportOutcome>> {
+        let mut stored = self.stored_credentials(false).await?;
+        let mut by_vault: Vec<(&VaultRef, Vec<usize>)> = Vec::new();
+        for (index, placement) in placements.iter().enumerate() {
+            match by_vault.iter_mut().find(|(v, _)| **v == placement.vault) {
+                Some((_, indexes)) => indexes.push(index),
+                None => by_vault.push((&placement.vault, vec![index])),
+            }
+        }
+        let mut outcomes: Vec<Option<PasskeyImportOutcome>> = Vec::new();
+        outcomes.resize_with(placements.len(), || None);
+        for (vault, indexes) in by_vault {
+            let view = match self.open_for_write(vault).await {
+                Ok(view) => view,
+                Err(e) => {
+                    for index in indexes {
+                        outcomes[index] = Some(PasskeyImportOutcome::NotSaved(e.to_string()));
+                    }
+                    continue;
+                }
+            };
+            // The listing passes over a vault it can't read; this one it can.
+            collect_stored(&mut stored, &view);
+            let mut used_names = BTreeSet::new();
+            let mut pending = Vec::new();
+            for index in indexes {
+                let cred = &placements[index].credential;
+                if let Some(found) = stored_match(&stored, cred) {
+                    outcomes[index] = Some(PasskeyImportOutcome::Stored(found));
+                    continue;
+                }
+                let name = Self::unique_passkey_name(
+                    &view,
+                    &used_names,
+                    &cred.default_item_name(),
+                    &cred.credential_id_b64(),
+                );
+                used_names.insert(name.clone());
+                // A second copy in the same transfer meets this one.
+                stored.insert(
+                    cred.credential_id.as_slice().to_vec(),
+                    (view.name.clone(), name.clone(), cred.clone()),
+                );
+                pending.push((index, name));
+            }
+            if pending.is_empty() {
+                continue;
+            }
+            let batch: Vec<BatchItem> = pending
+                .iter()
+                .map(|(index, name)| {
+                    let source = placements[*index].credential.to_item_plaintext(Some(name));
+                    let mut input = RichItemInput::new(source.name.clone(), source.kind.clone());
+                    input.fields.clone_from(&source.fields);
+                    input.urls.clone_from(&source.urls);
+                    input.sections.clone_from(&source.sections);
+                    BatchItem {
+                        input,
+                        source: Some(source),
+                        attachments: Vec::new(),
+                    }
+                })
+                .collect();
+            let (results, mut stopped) = match self.import_items(vault, None, &batch).await {
+                Ok(results) => (results, String::new()),
+                Err(e) => (Vec::new(), e.to_string()),
+            };
+            let mut results = results.into_iter();
+            for (index, item_name) in pending {
+                let outcome = match results.next() {
+                    Some(Ok(_)) => PasskeyImportOutcome::Saved { item_name },
+                    Some(Err(e)) if concerns_one_entry(&e) => {
+                        PasskeyImportOutcome::Refused(e.to_string())
+                    }
+                    Some(Err(e)) => {
+                        stopped = e.to_string();
+                        PasskeyImportOutcome::NotSaved(stopped.clone())
+                    }
+                    None => PasskeyImportOutcome::NotSaved(stopped.clone()),
+                };
+                if !matches!(outcome, PasskeyImportOutcome::Saved { .. }) {
+                    // Another copy, for a later vault, may still be saved.
+                    stored.remove(placements[index].credential.credential_id.as_slice());
+                }
+                outcomes[index] = Some(outcome);
+            }
+        }
+        Ok(outcomes
+            .into_iter()
+            .map(|outcome| outcome.expect("every placement is in one vault's group"))
+            .collect())
     }
 
     /// Imports passkey credentials from a FIDO Alliance CXF JSON document into
