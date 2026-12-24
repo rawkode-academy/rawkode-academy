@@ -12,6 +12,7 @@ import academy.rawkode.dern.data.WatchtowerAudits
 import academy.rawkode.dern.feature.devices.DevicesDependencies
 import academy.rawkode.dern.feature.generator.GeneratorDependencies
 import academy.rawkode.dern.feature.lock.UnlockSource
+import academy.rawkode.dern.feature.passkeys.PasskeyTransfers
 import academy.rawkode.dern.feature.passkeys.PasskeysService
 import academy.rawkode.dern.feature.vaults.ItemDetailDependencies
 import academy.rawkode.dern.feature.vaults.ItemEditorDependencies
@@ -165,6 +166,10 @@ interface RootDependencies {
 
     /** What the Passkeys screen calls; `null` shows a placeholder instead. */
     val passkeys: PasskeysService?
+        get() = null
+
+    /** Passkeys on their way from another password manager; `null` leaves the transfer out. */
+    val passkeyTransfers: PasskeyTransfers?
         get() = null
 
     /** What the import, backup and plaintext export screens need; `null` shows placeholders. */

@@ -12,7 +12,7 @@ androidx-biometric = "1.1.0"
 androidx-browser = "1.8.0"
 androidx-core = "1.16.0"
 androidx-credentials = "1.5.0"
-# Temporary, for the passkey transfer test.
+# Receiving passkeys from another password manager.
 androidx-credentials-providerevents = "1.0.0-beta01"
 androidx-fragment = "1.8.5"
 androidx-lifecycle = "2.9.1"

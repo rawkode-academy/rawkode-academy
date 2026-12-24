@@ -2,6 +2,6 @@
 # :platform's consumer rules (platform/proguard-rules.pro), which every
 # module that shrinks its code receives.
 
-# Temporary, for the passkey transfer test: beta01 of the library does not
-# keep the classes it finds by name.
+# Receiving passkeys from another password manager: beta01 of the library
+# does not keep the classes it finds by name.
 -keep class androidx.credentials.providerevents.playservices.** { *; }

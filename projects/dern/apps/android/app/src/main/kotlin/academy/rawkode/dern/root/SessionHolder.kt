@@ -44,6 +44,12 @@ class SessionHolder(val epoch: Long, val did: String) : ViewModelStoreOwner {
      */
     var watchtowerUrgent: Boolean by mutableStateOf(false)
 
+    /**
+     * Whether this session already took the user to the passkeys that wait
+     * for a vault; `null` until the shell first looked.
+     */
+    var passkeysOffered: Boolean? = null
+
     /** True while signing in again runs. */
     var signingIn: Boolean by mutableStateOf(false)
 

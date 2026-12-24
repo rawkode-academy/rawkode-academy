@@ -27,6 +27,8 @@ import academy.rawkode.dern.core.ItemVersionDiffEntry
 import academy.rawkode.dern.core.LockReason
 import academy.rawkode.dern.core.MemberInfo
 import academy.rawkode.dern.core.OutboxFlushSummary
+import academy.rawkode.dern.core.PasskeyChoice
+import academy.rawkode.dern.core.PasskeyChoiceResult
 import academy.rawkode.dern.core.PasskeyCreateParams
 import academy.rawkode.dern.core.PasskeyCreatedResult
 import academy.rawkode.dern.core.PasskeySetup
@@ -43,6 +45,7 @@ import academy.rawkode.dern.core.RecoveryPasskeys
 import academy.rawkode.dern.core.ReauthChallenge
 import academy.rawkode.dern.core.ReauthProof
 import academy.rawkode.dern.core.ReauthScope
+import academy.rawkode.dern.core.ReceivedPasskey
 import academy.rawkode.dern.core.ReauthTicket
 import academy.rawkode.dern.core.RevokeDeviceResult
 import academy.rawkode.dern.core.RevokePreview
@@ -846,6 +849,28 @@ class DernRepository(
         call(CallKind.change(PostOperation.ClearLoginIndex).redactedAsImport()) {
             it.importPasskeysCxf(vault, cxfJson)
         }
+
+    /**
+     * Hands Rust the CXF [document] another password manager sent; returns
+     * how many passkeys it holds. Rust keeps them in memory, for ten minutes
+     * after a lock, and takes them while locked: the other app covers Dern as
+     * it sends them. The caller wipes [document].
+     */
+    suspend fun receivePasskeys(document: ByteArray): Int =
+        call(CallKind.change().redactedAsImport()) { it.receivePasskeys(document) }.toInt()
+
+    /** How many received passkeys still wait for a vault. Works while locked. */
+    suspend fun receivedPasskeyCount(): Int = call(CallKind.Read) { it.receivedPasskeyCount() }.toInt()
+
+    /** The received passkeys that wait for a vault, without their keys. */
+    suspend fun receivedPasskeys(): List<ReceivedPasskey> = call(CallKind.Read) { it.receivedPasskeys() }
+
+    /** Saves each received passkey in the vault chosen for it; what fails still waits. */
+    suspend fun importReceivedPasskeys(choices: List<PasskeyChoice>): List<PasskeyChoiceResult> =
+        call(CallKind.change(PostOperation.ClearLoginIndex)) { it.importReceivedPasskeys(choices) }
+
+    /** Wipes the received passkeys that still wait. */
+    suspend fun discardReceivedPasskeys() = call(CallKind.change()) { it.discardReceivedPasskeys() }
 
     private fun randomBase64Url(numberOfBytes: Int): String {
         val bytes = ByteArray(numberOfBytes)

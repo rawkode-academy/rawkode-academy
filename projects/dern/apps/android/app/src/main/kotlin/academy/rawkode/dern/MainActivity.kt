@@ -18,6 +18,7 @@ import academy.rawkode.dern.root.RootDependencies
 import academy.rawkode.dern.root.RootViewModel
 import academy.rawkode.dern.signin.PendingSignInCard
 import academy.rawkode.dern.root.ShellPendingSignInCard
+import academy.rawkode.dern.root.lockNotice
 import academy.rawkode.dern.ui.secure.SessionActivity
 import academy.rawkode.dern.ui.theme.DernAppearance
 import academy.rawkode.dern.ui.secure.hardenView
@@ -97,6 +98,7 @@ class MainActivity : FragmentActivity() {
         val pendingSignIn = dependencies.pendingSignIn
         val purge = dependencies.purge
         val shellSync = dependencies.shellSync
+        val passkeyTransfers = dependencies.passkeyTransfers
         setContent {
             // Collected whatever the lifecycle: the first frame after a
             // return to the foreground must already show a lock that
@@ -118,11 +120,17 @@ class MainActivity : FragmentActivity() {
                 // A successful unlock reads the status again, which starts
                 // a new session holder for the unlocked account.
                 lockScreen = { modifier ->
-                    LockRoute(source = unlock, onUnlocked = rootViewModel::refresh, modifier = modifier)
+                    LockRoute(
+                        source = unlock,
+                        onUnlocked = rootViewModel::refresh,
+                        modifier = modifier,
+                        notice = lockNotice(passkeyTransfers?.state?.collectAsState()?.value),
+                    )
                 },
                 routeContent = { route, session ->
                     FeatureRouteScreen(route, session, dependencies, purgeSummaryHolder)
                 },
+                passkeyTransfers = passkeyTransfers,
                 onSignInAgain = rootViewModel::signInAgain,
                 onSwitchAccount = { did -> rootViewModel.switchAccount(did) },
                 settings = settings,

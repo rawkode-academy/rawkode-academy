@@ -650,6 +650,15 @@ choose **Compare a code instead**. Dern then exchanges a six-digit code with
 the owner, who runs `dern contacts verify` naming your account; join only if
 you both see the same code.
 
+To bring passkeys in from 1Password or another password manager, open
+**Settings > Passkeys > From another password manager** and send them from the
+other app. Dern shows every passkey that arrived, grouped by the other app's
+vaults when it names them. Choose a Dern vault for a whole group or for one
+passkey, then save. Nothing is saved before that, and a passkey Dern already
+has is skipped, so you can run it again. If Dern locks while the other app is
+open, it keeps what arrived in memory for ten minutes. Sign in to a few sites
+with the copies before you delete anything from the other app.
+
 After a vault has synced once, Android can open its verified local copy and
 save editor and autofill changes to the encrypted outbox without a connection.
 A file added in the item editor is the exception: Dern attaches it once the item

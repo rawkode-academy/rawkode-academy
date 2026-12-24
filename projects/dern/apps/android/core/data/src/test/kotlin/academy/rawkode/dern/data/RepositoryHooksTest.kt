@@ -36,7 +36,8 @@ class RepositoryHooksTest {
                 "deleteItem", "trashItem", "restoreTrashedItem", "purgeTrashedItem", "setItemFavorite",
                 "setItemArchived", "restoreItemVersion", "uploadAttachment", "deleteAttachment",
                 "flushOutbox", "dropPendingWrite", "resolveOutboxConflict", "resolveVaultConflict",
-                "createPasskey", "deletePasskey", "importPasskeysCxf", "applyImport", "restoreDernBackup",
+                "createPasskey", "deletePasskey", "importPasskeysCxf",
+                "importReceivedPasskeys", "applyImport", "restoreDernBackup",
                 "revokeDeviceWithPasskey", "replacePasskeys", "shareVault", "shareItem",
             )
         ) {
@@ -57,7 +58,7 @@ class RepositoryHooksTest {
                 "setSessionPolicy", "reauthorize", "submitOauthCallback", "cancelPendingOauth", "cancelPendingOauthNow",
                 "dismissWatchtowerAlert", "clearGeneratorHistory", "addDevice", "beginReauthentication",
                 "completeReauthentication", "enrolPresenceKey", "confirmAccount", "confirmAccountWithCode", "setWebsiteIconsEnabled",
-                "setWatchtowerBreachCheckEnabled", "trustApp", "untrustApp",
+                "setWatchtowerBreachCheckEnabled", "trustApp", "untrustApp", "receivePasskeys", "discardReceivedPasskeys",
             )
         ) {
             put(name, emptyList())
@@ -82,7 +83,7 @@ class RepositoryHooksTest {
         "exportPasskeysCxfWithReauth", "exportDernBackupWithReauth", "exportPlaintextWithReauth",
         "presenceKeyEnrolled", "presenceKeyEnrolledIs", "checkAccount", "websiteIconsEnabled", "websiteIcon",
         "shamirSplit", "shamirCombine", "qrMatrix",
-        "watchtowerBreachCheckEnabled", "trustedApps",
+        "watchtowerBreachCheckEnabled", "trustedApps", "receivedPasskeyCount", "receivedPasskeys",
     )
 
     /** Client calls after which the autofill login index must be dropped. */
@@ -92,7 +93,7 @@ class RepositoryHooksTest {
         "restoreTrashedItem", "purgeTrashedItem", "setItemFavorite", "setItemArchived", "restoreItemVersion",
         "uploadAttachment", "deleteAttachment", "queueOfflineWrite", "flushOutbox", "dropPendingWrite",
         "resolveOutboxConflict", "resolveVaultConflict", "createPasskey", "deletePasskey",
-        "importPasskeysCxf", "applyImport", "restoreDernBackup", "revokeDeviceWithPasskey", "replacePasskeys",
+        "importPasskeysCxf", "importReceivedPasskeys", "applyImport", "restoreDernBackup", "revokeDeviceWithPasskey", "replacePasskeys",
         "unlockEnrollingPresenceKey", "deletePasskeyWithReauth", "shareVaultWithReauth", "shareItemWithReauth",
     )
 

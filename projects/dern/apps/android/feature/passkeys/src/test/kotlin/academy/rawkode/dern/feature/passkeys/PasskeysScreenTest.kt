@@ -62,6 +62,8 @@ class PasskeysScreenTest {
         override val viewModelStore = ViewModelStore()
     }
     private lateinit var model: PasskeysViewModel
+    private val transfers = FakeTransfers()
+    private var opened = 0
 
     @Before
     fun setUp() {
@@ -73,12 +75,27 @@ class PasskeysScreenTest {
             owner,
             viewModelFactory { initializer { PasskeysViewModel(harness.service) } },
         )[PasskeysViewModel::class]
-        compose.setContent { DernTheme { PasskeysScreen(model) } }
+        compose.setContent {
+            DernTheme { PasskeysScreen(model, transfers = transfers, onOpenReceived = { opened++ }) }
+        }
         awaitUntil("loaded the passkeys") { model.state.value.passkeys.isNotEmpty() && !model.state.value.loading }
     }
 
     @After
     fun clearStore() = owner.viewModelStore.clear()
+
+    @Test
+    fun anotherAppsPasskeysAreAskedForOnceAndThenSorted() {
+        compose.onNodeWithTag(PasskeysTags.LIST).performScrollToNode(hasTestTag(PasskeysTags.TRANSFER))
+        compose.onNodeWithTag(PasskeysTags.TRANSFER).performClick()
+        assertEquals(1, transfers.starts)
+
+        transfers.state.value = PasskeyTransferState.Waiting(37)
+        awaitText("37 passkeys are waiting for a vault")
+        compose.onNodeWithTag(PasskeysTags.TRANSFER).performClick()
+        assertEquals("no second transfer over the first", 1, transfers.starts)
+        assertEquals(1, opened)
+    }
 
     private fun awaitText(text: String) = awaitUntil("showed \"$text\"") {
         compose.onAllNodes(hasText(text, substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
@@ -177,7 +194,9 @@ class PasskeysScreenTest {
         openExportReauthentication()
         typeInto(secretField(), CORRECT_PASSPHRASE)
         compose.onNodeWithText("Choose file").performClick()
-        awaitText("Passkeys exported")
+        awaitUntil("exported") { model.state.value.message != null }
+        // Without the shell's snackbar the message is at the top of the list, above the Export row.
+        compose.onNodeWithTag(PasskeysTags.LIST).performScrollToNode(hasText("Passkeys exported", substring = true))
 
         assertEquals("the export went to the picked file", CXF_BODY, harness.documents.written!!.decodeToString())
         compose.onAllNodes(mentionsTheExport, useUnmergedTree = true).assertCountEquals(0)

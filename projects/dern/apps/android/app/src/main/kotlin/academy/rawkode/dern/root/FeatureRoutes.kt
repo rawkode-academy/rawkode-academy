@@ -85,7 +85,16 @@ internal fun FeatureRouteScreen(
                 session.openLoginWith(PasswordForLogin(SecretInput.adopt(made.value.toCharArray()), made.strength.level))
             },
         )
-        route == DernRoute.Passkeys -> PasskeysRoute(dependencies.passkeys)
+        route == DernRoute.Passkeys -> PasskeysRoute(
+            service = dependencies.passkeys,
+            transfers = dependencies.passkeyTransfers,
+            onOpenReceived = { session.open(DernRoute.ReceivedPasskeys) },
+        )
+        route == DernRoute.ReceivedPasskeys -> ReceivedPasskeysRoute(
+            service = dependencies.passkeys,
+            transfers = dependencies.passkeyTransfers,
+            onClose = { if (session.backStack.lastOrNull() == route) session.back() },
+        )
         transfer != null && route.isTransferRoute -> TransferRoute(route, transfer, session::open)
         devices != null && route == DernRoute.DevicesSync -> DevicesAndSyncScreen(devices)
         recoveryShares != null && clipboard != null && route == DernRoute.RecoveryShares ->
@@ -170,6 +179,7 @@ internal fun PlaceholderRouteScreen(route: DernRoute) {
         DernRoute.Autofill -> RootPlaceholder("Autofill", "Filling in other apps and in browsers.")
         DernRoute.Account -> RootPlaceholder("Account", "The account signed in, and deleting its data.")
         DernRoute.Passkeys -> RootPlaceholder("Passkeys", "Your passkeys appear here.")
+        DernRoute.ReceivedPasskeys -> RootPlaceholder("Received passkeys", "Choose where received passkeys go here.")
         DernRoute.ImportBackup -> RootPlaceholder("Import & Backup", "Import from other password managers and back up.")
         DernRoute.Backup -> RootPlaceholder("Backup", "Save an encrypted backup to a file, and restore one.")
         DernRoute.PlaintextExport -> RootPlaceholder("Plaintext export", "Export every item, unencrypted, to a file.")

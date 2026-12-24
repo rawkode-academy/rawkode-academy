@@ -64,7 +64,7 @@ object PasskeysTags {
     const val IMPORT = "passkeys-import"
     const val EXPORT = "passkeys-export"
     const val MESSAGE = "passkeys-message"
-    const val TRANSFER_TEST = "passkeys-transfer-test"
+    const val TRANSFER = "passkeys-transfer"
 }
 
 /** The title of the export dialogs, and the system prompt's. */
@@ -80,24 +80,39 @@ val EXPORT_CONSEQUENCES = listOf(
 /** The label of the paste field in the Import dialog. */
 const val CXF_PASTE_LABEL = "CXF JSON"
 
-/** The Passkeys screen over [viewModel]. */
+/**
+ * The Passkeys screen over [viewModel]. With [transfers] it also offers to
+ * bring passkeys in from another app; [onOpenReceived] opens the screen that
+ * sorts the ones that wait into vaults.
+ */
 @Composable
 fun PasskeysScreen(
     viewModel: PasskeysViewModel,
     modifier: Modifier = Modifier,
-    onTransferTest: (() -> Unit)? = null,
+    transfers: PasskeyTransfers? = null,
+    onOpenReceived: () -> Unit = {},
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    PasskeysContent(state = state, actions = viewModel, onTransferTest = onTransferTest, modifier = modifier)
+    // Back from another screen, which may have saved some.
+    LaunchedEffect(viewModel) { if (!viewModel.state.value.loading) viewModel.refresh() }
+    PasskeysContent(
+        state = state,
+        actions = viewModel,
+        transfers = transfers,
+        onOpenReceived = onOpenReceived,
+        modifier = modifier,
+    )
 }
 
 @Composable
 private fun PasskeysContent(
     state: PasskeysUiState,
     actions: PasskeysViewModel,
-    onTransferTest: (() -> Unit)?,
+    transfers: PasskeyTransfers?,
+    onOpenReceived: () -> Unit,
     modifier: Modifier,
 ) {
+    val transfer = transfers?.state?.collectAsStateWithLifecycle()?.value
     val snackbars = LocalSnackbarHostState.current
     val message = state.message
     LaunchedEffect(message, snackbars) {
@@ -124,6 +139,13 @@ private fun PasskeysContent(
                     Text(message, modifier = Modifier.testTag(PasskeysTags.MESSAGE))
                 }
                 state.loadError?.let { Callout(it, tone = CalloutTone.Danger) }
+                if (transfer is PasskeyTransferState.Ended) {
+                    Callout(
+                        transfer.message,
+                        tone = CalloutTone.Danger,
+                        action = { TextButton(onClick = { transfers?.acknowledge() }) { Text("OK") } },
+                    )
+                }
             }
         }
         when {
@@ -151,6 +173,22 @@ private fun PasskeysContent(
         }
         item {
             DernGroup(Modifier.padding(top = 20.dp), title = "Move passkeys") {
+                if (transfers != null) {
+                    val waiting = (transfer as? PasskeyTransferState.Waiting)?.count
+                    DernRow(
+                        title = "From another password manager",
+                        subtitle = when (waiting) {
+                            null -> "Such as 1Password. Choose a vault for each passkey before anything is saved."
+                            1 -> "1 passkey is waiting for a vault"
+                            else -> "$waiting passkeys are waiting for a vault"
+                        },
+                        subtitleMaxLines = 3,
+                        enabled = !state.busy && state.vaults.isNotEmpty(),
+                        onClick = if (waiting == null) transfers::start else onOpenReceived,
+                        modifier = Modifier.testTag(PasskeysTags.TRANSFER),
+                        leading = { RowIcon(DernIcons.Fingerprint) },
+                    )
+                }
                 DernRow(
                     title = "Import from a file",
                     subtitle = "From another app's CXF file",
@@ -167,19 +205,6 @@ private fun PasskeysContent(
                     modifier = Modifier.testTag(PasskeysTags.EXPORT),
                     leading = { RowIcon(DernIcons.Upload) },
                 )
-            }
-        }
-        if (onTransferTest != null) {
-            item {
-                DernGroup(Modifier.padding(top = 20.dp), title = "Temporary test") {
-                    DernRow(
-                        title = "Passkey transfer test",
-                        subtitle = "Checks whether another app will send a passkey. Nothing is imported or saved.",
-                        onClick = onTransferTest,
-                        modifier = Modifier.testTag(PasskeysTags.TRANSFER_TEST),
-                        leading = { RowIcon(DernIcons.Fingerprint) },
-                    )
-                }
             }
         }
     }
@@ -420,7 +445,7 @@ private fun ImportDialog(
 
 /** A labelled button that opens a protected menu of [choices]. */
 @Composable
-private fun <T> ChoiceField(
+internal fun <T> ChoiceField(
     label: String,
     selected: String,
     choices: List<T>,

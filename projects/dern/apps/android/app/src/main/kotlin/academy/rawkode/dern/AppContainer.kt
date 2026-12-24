@@ -25,6 +25,7 @@ import academy.rawkode.dern.adapters.SystemAutofillSettingsIntents
 import academy.rawkode.dern.adapters.SystemContactPicker
 import academy.rawkode.dern.adapters.SystemDeviceName
 import academy.rawkode.dern.adapters.SystemInstalledApps
+import academy.rawkode.dern.adapters.SystemPasskeyTransferSource
 import academy.rawkode.dern.adapters.ThrottledSessionActivity
 import academy.rawkode.dern.adapters.toDernAppearance
 import academy.rawkode.dern.core.TotpCode
@@ -56,7 +57,9 @@ import academy.rawkode.dern.feature.devices.RepositoryDevicesBackend
 import academy.rawkode.dern.feature.generator.GeneratorDependencies
 import academy.rawkode.dern.feature.generator.PreferencesGeneratorDefaults
 import academy.rawkode.dern.feature.generator.RepositoryGeneratorSource
+import academy.rawkode.dern.feature.passkeys.PasskeyTransfers
 import academy.rawkode.dern.feature.passkeys.PasskeysService
+import academy.rawkode.dern.feature.passkeys.RepositoryPasskeyTransfers
 import academy.rawkode.dern.feature.passkeys.RepositoryPasskeysService
 import academy.rawkode.dern.feature.vaults.ItemDetailDependencies
 import academy.rawkode.dern.feature.vaults.ItemEditorDependencies
@@ -94,6 +97,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 
 /**
  * The native app's object graph, built by hand: the adapters over
@@ -266,6 +270,13 @@ class AppContainer internal constructor(
      */
     override val passkeys: PasskeysService =
         RepositoryPasskeysService(repository, protection, documentIo, lockController)
+
+    /** Asks Android for the passkeys of another password manager. */
+    private val passkeySource = SystemPasskeyTransferSource(application.cacheDir, activityHost)
+        .also { source -> scope.launch { source.deleteLeftovers() } }
+
+    /** Passkeys another password manager sent, held by Rust until each has a vault. */
+    override val passkeyTransfers: PasskeyTransfers = RepositoryPasskeyTransfers(repository, passkeySource, scope)
 
     /**
      * The PDS purge: signed in behind a fresh `Purge` ticket, signed out

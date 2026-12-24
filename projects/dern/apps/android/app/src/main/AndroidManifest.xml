@@ -30,22 +30,5 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-
-        <!-- Temporary: whether another app sends Dern a passkey. It runs in
-             its own process, so what arrives never shares memory with an
-             unlocked vault and is gone when the screen closes. The library's
-             own activity joins it there. -->
-        <activity
-            android:name="academy.rawkode.dern.PasskeyTransferTestActivity"
-            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
-            android:excludeFromRecents="true"
-            android:exported="false"
-            android:label="Passkey transfer test"
-            android:process=":passkeytest"
-            android:taskAffinity=""
-            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
-        <activity
-            android:name="androidx.credentials.providerevents.playservices.HiddenActivity"
-            android:process=":passkeytest" />
     </application>
 </manifest>

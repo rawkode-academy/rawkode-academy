@@ -416,6 +416,7 @@ internal fun SessionRouteScreen(
 private val DernRoute.title: String
     get() = DernTab.of(this)?.label ?: SettingsPane.of(this)?.title ?: when (this) {
         DernRoute.Import -> "Import"
+        DernRoute.ReceivedPasskeys -> "Received passkeys"
         DernRoute.Backup -> "Encrypted backup"
         DernRoute.PlaintextExport -> "Unencrypted export"
         DernRoute.PdsPurge -> "Delete Dern data"
