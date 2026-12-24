@@ -7,7 +7,7 @@ sidebar:
 
 Tartan's native CI runs in two Rivet actors:
 
-- **`CiControl`** (one per forge, keyed by `forge_id`): owns the global stop/drain switch (`admissions_enabled`, `drain_cancel_inflight`), the forge-wide `max_concurrent` limit, and expirable concurrency lease slots.
+- **`CiControl`** (one per forge, keyed by `forge_id`): owns the global stop/drain switch (`admissions_enabled`, `drain_cancel_inflight`), the forge-wide `max_concurrent` limit, expirable concurrency lease slots, and the line of repositories that wait for one.
 - **`CiLedger`** (one per repository, keyed by immutable `repo_id`): stores `ci_runs`, `ci_attempts`, `ci_checks`, and `ci_ingest_cursor` in per-repository SQLite, validates runner reports, stores bounded reports in object storage (`ci/reports/<repo_id>/<run_id>/<attempt_id>.json`), and emits transactional events.
 
 Checks are **strictly advisory** (`advisory: true`). Native CI itself never blocks Git pushes (the [Pull requests](/pulls/#require-checks) extension can hold a pull request until pipelines pass) and never grants runner workloads access to the [Delivery](/delivery/) report tool.
@@ -38,6 +38,8 @@ Exit code `0` alone never greens a check. Every zero-exit attempt must produce a
 | `timed_out` | Attempt exceeded `deadline_secs` and was cancelled and reaped |
 | `cancelled` | Attempt was cancelled explicitly, by a rerun, or by admissions drain |
 | `infra_error` | Runner backend failure (lost instance, expired dispatch lease, or no machine for two hours) |
+
+When all slots are taken, a repository's ledger asks for one every 5 seconds while it has builds queued. A free slot goes to the repository that has waited longest since it was last given one, so a repository with many builds takes turns with the others. Within a repository the oldest build starts first. The slot stays free for up to 30 seconds for a repository that has stopped asking, such as when its queued builds were cancelled, and then goes to the next in line.
 
 When the runner backend has no machine to give, such as when other work has used up the account's limit, the attempt isn't failed. It goes back to the queue, shows why it waits, and gives its slot back. The ledger asks for a machine again every 30 seconds. If it gets none at all for two hours, the attempt ends as `infra_error`. Cancelling the run or pushing again ends the wait as for any queued run.
 

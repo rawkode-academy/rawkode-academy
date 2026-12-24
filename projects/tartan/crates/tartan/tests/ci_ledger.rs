@@ -344,6 +344,7 @@ async fn m1_ci_ledger_end_to_end() {
     test_outdated_branch_runs_are_cancelled(&env).await;
     test_rerun_creates_new_attempt_and_cancels_prior(&env).await;
     test_cancellation_and_timeout(&env).await;
+    test_repositories_take_turns(&env).await;
     test_stop_and_drain_admissions_switch(&env).await;
     test_stale_success_fencing_out_of_order_completion(&env).await;
     test_image_lane_quarantine_and_promotion(&env).await;
@@ -1300,6 +1301,118 @@ async fn test_cancellation_and_timeout(env: &CiTestEnv) {
     assert_eq!(timed_out.run.state, "timed_out");
     assert!(env.fake.cancelled_instances().contains(&timeout_inst));
     assert!(env.fake.reaped_instances().contains(&timeout_inst));
+}
+
+/// A free slot goes to the repository that has waited longest, however many builds another one has
+/// queued, and one that stops asking keeps a slot free only for a while.
+async fn test_repositories_take_turns(env: &CiTestEnv) {
+    let limit = async |max: u32| {
+        let reply = env
+            .set_admissions(&env.owner_token, true, false, Some(max))
+            .await;
+        assert_eq!(reply.status(), 200);
+    };
+    limit(1).await;
+    let (other_id, _, _) = env.create_repo("acme", "waiting").await;
+    let queue = async |repo_id: &str, branch: String| {
+        let reply = ci_ledger_handle(&env.client, repo_id, None)
+            .expect("ledger")
+            .send(ManualDispatchCi {
+                project: "web".into(),
+                project_root: None,
+                pipeline: "ci".into(),
+                ref_name: branch,
+                head_sha: SHA_C.into(),
+                base_sha: None,
+                no_base_reason: Some("manual".into()),
+                idempotency_key: None,
+                deadline_secs: None,
+                policy_revision: None,
+                trust_tier: None,
+                requested_by: "alice".into(),
+                schedule_reconcile: false,
+            })
+            .await
+            .expect("dispatch");
+        let DispatchCiReply::Created(detail) = reply else {
+            panic!("not queued: {reply:?}");
+        };
+        detail.run.run_id
+    };
+    let before = env.fake.create_calls().len();
+    let mut busy = Vec::new();
+    for n in 1..=4 {
+        busy.push(queue(&env.repo_id, format!("refs/heads/turns-{n}")).await);
+    }
+    let waiting = [
+        queue(&other_id, "refs/heads/turns-1".into()).await,
+        queue(&other_id, "refs/heads/turns-2".into()).await,
+    ];
+    // The busy repository asks first every time, as it does when one of its builds ends.
+    for _ in 0..16 {
+        for repo_id in [&env.repo_id, &other_id] {
+            env.reconcile(repo_id, false).await;
+            env.clock.advance(Duration::from_secs(1));
+        }
+    }
+    let started: Vec<String> = env.fake.create_calls()[before..]
+        .iter()
+        .map(|call| call.run_id.clone())
+        .collect();
+    assert_eq!(
+        started,
+        [
+            &busy[0],
+            &busy[1],
+            &waiting[0],
+            &busy[2],
+            &waiting[1],
+            &busy[3]
+        ]
+        .map(Clone::clone)
+    );
+
+    let control = ci_control_handle(&env.client).expect("control");
+    let ask = async |repo_id: &str, attempt: &str| {
+        let reply = control
+            .send(AcquireCiSlot {
+                repo_id: repo_id.into(),
+                run_id: format!("run_{attempt}"),
+                attempt_id: format!("att_{attempt}"),
+                lease_token: format!("lease_{attempt}"),
+                lease_ttl_ms: 300_000,
+                pool: None,
+            })
+            .await
+            .expect("ask for a slot");
+        matches!(reply, SlotAcquireResult::Acquired { .. })
+    };
+    let release = async |attempt: &str| {
+        control
+            .send(ReleaseCiSlot {
+                lease_token: format!("lease_{attempt}"),
+            })
+            .await
+            .expect("release");
+    };
+    assert!(ask("holder", "a").await);
+    assert!(!ask("slow", "b").await);
+    env.clock.advance(Duration::from_secs(1));
+    assert!(!ask("holder", "c").await);
+    release("a").await;
+    assert!(!ask("holder", "c").await, "the slot is for the other one");
+    env.clock.advance(Duration::from_secs(31));
+    assert!(ask("holder", "c").await, "which has stopped asking");
+    env.clock.advance(Duration::from_secs(1));
+    assert!(!ask("holder", "d").await);
+    assert!(!ask("slow", "b").await);
+    release("c").await;
+    assert!(!ask("holder", "d").await, "but it has kept its place");
+    assert!(ask("slow", "b").await);
+    release("b").await;
+    assert!(ask("holder", "d").await);
+    release("d").await;
+    limit(2).await;
 }
 
 async fn test_stop_and_drain_admissions_switch(env: &CiTestEnv) {

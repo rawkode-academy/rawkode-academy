@@ -21,6 +21,12 @@ use crate::sql::{
     integer, now_ms, optional_text, param_integer, param_optional_text, param_text, text,
 };
 
+/// How long a free slot is kept for a waiting repository that has stopped asking. Its ledger asks
+/// every 5 seconds while it has something to start.
+const WAITER_KEEPS_SLOT_MS: i64 = 30_000;
+/// How long a repository that has stopped asking keeps its place in the line.
+const WAITER_KEEPS_PLACE_MS: i64 = 300_000;
+
 /// Forge-wide CI control actor (keyed by `forge_id`).
 #[derive(Debug)]
 pub struct CiControl {
@@ -51,6 +57,11 @@ const SCHEMA: &str = "
         pool TEXT
     );
     CREATE INDEX IF NOT EXISTS ci_lease_slots_by_expiry ON ci_lease_slots (expires_at_ms);
+    CREATE TABLE IF NOT EXISTS ci_slot_waiters (
+        repo_id TEXT PRIMARY KEY,
+        since_ms INTEGER NOT NULL,
+        asked_at_ms INTEGER NOT NULL
+    );
 ";
 
 /// Current forge-wide CI admissions and concurrency state.
@@ -102,7 +113,7 @@ pub enum SlotAcquireResult {
     },
     /// Admissions are currently paused/stopped.
     AdmissionsDisabled,
-    /// Forge-wide concurrency limit is currently saturated.
+    /// No slot is free, or repositories that have waited longer come first.
     CapacityFull {
         /// Number of currently active slots.
         active: u32,
@@ -142,7 +153,8 @@ impl Action for SetCiAdmissions {
     const NAME: &'static str = "setCiAdmissions";
 }
 
-/// Acquires an expirable forge-wide concurrency slot for a CI attempt.
+/// Acquires an expirable forge-wide concurrency slot for a CI attempt. A free slot goes to the
+/// repository that has waited longest since it was last given one.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AcquireCiSlot {
     /// Immutable repository actor id.
@@ -324,6 +336,44 @@ impl CiControl {
         )
         .await?;
         Ok(())
+    }
+
+    /// Puts `repo_id` in the line for a slot, if it isn't there, and answers whether one of the
+    /// `free` slots is its turn. Without a line, a ledger that ends a build and starts its next in
+    /// one reconcile would always take its own slot back.
+    async fn is_next(
+        tx: &rivetkit::SqliteTransaction,
+        repo_id: &str,
+        free: u32,
+        now: i64,
+    ) -> Result<bool> {
+        tx.execute(
+            "DELETE FROM ci_slot_waiters WHERE asked_at_ms <= ?",
+            Some(vec![param_integer(
+                now.saturating_sub(WAITER_KEEPS_PLACE_MS),
+            )]),
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO ci_slot_waiters (repo_id, since_ms, asked_at_ms) VALUES (?1, ?2, ?2)
+             ON CONFLICT (repo_id) DO UPDATE SET asked_at_ms = excluded.asked_at_ms",
+            Some(vec![param_text(repo_id), param_integer(now)]),
+        )
+        .await?;
+        let ahead = tx
+            .execute(
+                "SELECT COUNT(*) FROM ci_slot_waiters other
+                 JOIN ci_slot_waiters me ON me.repo_id = ?1
+                 WHERE other.asked_at_ms > ?2
+                   AND (other.since_ms, other.repo_id) < (me.since_ms, me.repo_id)",
+                Some(vec![
+                    param_text(repo_id),
+                    param_integer(now.saturating_sub(WAITER_KEEPS_SLOT_MS)),
+                ]),
+            )
+            .await?;
+        let ahead = ahead.rows.first().map(|row| integer(row, 0)).transpose()?;
+        Ok(ahead.unwrap_or(0) < i64::from(free))
     }
 
     async fn read_status(tx: &rivetkit::SqliteTransaction) -> Result<CiAdmissionsStatus> {
@@ -547,13 +597,20 @@ impl Handler<AcquireCiSlot> for CiControl {
                     });
                 }
 
-                if status.active_slots >= status.max_concurrent {
+                let free = status.max_concurrent.saturating_sub(status.active_slots);
+                if !Self::is_next(&tx, &action.repo_id, free, now).await? {
                     return Ok(SlotAcquireResult::CapacityFull {
                         active: status.active_slots,
                         max_concurrent: status.max_concurrent,
                     });
                 }
 
+                // Its next build waits behind the repositories that are in line now.
+                tx.execute(
+                    "DELETE FROM ci_slot_waiters WHERE repo_id = ?",
+                    Some(vec![param_text(action.repo_id.as_str())]),
+                )
+                .await?;
                 tx.execute(
                     "INSERT INTO ci_lease_slots
                      (lease_token, repo_id, run_id, attempt_id, acquired_at_ms, expires_at_ms, pool)
