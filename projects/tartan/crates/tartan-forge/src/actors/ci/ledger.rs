@@ -5,6 +5,8 @@
 //! validation, bounded report storage in `Services::objects`, 4-way stale-success fencing on
 //! advisory checks, and `Repo` event-log cursor reconciliation.
 
+mod base;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -20,6 +22,7 @@ use sha2::{Digest, Sha256};
 use tartan_config::{SkippedPipeline, inputs};
 use tartan_extensions::contributions::glob_matches;
 
+use self::base::ComparisonBase;
 use crate::actors::ci::control::{AcquireCiSlot, ReleaseCiSlot, RenewCiSlot, SlotAcquireResult};
 use crate::actors::ci::trim;
 use crate::actors::oci::{ListOciTagged, PromoteOciImage};
@@ -655,8 +658,7 @@ struct NewRun {
     pipeline: String,
     ref_name: String,
     head_sha: String,
-    base_sha: Option<String>,
-    no_base_reason: Option<String>,
+    comparison: ComparisonBase,
     policy_revision: String,
     trust_tier: Option<String>,
     deadline_secs: u64,
@@ -1133,8 +1135,7 @@ struct ActiveAttemptRow {
     trigger_kind: String,
     ref_name: String,
     head_sha: String,
-    base_sha: Option<String>,
-    no_base_reason: Option<String>,
+    comparison: ComparisonBase,
     project_name: String,
     project_root: String,
     pipeline_name: String,
@@ -1513,8 +1514,10 @@ impl CiLedger {
                 trigger_kind: text(row, 7)?,
                 ref_name: text(row, 8)?,
                 head_sha: text(row, 9)?,
-                base_sha: optional_text(row, 10)?,
-                no_base_reason: optional_text(row, 11)?,
+                comparison: ComparisonBase::stored(
+                    optional_text(row, 10)?,
+                    optional_text(row, 11)?,
+                )?,
                 project_name: text(row, 12)?,
                 project_root: text(row, 13)?,
                 pipeline_name: text(row, 14)?,
@@ -1547,8 +1550,7 @@ impl CiLedger {
             pipeline,
             ref_name,
             head_sha,
-            base_sha,
-            no_base_reason,
+            comparison,
             policy_revision,
             trust_tier,
             deadline_secs,
@@ -1655,8 +1657,8 @@ impl CiLedger {
                             param_text(ref_name.as_str()),
                             param_integer(run_host_seq),
                             param_text(head_sha.as_str()),
-                            param_optional_text(base_sha.clone()),
-                            param_optional_text(no_base_reason.clone()),
+                            param_optional_text(comparison.sha().map(str::to_owned)),
+                            param_optional_text(comparison.reason().map(str::to_owned)),
                             param_text(project.as_str()),
                             param_text(project_root.as_str()),
                             param_text(pipeline.as_str()),
@@ -1846,14 +1848,11 @@ impl CiLedger {
                         )
                         .await?
                     };
-                    let base_sha = base.rows.first().map(|row| text(row, 0)).transpose()?;
-                    let no_base_reason = base_sha.is_none().then(|| {
-                        if is_zero_sha(&input.old_sha) {
-                            "new_ref".to_owned()
-                        } else {
-                            "never_passed".to_owned()
-                        }
-                    });
+                    let comparison = match base.rows.first() {
+                        Some(row) => ComparisonBase::Commit(text(row, 0)?),
+                        None if is_zero_sha(&input.old_sha) => ComparisonBase::Full("new_ref".into()),
+                        None => ComparisonBase::Full("never_passed".into()),
+                    };
 
                     let marked = is_marked(&tx, &input.ref_name).await?;
                     let trust_tier = push_trust_tier(&input.ref_name, marked);
@@ -1895,8 +1894,8 @@ impl CiLedger {
                                 param_text(input.ref_name.as_str()),
                                 param_integer(input.host_seq),
                                 param_text(head_sha.as_str()),
-                                param_optional_text(base_sha.clone()),
-                                param_optional_text(no_base_reason.clone()),
+                                param_optional_text(comparison.sha().map(str::to_owned)),
+                                param_optional_text(comparison.reason().map(str::to_owned)),
                                 param_text(input.project_name.as_str()),
                                 param_text(input.project_root.as_str()),
                                 param_text(input.pipeline_name.as_str()),
@@ -1996,8 +1995,8 @@ impl CiLedger {
                             param_text(input.ref_name.as_str()),
                             param_integer(input.host_seq),
                             param_text(head_sha.as_str()),
-                            param_optional_text(base_sha.clone()),
-                            param_optional_text(no_base_reason.clone()),
+                            param_optional_text(comparison.sha().map(str::to_owned)),
+                            param_optional_text(comparison.reason().map(str::to_owned)),
                             param_text(input.project_name.as_str()),
                             param_text(input.project_root.as_str()),
                             param_text(input.pipeline_name.as_str()),
@@ -2953,8 +2952,8 @@ impl CiLedger {
                                     run_id: &attempt.run_id,
                                     attempt_id: &attempt.attempt_id,
                                     head_sha: &attempt.head_sha,
-                                    base_sha: attempt.base_sha.as_deref(),
-                                    no_base_reason: attempt.no_base_reason.as_deref(),
+                                    base_sha: attempt.comparison.sha(),
+                                    no_base_reason: attempt.comparison.reason(),
                                     project_name: &attempt.project_name,
                                     pipeline_name: &attempt.pipeline_name,
                                 },
@@ -3144,8 +3143,7 @@ impl CiLedger {
             if let Some(environment) = &clearance.environment
                 && attempt.is_main_push()
             {
-                (attempt.base_sha, attempt.no_base_reason) =
-                    self.deployed_base(ctx, &attempt, environment).await?;
+                attempt.comparison = self.deployed_base(ctx, &attempt, environment).await?;
             }
             // Before the slot, so that nothing is held while the repository can't answer.
             let Some(mut req) = self.build_create_request(ctx, &attempt).await else {
@@ -3311,11 +3309,10 @@ impl CiLedger {
         ctx: &Ctx<Self>,
         attempt: &ActiveAttemptRow,
         environment: &str,
-    ) -> Result<(Option<String>, Option<String>)> {
-        let everything = |reason: &str| Ok((None, Some(reason.to_owned())));
+    ) -> Result<ComparisonBase> {
         if attempt.attempt_number > 1 {
             // Whoever runs a deploy again wants it deployed, also when it is what is live.
-            return everything("run_again");
+            return Ok(ComparisonBase::Full("run_again".into()));
         }
         let last = ctx
             .sql()
@@ -3333,12 +3330,12 @@ impl CiLedger {
             )
             .await?;
         let Some(row) = last.rows.first() else {
-            return everything("never_deployed");
+            return Ok(ComparisonBase::Full("never_deployed".into()));
         };
         if text(row, 0)? != "passed" || text(row, 1)? != CONFIG_BRANCH {
-            return everything("last_deploy_unclear");
+            return Ok(ComparisonBase::Full("last_deploy_unclear".into()));
         }
-        Ok((Some(text(row, 2)?), None))
+        Ok(ComparisonBase::Commit(text(row, 2)?))
     }
 
     /// The attempts that started in `environment` and have not ended.
@@ -3592,8 +3589,8 @@ impl CiLedger {
             ref_name: attempt.ref_name.clone(),
             event: event_name(&attempt.trigger_kind, attempt.origin).to_owned(),
             head_sha: attempt.head_sha.clone(),
-            base_sha: attempt.base_sha.clone(),
-            no_base_reason: attempt.no_base_reason.clone(),
+            base_sha: attempt.comparison.sha().map(str::to_owned),
+            no_base_reason: attempt.comparison.reason().map(str::to_owned),
             runner_image: attempt.runner_image.clone(),
             cuenv_pin: attempt.cuenv_pin.clone(),
             trust_tier: attempt.trust_tier.clone(),
@@ -3664,8 +3661,8 @@ impl CiLedger {
                          WHERE run_id = ? AND latest_attempt = ?",
                     Some(vec![
                         param_integer(now),
-                        param_optional_text(attempt.base_sha.clone()),
-                        param_optional_text(attempt.no_base_reason.clone()),
+                        param_optional_text(attempt.comparison.sha().map(str::to_owned)),
+                        param_optional_text(attempt.comparison.reason().map(str::to_owned)),
                         param_text(attempt.run_id.as_str()),
                         param_integer(i64::from(attempt.attempt_number)),
                     ]),
@@ -4406,34 +4403,13 @@ impl Handler<ManualDispatchCi> for CiLedger {
                 ));
             }
 
-            let base_sha = match action
-                .base_sha
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(raw) => match normalize_sha(raw) {
-                    Some(sha) if !is_zero_sha(&sha) => Some(sha),
-                    _ => {
-                        return Ok(DispatchCiReply::Invalid(format!(
-                            "base_sha {raw:?} must be a full non-zero hex commit SHA"
-                        )));
-                    }
-                },
-                None => None,
+            let comparison = match ComparisonBase::try_from((
+                action.base_sha.as_deref(),
+                action.no_base_reason.as_deref(),
+            )) {
+                Ok(base) => base,
+                Err(error) => return Ok(DispatchCiReply::Invalid(error.to_string())),
             };
-            let no_base_reason = action
-                .no_base_reason
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-
-            if base_sha.is_some() == no_base_reason.is_some() {
-                return Ok(DispatchCiReply::Invalid(
-                    "exactly one of base_sha or no_base_reason must be provided".into(),
-                ));
-            }
 
             let deadline_secs = action
                 .deadline_secs
@@ -4481,8 +4457,7 @@ impl Handler<ManualDispatchCi> for CiLedger {
                     pipeline,
                     ref_name,
                     head_sha,
-                    base_sha,
-                    no_base_reason,
+                    comparison,
                     policy_revision,
                     trust_tier: action
                         .trust_tier
@@ -4563,8 +4538,7 @@ impl Handler<StartCiRun> for CiLedger {
                         pipeline: action.pipeline,
                         ref_name: CONFIG_BRANCH.to_owned(),
                         head_sha,
-                        base_sha: None,
-                        no_base_reason: Some(origin.as_str().to_owned()),
+                        comparison: ComparisonBase::Full(origin.as_str().to_owned()),
                         policy_revision: DEFAULT_POLICY_REVISION.to_owned(),
                         trust_tier: None,
                         deadline_secs: Self::default_deadline_secs(),
