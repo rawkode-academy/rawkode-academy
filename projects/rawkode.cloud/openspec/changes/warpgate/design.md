@@ -96,4 +96,5 @@ Until a later app moves behind Warpgate, nothing depends on it. Removing it leav
 - **Removing a role** works at the next sign-in. An admin can end a session at once.
 - **Academy must be up** for new sign-ins.
 - **Tried on a local cluster on 24 December 2026**, with the same Cilium and Gateway, and stand-ins for Academy and R2: the encrypted hop, WebSockets, the visitor's address, both roles and none, a removed role, a changed email address, a killed pod, a wrong key, an unreachable bucket, an earlier moment, and a password from `kubectl`.
-- **Not tried yet:** the real Academy, Hubble's own page, R2, and secrets from Infisical.
+- **Tried live the same day:** sign-in with Academy as `admin`, Hubble, and a deleted pod that came back from R2 with its settings.
+- **Not tried live yet:** `operator`, an account without a role, and the way back in with `kubectl`.
