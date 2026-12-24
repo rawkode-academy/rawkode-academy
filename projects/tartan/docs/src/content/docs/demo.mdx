@@ -47,7 +47,7 @@ The script builds Issues, Kanban, Reviews, Delivery and Fixture as modules with 
 - [Reviews and Delivery](/delivery/) in `acme/api`. Claim a seeded issue, request a review on a pushed branch and link it to that issue. The demo has one writer, so you can see the independent-review requirement in action.
 - Twelve issues across the projects `web`, `crates/api` and `crates/cli` (and some with none), with a mix of properties; one is closed. They are assigned to the devnet's five people by DID, and the interface shows them as `@alice.test`, `@bob.test`, `@carol.test`, `@dave.test` and `@erin.test`.
 - A [signing rule](/signing/) on `main` and `release/*` with alice as the only signer. The configuration commit that adds it is signed by alice; it is judged by the rule before it (none), so the demo then pushes a second commit signed by alice to `main`, which the rule judges: `main`'s badge reads "Signed by @alice.test" and it complies. `release/1.0` has a commit signed by bob, so the overview shows it as a violation by @bob.test, and the forge's event stream has one `ref.signature.violation` for it.
-- alice and bob are signed in to `tt` without a browser: the script runs `tt sign --login` and follows the printed address with `curl`, which the devnet approves at once. Each has their own `tt` configuration, state and file credential store under `.dev/demo/people/<name>`, and the script signs with `git -c`, so the demo never touches your own `tt` setup, keychain or Git configuration.
+- alice and bob are signed in to `tt` without a browser: the script runs `tt login --signing` and follows the printed address with `curl`, which the devnet approves at once. Each has their own `tt` configuration, state and file credential store under `.dev/demo/people/<name>`, and the script signs with `git -c`, so the demo never touches your own `tt` setup, keychain or Git configuration.
 
 ## Signing in
 
@@ -66,8 +66,8 @@ To sign commits as one of the devnet's people, sign `tt` in to the devnet and se
 ```sh
 # In this shell only: the devnet as the identity network.
 export TARTAN_DEV_IDENTITY=1 TARTAN_PLC_URL=http://127.0.0.1:9400 TARTAN_DEV_HANDLE_RESOLVER=http://127.0.0.1:9400
-tt sign --login --forge http://127.0.0.1:<web port> --handle bob.test
-tt sign --setup                # in the cloned repository
+tt login --signing --forge http://127.0.0.1:<web port> --handle bob.test
+tt git setup                   # in the cloned repository
 ```
 
 Use the `tt` the demo built (`target/debug/tt`): a release `tt` refuses to run while `TARTAN_DEV_IDENTITY` is set. The script prints the command that signs as alice with her demo state.
@@ -107,4 +107,4 @@ Your authorization server cannot reach a forge on `127.0.0.1`, so the forge cann
 
 Both are public clients, acceptable only on your own machine.
 
-Signing commits as yourself needs a `tt` signing session, which uses the same kind of development client: `tt sign --login --client localhost --handle <your handle>` where your server accepts that client, or, where it does not, `tt sign --login --client-metadata-url <https URL> --handle <your handle>` with a `tt` built with `--features dev-identity`. Run that once to have `tt` print the JSON to publish at that URL (it differs from the web client's), publish it, and run it again. Your authorization server must also grant the granular scope `repo:academy.rawkode.tartan.signature?action=create`; one that offers only `atproto` and `transition:generic` refuses it, and `tt` never asks for broader access. See [Signing](/signing/#setting-up).
+Signing commits as yourself needs a `tt` signing session, which uses the same kind of development client: `tt login --signing --client localhost --handle <your handle>` where your server accepts that client, or, where it does not, `tt login --signing --client-metadata-url <https URL> --handle <your handle>` with a `tt` built with `--features dev-identity`. Run that once to have `tt` print the JSON to publish at that URL (it differs from the web client's), publish it, and run it again. Your authorization server must also grant the granular scope `repo:academy.rawkode.tartan.signature?action=create`; one that offers only `atproto` and `transition:generic` refuses it, and `tt` never asks for broader access. See [Signing](/signing/#setting-up).
