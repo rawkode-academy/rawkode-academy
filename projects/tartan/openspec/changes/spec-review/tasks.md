@@ -23,7 +23,7 @@
 - [x] 3.1 `git.changed-paths`, also for gates, with renames, branches that are behind and long lists
 - [x] 3.2 Reviews' gate on the default branch
 - [x] 3.3 Test that another root file can't undo `approvals.cue`
-- [ ] 3.4 `approvals.cue` on the monorepo
+- [x] 3.4 `approvals.cue` on the monorepo
 
 ## 4. Docs and checks
 

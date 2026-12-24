@@ -75,6 +75,20 @@ git push origin HEAD:main
 
 This only gets past a check that fails. One that works still wants the approval.
 
+If the pull request's page doesn't work but the check does, an owner can send the approval without the page. Sign in, open the browser's console on any other page of the forge, and fill in the repository, the number of the pull request that deletes `approvals.cue`, and its newest commit:
+
+```js
+await (
+	await fetch("/-/api/tree/acme/monorepo/-/extensions/reviews.tartan.rawkode.academy/tools/decide", {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ pull: 12, sha: "<full commit>", decision: "approve", body: "" }),
+	})
+).json();
+```
+
+If Reviews refuses every approval, changes to other files still land. A new version of Reviews changes `approvals.cue`, so it can't land that way. Release a forge on which the check fails, then switch the rule off with `tt allow-main` as above.
+
 ## From an agent
 
 An agent can read a review and answer comments, and can't approve.
