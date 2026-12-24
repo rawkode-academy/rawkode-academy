@@ -260,7 +260,7 @@ pub(crate) async fn present<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<ProjectRef>> {
 
 /// Raised when discovery starts to read something it did not, so the next push reads it even if
 /// it changes no CUE.
-const DISCOVERY_VERSION: u32 = 4;
+const DISCOVERY_VERSION: u32 = 5;
 
 /// Include projects with no enabled extensions. Keep the enabled check in the join so
 /// disabling the last installation never removes a project from the switcher.
@@ -579,6 +579,8 @@ impl Repo {
         let found: Vec<Value> = discovered.projects.iter().map(project_row).collect();
 
         let mut problems = discovered.problems;
+        let skipped = discovered.skipped;
+        let any_skipped = !skipped.is_empty();
         let mut changed = match plan.take() {
             Some(plan) => plan,
             None => Plan::load(ctx).await?,
@@ -650,9 +652,13 @@ impl Repo {
         // Do not fill the activity log of repositories that have no cuenv packages.
         let indexed =
             (!after.is_empty() || !before.is_empty() || !problems.is_empty()).then(|| {
-                json!({
+                let mut data = json!({
                     "sha": sha, "count": after.len(), "problemCount": problems.len(),
-                })
+                });
+                if any_skipped {
+                    data["skippedPipelines"] = json!(skipped);
+                }
+                data
             });
         let (source, checked, changes) = (self.source(), sha.to_owned(), changed.finish(sha));
         let complete = unfinished.is_empty();
@@ -686,6 +692,10 @@ impl Repo {
         step(APPLY, "store", storing).await?;
         self.outbox.flush_later(ctx, SubscriberSource::Forge);
         if complete {
+            if any_skipped {
+                // CI read the push before anybody knew; it reports them on the commit.
+                self.wake_ci_later(ctx);
+            }
             Ok(Reconciled::Done)
         } else {
             Ok(Reconciled::Later(format!(

@@ -146,6 +146,6 @@ Choose **Import issues** on the project page to bring GitHub issues directly int
 | Event | Source | When |
 | --- | --- | --- |
 | `projects.changed` | repo | the projects found changed: `data.added`, `data.removed`, `data.moved` (name, from, to) and `data.problems` |
-| `projects.indexed` | repo | discovery and installation checks finished after a change to the module, including label changes, with `sha`, `count` and `problemCount` |
+| `projects.indexed` | repo | discovery and installation checks finished after a change to the module, including label changes, with `sha`, `count` and `problemCount`, and with `skippedPipelines` (`project`, `root`, `pipeline`, `reason`) when a pipeline's name keeps it from [running](/ci/#which-pipelines-run) |
 | `projects.refused` | repo | the module's projects could not be read: `data.problems` says why |
 | `config.applied`, `config.refused`, `extension.*` | repo | as for the repository, with `data.project` naming the project (`{name, root}`, or the name on a refusal) |

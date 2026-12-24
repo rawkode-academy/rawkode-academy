@@ -17,7 +17,7 @@ use rivetkit::{Handler, SqliteTransaction, action};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tartan_config::inputs;
+use tartan_config::{SkippedPipeline, inputs};
 use tartan_extensions::contributions::glob_matches;
 
 use crate::actors::ci::control::{AcquireCiSlot, ReleaseCiSlot, RenewCiSlot, SlotAcquireResult};
@@ -254,6 +254,11 @@ const SCHEMA: &str = "
     );
     CREATE TABLE IF NOT EXISTS ci_held (
         id INTEGER PRIMARY KEY CHECK (id = 1)
+    );
+    CREATE TABLE IF NOT EXISTS ci_main_head (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        sha TEXT NOT NULL,
+        host_seq INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS ci_untrusted_refs (
         ref_name TEXT PRIMARY KEY
@@ -2354,6 +2359,10 @@ impl CiLedger {
             for envelope in &events {
                 scanned += 1;
                 cursor = cursor.max(envelope.seq);
+                if envelope.kind == "projects.indexed" && allowed {
+                    self.report_skipped_pipelines(ctx, &envelope.data).await?;
+                    continue;
+                }
                 if envelope.kind != "ref.updated" {
                     continue;
                 }
@@ -2379,6 +2388,9 @@ impl CiLedger {
                     .get("host_seq")
                     .and_then(|v| v.as_i64())
                     .unwrap_or_else(|| i64::try_from(envelope.seq).unwrap_or(i64::MAX));
+                if ref_name == CONFIG_BRANCH && !deleted {
+                    self.remember_main(ctx, new_sha, host_seq).await?;
+                }
 
                 if deleted || is_topic(ref_name) {
                     self.cancel_outdated(
@@ -2433,6 +2445,82 @@ impl CiLedger {
         }
 
         Ok((scanned, ingested))
+    }
+
+    /// Keeps where the default branch's newest commit is in the host's log.
+    async fn remember_main(&self, ctx: &Ctx<Self>, sha: &str, host_seq: i64) -> Result<()> {
+        ctx.sql()
+            .execute(
+                "INSERT INTO ci_main_head (id, sha, host_seq) VALUES (1, ?, ?)
+                 ON CONFLICT (id) DO UPDATE SET sha = excluded.sha, host_seq = excluded.host_seq
+                 WHERE excluded.host_seq > ci_main_head.host_seq",
+                Some(vec![param_text(sha), param_integer(host_seq)]),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Fails a check on the default branch's commit for each pipeline that project discovery
+    /// (`projects.indexed`) had to skip there. Without it nobody would see that it never runs. The
+    /// check needs no machine. A commit that is no longer the newest gets none: the newest one's
+    /// own discovery reports what is still skipped.
+    async fn report_skipped_pipelines(
+        &self,
+        ctx: &Ctx<Self>,
+        indexed: &serde_json::Value,
+    ) -> Result<()> {
+        let Some(skipped) = indexed.get("skippedPipelines") else {
+            return Ok(());
+        };
+        let skipped: Vec<SkippedPipeline> = serde_json::from_value(skipped.clone())?;
+        let sha = indexed["sha"].as_str().unwrap_or_default();
+        let head = ctx
+            .sql()
+            .query(
+                "SELECT host_seq FROM ci_main_head WHERE sha = ?",
+                Some(vec![param_text(sha)]),
+            )
+            .await?;
+        let Some(host_seq) = head.rows.first().map(|row| integer(row, 0)).transpose()? else {
+            return Ok(());
+        };
+        for SkippedPipeline {
+            project,
+            root,
+            pipeline,
+            reason,
+        } in skipped
+        {
+            let (run, _) = self
+                .ingest_push_run(
+                    ctx,
+                    IngestRefUpdate {
+                        host_seq,
+                        ref_name: CONFIG_BRANCH.to_owned(),
+                        old_sha: String::new(),
+                        new_sha: sha.to_owned(),
+                        project_name: project,
+                        project_root: root,
+                        pipeline_name: pipeline,
+                        inputs: BTreeMap::new(),
+                    },
+                )
+                .await?;
+            let Some(run) = run.map(|detail| detail.run) else {
+                continue;
+            };
+            // Also one that an interrupted attempt at this left queued.
+            let queued = self.load_attempts_by_state(ctx, "queued").await?;
+            for attempt in queued.iter().filter(|a| a.run_id == run.run_id) {
+                let outcome = AttemptOutcome::Failed {
+                    exit_code: 1,
+                    summary: reason.clone(),
+                };
+                self.commit_attempt_outcome(ctx, attempt, outcome, None, None, None, None)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn reconcile_dispatching(&self, ctx: &Ctx<Self>) -> Result<u32> {
@@ -2956,7 +3044,8 @@ impl CiLedger {
                     &attempt,
                     AttemptOutcome::Cancelled {
                         reason: format!(
-                            "{}/{} is not a Tartan pipeline (its cuenv providers do not include tartan)",
+                            "{}/{} is not a pipeline that Tartan runs: its cuenv providers do not include \
+                             tartan, or its name is not allowed",
                             attempt.project_name, attempt.pipeline_name
                         ),
                     },

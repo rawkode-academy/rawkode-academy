@@ -38,6 +38,29 @@ const SHA_E: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 const RUNNER_IMAGE: &str = "ghcr.io/rawkode-academy/tartan-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+/// Commits with files: the others have none.
+const SHA_SKIPS: &str = "1111111111111111111111111111111111111111";
+const SHA_RENAMED: &str = "2222222222222222222222222222222222222222";
+
+/// The files of [`SHA_SKIPS`] and [`SHA_RENAMED`]: a project whose pipeline has a name the forge
+/// doesn't run, and the same one renamed.
+fn file_at(rev: &str, path: &str) -> Option<String> {
+    let pipeline = match rev {
+        SHA_SKIPS => "checkApply",
+        SHA_RENAMED => "check-apply",
+        _ => return None,
+    };
+    match path {
+        "cue.mod/module.cue" => {
+            Some("module: \"example.test/app@v0\"\nlanguage: version: \"v0.18.0\"\n".to_owned())
+        }
+        "env.cue" => Some(format!(
+            "package cuenv\nname: \"app\"\nci: providers: [\"tartan\"]\nci: pipelines: \"{pipeline}\": when: manual: true\n"
+        )),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct NoopGitHost;
 
@@ -56,19 +79,29 @@ impl GitHost for NoopGitHost {
         &self,
         _owner: &str,
         _name: &str,
-        _rev: &str,
-        _path: &str,
+        rev: &str,
+        path: &str,
     ) -> Result<Option<Vec<tartan_config::DirEntry>>> {
-        Ok(None)
+        let entry = |name: &str, is_dir| tartan_config::DirEntry {
+            name: name.to_owned(),
+            is_dir,
+        };
+        Ok(match (rev, path) {
+            (SHA_SKIPS | SHA_RENAMED, "") => {
+                Some(vec![entry("cue.mod", true), entry("env.cue", false)])
+            }
+            (SHA_SKIPS | SHA_RENAMED, "cue.mod") => Some(vec![entry("module.cue", false)]),
+            _ => None,
+        })
     }
     async fn read_file(
         &self,
         _owner: &str,
         _name: &str,
-        _rev: &str,
-        _path: &str,
+        rev: &str,
+        path: &str,
     ) -> Result<Option<Vec<u8>>> {
-        Ok(None)
+        Ok(file_at(rev, path).map(String::into_bytes))
     }
     async fn read_new_objects(
         &self,
@@ -356,6 +389,7 @@ async fn m1_ci_ledger_end_to_end() {
     test_outdated_branch_runs_are_cancelled(&env).await;
     test_rerun_creates_new_attempt_and_cancels_prior(&env).await;
     test_cancellation_and_timeout(&env).await;
+    test_skipped_pipelines_fail_a_check(&env).await;
     test_repositories_take_turns(&env).await;
     test_slots_are_measured(&env, &meters, &exported).await;
     test_stop_and_drain_admissions_switch(&env).await;
@@ -1322,6 +1356,90 @@ async fn test_cancellation_and_timeout(env: &CiTestEnv) {
 
 /// A free slot goes to the repository that has waited longest, however many builds another one has
 /// queued, and one that stops asking keeps a slot free only for a while.
+async fn test_skipped_pipelines_fail_a_check(env: &CiTestEnv) {
+    let (repo_id, repo_path, git_location) = env.create_repo("acme", "skips").await;
+    let repo = repo_handle(&env.client, &repo_id, None).expect("repo handle");
+    let push = async |seq: &str, old: &str, new: &str| {
+        let event: RefEvent = serde_json::from_value(json!({
+            "repo": git_location,
+            "action": if old == ZERO_SHA { "create" } else { "update" },
+            "ref_type": "branch",
+            "ref_name": "refs/heads/main",
+            "old": old,
+            "new": new,
+            "pusher": "alice",
+            "_walgit": { "seq": seq, "entry_kind": "push" },
+        }))
+        .expect("ref event");
+        repo.send(RecordRefEvents {
+            events: vec![event],
+        })
+        .await
+        .expect("record");
+        // The projects are found after the push, and not by the ledger.
+        for _ in 0..200 {
+            let events = repo
+                .send(ReadEvents {
+                    after: 0,
+                    limit: 500,
+                })
+                .await
+                .expect("events");
+            if events
+                .iter()
+                .any(|e| e.kind == "projects.indexed" && e.data["sha"] == new)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the projects at {new} were not found");
+    };
+    let checks = async || -> Vec<CiCheckView> {
+        let resp = env
+            .http
+            .get(format!("{}/-/api/tree/{repo_path}/-/ci/checks", env.base))
+            .bearer_auth(&env.reader_token)
+            .send()
+            .await
+            .expect("list checks");
+        resp.json().await.expect("checks json")
+    };
+
+    push("1", ZERO_SHA, SHA_SKIPS).await;
+    env.reconcile(&repo_id, true).await;
+    env.reconcile(&repo_id, true).await;
+    let found = checks().await;
+    let skipped: Vec<_> = found
+        .iter()
+        .filter(|c| c.pipeline_name == "checkApply")
+        .collect();
+    let [check] = skipped.as_slice() else {
+        panic!("{found:?}");
+    };
+    assert_eq!(check.state, "failed");
+    assert_eq!(check.project_name, "app");
+    assert_eq!(check.head_sha, SHA_SKIPS);
+    assert_eq!(check.ref_name, "refs/heads/main");
+    let summary = check.summary.as_deref().unwrap_or_default();
+    assert!(
+        summary.contains("\"checkApply\"") && summary.contains("lower-case letters"),
+        "{summary}"
+    );
+
+    // Once it has a name the forge accepts, the new commit has no such check.
+    push("2", SHA_SKIPS, SHA_RENAMED).await;
+    env.reconcile(&repo_id, true).await;
+    env.reconcile(&repo_id, true).await;
+    let found = checks().await;
+    assert!(
+        found
+            .iter()
+            .all(|c| c.pipeline_name != "checkApply" || c.head_sha == SHA_SKIPS),
+        "{found:?}"
+    );
+}
+
 async fn test_repositories_take_turns(env: &CiTestEnv) {
     let limit = async |max: u32| {
         let reply = env

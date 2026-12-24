@@ -781,26 +781,7 @@ impl Repo {
             .await?;
         if appended > 0 {
             self.outbox.flush_later(&ctx, SubscriberSource::Forge);
-            if services()
-                .ok()
-                .is_some_and(|s| s.ci_config.is_some() || s.ci_runner.name() != "disabled")
-            {
-                let repo_id = self.id.clone();
-                let pool = ctx.inner().client_pool_name().map(str::to_owned);
-                let wake_ctx = ctx.clone();
-                ctx.wait_until(async move {
-                    if let Ok(client) = wake_ctx.client()
-                        && let Ok(handle) = crate::ci_ledger_handle(&client, &repo_id, pool)
-                        && let Err(error) = handle.send(crate::WakeFromRepo {}).await
-                    {
-                        tracing::warn!(
-                            repo = %repo_id,
-                            %error,
-                            "could not wake ci_ledger after push; cursor reconciliation will recover"
-                        );
-                    }
-                });
-            }
+            self.wake_ci_later(&ctx);
         }
         if config_moved {
             self.reconcile_later(&ctx);
@@ -1010,6 +991,31 @@ impl Action for ReconcileConfig {
 }
 
 impl Repo {
+    /// Has the repository's CI read the events appended since it last did.
+    pub(crate) fn wake_ci_later(&self, ctx: &Ctx<Self>) {
+        if !services()
+            .ok()
+            .is_some_and(|s| s.ci_config.is_some() || s.ci_runner.name() != "disabled")
+        {
+            return;
+        }
+        let repo_id = self.id.clone();
+        let pool = ctx.inner().client_pool_name().map(str::to_owned);
+        let wake_ctx = ctx.clone();
+        ctx.wait_until(async move {
+            if let Ok(client) = wake_ctx.client()
+                && let Ok(handle) = crate::ci_ledger_handle(&client, &repo_id, pool)
+                && let Err(error) = handle.send(crate::WakeFromRepo {}).await
+            {
+                tracing::warn!(
+                    repo = %repo_id,
+                    %error,
+                    "could not wake ci_ledger; cursor reconciliation will recover"
+                );
+            }
+        });
+    }
+
     /// Applies the latest recorded `main` in the background, scheduling retries via Rivet's
     /// durable scheduler with exponential backoff and jitter when transient failures occur.
     pub(crate) fn reconcile_later(self: &Arc<Self>, ctx: &Ctx<Self>) {

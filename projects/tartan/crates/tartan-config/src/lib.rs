@@ -65,7 +65,9 @@ pub use crate::files::{
     Limits, NoopProviderSchemaCache, ProviderSchemaCache, TREE_LIMITS, load, load_tree,
     load_tree_with_cache, tree_wants,
 };
-pub use crate::projects::{Discovered, Project, discover, evaluate_project, valid_project_name};
+pub use crate::projects::{
+    Discovered, Project, SkippedPipeline, discover, evaluate_project, valid_project_name,
+};
 
 /// The CUE package a repository's configuration is.
 pub const PACKAGE: &str = "tartan";

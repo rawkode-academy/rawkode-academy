@@ -187,6 +187,8 @@ ci: {
 
 A pipeline runs for every branch and tag unless its `when` names some: `when: branch: ["main"]` keeps a slow image build off every other branch, and `when: tag: "v*"` runs one for release tags only. Both take one glob or a list, where `*` stays within one part of the name and `**` crosses them. With `pullRequest: true` as well, the pipeline runs for every branch and for approved commits from other repositories. Name no branches on a pipeline that `main` [requires](/pulls/), or its check never arrives.
 
+A pipeline's name has lower-case letters, digits, `.`, `_` and `-`, starts with a letter or digit, and is at most 100 characters long. The forge runs no other one, such as `checkApply`. It says so with a failed check of that name on the default branch's commit, whose summary gives the reason, and among the problems on the repository's project map. The check needs no machine. As pipelines are read from the default branch, it appears once the commit has landed, not on the pull request that adds the name. Pipelines for other providers, such as GitHub, may have any name.
+
 A pipeline whose `when` has only `scheduled` or `manual` never runs for a push. [Cuenv Build](/cuenv-build/#schedules-and-manual-starts) starts it, always on the default branch and at the commit that branch has then:
 
 ```cue

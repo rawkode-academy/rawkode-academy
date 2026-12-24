@@ -39,6 +39,10 @@ const OTHER_PACKAGE: &str = "tartan_other_project";
 static PROJECT_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,99}$").expect("valid regex"));
 
+/// What [`PROJECT_NAME`] allows, for people.
+const NAME_RULE: &str = "lower-case letters, digits, '.', '_' and '-', starting with a letter or \
+                         digit, at most 100";
+
 /// Whether `name` can name a project: it is used in URLs and event data as it is.
 pub fn valid_project_name(name: &str) -> bool {
     PROJECT_NAME.is_match(name)
@@ -199,8 +203,11 @@ struct NativePipeline {
 
 /// The pipelines of a cuenv project whose providers include [`NATIVE_PROVIDER`]. A pipeline's
 /// own `providers` replaces `ci.providers`, as in cuenv; an empty list falls back to it.
-/// Names that could not name a project are left out, as they reach URLs and event data.
-fn native_pipelines(project: &dyn rscue_core::ValueView) -> BTreeMap<String, NativePipeline> {
+/// Names that could not name a project are not run, as they reach URLs and event data; they
+/// come second.
+fn native_pipelines(
+    project: &dyn rscue_core::ValueView,
+) -> (BTreeMap<String, NativePipeline>, Vec<String>) {
     use rscue_core::{ValueView, ValueViewExt};
     fn concrete(value: &dyn ValueView) -> &dyn ValueView {
         value.default_view().unwrap_or(value)
@@ -216,21 +223,23 @@ fn native_pipelines(project: &dyn rscue_core::ValueView) -> BTreeMap<String, Nat
             .unwrap_or_default()
     }
     let Some(ci) = project.lookup_field("ci").map(concrete) else {
-        return BTreeMap::new();
+        return Default::default();
     };
     let global = providers(ci.lookup_field("providers"));
     let Some(pipelines) = ci.lookup_field("pipelines").map(concrete) else {
-        return BTreeMap::new();
+        return Default::default();
     };
-    pipelines
+    let (named, skipped): (Vec<_>, Vec<_>) = pipelines
         .iter_fields()
         .filter(|(info, _)| !info.is_definition && !info.is_hidden)
-        .filter(|(info, _)| valid_project_name(&info.label))
         .filter(|(_, pipeline)| {
             let own = providers(concrete(*pipeline).lookup_field("providers"));
             let effective = if own.is_empty() { &global } else { &own };
             effective.iter().any(|provider| provider == NATIVE_PROVIDER)
         })
+        .partition(|(info, _)| valid_project_name(&info.label));
+    let found = named
+        .into_iter()
         .map(|(info, pipeline)| {
             let pipeline = concrete(pipeline);
             let (schedules, manual) = (schedules(pipeline), manual(pipeline));
@@ -248,7 +257,42 @@ fn native_pipelines(project: &dyn rscue_core::ValueView) -> BTreeMap<String, Nat
             };
             (info.label, found)
         })
-        .collect()
+        .collect();
+    let skipped = skipped.into_iter().map(|(info, _)| info.label).collect();
+    (found, skipped)
+}
+
+/// A pipeline for the forge that it does not run, because of its name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedPipeline {
+    /// The cuenv `name` of its project.
+    pub project: String,
+    /// The project's directory, `""` for the root itself.
+    pub root: String,
+    /// Its name, cut to 100 characters and without control characters.
+    pub pipeline: String,
+    /// Why it does not run, for people.
+    pub reason: String,
+}
+
+impl SkippedPipeline {
+    fn new(project: &str, root: &str, label: &str) -> Self {
+        let pipeline: String = label
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(100)
+            .collect();
+        let reason = format!(
+            "Tartan does not run the pipeline {pipeline:?}, because of its name. A name has \
+             {NAME_RULE}. Rename it in env.cue."
+        );
+        Self {
+            project: project.to_owned(),
+            root: root.to_owned(),
+            pipeline,
+            reason,
+        }
+    }
 }
 
 /// What discovery found: the projects, by name, and what kept other directories from being
@@ -258,8 +302,11 @@ pub struct Discovered {
     /// The projects, sorted by name.
     pub projects: Vec<Project>,
     /// A problem for each directory left out: one that did not evaluate, a name that is not
-    /// valid, or a name two directories declare.
+    /// valid, or a name two directories declare. Each of `skipped` is one too.
     pub problems: Vec<String>,
+    /// The projects' pipelines that the forge does not run, because of their names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedPipeline>,
 }
 
 /// Finds the projects of `files`, every CUE file of a module (see [`crate::load_tree`]). A
@@ -298,6 +345,7 @@ fn discover_blocking(
     use rscue_core::ValueView;
     let mut named: BTreeMap<String, Vec<Project>> = BTreeMap::new();
     let mut problems = Vec::new();
+    let mut skipped = Vec::new();
     for dir in dirs {
         let shown = if dir.is_empty() {
             "the root"
@@ -331,7 +379,12 @@ fn discover_blocking(
                             .filter(|value| !value.is_empty())
                             .map(str::to_owned)
                     };
-                    let pipelines = native_pipelines(&output.value);
+                    let (pipelines, unnamed) = native_pipelines(&output.value);
+                    skipped.extend(
+                        unnamed
+                            .iter()
+                            .map(|label| SkippedPipeline::new(name, dir, label)),
+                    );
                     named.entry(name.to_owned()).or_default().push(Project {
                         name: name.to_owned(),
                         root: dir.clone(),
@@ -365,8 +418,7 @@ fn discover_blocking(
                     });
                 }
                 Some(name) => problems.push(format!(
-                    "{shown}: {name:?} is not a project name (lower-case letters, digits, \
-                     '.', '_' and '-', starting with a letter or digit, at most 100)"
+                    "{shown}: {name:?} is not a project name ({NAME_RULE})"
                 )),
                 // A `#Base`, or a package that is not a project.
                 _ => {}
@@ -389,7 +441,18 @@ fn discover_blocking(
             ));
         }
     }
-    Ok(Discovered { projects, problems })
+    // A name that several directories declare is no project, so nothing of it could run.
+    skipped.retain(|skipped| projects.iter().any(|p| p.name == skipped.project));
+    problems.extend(
+        skipped
+            .iter()
+            .map(|skipped| format!("{}: {}", skipped.project, skipped.reason)),
+    );
+    Ok(Discovered {
+        projects,
+        problems,
+        skipped,
+    })
 }
 
 /// The configuration of the project rooted at `root`: the `package tartan` in that directory,
@@ -515,7 +578,7 @@ mod tests {
             ),
             (
                 "apps/web/env.cue",
-                "package cuenv\n_suffix: \"site\"\nname: \"web-\\(_suffix)\"\nci: {\n\tproviders: [\"tartan\"]\n\tpipelines: {\n\t\tdefault: providers: []\n\t\tgh: providers: [\"github\"]\n\t\t\"Bad Name\": {}\n\t}\n}\n",
+                "package cuenv\n_suffix: \"site\"\nname: \"web-\\(_suffix)\"\nci: {\n\tproviders: [\"tartan\"]\n\tpipelines: {\n\t\tdefault: providers: []\n\t\tgh: providers: [\"github\"]\n\t\tghRelease: providers: [\"github\"]\n\t\t\"Bad Name\": {}\n\t}\n}\n",
             ),
             ("apps/broken/env.cue", "package cuenv\nname: 1 & 2\n"),
             ("apps/BAD/env.cue", "package cuenv\nname: \"Not Valid\"\n"),
@@ -570,7 +633,19 @@ mod tests {
         assert!(problems.contains("apps/broken"), "{problems}");
         assert!(problems.contains("\"Not Valid\""), "{problems}");
         assert!(problems.contains("a, b"), "{problems}");
-        assert_eq!(found.problems.len(), 3, "{problems}");
+        assert!(
+            problems.contains("web-site: Tartan does not run the pipeline \"Bad Name\""),
+            "{problems}"
+        );
+        assert_eq!(found.problems.len(), 4, "{problems}");
+        // `ghRelease` is GitHub's, whose names are its own matter.
+        let [skipped] = found.skipped.as_slice() else {
+            panic!("{:?}", found.skipped);
+        };
+        assert_eq!(
+            (&*skipped.project, &*skipped.root, &*skipped.pipeline),
+            ("web-site", "apps/web", "Bad Name")
+        );
     }
 
     #[tokio::test]
