@@ -176,20 +176,22 @@ tasks: {
 	}
 
 	e2e: schema.#Task & {
-		description: "The end-to-end suites (scripts/e2e.sh suites), with walgit at dev/walgit-rev"
+		description: "The end-to-end suites (scripts/e2e.sh suites), with walgit at dev/walgit-rev and dev/walgit.patch"
 		env:         _env
 		command:     "bash"
 		args: ["-euo", "pipefail", "-c", """
 			rustup target add wasm32-unknown-unknown
 			bin="$HOME/.local/bin/walgit-server"
-			if [ ! -x "$bin" ] || [ "$(cat "$bin.rev" 2>/dev/null)" != "$(cat dev/walgit-rev)" ]; then
+			rev="$(cat dev/walgit-rev dev/walgit.patch | sha256sum)"
+			if [ ! -x "$bin" ] || [ "$(cat "$bin.rev" 2>/dev/null)" != "$rev" ]; then
 			  src="$(mktemp -d)"
 			  git -C "$src" init -q
 			  git -C "$src" fetch -q --depth 1 https://github.com/tobi/walgit "$(cat dev/walgit-rev)"
 			  git -C "$src" checkout -q FETCH_HEAD
+			  git -C "$src" apply "$PWD/dev/walgit.patch"
 			  (cd "$src" && cargo build --release --locked -p walgit-cli --bin walgit-server)
 			  install -D -m 0755 "$src/target/release/walgit-server" "$bin"
-			  cat dev/walgit-rev > "$bin.rev"
+			  echo "$rev" > "$bin.rev"
 			  rm -rf "$src"
 			fi
 			WALGIT_BIN="$bin" scripts/e2e.sh suites || { \(_engineLogs); exit 1; }

@@ -1,0 +1,132 @@
+diff --git a/crates/walgit-git/src/lib.rs b/crates/walgit-git/src/lib.rs
+index d1ce0ce..98469d2 100644
+--- a/crates/walgit-git/src/lib.rs
++++ b/crates/walgit-git/src/lib.rs
+@@ -1887,18 +1887,8 @@ impl LocalRepo {
+             }
+             out
+         };
+-        for r in selected {
+-            if r.name == "HEAD" {
+-                continue; // rendered below from head_target/head_oid
+-            }
+-            lines.push(LsRefsLine {
+-                name: r.name.clone(),
+-                oid: r.oid.clone(),
+-                peeled: r.peeled.clone(),
+-                symref_target: None,
+-            });
+-        }
+-        // HEAD is advertised whenever a prefix matches it (empty prefixes match
++        // HEAD comes first, as git sends it: some clients read only the first line (Nix).
++        // It is advertised whenever a prefix matches it (empty prefixes match
+         // all). `symrefs` only controls the `symref-target:` attribute, except for
+         // the unborn form which always carries it (protocol-v2 ls-refs).
+         let head_matches = args.ref_prefixes.is_empty()
+@@ -1923,6 +1913,17 @@ impl LocalRepo {
+                 None => {}
+             }
+         }
++        for r in selected {
++            if r.name == "HEAD" {
++                continue; // rendered above from head_target/head_oid
++            }
++            lines.push(LsRefsLine {
++                name: r.name.clone(),
++                oid: r.oid.clone(),
++                peeled: r.peeled.clone(),
++                symref_target: None,
++            });
++        }
+         Ok(lines)
+     }
+ 
+@@ -1942,7 +1943,15 @@ impl LocalRepo {
+                 walgit_config::refs::selectors_match(selectors, &r.name, &snap.head_target)
+             });
+         }
+-        let caps = capabilities_for(service, self.inner.format);
++        // Upload-pack advertises HEAD, first and with its target, as git does.
++        let head = (service == Service::UploadPack && !snap.head_target.is_empty())
++            .then(|| snap.refs.iter().find(|r| r.name == snap.head_target))
++            .flatten()
++            .map(|r| r.oid.clone());
++        let mut caps = capabilities_for(service, self.inner.format);
++        if head.is_some() {
++            caps.push_str(&format!(" symref=HEAD:{}", snap.head_target));
++        }
+         let caps_line = format!("\0{caps}\n");
+ 
+         if snap.refs.is_empty() {
+@@ -1952,8 +1961,11 @@ impl LocalRepo {
+             let line = format!("{zero} capabilities^{{}}{caps_line}");
+             pkt::encode_data(out, line.as_bytes());
+         } else {
+-            let head_target = snap.head_target;
+             let mut first = true;
++            if let Some(oid) = head {
++                pkt::encode_data(out, format!("{oid} HEAD{caps_line}").as_bytes());
++                first = false;
++            }
+             for r in &snap.refs {
+                 let mut line = format!("{} {}", r.oid, r.name);
+                 if first {
+@@ -1970,19 +1982,6 @@ impl LocalRepo {
+                     pkt::encode_data(out, peeled.as_bytes());
+                 }
+             }
+-            // Include HEAD if it has a resolvable target and isn't already the
+-            // first advertised ref (upload-pack advertises HEAD).
+-            if !head_target.is_empty()
+-                && service == Service::UploadPack
+-                && let Some(oid) = snap
+-                    .refs
+-                    .iter()
+-                    .find(|r| r.name == head_target)
+-                    .map(|r| r.oid.clone())
+-            {
+-                let head_line = format!("{oid} HEAD\n");
+-                pkt::encode_data(out, head_line.as_bytes());
+-            }
+         }
+         pkt::encode_flush(out);
+         Ok(())
+diff --git a/crates/walgit-git/tests/ls_refs.rs b/crates/walgit-git/tests/ls_refs.rs
+index a069202..aedf382 100644
+--- a/crates/walgit-git/tests/ls_refs.rs
++++ b/crates/walgit-git/tests/ls_refs.rs
+@@ -367,3 +367,34 @@ async fn ls_refs_prefixes_over_many_refs_are_ranges_and_the_cache_tracks_writes(
+     );
+     assert_eq!(s4.refs.len(), s3.refs.len());
+ }
++
++/// As git does. Nix reads only the first line of `git ls-remote --symref <url>` to find the
++/// default branch, and over v0 a client learns HEAD's target from the capabilities alone.
++#[tokio::test]
++async fn head_comes_first_with_its_target() {
++    let (_root, repo, _, b, _) = setup().await;
++    let args = LsRefsArgs {
++        symrefs: true,
++        ..Default::default()
++    };
++    let lines = repo.ls_refs(&args).unwrap();
++    assert_eq!(
++        lines[0].render(&args).trim_end(),
++        format!("{b} HEAD symref-target:refs/heads/main")
++    );
++    assert_eq!(lines.iter().filter(|line| line.name == "HEAD").count(), 1);
++
++    let advertised = |service| {
++        let mut out = Vec::new();
++        repo.advertise_refs_v0(service, &mut out, None).unwrap();
++        String::from_utf8(out).unwrap()
++    };
++    let upload = advertised(walgit_git::Service::UploadPack);
++    let (first, rest) = upload.split_once('\n').unwrap();
++    assert!(first[4..].starts_with(&format!("{b} HEAD\0")), "{first}");
++    assert!(first.ends_with(" symref=HEAD:refs/heads/main"), "{first}");
++    assert!(!rest.contains(" HEAD"), "{rest}");
++    // A push has no use for HEAD, and git does not advertise it there.
++    let receive = advertised(walgit_git::Service::ReceivePack);
++    assert!(!receive.contains("HEAD"), "{receive}");
++}

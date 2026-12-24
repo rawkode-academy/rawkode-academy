@@ -77,16 +77,17 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 	&& install -D -m 0755 target/release/tartan /out/tartan \
 	&& install -D -m 0755 target/release/tt /out/tt
 
-# ---- walgit-server, at the revision the end-to-end tests use (dev/walgit-rev) ------------------
+# ---- walgit-server, at the revision the end-to-end tests use (dev/walgit-rev), with dev/walgit.patch ----
 FROM rust AS walgit
 ARG WALGIT_REPOSITORY=https://github.com/tobi/walgit
-COPY dev/walgit-rev /tmp/walgit-rev
+COPY dev/walgit-rev dev/walgit.patch /tmp/
 WORKDIR /src/walgit
 # walgit-server embeds walgit's own web UI only when web/dist exists; Tartan does not use it,
 # so its build writes a placeholder instead.
 RUN git init -q . \
 	&& git fetch -q --depth 1 "$WALGIT_REPOSITORY" "$(cat /tmp/walgit-rev)" \
-	&& git checkout -q FETCH_HEAD
+	&& git checkout -q FETCH_HEAD \
+	&& git apply /tmp/walgit.patch
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 	--mount=type=cache,target=/src/walgit/target \
 	CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo \

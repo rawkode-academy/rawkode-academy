@@ -116,6 +116,13 @@ pub(super) async fn sign_in(base: &str, devnet: &str, alice: &str, bob: &str) {
         works(&laptop, &["push", "--quiet", remote, ":signed-in"]);
     }
 
+    // HEAD comes first and names the default branch: Nix reads only the first line.
+    for version in ["protocol.version=0", "protocol.version=2"] {
+        let refs = works(&laptop, &["-c", version, "ls-remote", "--symref", "origin"]);
+        let first = "stdout:\nref: refs/heads/main\tHEAD\n";
+        assert!(refs.contains(first), "{version}: {refs}");
+    }
+
     // A protected main takes the owner's click, which can also be no.
     let push = ["push", "--quiet", "origin", "main"];
     is_refused(&laptop, &push, "tt allow-main");

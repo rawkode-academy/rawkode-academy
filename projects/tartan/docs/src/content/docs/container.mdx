@@ -120,4 +120,4 @@ docker exec tartan tt admin token create --owner <reference> --name ops \
 docker build -t tartan projects/tartan
 ```
 
-The build compiles the forge, builds the extensions and the web interface (whose sandbox runs them), compiles walgit at the revision in `dev/walgit-rev` (the one the end-to-end tests use) and downloads the Rivet engine matching the `rivetkit` crate, checked against its pinned SHA-512.
+The build compiles the forge, builds the extensions and the web interface (whose sandbox runs them), compiles walgit at the revision in `dev/walgit-rev` (the one the end-to-end tests use) with the changes in `dev/walgit.patch`, and downloads the Rivet engine matching the `rivetkit` crate, checked against its pinned SHA-512.
