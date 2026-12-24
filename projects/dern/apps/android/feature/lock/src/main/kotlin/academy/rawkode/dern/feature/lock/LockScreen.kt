@@ -1,6 +1,7 @@
 package academy.rawkode.dern.feature.lock
 
 import academy.rawkode.dern.core.UnlockMethod
+import academy.rawkode.dern.ui.components.Callout
 import academy.rawkode.dern.ui.icons.DernIcons
 import academy.rawkode.dern.ui.icons.DernMark
 import academy.rawkode.dern.ui.text.SecretFieldState
@@ -53,17 +54,28 @@ object LockTags {
 /**
  * The lock screen with its own [LockViewModel] over [source]. Calls
  * [onUnlocked] once the keyring is open, so the root reads the status
- * again and starts a new session.
+ * again and starts a new session. [notice] says what waits for the user
+ * behind the lock, never a detail of it.
  */
 @Composable
-fun LockRoute(source: UnlockSource, onUnlocked: () -> Unit, modifier: Modifier = Modifier) {
+fun LockRoute(
+    source: UnlockSource,
+    onUnlocked: () -> Unit,
+    modifier: Modifier = Modifier,
+    notice: String? = null,
+) {
     val viewModel: LockViewModel = viewModel(factory = LockViewModel.factory(source))
-    LockScreen(viewModel = viewModel, onUnlocked = onUnlocked, modifier = modifier)
+    LockScreen(viewModel = viewModel, onUnlocked = onUnlocked, modifier = modifier, notice = notice)
 }
 
 /** The lock screen over [viewModel]. */
 @Composable
-fun LockScreen(viewModel: LockViewModel, onUnlocked: () -> Unit, modifier: Modifier = Modifier) {
+fun LockScreen(
+    viewModel: LockViewModel,
+    onUnlocked: () -> Unit,
+    modifier: Modifier = Modifier,
+    notice: String? = null,
+) {
     val state by viewModel.state.collectAsState()
     val currentOnUnlocked by rememberUpdatedState(onUnlocked)
     LaunchedEffect(viewModel) {
@@ -74,7 +86,7 @@ fun LockScreen(viewModel: LockViewModel, onUnlocked: () -> Unit, modifier: Modif
             }
         }
     }
-    LockContent(state = state, onEvent = viewModel::onEvent, modifier = modifier)
+    LockContent(state = state, onEvent = viewModel::onEvent, modifier = modifier, notice = notice)
 }
 
 /**
@@ -95,6 +107,7 @@ fun LockContent(
     onEvent: (LockEvent) -> Unit,
     modifier: Modifier = Modifier,
     passphrase: SecretFieldState = rememberSecretFieldState(),
+    notice: String? = null,
 ) {
     Surface(modifier = modifier.fillMaxSize()) {
         BoxWithConstraints(Modifier.safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
@@ -121,6 +134,7 @@ fun LockContent(
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
+                    if (notice != null) Callout(notice)
                     state.message?.let { FailureMessage(it) }
                     when (state.method) {
                         null -> CircularProgressIndicator()

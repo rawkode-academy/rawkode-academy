@@ -4,6 +4,9 @@ import academy.rawkode.dern.LockStage
 import academy.rawkode.dern.core.DernClientInterface
 import academy.rawkode.dern.core.DernException
 import academy.rawkode.dern.core.LockReason
+import academy.rawkode.dern.core.PasskeyChoice
+import academy.rawkode.dern.core.PasskeyChoiceOutcome
+import academy.rawkode.dern.core.PasskeyChoiceResult
 import academy.rawkode.dern.core.PasskeyCreateParams
 import academy.rawkode.dern.core.PasskeyCreatedResult
 import academy.rawkode.dern.core.PasskeySummary
@@ -11,6 +14,8 @@ import academy.rawkode.dern.core.ReauthChallenge
 import academy.rawkode.dern.core.ReauthProof
 import academy.rawkode.dern.core.ReauthScope
 import academy.rawkode.dern.core.ReauthTicket
+import academy.rawkode.dern.core.ReceivedPasskey
+import academy.rawkode.dern.core.ReceivedPasskeyStatus
 import academy.rawkode.dern.core.RecoveryProvider
 import academy.rawkode.dern.core.RecoverySettings
 import academy.rawkode.dern.core.UnlockMethod
@@ -82,6 +87,25 @@ fun passkey(
     updatedAt = 0u,
 )
 
+/** A passkey another app sent, as Rust describes it. */
+fun received(
+    id: Int,
+    collections: List<String> = emptyList(),
+    account: String = "",
+    status: ReceivedPasskeyStatus = ReceivedPasskeyStatus.NEW,
+    hasExtensions: Boolean = false,
+) = ReceivedPasskey(
+    id = id.toUInt(),
+    collections = collections,
+    account = account,
+    title = "Site $id",
+    rpId = if (status == ReceivedPasskeyStatus.BAD_WEBSITE) "" else "site$id.example",
+    userName = "ada$id",
+    status = status,
+    storedIn = if (status == ReceivedPasskeyStatus.STORED) "Personal" else null,
+    hasExtensions = hasExtensions,
+)
+
 fun vault(reference: String, name: String, role: String) =
     VaultSummary(reference = reference, name = name, owner = "did:plc:owner", itemCount = 0u, warnings = emptyList(), role = role)
 
@@ -100,6 +124,15 @@ class FakeClient {
         vault("at:space/team", "Team", "writer"),
     )
     var importFailure: String? = null
+
+    /** The passkeys the next transfer brings, then those Rust still holds. */
+    var received: List<ReceivedPasskey> = emptyList()
+
+    /** What saving a passkey comes to, by its id; saved unless named here. */
+    val outcomes = mutableMapOf<UInt, PasskeyChoiceOutcome>()
+    var choices: List<PasskeyChoice>? = null
+    var receivedDocument: String? = null
+    var receiveFailure: String? = null
 
     /** What the last calls received. */
     var beginScopes = mutableListOf<Pair<ReauthScope, Boolean>>()
@@ -186,6 +219,27 @@ class FakeClient {
             importedJson = arguments[1] as String
             importFailure?.let { throw DernException.Failed(it) }
             listOf(passkey(rpId = "imported.example"), passkey(rpId = "imported.example", userName = "eve"))
+        }
+        "receivePasskeys" -> {
+            receivedDocument = (arguments[0] as ByteArray).decodeToString()
+            receiveFailure?.let { throw DernException.Failed(it) }
+            received.size.toUInt()
+        }
+        // Not a suspend function, so it returns the plain JVM integer.
+        "receivedPasskeyCount" -> received.size
+        "receivedPasskeys" -> received
+        "importReceivedPasskeys" -> {
+            @Suppress("UNCHECKED_CAST")
+            val asked = arguments[0] as List<PasskeyChoice>
+            choices = asked
+            val results = asked.map { PasskeyChoiceResult(it.id, outcomes[it.id] ?: PasskeyChoiceOutcome.SAVED) }
+            val gone = setOf(PasskeyChoiceOutcome.SAVED, PasskeyChoiceOutcome.ALREADY_STORED)
+            received = received.filterNot { passkey -> results.any { it.id == passkey.id && it.outcome in gone } }
+            results
+        }
+        "discardReceivedPasskeys" -> {
+            received = emptyList()
+            Unit
         }
         "createPasskey" -> {
             val params = arguments[0] as PasskeyCreateParams

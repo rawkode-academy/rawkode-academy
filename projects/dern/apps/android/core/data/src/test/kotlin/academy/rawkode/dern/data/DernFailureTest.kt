@@ -81,6 +81,7 @@ class DernFailureTest {
     fun noImportMethodSurfacesItsInputText() {
         val importCalls = listOf(
             "previewImport", "applyImport", "restoreDernBackup", "importPasskeysCxf", "inspectDernBackup",
+            "receivePasskeys",
         )
         val throwing = importCalls.associateWith { { _: Array<out Any?> -> throw DernException.Failed(quotingError) } }
         val methods = repositoryMethods().filter { it.kotlinName in importCalls }

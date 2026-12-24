@@ -109,9 +109,6 @@ fun interface SessionLockSink {
     fun onLocked()
 }
 
-/** The process of the temporary passkey transfer test, as its manifest entry names it. */
-const val PASSKEY_TRANSFER_TEST_PROCESS = ":passkeytest"
-
 /**
  * Holds the single shared [DernNativeRuntime] / native `DernClient` across
  * the main activity, the Android Autofill service, and the Android 14+
@@ -162,9 +159,6 @@ open class DernApplication : Application(), ForeignActivityLaunches {
 
     override fun onCreate() {
         super.onCreate()
-        // The temporary passkey transfer test runs in its own process, which
-        // must never open the keyring, the store or a session.
-        if (getProcessName() == packageName + PASSKEY_TRANSFER_TEST_PROCESS) return
         // Keep TMPDIR/HOME/XDG pointing inside app-private storage as defense in depth.
         val cache = cacheDir.path
         val files = filesDir.path

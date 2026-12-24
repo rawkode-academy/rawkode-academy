@@ -1,5 +1,6 @@
 package academy.rawkode.dern.root
 
+import academy.rawkode.dern.feature.passkeys.PasskeyTransfers
 import academy.rawkode.dern.ui.navigation.DernRoute
 import academy.rawkode.dern.settings.SettingsDependencies
 import academy.rawkode.dern.ui.secure.LocalSessionActivity
@@ -71,6 +72,7 @@ fun DernRoot(
     pendingSignIn: @Composable () -> Unit = {},
     purgeSummary: @Composable () -> Unit = {},
     sync: ShellSyncSource? = null,
+    passkeyTransfers: PasskeyTransfers? = null,
 ) {
     val shielded = windowShielded || state.epoch != lockEpoch || state.root is Root.Loading
     DernTheme(appearance) {
@@ -91,6 +93,7 @@ fun DernRoot(
                         }
                         Root.Locked -> lockScreen(Modifier.testTag(RootTags.LOCK_SCREEN))
                         is Root.Unlocked -> SessionScope(root.session) {
+                            if (passkeyTransfers != null) OfferReceivedPasskeys(root.session, passkeyTransfers)
                             val actions = ShellActions(onLock, onSignInAgain, onSwitchAccount)
                             UnlockedShell(
                                 session = root.session,

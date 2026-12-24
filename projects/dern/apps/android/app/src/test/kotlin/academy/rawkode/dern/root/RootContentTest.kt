@@ -1,5 +1,12 @@
 package academy.rawkode.dern.root
 
+import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
+import academy.rawkode.dern.feature.passkeys.PasskeyTransfers
+import academy.rawkode.dern.feature.passkeys.PasskeyTransferState
+import academy.rawkode.dern.core.ReceivedPasskey
+import academy.rawkode.dern.core.PasskeyChoiceResult
+import academy.rawkode.dern.core.PasskeyChoice
 import academy.rawkode.dern.core.SecretCopyKind
 import academy.rawkode.dern.data.SensitiveClipboard
 import academy.rawkode.dern.recovery.PASTED_SHARES_LABEL
@@ -156,6 +163,73 @@ class RootContentTest {
         assertEquals(listOf(DernRoute.Settings, DernRoute.Passkeys), session.backStack.toList())
         // The test application supplies no passkeys service, so the route shows its placeholder.
         compose.onNodeWithText("Your passkeys appear here.").assertExists()
+    }
+
+    /** A transfer whose state the test sets. */
+    private class StatedTransfers(state: PasskeyTransferState) : PasskeyTransfers {
+        override val state = MutableStateFlow(state)
+        override fun start() = error("not called")
+        override fun acknowledge() {
+            state.value = PasskeyTransferState.Idle
+        }
+        override suspend fun refresh(): Boolean = state.value is PasskeyTransferState.Waiting
+        override suspend fun received(): List<ReceivedPasskey> = error("not called")
+        override suspend fun save(choices: List<PasskeyChoice>): List<PasskeyChoiceResult> = error("not called")
+        override suspend fun forget() = error("not called")
+    }
+
+    private fun showWithTransfers(session: SessionHolder, transfers: PasskeyTransfers) = compose.setContent {
+        DernRoot(
+            state = RootUiState(Root.Unlocked(session), 0),
+            lockEpoch = 0,
+            windowShielded = false,
+            captureAllowed = false,
+            sessionActivity = SessionActivity.None,
+            onLock = {},
+            passkeyTransfers = transfers,
+        )
+    }
+
+    @Test
+    fun passkeysThatArrivedUnderALockAreOfferedOnceAfterUnlocking() {
+        val session = SessionHolder(1, "did:plc:first")
+        val transfers = StatedTransfers(PasskeyTransferState.Waiting(37))
+        showWithTransfers(session, transfers)
+        compose.waitForIdle()
+        assertEquals(listOf(DernRoute.Vaults, DernRoute.ReceivedPasskeys), session.backStack.toList())
+
+        // Leaving the screen keeps them, and doesn't bring the user straight back.
+        compose.runOnIdle { session.back() }
+        transfers.state.value = PasskeyTransferState.Waiting(36)
+        compose.waitForIdle()
+        assertEquals(listOf<DernRoute>(DernRoute.Vaults), session.backStack.toList())
+
+        // The next transfer, for another vault, is offered again.
+        transfers.state.value = PasskeyTransferState.Receiving
+        compose.waitForIdle()
+        transfers.state.value = PasskeyTransferState.Waiting(2)
+        compose.waitForIdle()
+        assertEquals(DernRoute.ReceivedPasskeys, session.backStack.last())
+    }
+
+    @Test
+    fun aTransferThatEndedUnderALockIsSaidOnceAfterUnlocking() {
+        val session = SessionHolder(1, "did:plc:first")
+        val transfers = StatedTransfers(PasskeyTransferState.Ended("They waited too long."))
+        showWithTransfers(session, transfers)
+        compose.waitForIdle()
+
+        compose.onNodeWithText("They waited too long.").assertExists()
+        assertEquals(PasskeyTransferState.Idle, transfers.state.value)
+        assertEquals(listOf<DernRoute>(DernRoute.Vaults), session.backStack.toList())
+    }
+
+    @Test
+    fun theLockScreenSaysOnlyHowManyPasskeysWait() {
+        assertNull(lockNotice(null))
+        assertNull(lockNotice(PasskeyTransferState.Receiving))
+        assertTrue(lockNotice(PasskeyTransferState.Waiting(37))!!.startsWith("37 passkeys arrived."))
+        assertTrue(lockNotice(PasskeyTransferState.Waiting(1))!!.startsWith("1 passkey arrived."))
     }
 
     @Test

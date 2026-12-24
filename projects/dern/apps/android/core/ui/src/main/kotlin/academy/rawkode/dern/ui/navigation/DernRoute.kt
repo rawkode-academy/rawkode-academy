@@ -51,6 +51,9 @@ sealed interface DernRoute {
     /** Settings: the passkeys Dern holds. */
     data object Passkeys : DernRoute
 
+    /** Choosing a vault for each passkey another password manager sent. */
+    data object ReceivedPasskeys : DernRoute
+
     /** Settings: Import & Backup, the list of the import, backup and plaintext export screens. */
     data object ImportBackup : DernRoute
 

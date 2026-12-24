@@ -236,7 +236,7 @@ dependencies {
     implementation(libs.androidx.activity.compose)
     // The sign-in launcher's Custom Tabs.
     implementation(libs.androidx.browser)
-    // Temporary, for the passkey transfer test.
+    // Receiving passkeys from another password manager.
     implementation(libs.androidx.credentials.providerevents)
     implementation(libs.androidx.credentials.providerevents.play.services)
     implementation(libs.androidx.fragment.ktx)
