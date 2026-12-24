@@ -19,8 +19,9 @@ let _t = tasks
 
 // The published container image and module publishing stay in
 // .github/workflows/tartan-container.yml, which builds each architecture on a
-// native runner. The `image` pipeline is Tartan CI's own build of the same
-// Dockerfile: GitHub never runs it.
+// native runner, and that is the image Tartan runs. The `image` pipeline is
+// Tartan CI's own build of the same Dockerfile, started by hand: nothing
+// deploys its image, and it held a build slot for 14 minutes at every landing.
 
 // The forge's tests start actors on a local Rivet engine (scripts/rivet-engine.sh).
 let _engine = "RIVET_ENGINE_BINARY_PATH=\"$(scripts/rivet-engine.sh)\" "
@@ -70,7 +71,7 @@ ci: pipelines: {
 	// quarantine and the forge promotes it when the attempt passes (docs "Images from CI").
 	image: {
 		providers: ["tartan"]
-		when: branch: ["main"]
+		when: manual: true
 		tasks: [_t.image]
 	}
 	// The quick checks, on Tartan CI. Main requires them (`checks` in the repository's
