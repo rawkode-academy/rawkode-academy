@@ -22,6 +22,10 @@ cuenv -e production i plan
 cuenv -e production i apply
 ```
 
+**Read the whole plan before you apply.** An apply changes the configuration of the running servers, one after the other. With two servers, losing either one stops the Kubernetes API and Tartan. Main can hold changes that nobody has applied yet, so the plan can show more than your own change. Stop if it does, or if it replaces or removes a server.
+
+> **Not now (24 December 2026):** main holds server changes that haven't been applied, such as leaving out the third server. Don't apply until Tartan's pull request 81 is merged, its engines are ready again and someone has reviewed the plan. Remove this note after that apply.
+
 Two admin credentials are saved in Infisical under `/projects/rawkode-cloud`: `SCALEWAY_TALOSCONFIG_YAML` and `SCALEWAY_KUBECONFIG_YAML`. Use them for operations and emergencies only.
 
 ## Add a node
@@ -109,6 +113,8 @@ Flux applies [gitops/](gitops) from an OCI bundle pinned by digest in [manifests
 gh workflow run rawkode-cloud.yml --ref main -f publish=true -f reviewed_sha="$REVIEWED_SHA"
 ```
 
-The job summary shows the new digest. Put it in `manifests/flux-sync.yaml`, then run `kubectl apply -f manifests/flux-sync.yaml` as an admin. Run `cuenv -e production i apply` too, so that new nodes get the same digest: on its own it does not update a running cluster.
+The job summary shows the new digest. Put it in `manifests/flux-sync.yaml`, then run `kubectl apply -f manifests/flux-sync.yaml` as an admin. That is the whole release.
+
+Don't run `cuenv -e production i apply` for it. The digest is also part of the servers' configuration, but only a new server reads it from there. Until the next apply, every plan shows that difference. Apply it before you [add a node](#add-a-node), after [reading the plan](#plan-and-apply).
 
 Tartan is the exception. [gitops/config/tartan.yaml](gitops/config/tartan.yaml) follows the latest release that `projects/tartan` publishes.
