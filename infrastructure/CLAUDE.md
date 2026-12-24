@@ -8,6 +8,7 @@ This directory contains infrastructure-as-code configurations for DNS, GitHub or
 |-----------|------|---------|
 | `bootstrap/` | cuenv infrastructure | Identity access and credentials CI uses, for GitHub Actions and Tartan jobs (the two that deploys share are copied from 1Password), and the `production`, `infrastructure` and `infrastructure-plan` GitHub environments; run by hand |
 | `dns/` | cuenv infrastructure | DNS records for all domains |
+| `login-check/` | Tartan pipeline | Reads a harmless test secret from Infisical as a Tartan job, to prove the login before deploys use it; started by hand from Builds |
 | `review-drafts/` | cuenv infrastructure | The partner portal's private R2 drafts bucket (lifecycle, CORS, no public URL) and its read and write tokens, written to Infisical |
 | `warpgate/` | cuenv infrastructure | Warpgate's R2 bucket, its Infisical folder and secrets, and the identity the cluster reads them with; run by hand |
 | `website-turnstile/` | cuenv infrastructure | The Turnstile widget on the website partnership enquiry form; its site and secret keys are written to Infisical for the website |
