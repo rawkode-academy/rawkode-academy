@@ -117,11 +117,36 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  baseline:
+    # What `pilot` and `tt` compare with: the commit of the last release that finished. The commit
+    # before the push isn't enough, because a waiting run that a newer push replaces builds nothing.
+    # Empty when it can't be found, and then both build.
+    name: last finished release
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      commit: ${{ steps.find.outputs.commit }}
+    steps:
+      - name: Find the commit
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          commit="$PULL_BASE"
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            commit="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tartan-container.yml/runs?branch=main&status=success&per_page=50" \
+              --jq "[.workflow_runs[] | select(.event != \"pull_request\" and .run_number < $GITHUB_RUN_NUMBER)][0].head_sha // empty")" || commit=""
+          fi
+          echo "commit=$commit" | tee -a "$GITHUB_OUTPUT"
+
   pilot:
     # The CI runner image Tartan starts on Namespace (container/ci-pilot/Dockerfile, ci.runner_image
     # in gitops/forge.cue). Rebuilt when its inputs change; published from main as
     # ghcr.io/rawkode-academy/tartan/ci-pilot:latest, a public package each runner VM pulls afresh.
     name: ci pilot image
+    needs: baseline
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -137,7 +162,7 @@ jobs:
       - name: Did its inputs change?
         id: changed
         env:
-          BEFORE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BEFORE: ${{ needs.baseline.outputs.commit }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             echo "build=true" >> "$GITHUB_OUTPUT"
@@ -215,6 +240,7 @@ jobs:
     # each change to `tt` replaces. Tartan CI has no macOS machine to build them on. The Linux ones
     # are built on Ubuntu 22.04, so that they run with glibc 2.35 and later.
     name: tt (${{ matrix.name }})
+    needs: baseline
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
@@ -244,7 +270,7 @@ jobs:
       - name: Did tt change?
         id: changed
         env:
-          BEFORE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BEFORE: ${{ needs.baseline.outputs.commit }}
         run: |
           if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] \
             && git cat-file -e "$BEFORE^{commit}" 2>/dev/null \
