@@ -1,11 +1,19 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+import (
+	"github.com/cuenv/cuenv/schema"
+	"github.com/rawkode-academy/rawkode-academy/infrastructure/deploys"
+)
 
 schema.#Project
 
 name:        "rawkode-tools-star-catcher"
 displayName: "Star Catcher"
+
+// Deployed by Tartan: the secrets come from Infisical, not 1Password.
+_ownEnvironment:     true
+_ownCloudflareToken: true
+env: environment: production: deploys.#Worker
 
 let _t = tasks
 
@@ -15,6 +23,7 @@ env: {
 
 ci: pipelines: {
 	default: {
+		providers: ["tartan"]
 		environment: "production"
 		when: {
 			branch: ["main"]
@@ -46,8 +55,16 @@ tasks: {
 
 	deploy: schema.#Task & {
 		hermetic: false
-		command:  "bun"
-		args: ["x", "wrangler", "deploy"]
-		dependsOn: [_t.cloudflare.types]
+		command:  "sh"
+		args: ["../../../infrastructure/deploys/in-workspace.sh", "bun", "x", "wrangler", "deploy"]
+		// Without inputs, every push to main would deploy the Worker.
+		inputs: [
+			"env.cue",
+			"package.json",
+			"src/**",
+			"tsconfig.json",
+			"wrangler.jsonc",
+			schema.#ModuleFiles & {paths: ["packages/worker-telemetry/package.json", "packages/worker-telemetry/src/**"]},
+		]
 	}
 }
