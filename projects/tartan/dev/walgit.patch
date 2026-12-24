@@ -130,3 +130,280 @@ index a069202..aedf382 100644
 +    let receive = advertised(walgit_git::Service::ReceivePack);
 +    assert!(!receive.contains("HEAD"), "{receive}");
 +}
+diff --git a/crates/walgit-store/Cargo.toml b/crates/walgit-store/Cargo.toml
+index fe39646..34ee435 100644
+--- a/crates/walgit-store/Cargo.toml
++++ b/crates/walgit-store/Cargo.toml
+@@ -37,6 +37,7 @@ aws-sdk-s3 = { workspace = true, optional = true }
+ aws-smithy-types = { workspace = true, optional = true }
+ reqwest = { workspace = true, optional = true }
+ [dev-dependencies]
++tokio = { workspace = true, features = ["test-util"] }
+ axum.workspace = true
+ tempfile.workspace = true
+ sha1 = { workspace = true }
+diff --git a/crates/walgit-store/src/s3.rs b/crates/walgit-store/src/s3.rs
+index d788cc2..e23627d 100644
+--- a/crates/walgit-store/src/s3.rs
++++ b/crates/walgit-store/src/s3.rs
+@@ -46,6 +46,7 @@ use std::time::Duration;
+ 
+ use aws_sdk_s3::Client as S3Client;
+ use aws_sdk_s3::config::Credentials;
++use aws_sdk_s3::config::timeout::TimeoutConfig;
+ use aws_sdk_s3::presigning::PresigningConfig;
+ use aws_sdk_s3::primitives::ByteStream as S3ByteStream;
+ use bytes::Bytes;
+@@ -56,6 +57,27 @@ use crate::{
+     Result, StoreError, Version, util,
+ };
+ 
++/// Deadlines, as in `gcs.rs`: a request that S3 never answers must not hang its caller. The
++/// events sweep and the maintenance loop wait on one listing, so one such request stopped both.
++/// None of them bounds a body that keeps arriving, however slowly.
++const META_DEADLINE: Duration = Duration::from_secs(10);
++/// Until a GET is answered; tried once more, on another connection.
++const READ_OPEN_DEADLINE: Duration = Duration::from_secs(15);
++/// Between two chunks of a GET's body.
++const READ_CHUNK_DEADLINE: Duration = Duration::from_mins(1);
++const PUT_MIN_DEADLINE: Duration = Duration::from_secs(30);
++/// Uploads get this many bytes per second on top of `PUT_MIN_DEADLINE` (1 MiB/s floor).
++const PUT_BYTES_PER_SEC: u64 = 1024 * 1024;
++
++/// Per attempt: the SDK tries a timed-out request again, on another connection.
++fn attempt_deadline(deadline: Duration) -> aws_sdk_s3::config::Builder {
++    aws_sdk_s3::Config::builder().timeout_config(
++        TimeoutConfig::builder()
++            .operation_attempt_timeout(deadline)
++            .build(),
++    )
++}
++
+ /// S3-compatible object store.
+ pub struct S3Store {
+     client: S3Client,
+@@ -99,7 +121,7 @@ impl S3Store {
+         }
+ 
+         let client = S3Client::from_conf(s3_config.build());
+-        let http = reqwest::Client::builder().build()?;
++        let http = Self::http_client()?;
+ 
+         Ok(S3Store {
+             client,
+@@ -110,6 +132,13 @@ impl S3Store {
+         })
+     }
+ 
++    fn http_client() -> reqwest::Result<reqwest::Client> {
++        reqwest::Client::builder()
++            .connect_timeout(META_DEADLINE)
++            .read_timeout(READ_CHUNK_DEADLINE)
++            .build()
++    }
++
+     /// `bytes=start-(end-1)` for a half-open range (S3 Range is inclusive).
+     fn range_header(range: &Range<u64>) -> String {
+         format!("bytes={}-{}", range.start, range.end.saturating_sub(1))
+@@ -143,8 +172,23 @@ impl S3Store {
+             req = req.header(name, value);
+         }
+ 
+-        req.send()
+-            .await
++        let retry = req.try_clone();
++        let answer = match (
++            tokio::time::timeout(READ_OPEN_DEADLINE, req.send()).await,
++            retry,
++        ) {
++            (Err(_), Some(retry)) => {
++                tracing::warn!(key, "s3 get not answered in time, retrying");
++                tokio::time::timeout(READ_OPEN_DEADLINE, retry.send()).await
++            }
++            (answer, _) => answer,
++        };
++        answer
++            .map_err(|_| {
++                StoreError::retryable(anyhow::anyhow!(
++                    "s3 get {key} not answered within {READ_OPEN_DEADLINE:?}"
++                ))
++            })?
+             .map_err(|e| StoreError::retryable(anyhow::anyhow!("s3 get http: {e}")))
+     }
+ 
+@@ -341,6 +385,8 @@ impl ObjectStore for S3Store {
+             .head_object()
+             .bucket(&self.bucket)
+             .key(key)
++            .customize()
++            .config_override(attempt_deadline(META_DEADLINE))
+             .send()
+             .await;
+ 
+@@ -401,7 +447,12 @@ impl ObjectStore for S3Store {
+             builder = builder.content_type(ct);
+         }
+ 
+-        let result = builder.send().await;
++        let deadline = PUT_MIN_DEADLINE + Duration::from_secs(len / PUT_BYTES_PER_SEC);
++        let result = builder
++            .customize()
++            .config_override(attempt_deadline(deadline))
++            .send()
++            .await;
+         match result {
+             Ok(resp) => {
+                 let etag = resp.e_tag().map(|s| s.trim_matches('"').to_owned());
+@@ -447,6 +498,8 @@ impl ObjectStore for S3Store {
+             .delete_object()
+             .bucket(&self.bucket)
+             .key(key)
++            .customize()
++            .config_override(attempt_deadline(META_DEADLINE))
+             .send()
+             .await;
+ 
+@@ -516,7 +569,12 @@ impl ObjectStore for S3Store {
+                     builder = builder.continuation_token(ct);
+                 }
+ 
+-                match builder.send().await {
++                match builder
++                    .customize()
++                    .config_override(attempt_deadline(META_DEADLINE))
++                    .send()
++                    .await
++                {
+                     Ok(resp) => {
+                         let items: Vec<Result<ObjectMeta>> = resp
+                             .contents()
+@@ -565,7 +623,12 @@ impl ObjectStore for S3Store {
+             if let Some(ct) = &continuation_token {
+                 builder = builder.continuation_token(ct);
+             }
+-            let resp = builder.send().await.map_err(|e| classify_list_error(&e))?;
++            let resp = builder
++                .customize()
++                .config_override(attempt_deadline(META_DEADLINE))
++                .send()
++                .await
++                .map_err(|e| classify_list_error(&e))?;
+             out.extend(
+                 resp.common_prefixes()
+                     .iter()
+@@ -1197,4 +1260,115 @@ mod tests {
+         assert_eq!(creds.secret_access_key(), "secret");
+         assert_eq!(creds.session_token(), None);
+     }
++
++    /// A store on a server that leaves the first `silent` requests unanswered, and answers the
++    /// rest with `chunks`, `gap` apart.
++    async fn store_at(silent: usize, chunks: &'static [&'static str], gap: Duration) -> S3Store {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let port = listener.local_addr().unwrap().port();
++        tokio::spawn(async move {
++            let mut seen = 0;
++            while let Ok((mut sock, _)) = listener.accept().await {
++                seen += 1;
++                let answers = seen > silent;
++                tokio::spawn(async move {
++                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++                    let mut buf = [0u8; 8192];
++                    let _ = sock.read(&mut buf).await;
++                    if !answers {
++                        std::future::pending::<()>().await;
++                    }
++                    let len: usize = chunks.iter().map(|c| c.len()).sum();
++                    let head = format!(
++                        "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: {len}\r\n\
++                         Connection: close\r\n\r\n"
++                    );
++                    let _ = sock.write_all(head.as_bytes()).await;
++                    for chunk in chunks {
++                        tokio::time::sleep(gap).await;
++                        let _ = sock.write_all(chunk.as_bytes()).await;
++                    }
++                });
++            }
++        });
++        let conf = client_for(&format!("http://127.0.0.1:{port}"))
++            .config()
++            .to_builder()
++            .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard())
++            .build();
++        S3Store {
++            client: S3Client::from_conf(conf),
++            bucket: "b".into(),
++            http: S3Store::http_client().unwrap(),
++            multipart_threshold: u64::MAX,
++            multipart_part_size: u64::MAX,
++        }
++    }
++
++    const LISTING: &[&str] = &[
++        "<ListBucketResult><IsTruncated>false</IsTruncated><CommonPrefixes>\
++        <Prefix>repos/a/</Prefix></CommonPrefixes></ListBucketResult>",
++    ];
++
++    /// Time is paused: it jumps to the next deadline whenever every task waits.
++    async fn within_minutes<T>(call: impl Future<Output = Result<T>>) -> Result<T> {
++        tokio::time::timeout(Duration::from_mins(5), call)
++            .await
++            .expect("the call hangs")
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn a_request_without_an_answer_fails() {
++        let store = store_at(usize::MAX, &[], Duration::ZERO).await;
++        let list = within_minutes(store.list_prefixes("repos/")).await;
++        assert!(matches!(list, Err(StoreError::Retryable(_))), "{list:?}");
++        let mut keys = store.list("repos/", None);
++        let listed = within_minutes(async { keys.next().await.unwrap() }).await;
++        assert!(
++            matches!(listed, Err(StoreError::Retryable(_))),
++            "{listed:?}"
++        );
++        let head = within_minutes(store.head("k")).await;
++        assert!(matches!(head, Err(StoreError::Retryable(_))), "{head:?}");
++        let get = within_minutes(store.get("k", GetOptions::default())).await;
++        assert!(matches!(get, Err(StoreError::Retryable(_))));
++        let body = PutBody::Bytes(Bytes::from_static(b"x"));
++        let put = within_minutes(store.put("k", body, PutOptions::default())).await;
++        assert!(matches!(put, Err(StoreError::Retryable(_))), "{put:?}");
++        let delete = within_minutes(store.delete("k", None)).await;
++        assert!(
++            matches!(delete, Err(StoreError::Retryable(_))),
++            "{delete:?}"
++        );
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn an_unanswered_request_is_tried_again() {
++        let store = store_at(1, LISTING, Duration::ZERO).await;
++        let list = within_minutes(store.list_prefixes("repos/")).await;
++        assert_eq!(list.unwrap(), ["repos/a/"]);
++        let store = store_at(1, &["pack"], Duration::ZERO).await;
++        let get = within_minutes(store.get("k", GetOptions::default())).await;
++        assert!(matches!(get, Ok(GetResult::Object { .. })));
++    }
++
++    /// 50 s between chunks, over four minutes in all: longer than every deadline.
++    #[tokio::test(start_paused = true)]
++    async fn a_slow_body_is_read_to_its_end() {
++        let chunks = &["a", "b", "c", "d", "e"];
++        let store = store_at(0, chunks, Duration::from_secs(50)).await;
++        let started = tokio::time::Instant::now();
++        let get = store.get("k", GetOptions::default()).await.unwrap();
++        let (_, body) = get.bytes().await.unwrap().unwrap();
++        assert_eq!(body, "abcde");
++        assert!(started.elapsed() >= Duration::from_secs(250));
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn a_body_that_stops_fails() {
++        let store = store_at(0, &["a", "b"], Duration::from_hours(1)).await;
++        let get = store.get("k", GetOptions::default()).await.unwrap();
++        let body = within_minutes(get.bytes()).await;
++        assert!(matches!(body, Err(StoreError::Retryable(_))));
++    }
+ }
