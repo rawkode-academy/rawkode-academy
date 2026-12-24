@@ -389,7 +389,7 @@ async fn m1_ci_ledger_end_to_end() {
     test_report_validation_failures(&env).await;
     test_task_failure(&env).await;
     test_waits_for_a_machine(&env).await;
-    test_crash_during_dispatch_recovers_via_find_by_attempt(&env).await;
+    test_crash_during_dispatch_recovers_via_find_by_attempt(&env, &mut actors).await;
     test_duplicate_and_out_of_order_ref_events(&env).await;
     test_dropped_wake_cursor_reconciliation(&env).await;
     test_branches_are_compared_with_main(&env).await;
@@ -939,7 +939,10 @@ async fn test_waits_for_a_machine(env: &CiTestEnv) {
     );
 }
 
-async fn test_crash_during_dispatch_recovers_via_find_by_attempt(env: &CiTestEnv) {
+async fn test_crash_during_dispatch_recovers_via_find_by_attempt(
+    env: &CiTestEnv,
+    actors: &mut common::Actors,
+) {
     let creates_before = env.fake.create_calls().len();
     env.fake.push_script(FakeScript::AmbiguousCreate {
         inner: Box::new(FakeScript::Pass {
@@ -986,6 +989,12 @@ async fn test_crash_during_dispatch_recovers_via_find_by_attempt(env: &CiTestEnv
     assert!(mid.attempts[0].instance_id.is_none());
     assert_eq!(env.fake.create_calls().len(), creates_before + 1);
 
+    // Restart between the ambiguous create and its observation. There is
+    // no in-memory marker to tell the new ledger which machine to attach.
+    let mut registry = Registry::new();
+    register_actors(&mut registry);
+    actors.restart(registry).await;
+
     // Second reconcile MUST call `find_by_attempt`, attach the already-created instance WITHOUT
     // calling `create` a second time, observe pass, and reap it!
     env.reconcile(&env.repo_id, false).await;
@@ -1001,6 +1010,24 @@ async fn test_crash_during_dispatch_recovers_via_find_by_attempt(env: &CiTestEnv
         creates_before + 1,
         "must not duplicate create after ambiguous create"
     );
+
+    env.reconcile(&env.repo_id, false).await;
+    let events = ci_ledger_handle(&env.client, &env.repo_id, None)
+        .expect("ledger")
+        .send(tartan_forge::ReadRecentEvents {
+            before: None,
+            limit: 100,
+        })
+        .await
+        .expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == "ci.attempt.completed" && e.data["attempt_id"] == attempt_id)
+            .count(),
+        1
+    );
+    assert_eq!(env.fake.create_calls().len(), creates_before + 1);
 
     let done: CiRunDetail = env
         .get_run(&env.writer_token, &detail.run.run_id)
