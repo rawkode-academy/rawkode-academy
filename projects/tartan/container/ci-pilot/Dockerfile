@@ -174,8 +174,10 @@ COPY --from=cue-gen --chown=root:root /opt/tartan-cache/cue-gen /opt/tartan-cach
 # `hooks.onEnter.nix` runs `nix print-dev-env` on a flake inside the checkout's git tree, and Nix
 # copies that source into the store before it evaluates, which a read-only store refuses (the
 # hook exits 1). The VM and its store are thrown away after the one attempt.
+# Without `flake-registry`, resolving any name, even one that `--inputs-from` pins, first downloads
+# the global registry from channels.nixos.org, which a job can't reach, and fails.
 RUN mkdir -p /etc/nix \
-	&& printf 'experimental-features = nix-command flakes\nsandbox = false\nbuild-users-group =\n' > /etc/nix/nix.conf \
+	&& printf 'experimental-features = nix-command flakes\nsandbox = false\nbuild-users-group =\nflake-registry =\n' > /etc/nix/nix.conf \
 	&& chmod 0644 /etc/nix/nix.conf \
 	&& chown -R runner:runner /nix \
 	&& chmod -R a-w /opt/tartan-cache/npm /opt/tartan-cache/cue-gen
