@@ -30,14 +30,15 @@ ci: pipelines: check: {
 
 // The same for the identities that infrastructure plans and applies use. Those
 // read real credentials, so these only sign in and read nothing.
+// Tartan lists only pipelines with lowercase names.
 ci: pipelines: {
-	checkApply: {
+	"check-apply": {
 		providers: ["tartan"]
 		environment: "infrastructure"
 		when: manual: true
 		tasks: [_t.signIn]
 	}
-	checkPlan: {
+	"check-plan": {
 		providers: ["tartan"]
 		environment: "infrastructure-plan"
 		when: manual: true
