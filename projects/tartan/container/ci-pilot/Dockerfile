@@ -176,8 +176,10 @@ COPY --from=cue-gen --chown=root:root /opt/tartan-cache/cue-gen /opt/tartan-cach
 # hook exits 1). The VM and its store are thrown away after the one attempt.
 # Without `flake-registry`, resolving any name, even one that `--inputs-from` pins, first downloads
 # the global registry from channels.nixos.org, which a job can't reach, and fails.
-RUN mkdir -p /etc/nix \
-	&& printf 'experimental-features = nix-command flakes\nsandbox = false\nbuild-users-group =\nflake-registry =\n' > /etc/nix/nix.conf \
+# `build-dir` keeps builds on the machine's disk. Nix would use /tmp, which is a 4 GB tmpfs on a
+# Namespace machine: a larger build fills it, or takes the memory the compilers need.
+RUN mkdir -p /etc/nix /nix/var/nix/builds \
+	&& printf 'experimental-features = nix-command flakes\nsandbox = false\nbuild-users-group =\nflake-registry =\nbuild-dir = /nix/var/nix/builds\n' > /etc/nix/nix.conf \
 	&& chmod 0644 /etc/nix/nix.conf \
 	&& chown -R runner:runner /nix \
 	&& chmod -R a-w /opt/tartan-cache/npm /opt/tartan-cache/cue-gen
@@ -187,7 +189,8 @@ ENV PATH="/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin" \
 	SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
 
 # Verify the runner (UID 1000) can use the pre-baked store, writing to it included.
-RUN su -s /bin/bash runner -c 'nix --version && nix store add-file /etc/nix/nix.conf >/dev/null'
+RUN su -s /bin/bash runner -c 'nix --version && nix store add-file /etc/nix/nix.conf >/dev/null \
+	&& test "$(nix config show build-dir)" = /nix/var/nix/builds && test -w /nix/var/nix/builds'
 
 # Container PID 1 starts in `--standby` mode so `CommandService/RunCommandSync` invokes the actual
 # attempt (`tartan-attempt-bootstrap --spec-b64 ...`) strictly once; bootstrap runs as UID 0 to

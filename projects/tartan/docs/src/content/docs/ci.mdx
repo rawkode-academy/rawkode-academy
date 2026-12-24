@@ -43,6 +43,8 @@ When the runner backend has no machine to give, such as when other work has used
 
 When a build machine stops halfway, the run shows the reason the runner backend gives, such as a container that ran out of memory and its exit code.
 
+On a Namespace machine `/tmp` is a 4 GB tmpfs, so files there use up the memory of the build. The checkout and the Nix store are on the machine's disk, and the runner image has Nix build there too (`build-dir` in `/etc/nix/nix.conf`). A task that writes a lot keeps it in the checkout.
+
 ## HTTP API
 
 Repository routes live under `/-/api/tree/<repo>/-/ci/` and inherit repository token scoping:
