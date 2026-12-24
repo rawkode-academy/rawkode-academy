@@ -45,7 +45,7 @@ Plakar 1.1.8 and its S3 integration 1.1.2 were built from source and tried on 24
 | Kubernetes volumes | The version found is a beta, and its preferred way needs volume snapshots, which `local-path` doesn't have. Not used |
 | etcd | The version found (1.1.0-beta.4) can't sign in with a certificate, which Talos's etcd needs. Not used |
 
-**The lock covers each piece from when it was written.** A new backup points at pieces that are already there, and those can be older than 30 days. So the jobs' key must also be unable to delete old versions of an object, which needs a rule on the bucket. How Scaleway names that right isn't confirmed. Task 1.1 settles it before the first real backup.
+**The lock covers each piece from when it was written.** A new backup points at pieces that are already there, and those can be older than 30 days. So a rule on the bucket also forbids the jobs' key to delete old versions of an object. What it deletes is only hidden, and stays for another 31 days. Task 1.1 tries it before the first real backup.
 
 **Not confirmed:** Plakar with the real R2 and Scaleway, Scaleway's object lock in Amsterdam, the size of Tartan's bucket and the time and memory a copy of it needs (a 60 MB copy took up to 500 MB), and whether Tartan starts from a copy of its whole bucket. Tasks 1.1 to 1.4 answer these before anything depends on them. Plakar's website couldn't be opened from here, so this rests on its source, the manual in it and search results.
 
