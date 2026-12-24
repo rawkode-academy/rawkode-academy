@@ -3,9 +3,10 @@
 Proves what the retention task controls: the 180 and 7 day cutoffs, that a row
 exactly at the cutoff survives, that a table with nothing expired is left
 alone, and that appends and reads continue afterwards. Snapshot expiry and
-file cleanup are Cloudflare's and are checked on telemetry, not here.
+file cleanup are Cloudflare's and are checked on telemetry, not here. The other
+tests prove that no listed metric is deleted before its summary was checked.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -13,6 +14,9 @@ import pyarrow as pa
 from pyiceberg.catalog.sql import SqlCatalog
 
 import retention
+import summarise
+from summarise import LOCKED, VERIFIED
+from test_summarise import OUTCOMES, World, at, level, ok, total
 
 SCHEMA = pa.schema([
     ("event_id", pa.string()),
@@ -73,6 +77,116 @@ def verify(root: Path):
     print("PASS: the cutoff of every table, boundary row kept, idempotent, writes continue")
 
 
+# The rest is about metrics with a daily summary.
+
+FIRST = date(2026, 12, 23)
+DUE = datetime(2027, 3, 24, 3, 23, tzinfo=timezone.utc)
+UNLISTED = "tartan.outbox.retries"
+
+
+def raw(world, metric=None):
+    rows = world.catalog.load_table(summarise.RAW).scan().to_arrow().to_pylist()
+    return sorted(row["value"] for row in rows if metric in (None, row["metric"]))
+
+
+def expire(world, now=DUE):
+    return retention.run(world.catalog, now)
+
+
+def test_only_due_days_go(world):
+    world.arrive(
+        total(OUTCOMES, at(23), 1.0), total(OUTCOMES, at(23, 23, 59, 59), 2.0), total(OUTCOMES, at(24), 4.0),
+        total(UNLISTED, at(23), 8.0), total(UNLISTED, at(24), 16.0),
+        # The actor runtime's isn't wanted, so it expires as an unlisted metric does.
+        total("rivet_process_cpu_seconds_total", at(23), 32.0, service="tartan-actors"),
+    )
+    ok(world.run(at(25, 2, 23)))
+    before = world.rows()
+    # 23 December ended 89 days and 23 hours ago.
+    assert expire(world, datetime(2027, 3, 23, 23, tzinfo=timezone.utc)) == []
+    assert raw(world, OUTCOMES) == [1.0, 2.0, 4.0]
+    assert raw(world, UNLISTED) == [16.0] and raw(world, "rivet_process_cpu_seconds_total") == []
+    assert expire(world) == []
+    assert raw(world) == [4.0, 16.0]
+    assert world.states() == {FIRST: LOCKED, date(2026, 12, 24): VERIFIED}
+    assert world.rows() == before
+    # Again changes nothing.
+    assert expire(world) == [] and raw(world) == [4.0, 16.0] and world.rows() == before
+
+
+def test_a_point_that_every_run_missed(world):
+    world.arrive(total(OUTCOMES, at(23), 1.0))
+    ok(world.run(at(24, 2, 23)))
+    world.arrive(total(OUTCOMES, at(23), 10.0))
+    assert expire(world) == []
+    assert world.row(OUTCOMES)["total"] == 11.0
+    assert raw(world) == [] and world.states() == {FIRST: LOCKED}
+
+
+def test_a_held_day_stops_nothing_else(world):
+    world.catalog.create_table("telemetry.logs", schema=SCHEMA)
+    append(world.catalog, "telemetry.logs", [("old", DUE - timedelta(days=8)), ("new", DUE)])
+    # A gauge where a total is listed: it can't be summarised.
+    world.arrive(level(OUTCOMES, at(22), 1.0), total(OUTCOMES, at(23), 2.0), total(UNLISTED, at(22), 4.0))
+    (problem,) = expire(world)
+    assert "2026-12-22 is held" in problem, problem
+    assert raw(world) == [1.0]
+    assert table_ids(world.catalog, "telemetry.logs") == ["new"]
+    assert world.states()[FIRST] == LOCKED
+    # Repaired by hand: the next run finishes the day.
+    world.catalog.load_table(summarise.RAW).delete("metric == 'tartan.ci.attempt.outcomes'")
+    world.arrive(total(OUTCOMES, at(22), 1.0))
+    assert expire(world) == []
+    assert raw(world) == [] and world.row(OUTCOMES, date(2026, 12, 22))["total"] == 1.0
+
+
+def test_a_run_that_dies_after_locking(world):
+    world.arrive(total(OUTCOMES, at(23), 1.0))
+    ok(world.run(at(24, 2, 23)))
+    retention.lock(world.catalog, FIRST)
+    before = world.rows()
+    # And a point that turns up for the locked day.
+    world.arrive(total(OUTCOMES, at(23), 50.0))
+    assert expire(world) == []
+    assert raw(world) == [] and world.rows() == before
+
+
+def test_five_years(world):
+    metric = {"project": "tartan", "service": "tartan-gateway", "environment": "production"}
+    first, last = date(2026, 12, 20), date(2033, 3, 5)
+    days = [first + timedelta(days=n) for n in range((last - first).days)]
+    computed = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    daily = [
+        {**dict.fromkeys(summarise.DAILY_SCHEMA.names), **metric, "day": day, "metric": "gone.from.the.list",
+         "kind": "total", "total": 1.0, "computed_at": computed}
+        for day in days
+    ]
+    states = [{**metric, "day": day, "hours": 24, "raw_points": 1, "state": LOCKED, "computed_at": computed}
+              for day in days]
+    summarise.create_tables(world.catalog)
+    world.catalog.load_table(summarise.DAILY).append(pa.Table.from_pylist(daily, schema=summarise.DAILY_SCHEMA))
+    world.catalog.load_table(summarise.DAYS).append(pa.Table.from_pylist(states, schema=summarise.DAYS_SCHEMA))
+
+    def oldest(*today):
+        assert expire(world, datetime(*today, 3, 23, tzinfo=timezone.utc)) == []
+        kept = {name: min(row["day"] for row in world.rows(name=name)) for name in (summarise.DAILY, summarise.DAYS)}
+        assert len(set(kept.values())) == 1
+        return kept[summarise.DAILY]
+
+    assert oldest(2031, 12, 23) == date(2026, 12, 23)
+    # A leap day to run on, and one to delete.
+    assert oldest(2032, 2, 28) == date(2027, 2, 28)
+    assert oldest(2032, 2, 29) == date(2027, 3, 1)
+    assert oldest(2032, 3, 1) == date(2027, 3, 1)
+    assert oldest(2033, 2, 28) == date(2028, 2, 28)
+    assert oldest(2033, 3, 1) == date(2028, 3, 1)
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         verify(Path(directory))
+    for name, test in list(globals().items()):
+        if name.startswith("test_"):
+            with TemporaryDirectory() as directory:
+                test(World(Path(directory)))
+            print(f"PASS: {name.removeprefix('test_').replace('_', ' ')}")

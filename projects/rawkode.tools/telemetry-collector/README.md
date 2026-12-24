@@ -83,7 +83,7 @@ Rows are at least once: deduplicate on `event_id`, `log_id`, `point_id`, and
 ## Daily summaries
 
 `basin/summarise.py` runs daily (the `summaries` pipeline, 02:23 UTC) and keeps one row for each UTC
-day, metric and set of dimensions, for the metrics in `basin/listed.py`. They are meant to be kept
+day, metric and set of dimensions, for the metrics in `basin/listed.py`. They are kept
 for five years, when the raw metrics are long gone. Weeks, months and quarters are worked out from
 the days.
 
@@ -120,10 +120,14 @@ goes to Workers Logs as before; this only changes what Basin stores.
 
 `basin/retention.py` runs daily (the `retention` pipeline) and deletes errors
 older than 180 days, logs older than 7, metrics older than 90 and spans older
-than 14. The catalog's existing snapshot expiry
+than 14. Metrics in `basin/listed.py` go one observed UTC day at a time, once the whole day is more than
+90 days old. Their raw points are counted again first. If the count isn't the summary's, the day is
+computed again, and if it still isn't, the day is held: its raw points stay, everything else still
+expires, and the run fails naming the day. A day is `locked` in `metrics_days` before its raw points
+are deleted, and is never computed again. The daily tables keep five years. The catalog's existing snapshot expiry
 (7 days, from the observability collector's maintenance task) then removes the
 snapshots and unreferenced data files, so logs leave storage within about 14
-days. `basin/test_retention.py` proves the cutoffs on a disposable SQLite
+days. `basin/test_retention.py` proves the cutoffs and the checks on a disposable SQLite
 catalog; file removal is Cloudflare's and is checked after the first deploy.
 Never put an R2 lifecycle rule on this bucket.
 

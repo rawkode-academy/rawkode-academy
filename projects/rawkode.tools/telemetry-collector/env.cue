@@ -80,7 +80,8 @@ ci: pipelines: {
 		tasks: [_t.summaries]
 	}
 
-	// Deletes expired rows, as set by DAYS in basin/retention.py. Daily, plus manual.
+	// Deletes expired rows, as set by DAYS in basin/retention.py, and metrics that have a daily summary
+	// only once it has been checked. Daily, plus manual.
 	retention: {
 		providers: ["tartan"]
 		environment: "production"
@@ -153,7 +154,7 @@ tasks: {
 		hermetic: false
 		command:  "python3"
 		args: ["basin/retention.py"]
-		inputs: ["basin/retention.py"]
+		inputs: ["basin/retention.py", "basin/summarise.py", "basin/listed.py"]
 		env: BASIN_CATALOG_TOKEN: _catalogToken
 	}
 

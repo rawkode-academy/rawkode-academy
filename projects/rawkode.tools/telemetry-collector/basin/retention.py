@@ -7,45 +7,141 @@ that still reference them, and with them the data files. So logs are gone from
 queries after 7 days and from storage within about 14. Until a snapshot expires
 the old rows can still be read by time travel.
 
+Metrics with a daily summary (listed.py) go a whole day at a time, once the summary has been checked
+against the raw points again. A day that doesn't match is computed again, and held if it still
+doesn't. The summaries themselves are kept for five years.
+
 Requires: CLOUDFLARE_ACCOUNT_ID, BASIN_CATALOG_TOKEN (written to Infisical by
 infrastructure.cue).
 """
-import os
-from datetime import datetime, timedelta, timezone
+import sys
+from datetime import date, datetime, timedelta, timezone
 
-from pyiceberg.expressions import LessThan
+import pyarrow as pa
+import pyarrow.compute as pc
+from pyiceberg.expressions import And, LessThan, Not
 
-BUCKET = "rawkode-analytics"
+import summarise
+from listed import LISTED
+from summarise import BUCKET, DAILY, DAYS_SCHEMA, LOCKED, RAW, VERIFIED, commit, midnight
+from summarise import DAYS as SUMMARISED
+
 NAMESPACE = "telemetry"
 DAYS = {"errors": 180, "logs": 7, "metrics": 90, "spans": 14}
+SUMMARY_YEARS = 5
 
 
-def purge(catalog, namespace, table, days, now=None):
-    """Deletes rows received before now - days. Returns the cutoff used."""
+def purge(catalog, namespace, table, days, now=None, only=None):
+    """Deletes rows received before now - days, of those that only matches. Returns the cutoff."""
     cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=days)
-    tbl = catalog.load_table(f"{namespace}.{table}")
-    tbl.delete(LessThan("received_at", cutoff))
+    expired = LessThan("received_at", cutoff)
+    delete(catalog, f"{namespace}.{table}", expired if only is None else And(expired, only))
     return cutoff
 
 
-def main():
-    from pyiceberg.catalog.rest import RestCatalog
+def delete(catalog, name, rows):
+    commit(lambda: catalog.load_table(name).delete(rows))
 
-    account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
-    token = os.environ["BASIN_CATALOG_TOKEN"]
-    catalog = RestCatalog(
-        "telemetry",
-        uri=f"https://catalog.cloudflarestorage.com/{account}/{BUCKET}",
-        warehouse=f"{account}_{BUCKET}",
-        token=token,
+
+def old_days(catalog, now, entries=LISTED):
+    """The days over 90 days old that still have raw points of listed metrics."""
+    first_kept = (now - timedelta(days=DAYS["metrics"])).date()
+    scan = catalog.load_table(RAW).scan(
+        row_filter=And(LessThan("observed_at", midnight(first_kept)), summarise.is_listed(entries)),
+        selected_fields=("observed_at",),
     )
+    days = set()
+    for batch in scan.to_arrow_batch_reader():
+        days.update(pc.unique(pc.cast(batch["observed_at"], pa.date32())).to_pylist())
+    return sorted(days)
+
+
+def matches(catalog, day, entries=LISTED):
+    """Whether a day has a verified summary of exactly the raw points that are there now."""
+    rows = summarise.stored(catalog, SUMMARISED, [day])
+    if not rows or any(row["state"] != VERIFIED for row in rows):
+        return False
+    points = sum(1 for _ in summarise.read_points(catalog.load_table(RAW), day, entries))
+    return points == sum(row["raw_points"] for row in rows)
+
+
+def lock(catalog, day):
+    rows = summarise.stored(catalog, SUMMARISED, [day])
+    summarise.replace_days(catalog, SUMMARISED, DAYS_SCHEMA, [day], [{**row, "state": LOCKED} for row in rows])
+
+
+def expire_day(catalog, day, now, entries=LISTED):
+    """Deletes a day's raw points of listed metrics. Returns why not, if the day is held."""
+    if day in summarise.locked_days(catalog):
+        # An earlier run stopped before it deleted them, or they arrived since.
+        print(f"{day} is locked already: deleting the raw points it has")
+    else:
+        if not matches(catalog, day, entries):
+            problems = summarise.summarise(catalog, [day], now, entries)
+            if problems or not matches(catalog, day, entries):
+                return f"{day} is held: " + ("; ".join(problems) or "its summary doesn't match its raw points")
+        lock(catalog, day)
+    delete(catalog, RAW, And(summarise.on(day), summarise.is_listed(entries)))
+    return None
+
+
+def first_summary_kept(today):
+    """The oldest day whose summary is kept: the same date five years ago."""
+    try:
+        return today.replace(year=today.year - SUMMARY_YEARS)
+    except ValueError:  # 29 February
+        return date(today.year - SUMMARY_YEARS, 3, 1)
+
+
+def run(catalog, now=None, entries=LISTED):
+    """Everything that is due. One failure doesn't stop the rest. Returns what went wrong."""
+    now = now or datetime.now(timezone.utc)
+    problems = []
+
+    def attempt(what, action):
+        try:
+            print(f"{what}: {action()}")
+        except Exception as error:  # noqa: BLE001 - reported at the end
+            problems.append(f"{what}: {error!r}")
+
     for table, days in DAYS.items():
+        name = f"{NAMESPACE}.{table}"
         # A sink creates its table with the first rows.
-        if not catalog.table_exists(f"{NAMESPACE}.{table}"):
-            print(f"{NAMESPACE}.{table}: no such table yet")
+        if not catalog.table_exists(name):
+            print(f"{name}: no such table yet")
             continue
-        cutoff = purge(catalog, NAMESPACE, table, days)
-        print(f"{NAMESPACE}.{table}: deleted rows received before {cutoff.isoformat()}")
+
+        only = Not(summarise.is_listed(entries)) if name == RAW else None
+
+        def expire(table=table, days=days, only=only):
+            cutoff = purge(catalog, NAMESPACE, table, days, now, only)
+            return f"deleted rows received before {cutoff.isoformat()}"
+
+        attempt(name, expire)
+
+    if catalog.table_exists(RAW):
+        summarise.create_tables(catalog)
+        days = []
+        attempt("Days of listed metrics that are due", lambda: days.extend(old_days(catalog, now, entries)) or len(days))
+        for day in days:
+            def expire(day=day):
+                held = expire_day(catalog, day, now, entries)
+                if held:
+                    problems.append(held)
+                return "held" if held else "deleted its raw points"
+
+            attempt(f"Listed metrics of {day}", expire)
+
+        kept = first_summary_kept(now.date())
+        for name in (DAILY, SUMMARISED):
+            attempt(name, lambda name=name: delete(catalog, name, LessThan("day", kept)) or f"kept from {kept}")
+    return problems
+
+
+def main():
+    problems = run(summarise.connect())
+    if problems:
+        sys.exit("\n".join(["Not everything could be deleted:", *problems]))
 
 
 if __name__ == "__main__":
