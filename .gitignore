@@ -73,6 +73,7 @@ devenv.local.nix
 /cue.mod/gen/registry.terraform.io/infisical/infisical/
 /cue.mod/gen/registry.terraform.io/integrations/github/
 /cue.mod/gen/registry.terraform.io/netbirdio/netbird/
+/cue.mod/gen/registry.terraform.io/scaleway/scaleway/
 /cue.mod/gen/registry.terraform.io/siderolabs/talos/
 # END cuenv
 
