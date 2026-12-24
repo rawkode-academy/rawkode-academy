@@ -40,6 +40,7 @@ const GIT_HOST_TOKEN: &str = "git-test-host-token";
 const S3_ACCESS_KEY: &str = "tartantest";
 const S3_SECRET_KEY: &str = "tartantestsecret";
 const BUCKET: &str = "tartan-test";
+const WEB_PAGE: &str = "<title>the web interface</title>";
 const DEADLINE: Duration = Duration::from_secs(60);
 /// The owner's access token, minted once the identity actor runs.
 static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -122,6 +123,14 @@ async fn run(dir: &Path, program: &str, args: &[&str]) -> String {
 
 fn work_dir(dir: &Path) -> PathBuf {
     dir.join("work")
+}
+
+/// A stand-in for the built web interface: without `.git`, its pages share Git's addresses.
+fn web_dir(dir: &Path) -> PathBuf {
+    let web = dir.join("web");
+    std::fs::create_dir(&web).expect("the web's directory");
+    std::fs::write(web.join("index.html"), WEB_PAGE).expect("the web's page");
+    web
 }
 
 fn walgit_config(dir: &Path, port: u16, s3_port: u16, gateway_port: u16, roles: &str) -> PathBuf {
@@ -394,7 +403,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         webhook_secret: Arc::from(WEBHOOK_SECRET.as_bytes()),
         registry: registry.clone(),
         tree: Arc::default(),
-        web_dir: None,
+        web_dir: Some(web_dir(dir).into()),
         imports: Arc::new(tartan::import::Imports::with_github_api(base.clone())),
         ci_self_issuer: None,
         ci_job_signer: None,
@@ -437,6 +446,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     .await;
     let clone_url = repo["clone_url"].as_str().expect("clone url").to_owned();
     assert_eq!(clone_url, format!("{base}/acme/platform/api.git"));
+    let bare_url = format!("{base}/acme/platform/api");
     // People push with their Tartan token; the gateway forwards with the forge's Git host
     // token and names them, so the Git host records who pushed.
     let auth = format!("http.extraHeader=Authorization: Bearer {}", token());
@@ -1077,12 +1087,43 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         let body = listing.text().await.expect("listing");
         assert!(!body.contains("acme/platform"), "{suffix}: {body}");
     }
-    let fetch = http
-        .get(format!("{clone_url}/info/refs?service=git-upload-pack"))
-        .send()
-        .await
-        .expect("answers");
-    assert_eq!(fetch.status(), 401);
+    // Git is asked to sign in, in the same words at both addresses.
+    for service in ["git-upload-pack", "git-receive-pack"] {
+        let mut answers = Vec::new();
+        for url in [&clone_url, &bare_url] {
+            let asked = http
+                .get(format!("{url}/info/refs?service={service}"))
+                .send()
+                .await
+                .expect("answers");
+            assert_eq!(asked.status(), 401, "{url}");
+            let challenges: Vec<_> = asked
+                .headers()
+                .get_all("www-authenticate")
+                .iter()
+                .cloned()
+                .collect();
+            answers.push((challenges, asked.text().await.expect("text")));
+            let sent = http
+                .post(format!("{url}/{service}"))
+                .send()
+                .await
+                .expect("answers");
+            assert_eq!(sent.status(), 401, "{url}");
+        }
+        assert_eq!(answers[0].0.len(), 2);
+        assert_eq!(answers[0], answers[1]);
+    }
+    // What Git does not send is for the web.
+    for page in ["", "/info/refs", "/git-upload-pack"] {
+        let page = http
+            .get(format!("{bare_url}{page}"))
+            .send()
+            .await
+            .expect("answers");
+        assert_eq!(page.status(), 200);
+        assert_eq!(page.text().await.expect("text"), WEB_PAGE);
+    }
     // The person who pushed the configuration is told the forge applied it.
     let start = Instant::now();
     let inbox = loop {

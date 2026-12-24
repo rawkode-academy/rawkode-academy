@@ -27,7 +27,7 @@ pub(crate) fn route<B>(request: &axum::http::Request<B>) -> &str {
         return matched.as_str();
     }
     let path = request.uri().path();
-    if !crate::git_proxy::is_git_path(path) {
+    if !crate::git_proxy::is_git_request(request.method(), request.uri()) {
         "web"
     } else if path.ends_with("/git-receive-pack") {
         "git-receive-pack"
@@ -250,6 +250,12 @@ mod tests {
             "git-receive-pack"
         );
         assert_eq!(named("/acme/site.git/info/refs").await, "git");
+        let bare = "/acme/site/info/refs";
+        assert_eq!(
+            named(&format!("{bare}?service=git-upload-pack")).await,
+            "git"
+        );
+        assert_eq!(named(bare).await, "web");
     }
 
     #[test]

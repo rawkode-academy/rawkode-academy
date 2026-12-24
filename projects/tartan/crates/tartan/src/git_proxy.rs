@@ -1,7 +1,9 @@
 //! Git smart HTTP at a repository's path (design D3): `<path>.git/info/refs`,
 //! `<path>.git/git-upload-pack` and `<path>.git/git-receive-pack` are forwarded to the
 //! repository's location on the Git host, so clone URLs follow the tree while the Git host keeps
-//! naming repositories by two segments.
+//! naming repositories by two segments. The same works without `.git`, where the address is also
+//! that of a page: `<path>/info/refs` is Git's only with the `service` Git always names, and the
+//! other two only as a POST, which no page takes.
 //!
 //! Only those three endpoints are forwarded, so the Git host's own API (including repository
 //! creation) is never reachable through the forge. Bodies stream both ways with no timeout, so
@@ -22,7 +24,7 @@ use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use tartan_config::access::{BRANCHES_PUSH, BUILDS_TRUSTED, TAGS_PUSH};
@@ -69,21 +71,43 @@ fn endpoint(suffix: &str) -> Option<Method> {
     }
 }
 
-/// Splits `/<path>.git/<endpoint>` into the repository's path and the endpoint. Paths under
-/// `/-/` and `/v2/` belong to the forge's own routes and are never a repository.
-/// Whether `uri_path` is one of Git's smart HTTP endpoints for some repository path.
-pub(crate) fn is_git_path(uri_path: &str) -> bool {
-    parse(uri_path).is_some()
+/// Whether a request is for one of Git's smart HTTP endpoints of some repository path.
+pub(crate) fn is_git_request(method: &Method, uri: &Uri) -> bool {
+    parse(method, uri).is_some()
 }
 
-fn parse(uri_path: &str) -> Option<(NodePath, &str)> {
-    let rest = uri_path.strip_prefix('/')?;
+/// Splits `/<path>.git/<endpoint>` or `/<path>/<endpoint>` into the repository's path and the
+/// endpoint. Paths under `/-/` and `/v2/` belong to the forge's own routes and are never a
+/// repository.
+fn parse<'a>(method: &Method, uri: &'a Uri) -> Option<(NodePath, &'a str)> {
+    let rest = uri.path().strip_prefix('/')?;
     if rest.starts_with("-/") || rest.starts_with("v2/") {
         return None;
     }
-    let (path, suffix) = rest.split_once(".git/")?;
-    endpoint(suffix)?;
+    if let Some((path, suffix)) = rest.split_once(".git/") {
+        endpoint(suffix)?;
+        return Some((path.parse().ok()?, suffix));
+    }
+    // A group or repository can be named like an endpoint, so the last one in the path counts, and
+    // only a request that cannot be for a page.
+    let (path, suffix) = ["info/refs", "git-upload-pack", "git-receive-pack"]
+        .into_iter()
+        .find_map(|suffix| Some((rest.strip_suffix(suffix)?.strip_suffix('/')?, suffix)))?;
+    if endpoint(suffix).as_ref() != Some(method)
+        || (suffix == "info/refs" && !names_service(uri.query(), &["upload", "receive"]))
+    {
+        return None;
+    }
     Some((path.parse().ok()?, suffix))
+}
+
+/// Whether a query names one of `services` (`service=git-<service>-pack`).
+fn names_service(query: Option<&str>, services: &[&str]) -> bool {
+    query.unwrap_or_default().split('&').any(|pair| {
+        pair.strip_prefix("service=git-")
+            .and_then(|service| service.strip_suffix("-pack"))
+            .is_some_and(|service| services.contains(&service))
+    })
 }
 
 fn http() -> &'static reqwest::Client {
@@ -113,9 +137,7 @@ pub(crate) fn presented_secret(headers: &HeaderMap) -> Option<String> {
 
 /// Whether a request pushes: the receive-pack endpoint, or its advertisement.
 fn is_push(suffix: &str, query: Option<&str>) -> bool {
-    suffix == "git-receive-pack"
-        || (suffix == "info/refs"
-            && query.is_some_and(|q| q.split('&').any(|pair| pair == "service=git-receive-pack")))
+    suffix == "git-receive-pack" || (suffix == "info/refs" && names_service(query, &["receive"]))
 }
 
 /// A Git client must be asked for credentials with a Basic challenge. The second, Bearer challenge
@@ -283,8 +305,8 @@ pub(crate) async fn git_smart_http(
     State(state): State<GatewayState>,
     request: Request,
 ) -> Response {
-    let uri_path = request.uri().path().to_owned();
-    let Some((path, suffix)) = parse(&uri_path) else {
+    let uri = request.uri().clone();
+    let Some((path, suffix)) = parse(request.method(), &uri) else {
         return not_found();
     };
     if Some(request.method()) != endpoint(suffix).as_ref() {
@@ -440,8 +462,14 @@ pub(crate) async fn git_smart_http(
 #[cfg(test)]
 mod tests {
     use super::{is_push, parse, presented_secret};
-    use axum::http::{HeaderMap, HeaderValue, header};
+    use axum::http::{HeaderMap, HeaderValue, Method, Uri, header};
     use base64::Engine as _;
+
+    /// The repository path and endpoint that a request is for, if it is Git's.
+    fn parsed(method: Method, uri: &str) -> Option<(String, String)> {
+        let uri: Uri = uri.parse().expect("uri");
+        parse(&method, &uri).map(|(path, suffix)| (path.to_string(), suffix.to_owned()))
+    }
 
     #[test]
     fn git_credentials_are_read_from_basic_or_bearer() {
@@ -478,14 +506,63 @@ mod tests {
     }
 
     #[test]
-    fn repository_paths_and_endpoints() {
-        let (path, suffix) = parse("/acme/platform/api.git/info/refs").expect("matches");
-        assert_eq!(path.to_string(), "acme/platform/api");
-        assert_eq!(suffix, "info/refs");
-        let (path, suffix) = parse("/notes.git/git-receive-pack").expect("matches");
-        assert_eq!(path.to_string(), "notes");
-        assert_eq!(suffix, "git-receive-pack");
-        assert!(parse("/acme/api.git/git-upload-pack").is_some());
+    fn repository_paths_and_endpoints_with_and_without_git() {
+        for path in [
+            "notes",
+            "acme/platform/api",
+            // Names that look like an endpoint.
+            "acme/info/refs",
+            "info/refs",
+            "acme/git-upload-pack",
+            "git-receive-pack",
+        ] {
+            for form in [format!("/{path}"), format!("/{path}.git")] {
+                for (method, request, suffix) in [
+                    (
+                        Method::GET,
+                        "info/refs?service=git-upload-pack",
+                        "info/refs",
+                    ),
+                    (
+                        Method::GET,
+                        "info/refs?service=git-receive-pack",
+                        "info/refs",
+                    ),
+                    (Method::POST, "git-upload-pack", "git-upload-pack"),
+                    (Method::POST, "git-receive-pack", "git-receive-pack"),
+                ] {
+                    let uri = format!("{form}/{request}");
+                    assert_eq!(
+                        parsed(method, &uri),
+                        Some((path.to_owned(), suffix.to_owned())),
+                        "{uri}"
+                    );
+                }
+            }
+        }
+        // Only the web shares an address without `.git`, so with it the method is checked later.
+        assert!(parsed(Method::GET, "/acme/api.git/info/refs").is_some());
+        assert!(parsed(Method::GET, "/acme/api.git/git-upload-pack").is_some());
+    }
+
+    #[test]
+    fn pages_named_like_an_endpoint_stay_pages() {
+        for page in [
+            "/acme/info/refs",
+            "/acme/info/refs?view=code",
+            "/acme/info/refs?service=git-upload-archive",
+            "/acme/git-upload-pack",
+            "/acme/git-receive-pack?service=git-receive-pack",
+            "/info/refs?service=git-upload-pack",
+            "/acme/api/-/blob/main/info/refs?service=git-upload-pack",
+        ] {
+            assert_eq!(parsed(Method::GET, page), None, "{page}");
+        }
+        for refused in ["/git-upload-pack", "/acme/info/refs", "/acme/api"] {
+            assert_eq!(parsed(Method::POST, refused), None, "{refused}");
+        }
+        let head = parsed(Method::HEAD, "/acme/api/info/refs?service=git-upload-pack");
+        assert_eq!(head, None);
     }
 
     #[test]
@@ -501,8 +578,14 @@ mod tests {
             "/Acme/api.git/info/refs",
             "/acme%2Fapi.git/info/refs",
             "/acme/-/api.git/info/refs",
+            "/-/api/x/info/refs?service=git-upload-pack",
+            "/v2/x/info/refs?service=git-upload-pack",
+            "/Acme/api/info/refs?service=git-upload-pack",
+            "/acme%2Fapi/info/refs?service=git-upload-pack",
+            "/acme/-/api/info/refs?service=git-upload-pack",
+            "/acme//info/refs?service=git-upload-pack",
         ] {
-            assert!(parse(refused).is_none(), "{refused}");
+            assert_eq!(parsed(Method::GET, refused), None, "{refused}");
         }
     }
 

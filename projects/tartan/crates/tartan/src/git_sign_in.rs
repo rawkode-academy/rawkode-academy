@@ -219,7 +219,7 @@ async fn holder(state: &GatewayState, session: &str) -> Result<Principal, ApiErr
 pub(crate) struct Exchange<'a> {
     /// The CLI session's secret.
     pub(crate) subject: &'a str,
-    /// The repository's clone URL.
+    /// The repository's clone URL, with or without `.git`.
     pub(crate) resource: Option<&'a str>,
     /// `repo:read`, or with `repo:write`.
     pub(crate) scope: Option<&'a str>,
@@ -244,7 +244,7 @@ pub(crate) async fn exchange(
         .resource
         .and_then(|url| url.strip_prefix(origin))
         .and_then(|rest| rest.strip_prefix('/'))
-        .and_then(|rest| rest.strip_suffix(".git"))
+        .map(|rest| rest.strip_suffix(".git").unwrap_or(rest))
         .and_then(|path| path.parse::<NodePath>().ok());
     let Some(path) = path else {
         return Ok(oauth_error(

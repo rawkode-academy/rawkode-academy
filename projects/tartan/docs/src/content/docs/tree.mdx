@@ -112,7 +112,7 @@ Visitors can read groups and public repositories without signing in. [Private re
 
 ## Clone URLs
 
-A repository is cloned at its path: `<TARTAN_PUBLIC_URL>/<path>.git`, such as `https://forge.example/acme/platform/api.git`. The gateway serves Git smart HTTP there and streams each request, with its `Authorization` header, to the repository's location on the Git host. The Git host names a repository by two segments, so a new repository lives there as `tartan/<repository id>`; see [Git hosting](/git-hosting/).
+A repository is cloned at its path: `<TARTAN_PUBLIC_URL>/<path>.git`, such as `https://forge.example/acme/platform/api.git`. The address of its page, `https://forge.example/acme/platform/api`, works for `git clone`, `fetch` and `push` too, with the same access rules. The gateway serves Git smart HTTP at both and streams each request, with its `Authorization` header, to the repository's location on the Git host. The Git host names a repository by two segments, so a new repository lives there as `tartan/<repository id>`; see [Git hosting](/git-hosting/).
 
 ## Upgrading from orgs
 

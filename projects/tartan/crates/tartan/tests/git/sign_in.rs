@@ -77,6 +77,7 @@ async fn advertises(url: &str, service: &str, secret: &str) -> reqwest::Response
 pub(super) async fn sign_in(base: &str, devnet: &str, alice: &str, bob: &str) {
     let tt = tt_binary();
     let url = format!("{base}/{REPO}.git");
+    let bare = format!("{base}/{REPO}");
     let mut laptop = Machine::on_network(&tt, devnet, "git-sign-in");
     let helper = format!("credential.{base}.helper");
 
@@ -102,15 +103,18 @@ pub(super) async fn sign_in(base: &str, devnet: &str, alice: &str, bob: &str) {
     let set = works(&laptop, &["config", "--global", "--get-all", &helper]);
     assert_eq!(set.matches("git credential").count(), 1, "{set}");
 
-    // Clone, fetch and push a branch, with nothing but the sign-in.
-    works(&laptop, &["clone", "--quiet", &url, "proposals"]);
+    // Clone, fetch and push a branch, with nothing but the sign-in, at both addresses. The
+    // rest of the test keeps the one without `.git`.
+    works(&laptop, &["clone", "--quiet", &bare, "proposals"]);
     laptop.cwd = laptop.home.path().join("proposals");
     std::fs::write(laptop.cwd.join("sign-in.txt"), "one\n").expect("write");
     works(&laptop, &["add", "."]);
     works(&laptop, &["commit", "--quiet", "-m", "with the sign-in"]);
-    works(&laptop, &["push", "--quiet", "origin", "main:signed-in"]);
-    works(&laptop, &["fetch", "--quiet", "origin"]);
-    works(&laptop, &["push", "--quiet", "origin", ":signed-in"]);
+    for remote in ["origin", &url] {
+        works(&laptop, &["push", "--quiet", remote, "main:signed-in"]);
+        works(&laptop, &["fetch", "--quiet", remote]);
+        works(&laptop, &["push", "--quiet", remote, ":signed-in"]);
+    }
 
     // A protected main takes the owner's click, which can also be no.
     let push = ["push", "--quiet", "origin", "main"];
@@ -158,19 +162,20 @@ pub(super) async fn sign_in(base: &str, devnet: &str, alice: &str, bob: &str) {
     let (status, read) = git_token(base, &session, &url, "repo:read").await;
     assert_eq!((status, &read["expires_in"]), (200, &300.into()), "{read}");
     let read = read["access_token"].as_str().expect("a token");
-    assert_eq!(
-        advertises(&url, "git-upload-pack", read).await.status(),
-        200
-    );
-    assert_eq!(
-        advertises(&url, "git-receive-pack", read).await.status(),
-        403
-    );
-    let other = format!("{base}/acme/platform/api.git");
-    assert_eq!(
-        advertises(&other, "git-upload-pack", read).await.status(),
-        403
-    );
+    let (status, same) = git_token(base, &session, &bare, "repo:read").await;
+    assert_eq!(status, 200, "{same}");
+    let same = same["access_token"].as_str().expect("a token");
+    for (token, end) in [(read, ".git"), (read, ""), (same, ".git"), (same, "")] {
+        for (repo, service, status) in [
+            (REPO, "git-upload-pack", 200),
+            (REPO, "git-receive-pack", 403),
+            ("acme/platform/api", "git-upload-pack", 403),
+        ] {
+            let url = format!("{base}/{repo}{end}");
+            let answer = advertises(&url, service, token).await;
+            assert_eq!(answer.status(), status, "{url} {service}");
+        }
+    }
     let me = browser().get(format!("{base}/-/api/me")).bearer_auth(read);
     let me: Value = me
         .send()

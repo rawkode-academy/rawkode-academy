@@ -8,8 +8,8 @@
 //! - `/-/auth/…`: ATProto OAuth sign-in ([`auth`]), and `tt`'s client metadata and CLI
 //!   hand-off ([`cli_auth`]).
 //! - `/-/hooks/git-host`: ref events from the Git host, signed with the shared webhook secret.
-//! - `<path>.git/…`: Git smart HTTP for the repository at `<path>`, forwarded to its location on
-//!   the Git host ([`git_proxy`]).
+//! - `<path>.git/…`, and Git's requests at `<path>/…`: Git smart HTTP for the repository at
+//!   `<path>`, forwarded to its location on the Git host ([`git_proxy`]).
 //! - `/v2/…`: the forge's read-only CUE registry ([`registry`]), filled at startup by
 //!   [`sync::sync_modules`] from the modules the deployment configuration lists.
 //!

@@ -22,7 +22,8 @@ const forward = { target: gateway, changeOrigin: true, ws: false, xfwd: true } a
 /**
  * The gateway's paths go to the gateway; everything else stays here, where a browser navigating
  * to an app route (`/acme/api/-/issues`, `/-/design`) gets the app's page. The last entry
- * matches every request and never forwards: its `bypass` names the URL to serve instead.
+ * matches every request, and its `bypass` names the URL to serve instead; it forwards only Git's
+ * POSTs to an address without `.git`.
  */
 const proxy = {
 	...Object.fromEntries(GATEWAY_PATHS.map((pattern) => [pattern, forward])),

@@ -6,11 +6,15 @@ Git repositories are hosted by walgit in an object store; the forge turns walgit
 ## Requirements
 
 ### Requirement: Git over smart HTTP
-Clients SHALL clone, fetch and push over smart HTTP at the repository's clone URL. A person's push SHALL carry a Tartan access token or a Git token exchanged for their `tt` session, as the Basic password or a bearer; the `tt` session itself SHALL be refused. Anonymous reads are allowed only for public repositories.
+Clients SHALL clone, fetch and push over smart HTTP at the repository's clone URL, and at the same URL without `.git`, with the same access rules. A person's push SHALL carry a Tartan access token or a Git token exchanged for their `tt` session, as the Basic password or a bearer; the `tt` session itself SHALL be refused. Anonymous reads are allowed only for public repositories.
 
 #### Scenario: Round trip
 - **WHEN** a client pushes `main`, creates and deletes a branch, and clones
 - **THEN** the clone's `HEAD` is the last pushed commit
+
+#### Scenario: A page named like a Git endpoint
+- **WHEN** a browser opens the page of the repository `acme/info/refs` or `acme/git-upload-pack`
+- **THEN** the forge answers the web interface, and Git still clones each at its own address
 
 ### Requirement: Git tokens for one repository
 `POST /-/oauth/token` SHALL exchange a CLI session (RFC 8693) for a Git token bound to the repository whose clone URL is the `resource`, valid for five minutes, on a forge without MCP too. The token SHALL only read when the person may not push there, SHALL carry no administration unless its owner allowed pushes to that repository's `main`, SHALL be no credential for the forge's API, and SHALL end with the CLI session.

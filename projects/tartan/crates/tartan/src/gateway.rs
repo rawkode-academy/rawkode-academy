@@ -177,9 +177,9 @@ pub fn router(state: GatewayState) -> Router {
         .route("/readyz", get(ready))
         .route("/-/health", get(ready))
         .merge(registry)
-        // `<path>.git/…`: Git smart HTTP for the repository at `<path>` (design D3). axum cannot
-        // match a wildcard before a suffix, so the fallback matches, then serves the web
-        // interface when this gateway has one.
+        // `<path>.git/…`, and Git's requests at `<path>/…`: Git smart HTTP for the repository at
+        // `<path>` (design D3). axum cannot match a wildcard before a suffix, so the fallback
+        // matches, then serves the web interface when this gateway has one.
         .fallback(fallback)
         .layer(
             tower_http::trace::TraceLayer::new_for_http()
@@ -256,7 +256,7 @@ async fn fallback(
     request: axum::extract::Request,
 ) -> axum::response::Response {
     match &state.web_dir {
-        Some(dir) if !crate::git_proxy::is_git_path(request.uri().path()) => {
+        Some(dir) if !crate::git_proxy::is_git_request(request.method(), request.uri()) => {
             crate::web::serve(dir, request).await
         }
         _ => crate::git_proxy::git_smart_http(State(state), request).await,

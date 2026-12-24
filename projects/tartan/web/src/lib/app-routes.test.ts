@@ -12,6 +12,12 @@ describe("isGatewayPath", () => {
 		["/v2", true],
 		["/acme/api.git/info/refs?service=git-upload-pack", true],
 		["/acme/platform/api.git/git-receive-pack", true],
+		["/acme/api/info/refs?service=git-upload-pack", true],
+		["/acme/info/refs/info/refs?service=git-receive-pack", true],
+		["/acme/info/refs", false],
+		["/acme/info/refs?view=code", false],
+		["/acme/git-upload-pack", false],
+		["/acme/api/-/blob/main/info/refs", false],
 		["/-/design", false],
 		["/-/sign-in?problem=denied", false],
 		["/-/settings", false],
@@ -52,9 +58,15 @@ describe("servedUrl", () => {
 		expect(servedUrl({ url: "/acme/api/-/issues", method: "GET", headers: { accept: html } })).toBe("/");
 		expect(servedUrl({ url: "/-/design", method: "HEAD", headers: { accept: html } })).toBe("/");
 	});
+	test("Git's POSTs go to the gateway", () => {
+		for (const url of ["/acme/api/git-upload-pack", "/acme/git-receive-pack/git-receive-pack"]) {
+			expect(servedUrl({ url, method: "POST", headers: { accept: "*/*" } })).toBeUndefined();
+		}
+	});
 	test("anything else keeps its URL", () => {
 		expect(servedUrl({ url: "/acme/api/-/issues", method: "GET", headers: { accept: "*/*" } })).toBe("/acme/api/-/issues");
 		expect(servedUrl({ url: "/acme/api", method: "POST", headers: { accept: html } })).toBe("/acme/api");
+		expect(servedUrl({ url: "/acme/git-upload-pack", method: "GET", headers: { accept: html } })).toBe("/");
 		expect(servedUrl({ url: "/favicon.svg", method: "GET", headers: { accept: html } })).toBe("/favicon.svg");
 	});
 });
