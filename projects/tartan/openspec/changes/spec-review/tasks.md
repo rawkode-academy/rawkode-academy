@@ -5,7 +5,7 @@
 - [x] 1.3 Node `specReview`: the comparison with the base, reading order, phone layout, plain Markdown for what doesn't parse
 - [x] 1.4 A project's calls reach read tools of the repository's extension when the project has none
 - [x] 1.5 OpenSpec 0.3.0: the view, proposals from open pull requests instead of the first 50 branches, links both ways, a repository tab that lists projects
-- [ ] 1.6 Install OpenSpec on the monorepo
+- [x] 1.6 Install OpenSpec on the monorepo
 
 ## 2. Answer and approve
 

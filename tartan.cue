@@ -92,6 +92,12 @@ extensions: "pulls.tartan.rawkode.academy": {
 	}
 }
 
+// A pull request that touches a project's specifications opens on the specification.
+extensions: "openspec.tartan.rawkode.academy": {
+	version: "0.3.0"
+	settings: {}
+}
+
 // Monorepo-wide architecture decision records, in MADR format.
 extensions: "adr.tartan.rawkode.academy": {
 	version: "0.1.0"
