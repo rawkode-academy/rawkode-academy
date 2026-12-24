@@ -25,17 +25,18 @@ test("Warpgate is disabled without its own Worker secret", async () => {
 	}
 });
 
+test("Teleport's client is gone", async () => {
+	expect((await clients()).some((app) => app.clientId === "rawkode-cloud")).toBe(false);
+});
+
 test("existing Academy registrations are independent of the Warpgate secret", async () => {
 	const before = await clients();
 	const after = await clients(crypto.randomUUID());
-	for (const id of ["rawkode-cloud", "klustered-dev", "rawkode-academy-website", "rawkode-academy-mobile"]) {
+	for (const id of ["klustered-dev", "rawkode-academy-website", "rawkode-academy-mobile"]) {
 		const legacy = before.find((app) => app.clientId === id);
 		expect(legacy?.disabled).toBe(false);
 		expect(after.find((app) => app.clientId === id)).toEqual(legacy);
 	}
-	expect(before.find((app) => app.clientId === "rawkode-cloud")?.redirectUrls).toEqual([
-		"https://rawkode.cloud/v1/webapi/oidc/callback",
-	]);
 });
 
 test("Warpgate web and kubelogin have separate client types and redirects", async () => {
@@ -49,7 +50,7 @@ test("Warpgate web and kubelogin have separate client types and redirects", asyn
 	expect(web?.type).toBe("web");
 	expect(web?.disabled).toBe(false);
 	expect(web?.clientSecret === secret).toBe(true);
-	expect(web?.redirectUrls).toEqual(["https://access.rawkode.cloud/@warpgate/api/sso/return"]);
+	expect(web?.redirectUrls).toEqual(["https://rawkode.cloud/@warpgate/api/sso/return"]);
 });
 
 // Exercise the locked Better Auth token handler using the actual registrations.
@@ -116,13 +117,16 @@ test("Cloud D1 migrations keep the public client secretless and the web fallback
 		const migrate = async (name: string) =>
 			db.exec(await Bun.file(new URL("../../migrations/" + name, import.meta.url)).text());
 		await migrate("0000_flowery_proemial_gods.sql");
+		await migrate("0011_add_rawkode_cloud_oauth.sql");
 		for (let i = 0; i < 2; i++) {
 			await migrate("0031_add_rawkode_cloud_kubectl.sql");
 			await migrate("0032_add_rawkode_cloud_warpgate.sql");
+			await migrate("0034_warpgate_on_rawkode_cloud.sql");
 		}
 		expect(db.query("SELECT client_id, redirect_urls, type, disabled, client_secret FROM oauth_application ORDER BY client_id").values()).toEqual([
+			["rawkode-cloud", '["https://rawkode.cloud/v1/webapi/oidc/callback"]', "public", 1, "pkce-public-client-placeholder"],
 			["rawkode-cloud-kubectl", '["http://127.0.0.1:18000/"]', "public", 0, null],
-			["rawkode-cloud-warpgate", '["https://access.rawkode.cloud/@warpgate/api/sso/return"]', "web", 1, null],
+			["rawkode-cloud-warpgate", '["https://rawkode.cloud/@warpgate/api/sso/return"]', "web", 1, null],
 		]);
 	} finally {
 		db.close();

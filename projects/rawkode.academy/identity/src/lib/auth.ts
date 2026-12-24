@@ -341,7 +341,7 @@ export const createAuth = async (env: AuthEnv) => {
 						name: "Rawkode Cloud Warpgate",
 						type: "web",
 						clientSecret: env.RAWKODE_CLOUD_WARPGATE_SECRET,
-						redirectUrls: ["https://access.rawkode.cloud/@warpgate/api/sso/return"],
+						redirectUrls: ["https://rawkode.cloud/@warpgate/api/sso/return"],
 						disabled: !env.RAWKODE_CLOUD_WARPGATE_SECRET?.trim(),
 						skipConsent: true,
 						metadata: null,
@@ -352,20 +352,6 @@ export const createAuth = async (env: AuthEnv) => {
 						name: "Rawkode Cloud kubectl",
 						type: "public",
 						redirectUrls: ["http://127.0.0.1:18000/"],
-						disabled: false,
-						skipConsent: true,
-						metadata: null,
-					},
-					{
-						clientId: "rawkode-cloud",
-						name: "Rawkode Cloud",
-						type: "public",
-						// Workaround for https://github.com/better-auth/better-auth/issues/6651
-						// Better Auth incorrectly requires a secret for ID token signing even for public clients
-						clientSecret: "pkce-public-client-placeholder",
-						redirectUrls: [
-							"https://rawkode.cloud/v1/webapi/oidc/callback",
-						],
 						disabled: false,
 						skipConsent: true,
 						metadata: null,

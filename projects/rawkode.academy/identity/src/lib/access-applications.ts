@@ -87,6 +87,25 @@ export const ACCESS_APPLICATIONS: AccessApplication[] = [
 			},
 		],
 	},
+	{
+		// Warpgate reads a person's roles from `groups` at every sign-in. What each one
+		// allows is in projects/rawkode.cloud/gitops/config/warpgate.
+		clientId: "rawkode-cloud-warpgate",
+		name: "Warpgate",
+		description: "rawkode.cloud, the way in to the private apps on Rawkode Cloud",
+		roles: [
+			{
+				key: "admin",
+				label: "Warpgate admin",
+				description: "May manage Warpgate and open every private app.",
+			},
+			{
+				key: "operator",
+				label: "Operator",
+				description: "May open the private apps.",
+			},
+		],
+	},
 ];
 
 export const ROLE_KEYS = Object.freeze({
