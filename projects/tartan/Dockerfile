@@ -63,7 +63,9 @@ WORKDIR /src
 
 FROM chef AS planner
 COPY . .
-RUN cargo chef prepare --recipe-path recipe.json
+# The recipe lists each crate's test files as targets. Without them, a new test file doesn't change
+# it, so the compiled dependencies stay cached.
+RUN rm -rf crates/*/tests && cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS tartan
 ENV CARGO_PROFILE_RELEASE_DEBUG=0 \
