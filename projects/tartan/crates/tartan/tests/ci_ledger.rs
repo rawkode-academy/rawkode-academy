@@ -2654,45 +2654,206 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv) {
     );
 }
 
-/// Records output for `attempt` from batch `seq` on until `most` batches are recorded or the
-/// ledger refuses one. Answers the next batch and whether it was refused.
+const BATCH_BYTES: usize = 30_000;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    Full,
+    // Rivet 3.0.6 can redact SQLite's cause. A repeatable refusal near
+    // capacity is useful evidence for recovery, but is not a SQLITE_FULL code.
+    OpaqueSqlite,
+}
+
+fn classify_refusal(seq: i64, errors: &[String]) -> Result<Refusal> {
+    anyhow::ensure!(
+        errors.len() >= 3,
+        "incomplete write retries at {seq}: {errors:?}"
+    );
+    if errors
+        .iter()
+        .all(|e| e.contains("SQLITE_FULL") || e.contains("database or disk is full"))
+    {
+        return Ok(Refusal::Full);
+    }
+    let bytes = seq.saturating_sub(1).saturating_mul(BATCH_BYTES as i64);
+    if bytes >= 240 * 1024 * 1024
+        && errors
+            .iter()
+            .all(|e| e.contains("sqlite/remote_execution_failed"))
+    {
+        return Ok(Refusal::OpaqueSqlite);
+    }
+    anyhow::bail!("ambiguous write failure at batch {seq} after {bytes} payload bytes: {errors:?}")
+}
+
+/// Keep the sequence fixed across retries. An accepted retry advances to the
+/// next batch. Only repeated storage failures can end the fill phase.
 async fn print_output(
     env: &CiTestEnv,
+    run: &str,
     attempt: &str,
     secret: &str,
-    seq: i64,
     most: i64,
-) -> (i64, bool) {
-    let ledger = ci_ledger_handle(&env.client, &env.repo_id, None).expect("ledger handle");
-    // Not a line of a task's output, which each attempt may only print so much of.
-    let event = json!({ "category": { "type": "Ci" }, "pad": "x".repeat(30_000) });
-    for seq in seq..seq + most {
-        let recorded = ledger
-            .send(tartan_forge::RecordRunnerEvents {
-                attempt_id: attempt.to_owned(),
-                secret: secret.to_owned(),
-                seq,
-                events: vec![event.clone()],
-            })
-            .await;
-        match recorded {
-            Ok(recorded) => assert!(recorded, "the attempt runs"),
-            Err(_) => return (seq, true),
+) -> Result<Option<(i64, Refusal)>> {
+    let ledger = ci_ledger_handle(&env.client, &env.repo_id, None)?;
+    let event = json!({ "category": { "type": "Ci" }, "pad": "x".repeat(BATCH_BYTES) });
+    for seq in 1..=most {
+        let mut errors = Vec::new();
+        loop {
+            let recorded = ledger
+                .send(tartan_forge::RecordRunnerEvents {
+                    attempt_id: attempt.to_owned(),
+                    secret: secret.to_owned(),
+                    seq,
+                    events: vec![event.clone()],
+                })
+                .await;
+            match recorded {
+                Ok(true) => break,
+                Ok(false) => {
+                    let detail = ledger
+                        .send(tartan_forge::GetCiRun {
+                            run_id: run.to_owned(),
+                        })
+                        .await?;
+                    let state = detail.map(|d| d.run.state);
+                    anyhow::bail!(
+                        "attempt {attempt} rejected batch {seq}, run state {state:?}, previous errors {errors:?}"
+                    );
+                }
+                Err(error) => {
+                    errors.push(format!("{error:#}"));
+                    if errors.len() == 3 {
+                        let refusal = classify_refusal(seq, &errors)?;
+                        eprintln!("write refused at batch {seq} ({refusal:?}), causes {errors:?}");
+                        return Ok(Some((seq, refusal)));
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }
         }
     }
-    (seq + most, false)
+    Ok(None)
+}
+
+/// Archive objects are immutable and named by zero-padded sequence ranges.
+/// Keep that ordering even when the store returns an earlier object later.
+async fn archived_prefix(
+    store: &dyn object_store::ObjectStore,
+    repo: &str,
+    attempt: &str,
+    minimum: usize,
+    budget: Duration,
+) -> Result<usize> {
+    let archive = object_store::path::Path::from(format!("ci-ledger-archive/{repo}/events"));
+    let mut parts = std::collections::BTreeMap::new();
+    let mut count = 0;
+    let mut prefix = 0;
+    let wait = async {
+        loop {
+            let listed =
+                futures_util::TryStreamExt::try_collect::<Vec<_>>(store.list(Some(&archive)))
+                    .await?;
+            for object in listed {
+                let path = object.location;
+                if parts.contains_key(&path) {
+                    continue;
+                }
+                let body = store.get(&path).await?.bytes().await?;
+                let mut sequences = Vec::new();
+                for line in std::str::from_utf8(&body)?.lines() {
+                    let row: Value = serde_json::from_str(line)?;
+                    let data: Value = serde_json::from_str(
+                        row["data"]
+                            .as_str()
+                            .ok_or_else(|| anyhow::anyhow!("invalid archive row in {path}"))?,
+                    )?;
+                    if data["attempt_id"] == attempt {
+                        sequences.push(
+                            data["seq"]
+                                .as_i64()
+                                .ok_or_else(|| anyhow::anyhow!("invalid sequence in {path}"))?,
+                        );
+                    }
+                }
+                count += sequences.len();
+                parts.insert(path, sequences);
+            }
+            prefix = parts
+                .values()
+                .flatten()
+                .zip(1_i64..)
+                .take_while(|(actual, expected)| **actual == *expected)
+                .count();
+            if prefix >= minimum && prefix == count {
+                return Ok::<_, anyhow::Error>(prefix);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    tokio::time::timeout(budget, wait).await.map_err(|_| anyhow::anyhow!(
+        "archive for {attempt} did not reach {minimum} contiguous batches in {budget:?}, saw {count} in {} objects, contiguous prefix {prefix}", parts.len()
+    ))?
+}
+
+#[test]
+fn transport_errors_and_early_sql_errors_do_not_prove_capacity() {
+    let errors = |message: &str| vec![message.to_owned(); 3];
+    assert!(classify_refusal(8600, &errors("transport closed")).is_err());
+    let opaque = errors("sqlite/remote_execution_failed");
+    assert!(classify_refusal(2, &opaque).is_err());
+    assert!(classify_refusal(8600, &opaque[..1]).is_err());
+    assert_eq!(
+        classify_refusal(8600, &opaque).expect("repeatable"),
+        Refusal::OpaqueSqlite
+    );
+    assert_eq!(
+        classify_refusal(8600, &errors("SQLITE_FULL")).expect("full"),
+        Refusal::Full
+    );
+}
+
+#[tokio::test]
+async fn archive_progress_waits_for_missing_ranges_and_times_out_on_a_gap() -> Result<()> {
+    let store = object_store::memory::InMemory::new();
+    let put = async |seq: i64| -> Result<()> {
+        let path =
+            object_store::path::Path::from(format!("ci-ledger-archive/repo/events/{seq:012}"));
+        let row = json!({"data":json!({"attempt_id":"a","seq":seq}).to_string()});
+        store.put(&path, row.to_string().into()).await?;
+        Ok(())
+    };
+    put(2).await?;
+    let incomplete = archived_prefix(&store, "repo", "a", 1, Duration::from_millis(50)).await;
+    assert!(
+        incomplete
+            .expect_err("gap")
+            .to_string()
+            .contains("contiguous prefix 0")
+    );
+    let delayed = async {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        put(1).await
+    };
+    let (seen, ()) = tokio::try_join!(
+        archived_prefix(&store, "repo", "a", 2, Duration::from_secs(5)),
+        delayed
+    )?;
+    assert_eq!(seen, 2);
+    Ok(())
 }
 
 /// The engine refuses writes that would make a database larger than 256 MiB. A ledger that got
 /// there can record nothing and end no attempt, until it deletes the output of old builds.
 async fn test_a_full_ledger_makes_room_for_itself(env: &CiTestEnv, actors: &mut common::Actors) {
-    let start = async |branch: &str| {
+    let start = async |branch: &str, deadline_secs: u64| {
         env.fake.push_script(FakeScript::Hanging);
         let created: CiRunDetail = env
             .dispatch_manual(
                 &env.writer_token,
                 json!({
                     "project": "web",
+                    "deadline_secs": deadline_secs,
                     "pipeline": "ci",
                     "ref_name": format!("refs/heads/{branch}"),
                     "head_sha": SHA_A,
@@ -2715,11 +2876,16 @@ async fn test_a_full_ledger_makes_room_for_itself(env: &CiTestEnv, actors: &mut 
         (created.run.run_id, attempt, secret)
     };
 
-    let (run, attempt, secret) = start("full").await;
-    let (seq, refused) = print_output(env, &attempt, &secret, 1, 12_000).await;
-    assert!(refused, "256 MiB are full after {seq} batches");
-    let (_, refused) = print_output(env, &attempt, &secret, seq, 1).await;
-    assert!(refused, "the ledger stays full");
+    let (run, attempt, secret) = start("full", 3_600).await;
+    let (seq, refusal) = print_output(env, &run, &attempt, &secret, 12_000)
+        .await
+        .expect("fill the ledger")
+        .expect("expected a persistent storage refusal");
+    if refusal == Refusal::OpaqueSqlite {
+        eprintln!(
+            "Rivet redacted the SQLite cause at batch {seq}. Checking recovery from sustained storage pressure."
+        );
+    }
 
     env.clock.advance(Duration::from_secs(2 * 60 * 60));
     // Nobody asks for anything but the run: a release restarts the ledger, and the rest it does
@@ -2743,45 +2909,29 @@ async fn test_a_full_ledger_makes_room_for_itself(env: &CiTestEnv, actors: &mut 
     }
     assert_eq!(state, "timed_out", "the attempt it could not end has ended");
 
-    // What it deleted is stored: every row, in order, as it was.
-    let archive =
-        object_store::path::Path::from(format!("ci-ledger-archive/{}/events", env.repo_id));
-    let mut stored: Vec<_> =
-        futures_util::TryStreamExt::try_collect::<Vec<_>>(env.objects.list(Some(&archive)))
-            .await
-            .expect("lists")
-            .into_iter()
-            .map(|object| object.location)
-            .collect();
-    stored.sort();
-    let mut batches = Vec::new();
-    for path in &stored {
-        let body = env
-            .objects
-            .get(path)
-            .await
-            .expect("reads")
-            .bytes()
-            .await
-            .expect("reads");
-        for line in std::str::from_utf8(&body).expect("text").lines() {
-            let row: Value = serde_json::from_str(line).expect("a row");
-            let data: Value =
-                serde_json::from_str(row["data"].as_str().expect("text")).expect("json");
-            if data["attempt_id"] == attempt {
-                batches.push(data["seq"].as_i64().expect("a number"));
-            }
-        }
-    }
-    assert!(batches.len() > 4000, "{} batches", batches.len());
+    // A terminal state can become visible long before archiving is done.
+    let archived = archived_prefix(
+        env.objects.as_ref(),
+        &env.repo_id,
+        &attempt,
+        4001,
+        Duration::from_secs(180),
+    )
+    .await
+    .expect("archive progress");
     assert!(
-        batches.windows(2).all(|pair| pair[1] == pair[0] + 1),
-        "none is missing"
+        archived < seq as usize,
+        "archive includes an unaccepted batch"
     );
+    eprintln!("archived {archived} contiguous batches before admitting the next run");
 
-    let (run, attempt, secret) = start("room").await;
-    let (_, refused) = print_output(env, &attempt, &secret, 1, 500).await;
-    assert!(!refused, "there is room again");
+    let (run, attempt, secret) = start("room", 300).await;
+    assert_eq!(
+        print_output(env, &run, &attempt, &secret, 500)
+            .await
+            .expect("verify free space"),
+        None
+    );
     env.clock.advance(Duration::from_secs(10 * 60));
     env.reconcile(&env.repo_id, false).await;
     let detail: CiRunDetail = env
