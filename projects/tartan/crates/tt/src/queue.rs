@@ -229,7 +229,7 @@ impl LockedQueue<'_> {
             reader.seek(SeekFrom::End(-1))?;
             let mut last = [0];
             reader.read_exact(&mut last)?;
-            if last != [b'\n'] {
+            if last[0] != b'\n' {
                 line.push(b'\n');
                 eprintln!("tt: separating an unterminated record in the signing queue");
             }
