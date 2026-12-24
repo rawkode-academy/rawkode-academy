@@ -1,5 +1,5 @@
 {
-  "$schema": "https://unpkg.com/knip@latest/schema.json",
+  "$schema": "https://unpkg.com/knip@6/schema.json",
   "workspaces": {
     ".": {
       "entry": [
@@ -7,16 +7,15 @@
         "knip.json",
         "flake.nix",
         "flakes/*/flake.nix",
-        "env.cue",
-        "tsconfig.json"
+        "env.cue"
       ],
-      "ignore": ["content/examples/**"]
+      "ignore": [
+        "content/examples/**"
+      ]
     },
     "projects/rawkode.academy/website": {
       "entry": [
-        "astro.config.mts",
         "scripts/*.ts",
-        ".storybook/main.ts",
         "src/live.config.ts",
         "src/lib/live-content/render/shiki-*.ts"
       ],
@@ -24,8 +23,13 @@
         "src/webcontainer-demos/**"
       ],
       "playwright": {
-        "config": ["visual/playwright.config.ts"],
-        "entry": ["visual/**/*.visual.ts", "visual/serve.ts"]
+        "config": [
+          "visual/playwright.config.ts"
+        ],
+        "entry": [
+          "visual/**/*.visual.ts",
+          "visual/serve.ts"
+        ]
       }
     },
     "projects/rawkode.academy/platform/*": {
@@ -34,9 +38,6 @@
         "rpc/*.ts",
         "data-model/schema.ts",
         "read-model/**/*.ts"
-      ],
-      "ignore": [
-        ".projen/**"
       ]
     },
     "projects/rawkode.arcade": {
@@ -49,9 +50,8 @@
   "graphql-codegen": true,
   "typescript": true,
   "ignore": [
-    "**/dist/**",
-    "**/.astro/**",
-    "**/node_modules/**",
-    "**/*.generated.*"
+    ".claude/**",
+    ".github/skills/**",
+    "extensions/**"
   ]
 }
