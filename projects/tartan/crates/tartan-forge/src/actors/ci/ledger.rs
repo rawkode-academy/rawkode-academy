@@ -1164,6 +1164,11 @@ impl ActiveAttemptRow {
     fn is_declared(&self) -> bool {
         self.trigger_kind == "push" || self.origin.is_some()
     }
+
+    /// Whether a push to main started it.
+    fn is_main_push(&self) -> bool {
+        self.trigger_kind == "push" && self.ref_name == CONFIG_BRANCH
+    }
 }
 
 /// What an attempt starts with, from the extensions that decide about its environment. Empty for
@@ -3084,7 +3089,7 @@ impl CiLedger {
         };
 
         let queued = attempts.len();
-        for (place, attempt) in attempts.into_iter().enumerate() {
+        for (place, mut attempt) in attempts.into_iter().enumerate() {
             if attempt.is_declared()
                 && let Some(native) = &native
                 && !native
@@ -3135,6 +3140,12 @@ impl CiLedger {
                     continue;
                 }
             };
+            if let Some(environment) = &clearance.environment
+                && attempt.is_main_push()
+            {
+                (attempt.base_sha, attempt.no_base_reason) =
+                    self.deployed_base(ctx, &attempt, environment).await?;
+            }
             // Before the slot, so that nothing is held while the repository can't answer.
             let Some(mut req) = self.build_create_request(ctx, &attempt).await else {
                 break;
@@ -3288,6 +3299,45 @@ impl CiLedger {
                 Cleared::Waits(format!("{environment} could not be checked"))
             }
         })
+    }
+
+    /// What a push to main is compared with in `environment`: its `base_sha`, or its
+    /// `no_base_reason`. Chosen when the attempt may start, since the last commit that passed when
+    /// it was pushed need not be what is deployed: another deploy may have been running then, or
+    /// have stopped halfway. Reverting that one would look like nothing to do.
+    async fn deployed_base(
+        &self,
+        ctx: &Ctx<Self>,
+        attempt: &ActiveAttemptRow,
+        environment: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let everything = |reason: &str| Ok((None, Some(reason.to_owned())));
+        if attempt.attempt_number > 1 {
+            // Whoever runs a deploy again wants it deployed, also when it is what is live.
+            return everything("run_again");
+        }
+        let last = ctx
+            .sql()
+            .query(
+                "SELECT a.state, r.ref_name, r.head_sha
+                 FROM ci_attempts a JOIN ci_runs r ON r.run_id = a.run_id
+                 WHERE a.environment = ? AND r.project_name = ? AND r.pipeline_name = ?
+                   AND a.dispatched_at_ms IS NOT NULL AND a.state != 'passed_no_work'
+                 ORDER BY a.dispatched_at_ms DESC, a.attempt_id DESC LIMIT 1",
+                Some(vec![
+                    param_text(environment),
+                    param_text(attempt.project_name.as_str()),
+                    param_text(attempt.pipeline_name.as_str()),
+                ]),
+            )
+            .await?;
+        let Some(row) = last.rows.first() else {
+            return everything("never_deployed");
+        };
+        if text(row, 0)? != "passed" || text(row, 1)? != CONFIG_BRANCH {
+            return everything("last_deploy_unclear");
+        }
+        Ok((Some(text(row, 2)?), None))
     }
 
     /// The attempts that started in `environment` and have not ended.
@@ -3608,10 +3658,13 @@ impl CiLedger {
                     .transpose()?;
 
                 tx.execute(
-                    "UPDATE ci_runs SET state = 'dispatching', updated_at_ms = ?
+                    "UPDATE ci_runs SET state = 'dispatching', updated_at_ms = ?,
+                             base_sha = ?, no_base_reason = ?
                          WHERE run_id = ? AND latest_attempt = ?",
                     Some(vec![
                         param_integer(now),
+                        param_optional_text(attempt.base_sha.clone()),
+                        param_optional_text(attempt.no_base_reason.clone()),
                         param_text(attempt.run_id.as_str()),
                         param_integer(i64::from(attempt.attempt_number)),
                     ]),

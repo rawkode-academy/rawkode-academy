@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use tartan_forge::ci::registry::identity_secret;
 use tartan_forge::ci::{CreateInstanceRequest, FakeRunnerBackend, FakeScript};
 use tartan_forge::{
-    CiAttemptView, GetCiRun, IdentifyAttempt, IdentifyAttemptReply, ListCiRuns, ReconcileCi,
-    RerunCiRun, ci_ledger_handle,
+    CancelCiRun, CiAttemptView, GetCiRun, IdentifyAttempt, IdentifyAttemptReply, ListCiRuns,
+    ReconcileCi, RerunCiRun, ci_ledger_handle,
 };
 
 const EXTENSION: &str = "environments.tartan.rawkode.academy";
@@ -176,6 +176,26 @@ impl World {
         )
     }
 
+    /// Pushes to main and waits until its deploy runs.
+    async fn deploys(&self) -> (String, CiAttemptView) {
+        let sha = self.push(Some(RULES)).await;
+        let running = self.until_state("deploy", &sha, "running").await;
+        (sha, running)
+    }
+
+    /// Ends an attempt that runs, as `script` says.
+    fn end(&self, attempt: &CiAttemptView, script: FakeScript) {
+        assert!(self.runner.complete_attempt(&attempt.attempt_id, script));
+    }
+
+    /// What a started attempt is compared with: a commit, or why with none.
+    fn compared(&self, attempt: &CiAttemptView) -> Result<String, String> {
+        let request = self.request(attempt);
+        request
+            .base_sha
+            .ok_or_else(|| request.no_base_reason.expect("a reason"))
+    }
+
     /// The Environments `list` tool, once `done` holds: the extension hears of runs a little later.
     async fn listed(&self, done: impl Fn(&Value) -> bool) -> Value {
         let route = format!("/-/api/tree/{REPO}/-/extensions/{EXTENSION}/tools/list");
@@ -210,6 +230,7 @@ async fn a_run_starts_in_an_environment_only_when_it_may() {
     let repo = forge
         .ok("/-/api/tree/acme", json!({"kind": "repo", "slug": "mono"}))
         .await;
+    let everything = |reason: &str| Err(reason.to_owned());
     let world = World {
         repo_id: repo["id"].as_str().expect("id").to_owned(),
         runner,
@@ -247,6 +268,7 @@ async fn a_run_starts_in_an_environment_only_when_it_may() {
         world.identified_in(&running).await.as_deref(),
         Some("production")
     );
+    assert_eq!(world.compared(&running), everything("never_deployed"));
 
     // The next one waits for it, and a branch that the rules leave out never starts.
     let next = world.push(Some(RULES)).await;
@@ -279,6 +301,9 @@ async fn a_run_starts_in_an_environment_only_when_it_may() {
     world.pass(&running);
     let second = world.until_state("deploy", &next, "running").await;
     assert_eq!(second.attempt_id, waits.attempt_id);
+    // It is compared with the deploy it waited for, which had not passed when it was pushed. A
+    // commit that reverts that deploy would find nothing to do otherwise.
+    assert_eq!(world.compared(&second), Ok(ruled.clone()));
     world.pass(&second);
     world.until_state("deploy", &next, "passed").await;
     let listed = world
@@ -303,6 +328,7 @@ async fn a_run_starts_in_an_environment_only_when_it_may() {
     let again = world.until_state("deploy", &ruled, "running").await;
     assert_eq!(again.attempt_number, 2);
     assert_eq!(world.request(&again).head_sha, ruled);
+    assert_eq!(world.compared(&again), everything("run_again"));
     world.pass(&again);
     world.until_state("deploy", &ruled, "passed").await;
     world
@@ -362,7 +388,60 @@ async fn a_run_starts_in_an_environment_only_when_it_may() {
         ended.failure_reason.as_deref(),
         Some("rejected for guarded")
     );
-    world.pass(&world.until_state("deploy", &rejected, "running").await);
+    // The push after an earlier commit was deployed again is compared with that commit.
+    let running = world.until_state("deploy", &rejected, "running").await;
+    assert_eq!(world.compared(&running), Ok(ruled));
+    world.pass(&running);
     world.until_state("deploy", &rejected, "passed").await;
+
+    // Pushes that change nothing in the project are each compared with the last real deploy, so
+    // cuenv finds nothing to do.
+    let mut idle = Vec::new();
+    for _ in 0..2 {
+        let (sha, running) = world.deploys().await;
+        assert_eq!(world.compared(&running), Ok(rejected.clone()));
+        world.end(&running, FakeScript::PassedNoWork);
+        world.until_state("deploy", &sha, "passed_no_work").await;
+        idle.push((sha, running.run_id));
+    }
+
+    // Running one of them again deploys it.
+    let (sha, run_id) = idle.pop().expect("two");
+    ledger
+        .send(RerunCiRun {
+            run_id,
+            requested_by: owner.clone(),
+        })
+        .await
+        .expect("runs again");
+    let again = world.until_state("deploy", &sha, "running").await;
+    assert_eq!(world.compared(&again), everything("run_again"));
+    world.pass(&again);
+    world.until_state("deploy", &sha, "passed").await;
+
+    // Nobody knows what a deploy that failed or was cancelled left behind.
+    let (failed, running) = world.deploys().await;
+    assert_eq!(world.compared(&running), Ok(sha));
+    let failure = FakeScript::TaskFailure {
+        exit_code: 1,
+        report_bytes: None,
+    };
+    world.end(&running, failure);
+    world.until_state("deploy", &failed, "failed").await;
+    let (cancelled, running) = world.deploys().await;
+    assert_eq!(world.compared(&running), everything("last_deploy_unclear"));
+    ledger
+        .send(CancelCiRun {
+            run_id: running.run_id.clone(),
+            requested_by: owner,
+            reason: None,
+        })
+        .await
+        .expect("cancels");
+    world.until_state("deploy", &cancelled, "cancelled").await;
+    let (last, running) = world.deploys().await;
+    assert_eq!(world.compared(&running), everything("last_deploy_unclear"));
+    world.pass(&running);
+    world.until_state("deploy", &last, "passed").await;
     world.forge.stop().await;
 }

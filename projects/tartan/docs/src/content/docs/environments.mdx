@@ -53,6 +53,20 @@ A newer push to the same branch replaces a run that still waits, unless a person
 
 Without this extension, or while it can't answer, a pipeline that names an environment waits. It never starts by default. A dispatch through the [HTTP API](/ci/#http-api) can't use an environment, because it names its own ref and commit. A schedule or a [manual start](/cuenv-build/#schedules-and-manual-starts) can: it runs what the default branch has.
 
+## What a deploy is compared with
+
+cuenv deploys only what changed. For a push to the default branch, the forge chooses the commit to compare with when the run starts, after earlier runs of the pipeline have left the environment. It takes the pipeline's last run there, leaving out runs that found nothing to do:
+
+| That run | What the push deploys |
+| --- | --- |
+| passed | what changed since its commit |
+| failed, was cancelled, or ended without a clear result | everything |
+| was for another branch, or there is none | everything |
+
+So a commit that reverts a deploy which is still running, or which stopped halfway, deploys again.
+
+Scheduled runs, [manual starts](/cuenv-build/#schedules-and-manual-starts) and **Run again** deploy everything.
+
 ## The Environments tab
 
 Each environment shows its rules, the runs that wait, what is live (the last run of each pipeline that passed) and its history, with who approved or repeated each run.
@@ -63,7 +77,9 @@ The `list` tool answers the same to people and agents with `builds.read`.
 
 ## Roll back
 
-Run the deploy of the earlier commit again: `POST <repo>/-/ci/runs/<run_id>/rerun`, or the `rerun_ci_run` tool. It checks out that commit, passes the same rules and becomes what is live. The next push to the branch deploys as usual.
+Run the deploy of the earlier commit again: `POST <repo>/-/ci/runs/<run_id>/rerun`, or the `rerun_ci_run` tool. It checks out that commit, passes the same rules and becomes what is live.
+
+The next push to the branch deploys the branch again, even if it changes nothing in the project. To stay on the earlier version, revert the change on the branch as well.
 
 This needs `builds.run`, so whoever holds it can put an earlier commit back in an environment that needs no approval.
 
