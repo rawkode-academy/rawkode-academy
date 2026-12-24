@@ -39,8 +39,17 @@ fail() {
 bootstrap=/usr/local/bin/tartan-attempt-bootstrap
 prepared=/var/lib/tartan-runner/prepared
 
+[ -e "$prepared" ] || [ "$(id -u)" = 0 ] || fail "preparing the VM needs root, not uid $(id -u)"
+
+# The forge starts again when Namespace drops the connection, and the first start may still be
+# preparing the VM: wait for it. The lock goes when its holder ends, however that happens.
+mkdir -p "$(dirname "$prepared")"
+exec 9>"$prepared.lock"
+if command -v flock >/dev/null 2>&1; then
+	flock 9
+fi
+
 if [ ! -e "$prepared" ]; then
-	[ "$(id -u)" = 0 ] || fail "preparing the VM needs root, not uid $(id -u)"
 	command -v docker >/dev/null 2>&1 || fail "no docker on the VM to unpack $image"
 	docker pull -q "$image" >/dev/null || fail "could not pull $image"
 	unpack=$(docker create "$image") || fail "could not unpack $image"
@@ -93,9 +102,10 @@ if [ ! -e "$prepared" ]; then
 	chown -R 1000:1000 /nix
 	mkdir -p /workspace /run/tartan-control
 	chmod 0755 /workspace /run/tartan-control
-	mkdir -p "$(dirname "$prepared")"
 	touch "$prepared"
 fi
+# Nothing that outlives this script may keep the lock.
+exec 9>&-
 
 [ -x "$bootstrap" ] || fail "$bootstrap is missing after preparing the VM"
 

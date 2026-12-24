@@ -59,10 +59,11 @@ const RUNNER_LOG_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Default timeout for `WaitInstanceSync` and `RunCommandSync`.
 const COMMAND_RPC_TIMEOUT: Duration = Duration::from_secs(3600);
-/// How long `RunCommandSync` keeps retrying while Namespace cannot yet dial the instance's
-/// command agent. `WaitInstanceSync` can return before the agent is reachable.
+/// How long after its first failure `RunCommandSync` is retried: `WaitInstanceSync` can return
+/// before the instance's command agent is reachable, and Namespace sometimes drops the
+/// connection while the start is under way.
 const COMMAND_CONNECT_GRACE: Duration = Duration::from_secs(120);
-/// First delay between `RunCommandSync` connect retries (capped at a tenth of the grace);
+/// First delay between `RunCommandSync` retries (capped at a tenth of the grace);
 /// doubles up to [`MAX_CONNECT_BACKOFF`].
 const FIRST_CONNECT_BACKOFF: Duration = Duration::from_secs(2);
 /// Lower bound on connect retry backoff so tiny `command_connect_grace` values never spin at
@@ -87,7 +88,8 @@ pub struct NamespaceBackendOptions {
     pub control_timeout: Duration,
     /// Timeout for `WaitInstanceSync` / `RunCommandSync` calls.
     pub command_timeout: Duration,
-    /// How long to retry `RunCommandSync` while Namespace cannot reach the instance's agent.
+    /// How long after its first failure to retry `RunCommandSync` when Namespace cannot reach
+    /// the instance's agent or drops the connection.
     pub command_connect_grace: Duration,
     /// Base URL runners push their result to (`<base>/-/ci/attempts/<id>/result`). `None`
     /// derives it from the attempt's `https://` clone URL, which is the forge's own address.
@@ -572,7 +574,7 @@ impl NamespaceRunnerBackend {
                             env_vars: EnvVarPayload::list(bootstrap_env),
                         },
                     };
-                    let give_up_at = tokio::time::Instant::now() + connect_grace;
+                    let mut give_up_at = None;
                     let mut backoff = FIRST_CONNECT_BACKOFF
                         .min(connect_grace / 10)
                         .max(MIN_CONNECT_BACKOFF);
@@ -585,16 +587,23 @@ impl NamespaceRunnerBackend {
                             &run_payload,
                         )
                         .await;
-                        match result {
-                            Err(BackendError::Transient(ref msg))
-                                if agent_not_reachable(msg)
-                                    && tokio::time::Instant::now() + backoff < give_up_at =>
-                            {
-                                tokio::time::sleep(backoff).await;
-                                backoff = (backoff * 2).min(MAX_CONNECT_BACKOFF);
-                            }
-                            other => break other,
+                        // The answer can be lost after the command arrived. Starting again is
+                        // safe: `vm_start.sh` prepares a VM once, and the bootstrap starts an
+                        // attempt once.
+                        let Err(BackendError::Transient(msg)) = &result else {
+                            break result;
+                        };
+                        let now = tokio::time::Instant::now();
+                        if now + backoff >= *give_up_at.get_or_insert(now + connect_grace) {
+                            break result;
                         }
+                        tracing::warn!(
+                            instance_id = %instance_id,
+                            error = %msg,
+                            "starting the attempt failed; trying again"
+                        );
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(MAX_CONNECT_BACKOFF);
                     }
                 }
                 Err(err) => Err(err),
@@ -1346,13 +1355,6 @@ fn names_tag_or_digest(image: &str) -> bool {
     let last = image.rsplit('/').next().unwrap_or(image);
     matches!(last.split_once(':'), Some((name, tag)) if !name.is_empty() && !tag.is_empty())
         && !image.chars().any(char::is_whitespace)
-}
-
-/// True when Namespace's command service could not open a connection to the instance's agent,
-/// so the command was never delivered and retrying cannot run it twice.
-fn agent_not_reachable(msg: &str) -> bool {
-    msg.contains("RunCommandSync")
-        && (msg.contains("Error while dialing") || msg.contains("connection refused"))
 }
 
 fn classify_rpc_error(

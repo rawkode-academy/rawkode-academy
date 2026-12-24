@@ -1183,14 +1183,21 @@ JSON
                 let run_calls = run_calls_srv.clone();
                 let pushed = pushed_srv.clone();
                 async move {
-                    // Namespace can answer before the instance's agent is reachable.
-                    if run_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    let failure = match run_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                        // Namespace can answer before the instance's agent is reachable.
+                        0 => Some(
+                            "connection error: desc = \"transport: Error while dialing: dial tcp 10.0.0.2:2000: connect: network is unreachable\"",
+                        ),
+                        // It can also drop the connection while the start is under way.
+                        1 => Some(
+                            "upstream connect error or disconnect/reset before headers. reset reason: connection termination",
+                        ),
+                        _ => None,
+                    };
+                    if let Some(message) = failure {
                         return (
                             StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({
-                                "code": "unavailable",
-                                "message": "connection error: desc = \"transport: Error while dialing: dial tcp 10.0.0.2:2000: connect: network is unreachable\""
-                            })),
+                            Json(json!({"code": "unavailable", "message": message})),
                         );
                     }
                     let cmd: Vec<String> =
@@ -1338,8 +1345,8 @@ JSON
     }
     assert_eq!(
         run_calls.load(std::sync::atomic::Ordering::SeqCst),
-        2,
-        "RunCommandSync is retried once Namespace can reach the agent"
+        3,
+        "RunCommandSync is retried after an unreachable agent and after a dropped connection"
     );
     assert_eq!(
         regional_run_calls.load(std::sync::atomic::Ordering::SeqCst),
