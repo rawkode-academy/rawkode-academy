@@ -253,7 +253,12 @@ impl NamespaceRunnerBackend {
             no_base_reason: req.no_base_reason.clone(),
             base_mode: BaseCompareMode::Revision,
             on_unresolvable: UnresolvableBasePolicy::Fail,
-            project_root: req.project_root.clone(),
+            // A project at the top of its repository has an empty root, and the runner takes a path.
+            project_root: if req.project_root.is_empty() {
+                ".".to_owned()
+            } else {
+                req.project_root.clone()
+            },
             pipeline_name: req.pipeline_name.clone(),
             run_id: req.run_id.clone(),
             attempt_id: req.attempt_id.clone(),
@@ -1408,29 +1413,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn failed_create_cleans_up_specs_by_attempt_without_leaking_grant() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let app = axum::Router::new().route(
-            RPC_CREATE_INSTANCE,
-            axum::routing::post(|| async {
-                (
-                    axum::http::StatusCode::TOO_MANY_REQUESTS,
-                    axum::Json(serde_json::json!({
-                        "code": "resource_exhausted",
-                        "message": "quota full"
-                    })),
-                )
-            }),
-        );
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let url = format!("http://{addr}");
+    fn backend_at(url: String) -> NamespaceRunnerBackend {
         let cfg = NamespaceBackendConfig {
             runner: Default::default(),
             region_endpoint: url.clone(),
@@ -1453,22 +1436,24 @@ mod tests {
             )
             .expect("auth"),
         );
-        let backend = NamespaceRunnerBackend::new(
+        NamespaceRunnerBackend::new(
             "forge-leak-test",
             &cfg,
             auth,
             clock,
             NamespaceBackendOptions::default(),
         )
-        .expect("backend");
+        .expect("backend")
+    }
 
-        let req = CreateInstanceRequest {
+    fn request_for(project_root: &str) -> CreateInstanceRequest {
+        CreateInstanceRequest {
             repo_id: "repo_1".to_owned(),
             run_id: "run_1".to_owned(),
             attempt_id: "att_leak".to_owned(),
             attempt_number: 1,
             project_name: "tartan".to_owned(),
-            project_root: ".".to_owned(),
+            project_root: project_root.to_owned(),
             pipeline_name: "default".to_owned(),
             clone_url: "https://code.rawkode.academy/org/repo.git".to_owned(),
             ref_name: "refs/heads/main".to_owned(),
@@ -1484,7 +1469,43 @@ mod tests {
             pool: None,
             runner_result: None,
             extra_hosts: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn a_project_at_the_top_of_its_repository_runs_there() {
+        let backend = backend_at("http://127.0.0.1:1".to_owned());
+        for (project_root, path) in [("", "."), (".", "."), ("projects/api", "projects/api")] {
+            let spec = backend.build_launch_spec(&request_for(project_root));
+            assert_eq!(spec.project_root, path);
+            spec.validate().expect("the runner takes the launch spec");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_create_cleans_up_specs_by_attempt_without_leaking_grant() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = axum::Router::new().route(
+            RPC_CREATE_INSTANCE,
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    axum::Json(serde_json::json!({
+                        "code": "resource_exhausted",
+                        "message": "quota full"
+                    })),
+                )
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let backend = backend_at(format!("http://{addr}"));
+        let req = request_for(".");
 
         let err = backend.create(&req).await.expect_err("quota failure");
         assert!(matches!(err, BackendError::QuotaExceeded(_)));
