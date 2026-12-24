@@ -580,7 +580,6 @@ impl Repo {
 
         let mut problems = discovered.problems;
         let skipped = discovered.skipped;
-        let any_skipped = !skipped.is_empty();
         let mut changed = match plan.take() {
             Some(plan) => plan,
             None => Plan::load(ctx).await?,
@@ -655,11 +654,12 @@ impl Repo {
                 let mut data = json!({
                     "sha": sha, "count": after.len(), "problemCount": problems.len(),
                 });
-                if any_skipped {
+                if !skipped.is_empty() {
                     data["skippedPipelines"] = json!(skipped);
                 }
                 data
             });
+        let announced = indexed.is_some();
         let (source, checked, changes) = (self.source(), sha.to_owned(), changed.finish(sha));
         let complete = unfinished.is_empty();
         let storing = crate::sql::run_tx(ctx.sql(), "apply_projects", move |tx| async move {
@@ -692,8 +692,9 @@ impl Repo {
         step(APPLY, "store", storing).await?;
         self.outbox.flush_later(ctx, SubscriberSource::Forge);
         if complete {
-            if any_skipped {
-                // CI read the push before anybody knew; it reports them on the commit.
+            if announced {
+                // CI read the push before the projects were; it starts the pipelines that the
+                // commit adds, and reports those that are skipped.
                 self.wake_ci_later(ctx);
             }
             Ok(Reconciled::Done)

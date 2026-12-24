@@ -135,6 +135,14 @@ impl Pipelines {
     }
 }
 
+/// A ref that a push moved, and where that push is in the host's log.
+struct PushedRef<'a> {
+    ref_name: &'a str,
+    old_sha: &'a str,
+    new_sha: &'a str,
+    host_seq: i64,
+}
+
 /// The project whose `pipeline` may start for `origin`, or why it may not.
 fn startable(
     found: Option<ProjectInfo>,
@@ -2360,6 +2368,7 @@ impl CiLedger {
                 scanned += 1;
                 cursor = cursor.max(envelope.seq);
                 if envelope.kind == "projects.indexed" && allowed {
+                    ingested += self.start_found_pipelines(ctx, &projects).await?;
                     self.report_skipped_pipelines(ctx, &envelope.data).await?;
                     continue;
                 }
@@ -2406,28 +2415,13 @@ impl CiLedger {
                 if deleted {
                     continue;
                 }
-                for (project_name, project_root, pipelines) in &projects {
-                    for pipeline_name in pipelines.on(ref_name) {
-                        let (_, created) = self
-                            .ingest_push_run(
-                                ctx,
-                                IngestRefUpdate {
-                                    host_seq,
-                                    ref_name: ref_name.to_owned(),
-                                    old_sha: old_sha.to_owned(),
-                                    new_sha: new_sha.to_owned(),
-                                    project_name: project_name.clone(),
-                                    project_root: project_root.clone(),
-                                    pipeline_name: pipeline_name.clone(),
-                                    inputs: pipelines.defaults(pipeline_name),
-                                },
-                            )
-                            .await?;
-                        if created {
-                            ingested += 1;
-                        }
-                    }
-                }
+                let pushed = PushedRef {
+                    ref_name,
+                    old_sha,
+                    new_sha,
+                    host_seq,
+                };
+                ingested += self.start_pipelines(ctx, pushed, &projects).await?;
             }
 
             let now = now_ms();
@@ -2445,6 +2439,65 @@ impl CiLedger {
         }
 
         Ok((scanned, ingested))
+    }
+
+    /// Queues a run of each pipeline that a push triggers, and says how many are new. One that
+    /// has a run for this push already gets no other.
+    async fn start_pipelines(
+        &self,
+        ctx: &Ctx<Self>,
+        pushed: PushedRef<'_>,
+        projects: &[(String, String, Pipelines)],
+    ) -> Result<u32> {
+        let mut started = 0;
+        for (project_name, project_root, pipelines) in projects {
+            for pipeline_name in pipelines.on(pushed.ref_name) {
+                let (_, created) = self
+                    .ingest_push_run(
+                        ctx,
+                        IngestRefUpdate {
+                            host_seq: pushed.host_seq,
+                            ref_name: pushed.ref_name.to_owned(),
+                            old_sha: pushed.old_sha.to_owned(),
+                            new_sha: pushed.new_sha.to_owned(),
+                            project_name: project_name.clone(),
+                            project_root: project_root.clone(),
+                            pipeline_name: pipeline_name.clone(),
+                            inputs: pipelines.defaults(pipeline_name),
+                        },
+                    )
+                    .await?;
+                if created {
+                    started += 1;
+                }
+            }
+        }
+        Ok(started)
+    }
+
+    /// Starts what the default branch's newest commit triggers in `projects`, once they have been
+    /// read anew. The push itself was read before that, with the projects of the commit before it,
+    /// so a pipeline that it adds, or lets run on the default branch, has no run yet.
+    async fn start_found_pipelines(
+        &self,
+        ctx: &Ctx<Self>,
+        projects: &[(String, String, Pipelines)],
+    ) -> Result<u32> {
+        let head = ctx
+            .sql()
+            .query("SELECT sha, host_seq FROM ci_main_head WHERE id = 1", None)
+            .await?;
+        let Some(row) = head.rows.first() else {
+            return Ok(0);
+        };
+        let sha = text(row, 0)?;
+        let pushed = PushedRef {
+            ref_name: CONFIG_BRANCH,
+            old_sha: "",
+            new_sha: &sha,
+            host_seq: integer(row, 1)?,
+        };
+        self.start_pipelines(ctx, pushed, projects).await
     }
 
     /// Keeps where the default branch's newest commit is in the host's log.

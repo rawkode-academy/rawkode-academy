@@ -43,19 +43,25 @@ const SHA_SKIPS: &str = "1111111111111111111111111111111111111111";
 const SHA_RENAMED: &str = "2222222222222222222222222222222222222222";
 
 /// The files of [`SHA_SKIPS`] and [`SHA_RENAMED`]: a project whose pipeline has a name the forge
-/// doesn't run, and the same one renamed.
+/// doesn't run, and the same one renamed, beside a new pipeline that deploys `main`.
 fn file_at(rev: &str, path: &str) -> Option<String> {
     let pipeline = match rev {
         SHA_SKIPS => "checkApply",
         SHA_RENAMED => "check-apply",
         _ => return None,
     };
+    let added = match rev {
+        SHA_RENAMED => {
+            "ci: pipelines: deploy: when: {branch: [\"main\"], manual: true}\nci: pipelines: branches: when: branch: [\"work\"]\n"
+        }
+        _ => "",
+    };
     match path {
         "cue.mod/module.cue" => {
             Some("module: \"example.test/app@v0\"\nlanguage: version: \"v0.18.0\"\n".to_owned())
         }
         "env.cue" => Some(format!(
-            "package cuenv\nname: \"app\"\nci: providers: [\"tartan\"]\nci: pipelines: \"{pipeline}\": when: manual: true\n"
+            "package cuenv\nname: \"app\"\nci: providers: [\"tartan\"]\nci: pipelines: \"{pipeline}\": when: manual: true\n{added}"
         )),
         _ => None,
     }
@@ -1438,6 +1444,14 @@ async fn test_skipped_pipelines_fail_a_check(env: &CiTestEnv) {
             .all(|c| c.pipeline_name != "checkApply" || c.head_sha == SHA_SKIPS),
         "{found:?}"
     );
+
+    // The commit that adds a pipeline for main also starts it, once, and none of the others.
+    let started: Vec<_> = found
+        .iter()
+        .filter(|c| c.head_sha == SHA_RENAMED)
+        .map(|c| (c.pipeline_name.as_str(), c.active_attempt_number))
+        .collect();
+    assert_eq!(started, [("deploy", 1)], "{found:?}");
 }
 
 async fn test_repositories_take_turns(env: &CiTestEnv) {

@@ -189,6 +189,8 @@ A pipeline runs for every branch and tag unless its `when` names some: `when: br
 
 A pipeline's name has lower-case letters, digits, `.`, `_` and `-`, starts with a letter or digit, and is at most 100 characters long. The forge runs no other one, such as `checkApply`. It says so with a failed check of that name on the default branch's commit, whose summary gives the reason, and among the problems on the repository's project map. The check needs no machine. As pipelines are read from the default branch, it appears once the commit has landed, not on the pull request that adds the name. Pipelines for other providers, such as GitHub, may have any name.
 
+A commit that adds a pipeline to the default branch, or first lets one run there, also starts it: once the forge has read the projects at that commit, a few seconds after the push, it queues what the push didn't. On another branch a new pipeline runs only after it has landed.
+
 A pipeline whose `when` has only `scheduled` or `manual` never runs for a push. [Cuenv Build](/cuenv-build/#schedules-and-manual-starts) starts it, always on the default branch and at the commit that branch has then:
 
 ```cue
