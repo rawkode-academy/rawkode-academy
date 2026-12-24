@@ -104,6 +104,12 @@ Each call runs in a fresh instance with its own fuel, 128 MiB of memory and 10 s
 
 ## Events
 
+Declare `{"event":"ref.updated","repositoryOnly":true}` in `subscribe` to receive an event only in the repository installation. Project installations still receive events matching their other subscriptions. Omitting `repositoryOnly` keeps the usual behaviour.
+
+Issues uses this subscription with `permissions.git: ["read"]` for [closing from commits](/issues/#close-issues-from-commits). Only its repository installation reads the push. The forge binds eligible targets to local installations and rechecks the current settings and pusher’s permissions before each batch of up to 50. Untrusted pushes, imports and ordinary Markdown links cannot dispatch a close. This private handoff grants no general permission to call a project’s tools.
+
+Project views can read `project.issuePrefix` in their host context. Format the display key from that prefix and the existing integer. Keep event snapshots, stored identities, tool mutations and routes numeric. When the setting is absent, show `#N`.
+
 The manifest's `subscribe` patterns decide what reaches `on-event`. An installation receives the matching events of its repository and of the other extensions installed beside it, on the repository or on the same project, never its own and never another repository's. They wait in the installation's [inbox](/events/#extensions) until it has handled them. An extension's emitted events appear as `x.<extension-id>.<type>`.
 
 - **History.** An installation receives events from when it was installed. An extension that keeps a copy of what others record asks for the earlier ones too, per pattern: `{ "event": "x.issues.tartan.rawkode.academy.issue.*", "history": true }`. Adding `history` to a pattern in a later version does not fetch history for installations that already had the pattern.

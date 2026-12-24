@@ -553,7 +553,7 @@ export class RepositoryHost {
 			},
 			// The sandbox has no commits to read.
 			"tartan:ext/git": Object.fromEntries(
-				["resolve", "isAncestor", "changedPaths"].map((name) => [name, () => {
+				["resolve", "isAncestor", "changedPaths", "commits"].map((name) => [name, () => {
 					throw witError("unavailable", "the sandbox has no Git repository");
 				}]),
 			),

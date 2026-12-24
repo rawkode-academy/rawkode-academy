@@ -120,6 +120,7 @@ describe("requests", () => {
 		["listRepos", (c: ReturnType<typeof createClient>) => c.listRepos("acme"), "GET", "/-/api/tree/acme"],
 		["createRepo", (c: ReturnType<typeof createClient>) => c.createRepo("acme", "api"), "POST", "/-/api/tree/acme"],
 		["getRepo", (c: ReturnType<typeof createClient>) => c.getRepo("acme", "api"), "GET", "/-/api/tree/acme/api"],
+		["issueReferences", (c: ReturnType<typeof createClient>) => c.issueReferences("acme/team/api", ["WEB-1", "API-2"]), "GET", "/-/api/tree/acme/team/api/-/issue-references?keys=WEB-1%2CAPI-2"],
 		[
 			"previewMove",
 			(c: ReturnType<typeof createClient>) => c.previewMove("acme/api", "acme/web"),
@@ -401,7 +402,7 @@ describe("against the sandbox gateway", () => {
 		expect((await c.listOrgs()).map((org) => org.slug)).toEqual(["acme"]);
 		await expect(c.render("acme", "api", ISSUES, "issues", { route: "" })).resolves.toMatchObject({ v: 2 });
 		await expect(c.tool("acme", "api", ISSUES, "get", { number: 1 }, undefined, "read")).resolves.toMatchObject({
-			issue: { number: 1 },
+			issue: { number: 1, key: "#1" },
 		});
 		await expect(c.act("acme", "api", ISSUES, "create", { payload: { title: "x" } })).rejects.toMatchObject({ status: 401 });
 		await expect(c.createOrg("globex")).rejects.toMatchObject({ status: 401, message: "unauthorized" });

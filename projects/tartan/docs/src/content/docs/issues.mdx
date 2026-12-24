@@ -5,7 +5,7 @@ sidebar:
   order: 9
 ---
 
-Issues installs on a repository, from the repository's configuration. Each repository's issues are numbered from 1, open or closed, and may be filed against a project (a root path such as `crates/lsp`). Issues has the typed properties the configuration gives it.
+Each Issues installation has its own sequence starting at 1. The repository and each [project](/projects/) can have separate installations. Filing an issue against a directory such as `crates/lsp` only sets a filter within the current installation.
 
 ## Installing
 
@@ -17,7 +17,7 @@ module: "example.com/acme-api"
 language: version: "v0.14.1"
 deps: {
 	"tartan.rawkode.academy/types@v0": v:  "v0.2.1"
-	"tartan.rawkode.academy/issues@v0": v: "v0.13.0"
+	"tartan.rawkode.academy/issues@v0": v: "v0.14.0"
 }
 ```
 
@@ -43,6 +43,50 @@ extensions: "issues.tartan.rawkode.academy": issues.#Extension & {settings: prop
 ```
 
 Run `cue export` with `CUE_REGISTRY` set to the forge to see exactly what the forge applies. A property name is a lowercase identifier of up to 32 characters (`^[a-z][a-z0-9_]{0,31}$`). Each property records its own name (`properties.status.name` is `"status"`), so another extension's configuration, such as a [Kanban](/kanban/) board, can refer to the property itself and CUE checks the reference.
+
+## Issue keys
+
+If the project `site` uses the prefix `WEB`, its first issue is `WEB-1`. The repository’s first issue is still `#1`. Each new issue takes one more than the highest number, including closed and imported issues. Changing a prefix changes how old and new issues look. It leaves their numbers, comments, versions and URLs intact.
+
+Use the [project’s CUE settings](/projects/#issue-prefixes) to set or remove a prefix. To look up one issue in the selected installation, call `get` with exactly one of `{"number": 1}` or `{"key": "WEB-1"}`. A key may also be `#1`. Search accepts current and past keys, ordinary numbers and title fragments. Both tools accept a pasted key such as `web-1`. Write tools and issue URLs use the integer.
+
+### Link an issue
+
+Suppose `acme/store` and `other/wiki` each have a `WEB-1`. In a README, description, comment or review in `acme/store`, use these spellings.
+
+| Text | Destination |
+| --- | --- |
+| `WEB-1` | Issue 1 of the project that owns `WEB` in `acme/store` |
+| `acme/store#WEB-1` | The same issue, even when written in another repository |
+| `other/wiki#WEB-1` | Issue 1 in the project that owns `WEB` in `other/wiki` |
+
+Use uppercase in Markdown and include the full repository path, including any nested groups. Existing links and code stay as written. Each reader sees links only to issues they can read. A missing or private destination stays plain text. Tartan never tries a remote key again as a local one.
+
+## Close issues from commits
+
+Enable closing in the repository’s own `tartan.cue`. Keep this setting separate from the `projects` defaults. Omit `repository` to leave repository issues alone. List the stable cuenv names of participating projects.
+
+```cue
+package tartan
+
+extensions: "issues.tartan.rawkode.academy": settings: closeFromCommits: {
+    repository: true
+    projects: ["site"]
+}
+```
+
+Put each instruction on its own unindented line in the final paragraph of the commit message. Use one space after `Closes:`.
+
+```text
+Correct the checkout total
+
+Closes: WEB-1
+Closes: #7
+```
+
+In `acme/store` this closes issue 1 in `site` and issue 7 in the repository. `Closes: site#1` works even without a prefix. `Closes: acme/store#WEB-1` also works here. `Closes: other/wiki#WEB-1` can never close either issue. The keyword, project and prefix ignore ASCII case. A qualified path must match exactly.
+
+The change takes effect when the commit lands on `main`. The person who pushed or landed it needs permission to close the issue then. A comment records that person and the commit. A repeat of the same commit leaves a reopened issue open. A rebase creates a new commit. Branch creation, imports, untrusted pushes and builds skip closing. Pushes with over 500 new commits are skipped in full. Check the repository’s Issues page for skipped pushes and final failures.
 
 ## Values
 
@@ -71,8 +115,8 @@ Every issue's `author` is whoever called `create`: a signed-in person is `{"kind
 
 | Tool | Does |
 | --- | --- |
-| `list` | issues newest first, without bodies (`state`, `limit`, `project`, `before`), with the counts and the properties |
-| `get` | one issue with its body |
+| `list` | issues newest first, without bodies (`state`, `limit`, `project`, `before`, `q`), with the counts and the properties |
+| `get` | one issue with its body and comments by `number` or `key` |
 | `properties` | the configured properties: `name`, `kind`, and `label`, `options`, `labels`, `default`, `min`, `max`, `maxLength` and `currency` where set |
 | `create` | a new issue (`title`, `body`, `project`, `properties`) |
 | `update` | title, body, `properties` or state in one write (`expectedVersion` guards against concurrent edits) |
@@ -82,7 +126,7 @@ Every issue's `author` is whoever called `create`: a signed-in person is `{"kind
 | `export` | one issue with every comment, in the form `import` takes with `source: "tartan"` |
 | `moved` | comment, close and record `issue.moved` for an issue the forge moved elsewhere |
 
-An issue is `{number, title, project, state, author, createdAt, updatedAt, closedAt, properties, version}`, with `body` from `get`, `create` and the issue view. `properties` holds the stored values with the configured defaults filled in.
+An issue is `{number, key, title, project, state, author, createdAt, updatedAt, closedAt, properties, version}`, with `body` from `get`, `create` and the issue view. `properties` holds the stored values with the configured defaults filled in.
 
 ## Views
 

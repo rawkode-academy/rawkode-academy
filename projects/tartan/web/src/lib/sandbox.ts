@@ -577,6 +577,8 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 				throw error;
 			}
 		}
+		// The sandbox has no project installations, so it has no prefix owners.
+		if (extSeg === "issue-references" && method === "GET") return json(200, {});
 		if (extSeg === "activity" && extension === undefined) return json(200, answerActivity(SAMPLE_ACCOUNTS.alice, url.searchParams));
 		if (extSeg === "signatures") return json(200, repoEntry.branches);
 		if (extSeg === "config" && extension === "status") return json(200, repoEntry.config);

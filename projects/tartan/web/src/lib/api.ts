@@ -617,6 +617,8 @@ export const createClient = (options: ClientOptions) => {
 				undefined,
 				"write",
 			),
+		issueReferences: (path: string, keys: string[], signal?: AbortSignal) =>
+			request<Record<string, string>>("GET", treePath(path) + "/-/issue-references" + query({keys: keys.join(",")}), undefined, signal),
 		/** The repository's cuenv projects, with their installations. */
 		listProjects: (org: string, repo: string, signal?: AbortSignal) =>
 			request<ProjectInfo[]>("GET", `${repoPath(org, repo)}/projects`, undefined, signal),

@@ -135,7 +135,7 @@ export interface IssueMove {
 	/** The extension ID that performed the move, when returned by the gateway. */
 	extension?: string;
 	from: { project: string; number: number };
-	to: { project: string; number: number; path: string };
+	to: { project: string; number: number; key?: string; path: string };
 	/** Properties the target does not define, left behind. */
 	dropped: string[];
 	/** False when it had been moved before (a retry). */

@@ -60,7 +60,7 @@ const move = async (to: string) => {
 	try {
 		const moved = await client.moveIssue(org.value, scopeOf(repo.value, project.value), props.number, to);
 		const where = to ? `project ${to}` : "the repository";
-		notify(`Moved to ${where} as #${moved.to.number}`, "success");
+		notify(`Moved to ${where} as ${moved.to.key ?? `#${moved.to.number}`}`, "success");
 		await router.push(moved.to.path);
 	} catch (error) {
 		notify(error instanceof Error ? error.message : String(error), "danger");

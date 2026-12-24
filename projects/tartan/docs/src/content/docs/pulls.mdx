@@ -81,6 +81,12 @@ Read the changes, then select **Approve and run CI**. The approval covers that o
 
 An approved run gets no deployment login and no secrets, and the images it builds are never published.
 
+## Refer to issues
+
+Write `WEB-1` in the description or a review to link to the issue in the pull request’s repository, even if the branch came from a fork. Use `other/wiki#WEB-1` for another repository. Following, editing or reviewing either reference leaves both issues open.
+
+If the repository enables [closing from commits](/issues/#close-issues-from-commits), end the landed commit with a separate line such as `Closes: WEB-1`. With squash, check the final message. Only instructions in the landed commit count, and only local issues can close. Permission to land a pull request alone does not grant permission to close an issue.
+
 ## Land one
 
 Open the pull request, read its commits and changes, then choose how it lands:

@@ -98,6 +98,23 @@ A project's package is evaluated on its own: the root's `package tartan` and oth
 
 The repository's configuration applies first, then each project's, in name order. A project whose configuration is refused records `config.refused` with its name and leaves the others alone.
 
+### Issue prefixes
+
+Install Issues 0.14.0 or later in the project. If the repository already supplies it through `projects.extensions`, add just the prefix to the project’s own `tartan.cue`. The other settings, including the shared properties, still apply.
+
+```cue
+// apps/site/tartan.cue
+package tartan
+
+extensions: "issues.tartan.rawkode.academy": settings: prefix: "WEB"
+```
+
+Choose 1–10 uppercase ASCII letters or digits, starting with a letter. Tartan adds the hyphen and issue number. Leave the repository’s own prefix unset. A prefix belongs to one cuenv project name per repository. Moving the project directory keeps that name and its issues.
+
+If two projects request the same new prefix at once, both keep their previous settings. If one already owns it, the other must choose a different prefix. Check the configuration errors after the push and correct conflicting settings. Other valid projects still apply.
+
+Changing `WEB` to `SITE` displays `SITE-1`. Removing `prefix` restores `#1`. In both cases `WEB-1` remains an alias for the same issue. Removing the project hides its issues but keeps its reservations for when it returns. A different repository may use `WEB` independently. See [issue references](/issues/#link-an-issue) for links across repositories.
+
 ## Installations
 
 A project's installations are separate from the repository's and from other projects': their own actors and databases. A project's Issues numbers its issues from 1, and a project's Kanban hears only its own project's Issues. Every installation, the repository's and the projects', hears the repository's Git events.
