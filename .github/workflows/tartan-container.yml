@@ -210,6 +210,73 @@ jobs:
           docker buildx imagetools create -t "$IMAGE:latest" -t "$IMAGE:$GITHUB_SHA" "${sources[@]}"
           docker buildx imagetools inspect "$IMAGE:$GITHUB_SHA"
 
+  tt:
+    # The `tt` binaries people download (docs "The tt command-line tool"), one release on GitHub that
+    # each change to `tt` replaces. Tartan CI has no macOS machine to build them on. The Linux ones
+    # are built on Ubuntu 22.04, so that they run with glibc 2.35 and later.
+    name: tt (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            runner: ubuntu-22.04
+          - name: linux-aarch64
+            runner: ubuntu-22.04-arm
+          - name: macos-aarch64
+            runner: macos-15
+    defaults:
+      run:
+        shell: bash
+        working-directory: projects/tartan
+    env:
+      NAME: tt-${{ matrix.name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Did tt change?
+        id: changed
+        env:
+          BEFORE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] \
+            && git cat-file -e "$BEFORE^{commit}" 2>/dev/null \
+            && git diff --quiet "$BEFORE" HEAD -- \
+              Cargo.toml Cargo.lock rust-toolchain.toml \
+              crates/tt crates/tartan-atproto crates/tartan-identity-api crates/tartan-telemetry; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.changed.outputs.build == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: projects/tartan
+      - if: steps.changed.outputs.build == 'true'
+        name: Build
+        run: |
+          cargo build --release --locked -p tt
+          target/release/tt --version
+          mkdir -p "$RUNNER_TEMP/tt"
+          tar -czf "$RUNNER_TEMP/tt/$NAME.tar.gz" -C target/release tt
+          cd "$RUNNER_TEMP/tt"
+          shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+      - if: steps.changed.outputs.build == 'true' && env.PUBLISH == 'true'
+        name: Publish
+        run: |
+          gh release view tt --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create tt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+              --title "tt" --notes "The newest tt, Tartan's command-line tool. Each change to it on main replaces these files." \
+            || gh release view tt --repo "$GITHUB_REPOSITORY" >/dev/null
+          gh release upload tt --repo "$GITHUB_REPOSITORY" --clobber "$RUNNER_TEMP/tt/"*
+
   modules:
     name: publish modules
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

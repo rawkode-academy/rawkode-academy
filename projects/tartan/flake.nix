@@ -1,5 +1,5 @@
 {
-  description = "Tartan development shell";
+  description = "Tartan: the tt command-line tool, and the development shell";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -9,6 +9,32 @@
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
+      # The command-line tool: `nix profile install "<this repository>?dir=projects/tartan#tt"`.
+      packages = forAll (pkgs: rec {
+        default = tt;
+        tt = pkgs.rustPlatform.buildRustPackage {
+          pname = "tt";
+          version = (nixpkgs.lib.importTOML ./Cargo.toml).workspace.package.version;
+          src = nixpkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = nixpkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ./lexicons ];
+          };
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+            allowBuiltinFetchGit = true;
+          };
+          # The workspace asks for a newer Rust than the pinned nixpkgs has; `tt` builds with both.
+          cargoBuildFlags = [ "-p" "tt" "--ignore-rust-version" ];
+          # Its tests sign in to a running forge; Tartan's CI runs them.
+          doCheck = false;
+          meta = {
+            description = "Tartan's command-line tool: sign-in, plain Git with it, access tokens and signing";
+            license = nixpkgs.lib.licenses.agpl3Plus;
+            mainProgram = "tt";
+          };
+        };
+      });
+
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
