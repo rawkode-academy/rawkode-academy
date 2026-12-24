@@ -104,6 +104,7 @@ ci: {
 		"01majcr7he0gk2cavg4xxem2sd", // applications/eloquawk
 		"01majcrjb2yyh46wpp3d6h3a6x", // applications/flipper
 		"01m9h4xz7fb5vnqwzcft0gewt8", // applications/rockhopper
+		"01majcpwtsrhf418f7x8rmf48k", // atproto/alteran
 		"01majcs7b93qrseyq5z4p77ksa", // kubernetes/kubectl-ditto
 	]
 	// projects/tartan/container/ci-pilot/Dockerfile, built and published by the "ci pilot image" job
