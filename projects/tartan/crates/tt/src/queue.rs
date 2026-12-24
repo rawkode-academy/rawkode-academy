@@ -15,7 +15,7 @@
 //! the queue lock may be held while the refresh lock is taken, never the reverse.
 
 use std::fs::File;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -87,8 +87,9 @@ pub struct Queue {
     stem: String,
 }
 
-/// A held queue lock.
-pub struct QueueLock {
+/// The only way to mutate a queue. The lock belongs to this particular queue.
+pub struct LockedQueue<'a> {
+    queue: &'a Queue,
     _file: File,
 }
 
@@ -124,27 +125,28 @@ impl Queue {
     }
 
     /// Takes the queue lock, waiting for it.
-    pub fn lock(&self) -> Result<QueueLock> {
+    pub fn lock(&self) -> Result<LockedQueue<'_>> {
         let file = paths::lock_file(&self.file("lock"))?;
         file.lock().context("locking the signing queue")?;
-        Ok(QueueLock { _file: file })
+        Ok(LockedQueue {
+            queue: self,
+            _file: file,
+        })
     }
 
     /// Takes the queue lock only if it is free now.
-    pub fn try_lock(&self) -> Result<Option<QueueLock>> {
+    pub fn try_lock(&self) -> Result<Option<LockedQueue<'_>>> {
         let file = paths::lock_file(&self.file("lock"))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(QueueLock { _file: file })),
+            Ok(()) => Ok(Some(LockedQueue {
+                queue: self,
+                _file: file,
+            })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(error)) => {
                 Err(error).context("locking the signing queue")
             }
         }
-    }
-
-    /// The queued records (under the lock).
-    pub fn read(&self, _lock: &QueueLock) -> Result<Vec<Entry>> {
-        self.read_unlocked()
     }
 
     /// The queued records, for display.
@@ -156,48 +158,21 @@ impl Queue {
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         };
         let mut entries = Vec::new();
-        for line in BufReader::new(file).lines() {
+        for (index, line) in BufReader::new(file).split(b'\n').enumerate() {
             let line = line.with_context(|| format!("reading {}", path.display()))?;
-            if line.trim().is_empty() {
+            if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            // A line that does not parse (a torn write) is skipped rather than blocking every
-            // later drain.
-            if let Ok(entry) = serde_json::from_str::<Entry>(&line) {
-                entries.push(entry);
+            // Split bytes first. A crash in a multibyte character must not hide later lines.
+            match serde_json::from_slice::<Entry>(&line) {
+                Ok(entry) => entries.push(entry),
+                Err(_) => eprintln!(
+                    "tt: skipping incomplete or invalid signing queue record on line {}",
+                    index + 1
+                ),
             }
         }
         Ok(entries)
-    }
-
-    /// Appends `entry` (under the lock).
-    pub fn append(&self, _lock: &QueueLock, entry: &Entry) -> Result<()> {
-        paths::private_dir(&self.dir)?;
-        let mut file = paths::open_private(&self.file("jsonl"), false)?;
-        let mut line = serde_json::to_vec(entry).context("encoding a queued record")?;
-        line.push(b'\n');
-        file.write_all(&line)
-            .context("appending to the signing queue")?;
-        file.sync_all().ok();
-        Ok(())
-    }
-
-    /// Rewrites the queue with `entries` (under the lock); an empty queue removes the file.
-    pub fn rewrite(&self, _lock: &QueueLock, entries: &[Entry]) -> Result<()> {
-        let path = self.file("jsonl");
-        if entries.is_empty() {
-            return match std::fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
-            };
-        }
-        let mut bytes = Vec::new();
-        for entry in entries {
-            bytes.extend(serde_json::to_vec(entry).context("encoding a queued record")?);
-            bytes.push(b'\n');
-        }
-        paths::write_private(&path, &bytes)
     }
 
     /// The rate-limit and back-off windows.
@@ -237,6 +212,66 @@ impl Queue {
     }
 }
 
+impl LockedQueue<'_> {
+    /// Read a stable snapshot for reconciliation or removal.
+    pub fn read(&self) -> Result<Vec<Entry>> {
+        self.queue.read_unlocked()
+    }
+
+    /// A previous process may have stopped before the last newline. Separate
+    /// that line before starting a new one, even when it ends in invalid UTF-8.
+    pub fn append(&self, entry: &Entry) -> Result<()> {
+        let path = self.queue.file("jsonl");
+        let mut file = paths::open_private(&path, false)?;
+        let mut line = Vec::new();
+        if file.metadata()?.len() != 0 {
+            let mut reader = File::open(&path)?;
+            reader.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            reader.read_exact(&mut last)?;
+            if last != [b'\n'] {
+                line.push(b'\n');
+                eprintln!("tt: separating an unterminated record in the signing queue");
+            }
+        }
+        serde_json::to_writer(&mut line, entry).context("encoding a queued record")?;
+        line.push(b'\n');
+        file.write_all(&line)
+            .context("appending to the signing queue")?;
+        file.sync_all().context("syncing the signing queue")?;
+        self.sync_dir()
+    }
+
+    /// Atomically replace the queue after reconciling the entries.
+    pub fn rewrite(&self, entries: &[Entry]) -> Result<()> {
+        let path = self.queue.file("jsonl");
+        if entries.is_empty() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => return self.sync_dir(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => {
+                    return Err(error).with_context(|| format!("removing {}", path.display()));
+                }
+            }
+        }
+        let mut bytes = Vec::new();
+        for entry in entries {
+            serde_json::to_writer(&mut bytes, entry).context("encoding a queued record")?;
+            bytes.push(b'\n');
+        }
+        paths::write_private(&path, &bytes)?;
+        self.sync_dir()
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        #[cfg(unix)]
+        File::open(&self.queue.dir)?
+            .sync_all()
+            .context("syncing the queue directory")?;
+        Ok(())
+    }
+}
+
 /// What a drain left.
 #[derive(Debug, Clone, Default)]
 pub struct Drained {
@@ -257,12 +292,12 @@ pub struct Drained {
 /// Drains `did`'s queue under `lock`, within `deadline`.
 pub async fn drain(
     ctx: &Ctx,
-    queue: &Queue,
-    lock: &QueueLock,
+    lock: &LockedQueue<'_>,
     session: Option<SigningSession>,
     deadline: tokio::time::Instant,
 ) -> Result<Drained> {
-    let mut entries = queue.read(lock)?;
+    let queue = lock.queue;
+    let mut entries = lock.read()?;
     let mut report = Drained::default();
     if entries.is_empty() {
         return Ok(report);
@@ -358,7 +393,7 @@ pub async fn drain(
     // 3. Rewrite. Records appended meanwhile cannot exist: appending takes the same lock.
     kept.sort_by_key(|entry| entry.queued_at);
     report.remaining = kept.len();
-    queue.rewrite(lock, &kept)?;
+    lock.rewrite(&kept)?;
     Ok(report)
 }
 
@@ -501,6 +536,59 @@ pub const FLUSH_TIME: Duration = Duration::from_secs(120);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn record(key: &str) -> Entry {
+        Entry {
+            did: "did:example:test".into(),
+            rkey: key.into(),
+            record: serde_json::json!({}),
+            cid: "cid".into(),
+            state: "unconfirmed".into(),
+            queued_at: 123,
+        }
+    }
+
+    #[test]
+    fn append_and_rewrite_preserve_every_complete_record() -> Result<()> {
+        let whole = serde_json::to_vec(&record("middle"))?;
+        for (tail, keep_middle) in [
+            (b"".as_slice(), false),
+            (whole.as_slice(), true),
+            (br#"{"did":"unfinished"#, false),
+            (b"{\"key\":\"\xe2\x82", false),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let queue = Queue {
+                did: "did:example:test".into(),
+                dir: dir.path().to_owned(),
+                stem: "test".into(),
+            };
+            let before = record("before");
+            let after = record("after");
+            {
+                let lock = queue.lock()?;
+                assert!(lock.read()?.is_empty());
+                lock.append(&before)?;
+                paths::open_private(&queue.file("jsonl"), false)?.write_all(tail)?;
+            }
+            queue.lock()?.append(&after)?;
+            let mut expected = vec![before];
+            if keep_middle {
+                expected.push(record("middle"));
+            }
+            expected.push(after);
+            {
+                let lock = queue.lock()?;
+                assert_eq!(lock.read()?, expected);
+                // Only the first record has been confirmed by the remote.
+                lock.rewrite(&expected[1..])?;
+            }
+            assert_eq!(queue.lock()?.read()?, expected[1..]);
+            queue.lock()?.rewrite(&[])?;
+            assert!(queue.lock()?.read()?.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn windows_report_the_later_end() {

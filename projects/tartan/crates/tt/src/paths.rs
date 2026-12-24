@@ -244,7 +244,8 @@ pub fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
             .with_context(|| format!("creating {}", temporary.display()))?;
         file.write_all(contents)
             .with_context(|| format!("writing {}", temporary.display()))?;
-        file.sync_all().ok();
+        file.sync_all()
+            .with_context(|| format!("syncing {}", temporary.display()))?;
         Ok(())
     })();
     if let Err(error) = write_result {

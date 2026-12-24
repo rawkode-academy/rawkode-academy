@@ -162,7 +162,7 @@ async fn flush(ctx: &Ctx, hook: bool) -> Result<i32> {
         let queue = Queue::new(ctx, &did);
         let lock = queue.lock()?;
         let session = SigningSession::load(ctx, &did).ok().flatten();
-        let drained = queue::drain(ctx, &queue, &lock, session, deadline).await?;
+        let drained = queue::drain(ctx, &lock, session, deadline).await?;
         drop(lock);
         if drained.published > 0 {
             println!(
@@ -319,13 +319,13 @@ async fn revoke_signature(ctx: &Ctx, args: RevokeArgs) -> Result<i32> {
     let queue = Queue::new(ctx, &target.did);
     {
         let lock = queue.lock()?;
-        let entries = queue.read(&lock)?;
+        let entries = lock.read()?;
         if entries.iter().any(|entry| entry.rkey == target.rkey) {
             let kept: Vec<_> = entries
                 .into_iter()
                 .filter(|entry| entry.rkey != target.rkey)
                 .collect();
-            queue.rewrite(&lock, &kept)?;
+            lock.rewrite(&kept)?;
             println!("Removed {uri} from the signing queue; it was never published.");
             return Ok(0);
         }
@@ -421,19 +421,11 @@ async fn recheck_signature(ctx: &Ctx, args: RecheckArgs) -> Result<i32> {
     let queue = Queue::new(ctx, &target.did);
     {
         let lock = queue.lock()?;
-        if queue
-            .read(&lock)?
-            .iter()
-            .any(|entry| entry.rkey == target.rkey)
-        {
+        if lock.read()?.iter().any(|entry| entry.rkey == target.rkey) {
             let session = SigningSession::load(ctx, &target.did)?;
             let deadline = tokio::time::Instant::now() + queue::FLUSH_TIME;
-            let drained = queue::drain(ctx, &queue, &lock, session, deadline).await?;
-            if queue
-                .read(&lock)?
-                .iter()
-                .any(|entry| entry.rkey == target.rkey)
-            {
+            let drained = queue::drain(ctx, &lock, session, deadline).await?;
+            if lock.read()?.iter().any(|entry| entry.rkey == target.rkey) {
                 bail!(
                     "the commit's record is still queued ({}); publish it first with `tt git \
                      flush`",

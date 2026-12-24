@@ -323,10 +323,10 @@ pub async fn sign(ctx: &Ctx, key: &str, payload: &[u8]) -> Result<Signed> {
 
     // Written: drain what waits, with what remains of the time, if nobody else is.
     if let Ok(Some(lock)) = queue.try_lock()
-        && queue.read(&lock).is_ok_and(|entries| !entries.is_empty())
+        && lock.read().is_ok_and(|entries| !entries.is_empty())
     {
         let deadline = started + WRITE_TIMEOUT;
-        let _ = queue::drain(ctx, &queue, &lock, Some(session), deadline).await;
+        let _ = queue::drain(ctx, &lock, Some(session), deadline).await;
     }
     Ok(Signed {
         block,
@@ -340,7 +340,7 @@ fn queue_or_fail(queue: &Queue, entry: &Entry, offline: Offline, note: String) -
         bail!("{note}; sign.offline is \"fail\", so signing failed");
     }
     let lock = queue.lock()?;
-    queue.append(&lock, entry)?;
+    lock.append(entry)?;
     Ok(note)
 }
 
