@@ -95,7 +95,9 @@ refused_crawlers: ["ExaSearchBot"]
 // GitHub sources.
 // A blocked host is not refused but dropped, so a fetch from one hangs until the deadline.
 ci: {
-	max_concurrent:        2
+	// For all repositories together. Six builds use 24 vCPU and 48 GB of the Namespace account's 64
+	// vCPU and 128 GB, which the GitHub workflows share.
+	max_concurrent:        6
 	default_deadline_secs: 2700
 	// Ids, which stay the same when a repository is renamed or moved.
 	allowed_repos: [

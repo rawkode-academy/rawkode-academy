@@ -63,8 +63,8 @@ const RECONCILE_RETRY_MS: i64 = 30_000;
 const NO_MACHINE_RETRY_MS: i64 = 30_000;
 /// An attempt fails when there has been no machine at all for this long: then somebody has to look.
 const NO_MACHINE_GIVE_UP_MS: i64 = 2 * 60 * 60 * 1000;
-/// How often the ledger looks whether it has to delete old build output. The two builds that may
-/// run at once can print 32 MiB, far less than is left when it starts deleting.
+/// How often the ledger looks whether it has to delete old build output. The six builds that may
+/// run at once can print 96 MiB, less than the 128 MiB left when it starts deleting.
 const TRIM_EVERY_MS: i64 = 10 * 60 * 1000;
 /// Maximum retry attempts for pending OCI image promotions before stopping automatic retries.
 const MAX_PROMOTION_RETRIES: i64 = 20;
