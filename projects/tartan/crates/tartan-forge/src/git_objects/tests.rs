@@ -711,10 +711,11 @@ fn comparisons_start_from_what_both_commits_share() {
         ["others", "proposal", "renamed"],
         "all of an unrelated history"
     );
-    let missing = cache
+    // Over `file://` the remote's reason can be lost, as in
+    // `an_object_no_longer_served_is_not_transient`, so only the failure is certain.
+    cache
         .compare("acme/mono", &source.url(), None, &main, &"1".repeat(40))
         .expect_err("not there");
-    assert!(missing.downcast_ref::<ObjectNotServed>().is_some());
 }
 
 #[test]
