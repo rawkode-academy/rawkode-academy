@@ -85,6 +85,12 @@ Cilium's Gateway `rawkode-cloud` answers on every node ([gitops/config/gateway.y
 
 The storage class `local-path` keeps a volume on the second disk of the node where it was made. It has no copies: use it only for software that keeps its own on several nodes, or that can lose it.
 
+## Node metrics
+
+[gitops/node-metrics](gitops/node-metrics) runs a small OpenTelemetry Collector on every node. Once a minute it asks the node's kubelet for the CPU, memory, system disk and network use of the whole node and sends them to the [telemetry collector](../rawkode.tools/telemetry-collector), which keeps them for 90 days in `telemetry.metrics` as project `rawkode-cloud`, with the node's name in `instance`. They are there to decide when the cluster needs more hardware. The second disk isn't included: the kubelet reports only the system disk.
+
+It signs in with a service account token. The telemetry collector's `wrangler.jsonc` lists that account and the cluster's keys, so add the account there and deploy it before you release a bundle that uses another one.
+
 ## Secrets
 
 An `ExternalSecret` reads from Infisical through the `ClusterSecretStore` named `infisical`. The cluster signs in with a Kubernetes service account and stores no Infisical credential. To let another website read its folder, add the folder to `_infisical.clusterReads` in `infrastructure.cue` and its namespace to [gitops/config/secrets.yaml](gitops/config/secrets.yaml).

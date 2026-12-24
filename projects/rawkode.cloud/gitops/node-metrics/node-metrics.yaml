@@ -1,0 +1,145 @@
+# CPU, memory, system disk and network of each whole node, whatever runs on it. One collector on
+# each node asks the node's own kubelet and sends the answers to the telemetry collector
+# (projects/rawkode.tools/telemetry-collector), which keeps them in Basin. It signs in there with
+# its pod's service account token, so there is no credential to keep; the telemetry collector's
+# wrangler.jsonc names the cluster and the account.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: node-metrics
+  labels:
+    # The host network needs it. Nothing here is a privileged container or mounts the node's disk.
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: node-metrics
+automountServiceAccountToken: false
+---
+# The kubelet's totals. It allows no container's logs, commands or Secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: node-metrics
+rules:
+  - apiGroups: [""]
+    resources: [nodes/stats]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: node-metrics
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: node-metrics
+subjects:
+  - kind: ServiceAccount
+    name: node-metrics
+    namespace: node-metrics
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-metrics
+  labels:
+    app.kubernetes.io/name: node-metrics
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: node-metrics
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: node-metrics
+    spec:
+      serviceAccountName: node-metrics
+      automountServiceAccountToken: false
+      # The kubelet is asked on the node's loopback address: its certificate is self-signed, so
+      # the token must not leave the node.
+      hostNetwork: true
+      dnsPolicy: Default
+      # A node that is full or cordoned is measured too.
+      tolerations:
+        - operator: Exists
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: collector
+          image: otel/opentelemetry-collector-contrib:0.167.0
+          args: ["--config=/etc/collector/collector.yaml"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: TELEMETRY_ENDPOINT
+              value: https://telemetry.rawkode.tools
+            # Go frees memory as it nears this, before the limit below stops the container.
+            - name: GOMEMLIMIT
+              value: 100MiB
+          volumeMounts:
+            - name: config
+              mountPath: /etc/collector
+              readOnly: true
+            - name: kubelet-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            - name: telemetry-token
+              mountPath: /var/run/secrets/telemetry
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /
+              port: 13134
+          livenessProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /
+              port: 13134
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+      volumes:
+        - name: config
+          configMap:
+            name: node-metrics
+        # What the kubelet receiver expects at this path.
+        - name: kubelet-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  expirationSeconds: 3600
+                  path: token
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+        - name: telemetry-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: https://telemetry.rawkode.tools
+                  expirationSeconds: 3600
+                  path: token

@@ -1,0 +1,76 @@
+# The configuration of each node's collector (node-metrics.yaml).
+extensions:
+  # Only on the loopback address, since the pod shares the node's network.
+  health_check:
+    endpoint: 127.0.0.1:13134
+  # The pod's own service account token, which Kubernetes renews in place.
+  bearertokenauth/telemetry:
+    filename: /var/run/secrets/telemetry/token
+
+receivers:
+  kubelet_stats:
+    collection_interval: 60s
+    auth_type: serviceAccount
+    endpoint: https://127.0.0.1:10250
+    insecure_skip_verify: true
+    metric_groups: [node]
+    # The kubelet names only eth0 by default, which these nodes may not have.
+    collect_all_network_interfaces:
+      node: true
+    metrics:
+      k8s.node.cpu.usage: {enabled: false}
+      k8s.node.filesystem.available: {enabled: false}
+      k8s.node.memory.major_page_faults: {enabled: false}
+      k8s.node.memory.page_faults: {enabled: false}
+      k8s.node.memory.rss: {enabled: false}
+      k8s.node.memory.usage: {enabled: false}
+      k8s.node.network.errors: {enabled: false}
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  # Network cards only. A VLAN's traffic (enp5s0.2347) is counted by its card already, and every
+  # pod has an interface of its own.
+  filter/cards:
+    error_mode: propagate
+    metric_conditions:
+      - metric.name == "k8s.node.network.io" and not IsMatch(datapoint.attributes["interface"], "^(en|eth)[a-z0-9]+$")
+  # The telemetry collector keeps no node name, only the service and its instance.
+  resource:
+    attributes:
+      - key: service.name
+        value: rawkode-cloud-node
+        action: upsert
+      - key: service.instance.id
+        value: ${env:NODE_NAME}
+        action: upsert
+      - key: deployment.environment.name
+        value: production
+        action: upsert
+  # Basin adds points up itself.
+  cumulative_to_delta: {}
+
+exporters:
+  otlp_http/telemetry:
+    endpoint: ${env:TELEMETRY_ENDPOINT}
+    encoding: json
+    auth:
+      authenticator: bearertokenauth/telemetry
+    retry_on_failure:
+      max_elapsed_time: 10m
+
+service:
+  extensions: [health_check, bearertokenauth/telemetry]
+  telemetry:
+    logs:
+      level: warn
+    # Its own metrics would listen on the node.
+    metrics:
+      level: none
+  pipelines:
+    metrics:
+      receivers: [kubelet_stats]
+      processors: [memory_limiter, filter/cards, resource, cumulative_to_delta]
+      exporters: [otlp_http/telemetry]
