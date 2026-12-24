@@ -6,6 +6,7 @@ This directory contains infrastructure-as-code configurations for DNS, GitHub or
 
 | Directory | Tool | Purpose |
 |-----------|------|---------|
+| `backups/` | cuenv infrastructure | Where Rawkode Cloud's backups go: the locked bucket at Scaleway, the notes' R2 bucket, their keys, the Infisical folders and the identity the cluster reads them with; run by hand |
 | `bootstrap/` | cuenv infrastructure | Identity access and credentials CI uses, for GitHub Actions and Tartan jobs (the two that deploys share are copied from 1Password), and the `production`, `infrastructure` and `infrastructure-plan` GitHub environments; run by hand |
 | `dns/` | cuenv infrastructure | DNS records for all domains |
 | `google-play/` | cuenv infrastructure | The Google service accounts that release apps to Google Play, which jobs on Tartan sign in as without a key; run by hand |
