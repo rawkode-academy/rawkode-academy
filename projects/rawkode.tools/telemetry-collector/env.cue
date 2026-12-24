@@ -49,7 +49,17 @@ ci: pipelines: {
 
 	pullRequest: {
 		when: pullRequest: true
-		tasks: [_t.test, _t."retention-test", _t."deploy-dry-run"]
+		tasks: [_t.test, _t."retention-test", _t."summaries-test", _t."deploy-dry-run"]
+	}
+
+	// Daily summaries of the metrics in basin/listed.py, an hour before retention. Daily, plus manual.
+	summaries: {
+		environment: "production"
+		when: {
+			scheduled: "23 2 * * *"
+			manual:   true
+		}
+		tasks: [_t.summaries]
 	}
 
 	// Deletes expired rows, as set by DAYS in basin/retention.py. Daily, plus manual.
@@ -92,6 +102,13 @@ tasks: {
 		inputs: ["basin/**", "flake.nix", "flake.lock"]
 	}
 
+	"summaries-test": schema.#Task & {
+		hermetic: false
+		command:  "python3"
+		args: ["basin/test_summarise.py"]
+		inputs: ["basin/**", "flake.nix", "flake.lock"]
+	}
+
 	deploy: schema.#Task & {
 		hermetic: false
 		command:  "bun"
@@ -114,6 +131,15 @@ tasks: {
 		command:  "python3"
 		args: ["basin/retention.py"]
 		inputs: ["basin/retention.py"]
+		labels: ["infisical"]
+		env: BASIN_CATALOG_TOKEN: _basinSecret & {secretName: "BASIN_CATALOG_TOKEN"}
+	}
+
+	summaries: schema.#Task & {
+		hermetic: false
+		command:  "python3"
+		args: ["basin/summarise.py"]
+		inputs: ["basin/summarise.py", "basin/listed.py"]
 		labels: ["infisical"]
 		env: BASIN_CATALOG_TOKEN: _basinSecret & {secretName: "BASIN_CATALOG_TOKEN"}
 	}

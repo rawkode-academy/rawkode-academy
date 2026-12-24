@@ -6,7 +6,7 @@ the `telemetry` namespace of the analytics lake (`rawkode-analytics`). Errors ar
 kept 180 days, logs 7, metrics 90, spans 14. It replaces the Sentry and Grafana role for Workers. The
 lake's infrastructure (streams, sinks, pipelines, tokens) lives in
 `../observability-collector/infrastructure.cue`; this project is the Worker and
-the retention job.
+the jobs over the stored tables.
 
 ```
 Worker + withTelemetry (@sentry/cloudflare, scrubbed)
@@ -80,6 +80,32 @@ Rows are rebuilt field by field. Nothing else from the envelope is kept.
 Rows are at least once: deduplicate on `event_id`, `log_id`, `point_id`, and
 `trace_id` with `span_id`. Attributes go through the same scrubber as logs.
 
+## Daily summaries
+
+`basin/summarise.py` runs daily (the `summaries` pipeline, 02:23 UTC) and keeps one row for each UTC
+day, metric and set of dimensions, for the metrics in `basin/listed.py`. They are meant to be kept
+for five years, when the raw metrics are long gone. Weeks, months and quarters are worked out from
+the days.
+
+| Table | Columns |
+| --- | --- |
+| `metrics_daily` | day, project, service, environment, instance (servers only), metric, kind (`total`, `buckets` or `level`), unit, dimensions (JSON, sorted keys), total, busiest_hour, count, bounds and buckets (JSON arrays), min, max, count_with_min_max, lowest, highest, readings_total, readings, raw_points, computed_at |
+| `metrics_days` | day, project, service, environment, hours, raw_points, state, computed_at |
+
+- **Totals** have the day's sum in `total`, and for infrastructure the sum of the busiest hour.
+- **Buckets** add up where `bounds` is the same. Estimate percentiles from the sum of the buckets, and
+  never average them. `min` and `max` are incomplete unless `count_with_min_max` equals `count`.
+- **Levels** have the lowest and highest of any one instance. The mean is `readings_total / readings`.
+- **Missing isn't zero.** `metrics_days.hours` says in how many of the 24 hours a source sent
+  anything. A day with fewer is partial.
+
+A run recomputes every day that got raw points since the last successful run, and always the last
+three, from all their raw points. It reads the rows back, compares them with the raw points and only
+then marks the day `verified`. A metric that arrives in another form than the list says, or a day that
+doesn't match, fails the run after the other days are done, and the next run starts from the last
+success. After a change to the list, `python3 basin/summarise.py --all` computes every day again that
+still has its raw points.
+
 ## PII
 
 Scrubbed twice with the same rules (`packages/worker-telemetry/src/scrub.ts`):
@@ -136,4 +162,4 @@ then the infrastructure.
 
 `bun run test` (typecheck, the collector tests, an end-to-end run of the real SDK,
 the real star-catcher and the real collector in workerd) and
-`python3 basin/test_retention.py`. The SDK package has its own scrub tests.
+`python3 basin/test_retention.py` and `python3 basin/test_summarise.py`. The SDK package has its own scrub tests.

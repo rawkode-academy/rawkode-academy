@@ -1,11 +1,11 @@
 ## 1. Table and job
 
-- [ ] 1.1 The list in `basin/`, with each metric's kind, dimensions and service
-- [ ] 1.2 `telemetry.metrics_daily` and `telemetry.metrics_days`, partitioned by month and created by the job
-- [ ] 1.3 Compute a day: remove duplicates, the three kinds, hours with data
-- [ ] 1.4 Find the days by `__ingest_ts`, replace them in one commit, read back, verify, record the run
-- [ ] 1.5 Tests on a disposable catalog: late point after failed runs, same day twice, duplicates, two instances, changed boundaries, missing minimum and maximum, a gap, a wrong form, a locked day
-- [ ] 1.6 The scheduled pipeline at 02:23 UTC, and the new tests in the pull request pipeline
+- [x] 1.1 The list in `basin/`, with each metric's kind, dimensions and service
+- [x] 1.2 `telemetry.metrics_daily` and `telemetry.metrics_days`, partitioned by month and created by the job
+- [x] 1.3 Compute a day: remove duplicates, the three kinds, hours with data
+- [x] 1.4 Find the days by `__ingest_ts`, replace them in one commit, read back, verify, record the run
+- [x] 1.5 Tests on a disposable catalog: late point after failed runs, same day twice, duplicates, two instances, changed boundaries, missing minimum and maximum, a gap, a wrong form, a locked day
+- [x] 1.6 The scheduled pipeline at 02:23 UTC, and the new tests in the pull request pipeline
 - [ ] 1.7 Fill from 23 December 2026
 
 ## 2. Compare
