@@ -37,7 +37,7 @@ The pod keeps SQLite on a temporary volume. Before Warpgate starts, [Litestream]
 Tried on 24 December 2026 with Warpgate 0.32.0 and Litestream 0.5.21 on one machine, with files in place of R2: both were killed, the copy was restored, and the settings, the app and the sign-in were as before. With another encryption key Warpgate refused the restored database.
 
 ### D3 Apps and roles are files, people are not
-Warpgate reads its apps and roles from a file in the bundle, applied before each start. A change made to them in the web interface is undone by the next start. People, sessions and the log of who did what are in the database.
+Warpgate reads its apps and roles from a file in the bundle, applied before each start. The web interface shows them but refuses to change them. People, sessions and the log of who did what are in the database.
 
 ### D4 The Academy role decides
 Warpgate reads the `groups` claim at each sign-in and matches people by their Academy ID, not their email address. `admin` becomes Warpgate's administrator, and both roles can open Hubble. An account is made at the first sign-in. Somebody with an Academy account and no role signs in to an empty list.
@@ -86,7 +86,7 @@ Until a later app moves behind Warpgate, nothing depends on it. Removing it leav
 | The release breaks something | Apply the previous digest. Flux removes what the new one added |
 | Warpgate misbehaves | Set it to zero copies. Its data stays in R2 |
 | An update damages the data | Go back to the older version and restore the copy from before it. An older version can't read a newer database |
-| Nobody can sign in | An admin sets a password with `kubectl` and turns password sign-in on again |
+| Nobody can sign in | An admin turns passwords on again with `kubectl` and gives the built-in `admin` one |
 | The name must be free again | Remove the two DNS records. Browsers follow within minutes |
 
 ## Limits
@@ -95,4 +95,5 @@ Until a later app moves behind Warpgate, nothing depends on it. Removing it leav
 - **Up to a second of changes** is lost when a server dies. That can be a sign-in or a line of the log.
 - **Removing a role** works at the next sign-in. An admin can end a session at once.
 - **Academy must be up** for new sign-ins.
-- **Not tried yet:** sign-in with the real Academy, the Gateway's encrypted hop to Warpgate, and Litestream with R2.
+- **Tried on a local cluster on 24 December 2026**, with the same Cilium and Gateway, and stand-ins for Academy and R2: the encrypted hop, WebSockets, the visitor's address, both roles and none, a removed role, a changed email address, a killed pod, a wrong key, an unreachable bucket, an earlier moment, and a password from `kubectl`.
+- **Not tried yet:** the real Academy, Hubble's own page, R2, and secrets from Infisical.

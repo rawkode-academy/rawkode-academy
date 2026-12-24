@@ -1,0 +1,12 @@
+# Sends every change of Warpgate's database to its bucket. A restore can go back 30 days.
+snapshot:
+  interval: 24h
+  retention: 720h
+dbs:
+  - path: /data/db/db.sqlite3
+    replica:
+      type: s3
+      bucket: rawkode-cloud-warpgate
+      path: warpgate
+      endpoint: https://0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com
+      region: auto

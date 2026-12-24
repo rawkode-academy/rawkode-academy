@@ -7,7 +7,7 @@ on:
       - 'projects/rawkode.academy/identity/src/lib/auth.ts'
       - 'projects/rawkode.academy/identity/src/lib/cloud-clients.test.ts'
       - 'projects/rawkode.academy/identity/src/lib/access-applications*.ts'
-      - 'projects/rawkode.academy/identity/migrations/0032_add_rawkode_cloud_warpgate.sql'
+      - 'projects/rawkode.academy/identity/migrations/00*_warpgate*.sql'
       - 'projects/rawkode.academy/identity/src/pages/auth/**'
       - 'projects/rawkode.academy/identity/src/lib/native-pkce*.ts'
       - 'projects/rawkode.academy/identity/migrations/0031_add_rawkode_cloud_kubectl.sql'
@@ -89,7 +89,7 @@ jobs:
             https://github.com/warp-tech/warpgate/releases/download/v0.32.0/warpgate-v0.32.0-x86_64-linux -o "$RUNNER_TEMP/warpgate"
           echo "a38edbd7f4a60fb64d2924992cc575190ef918b76601997f6b6dc84e9200e257  $RUNNER_TEMP/warpgate" | sha256sum --check
           chmod +x "$RUNNER_TEMP/warpgate"
-          PATH="$RUNNER_TEMP:$PATH" bash warpgate/test.sh
+          PATH="$RUNNER_TEMP:$PATH" bash scripts/warpgate-check.sh
   publish:
     if: >-
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&

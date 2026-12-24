@@ -1,0 +1,23 @@
+# The apps behind Warpgate and who may open them, applied before each start. The web interface shows
+# them but can't change them. A person gets the role `operator` when they sign in with one of Warpgate's
+# roles in Academy (secrets.yaml).
+apiVersion: warpgate/v1
+kind: Role
+metadata:
+  name: operator
+spec:
+  is_default: false
+---
+apiVersion: warpgate/v1
+kind: Target
+metadata:
+  name: hubble
+spec:
+  roles: [operator]
+  options:
+    http:
+      url: http://hubble-ui.kube-system.svc.cluster.local
+      external_host: hubble.rawkode.cloud
+      tls:
+        mode: disabled
+        verify: false

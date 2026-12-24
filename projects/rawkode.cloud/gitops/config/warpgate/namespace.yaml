@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: warpgate
+  labels:
+    app.kubernetes.io/name: warpgate
+    pod-security.kubernetes.io/enforce: restricted

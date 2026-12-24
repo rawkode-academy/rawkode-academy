@@ -68,6 +68,29 @@ spec:
           selector:
             matchLabels:
               kubernetes.io/metadata.name: tartan
+    # Warpgate and the private apps behind it. Only Warpgate's namespace may attach here, so no
+    # website without a sign-in ends up under rawkode.cloud.
+    - name: rawkode-cloud
+      protocol: HTTPS
+      port: 443
+      hostname: rawkode.cloud
+      tls:
+        certificateRefs:
+          - name: rawkode-cloud
+      allowedRoutes: &warpgate
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: warpgate
+    - name: hubble-rawkode-cloud
+      protocol: HTTPS
+      port: 443
+      hostname: hubble.rawkode.cloud
+      tls:
+        certificateRefs:
+          - name: hubble-rawkode-cloud
+      allowedRoutes: *warpgate
 ---
 # Plain HTTP only redirects. Let's Encrypt's checks use exact paths, which win over this route.
 apiVersion: gateway.networking.k8s.io/v1

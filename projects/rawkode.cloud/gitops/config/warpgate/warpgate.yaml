@@ -1,0 +1,168 @@
+# Warpgate keeps its accounts, settings and log in SQLite on a temporary volume. The bucket is the
+# database's home: it is restored from there before Warpgate starts, and Litestream sends every change
+# back. An error on the way stops the pod before Warpgate, so it never runs on an empty database by
+# accident.
+#
+# A StatefulSet never starts a second pod while the first may still be alive, so only one writes. After
+# losing a node for good, delete its pod with --force to let another node start one.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: warpgate
+  labels:
+    app.kubernetes.io/name: warpgate
+spec:
+  replicas: 1
+  serviceName: warpgate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: warpgate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: warpgate
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 60
+      initContainers:
+        # Succeeds without a copy only if the bucket answers and has none.
+        - name: restore
+          image: &litestream litestream/litestream:0.5.21@sha256:6b1f965e3f8d6bc6b8b6664f956526b340e10b5f7ae04dc2b51c9cbce097d1a1
+          args:
+            - restore
+            - -if-db-not-exists
+            - -if-replica-exists
+            - -integrity-check
+            - full
+            - /data/db/db.sqlite3
+          envFrom: &bucket
+            - secretRef:
+                name: litestream
+          securityContext: &locked
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts: &litestream-mounts
+            - name: data
+              mountPath: /data
+            - name: litestream
+              mountPath: /etc/litestream.yml
+              subPath: litestream.yml
+              readOnly: true
+        # Brings the database to this version, and fills it if it is new.
+        - name: setup
+          image: &warpgate ghcr.io/warp-tech/warpgate:0.32.0@sha256:0105e9c3ff9ed2d65a064973410db578eeeead7fb756e3a38f9dbb01e5f6ef5b
+          args: [--skip-securing-files, unattended-setup, --data-path, /data, --http-port, "8888", --if-config-exists, bootstrap]
+          env:
+            - &config
+              name: WARPGATE_CONFIG
+              value: /config/warpgate.yaml
+            - &encryption-key
+              name: WARPGATE_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: warpgate
+                  key: encryption-key
+            - name: WARPGATE_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: first-admin
+                  key: password
+          securityContext: *locked
+          volumeMounts: &warpgate-mounts
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            - name: apps
+              mountPath: /apps
+              readOnly: true
+            # SQLite's temporary files.
+            - name: tmp
+              mountPath: /tmp
+        - name: apps
+          image: *warpgate
+          args: [--skip-securing-files, config, apply, --yes, /apps/apps.yaml]
+          env: &warpgate-env
+            - *config
+            - *encryption-key
+          securityContext: *locked
+          volumeMounts: *warpgate-mounts
+        # Runs beside Warpgate and stops after it, so the last changes are sent too.
+        - name: litestream
+          image: *litestream
+          restartPolicy: Always
+          args: [replicate]
+          envFrom: *bucket
+          securityContext: *locked
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts: *litestream-mounts
+      containers:
+        - name: warpgate
+          image: *warpgate
+          args: [--skip-securing-files, run]
+          env: *warpgate-env
+          ports:
+            - name: https
+              containerPort: 8888
+          startupProbe:
+            httpGet: &health
+              path: /@warpgate/api/info
+              port: https
+              scheme: HTTPS
+            periodSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: *health
+          livenessProbe:
+            httpGet: *health
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext: *locked
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts: *warpgate-mounts
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: config
+          secret:
+            secretName: warpgate
+            items:
+              - key: warpgate.yaml
+                path: warpgate.yaml
+        - name: tls
+          secret:
+            secretName: warpgate-tls
+        - name: apps
+          configMap:
+            name: warpgate-apps
+        - name: litestream
+          configMap:
+            name: litestream

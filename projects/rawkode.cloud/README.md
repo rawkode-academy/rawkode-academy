@@ -7,11 +7,9 @@ A Talos Kubernetes cluster on Scaleway Elastic Metal, declared in [infrastructur
 | `kubectl` | `https://kubernetes.rawkode.cloud:6443` | Kubernetes, using Academy |
 | Talos API | NetBird | Talos certificates |
 | Websites, such as Tartan | Ports 80 and 443 of every node | Each website |
-| Private apps and databases | Warpgate in the cluster (not built yet) | Warpgate, using Academy |
+| Private apps, such as Hubble | [Warpgate](#warpgate) at `https://rawkode.cloud` | Warpgate, using Academy |
 
 It has two nodes until a third server is available. **With two, losing either one stops the Kubernetes API.** Talos uses the first disk of each server without RAID, and the second disk holds [local volumes](#storage).
-
-[warpgate/](warpgate) still holds the files for the earlier Warpgate server. Nothing here deploys them.
 
 ## Plan and apply
 
@@ -84,6 +82,50 @@ Cilium's Gateway `rawkode-cloud` answers on every node ([gitops/config/gateway.y
 1. Point its DNS name at the public address of every node, without Cloudflare's proxy.
 2. Add an HTTPS listener for the name. cert-manager gets its certificate from Let's Encrypt over port 80, so there is no DNS credential.
 3. Attach an `HTTPRoute` to that listener from the website's own namespace.
+
+Names under `rawkode.cloud` are only for apps behind Warpgate, whose sign-in covers all of them. Other websites use other domains.
+
+## Warpgate
+
+[Warpgate](https://warpgate.null.page) is the way in to private apps. People sign in at `https://rawkode.cloud` with Rawkode Academy ID and need a role for **Warpgate** in Academy, which counts from their next sign-in:
+
+- `operator`: opens the apps
+- `admin`: also manages Warpgate
+
+`kubectl` doesn't go through it. The manifests are in [gitops/config/warpgate](gitops/config/warpgate). Its bucket, secrets and Infisical identity are in [infrastructure/warpgate](../../infrastructure/warpgate), which is applied by itself and never touches a server.
+
+To put an app behind it:
+
+1. Point `<app>.rawkode.cloud` at every node in [the zone's DNS](../../infrastructure/dns/domains/rawkode.cloud.cue).
+2. Add a listener for the name to [gateway.yaml](gitops/config/gateway.yaml), and the name to [route.yaml](gitops/config/warpgate/route.yaml).
+3. Add the app to [apps.yaml](gitops/config/warpgate/apps.yaml).
+4. Let Warpgate reach it in [network-policy.yaml](gitops/config/warpgate/network-policy.yaml).
+
+Accounts, settings and the log are in SQLite, which [Litestream](https://litestream.io) copies to a private R2 bucket about once a second and restores before each start. Warpgate doesn't start if it can't read the bucket or has the wrong encryption key.
+
+**After losing a node for good**, let another one start Warpgate. Be sure that the node is off, because two copies would write to one bucket:
+
+```sh
+kubectl -n warpgate delete pod warpgate-0 --force
+```
+
+**To go back to an earlier moment** of the last 30 days, restore a copy in the running pod, look at it, then send it to the bucket as the newest state:
+
+```sh
+kubectl -n warpgate exec warpgate-0 -c litestream -- litestream restore -timestamp 2026-12-24T12:00:00Z -o /data/earlier.db /data/db/db.sqlite3
+kubectl -n warpgate exec warpgate-0 -c litestream -- sqlite3 /data/earlier.db 'SELECT username FROM users'
+kubectl -n warpgate exec warpgate-0 -c litestream -- sqlite3 /data/db/db.sqlite3 '.restore /data/earlier.db'
+kubectl -n warpgate delete pod warpgate-0
+```
+
+**If nobody can sign in with Academy**, turn passwords on and give the built-in `admin` one. Don't pick a person's own account: it could then no longer sign in with Academy.
+
+```sh
+kubectl -n warpgate exec warpgate-0 -c litestream -- sqlite3 /data/db/db.sqlite3 "UPDATE parameters SET password_login_mode = 'Enabled'"
+kubectl -n warpgate exec -it warpgate-0 -c warpgate -- warpgate --skip-securing-files recover-access admin
+```
+
+Turn passwords off again in Warpgate's settings afterwards.
 
 ## Storage
 

@@ -47,5 +47,5 @@ The bucket's credentials, the encryption key and the client's secret SHALL come 
 Warpgate's apps and roles SHALL come from the platform bundle and be applied before each start.
 
 #### Scenario: Changed by hand
-- **WHEN** an administrator changes Hubble's address in the web interface and Warpgate restarts
-- **THEN** Hubble has the address from the repository
+- **WHEN** an administrator tries to change Hubble's address in the web interface
+- **THEN** Warpgate refuses, and Hubble keeps the address from the repository
