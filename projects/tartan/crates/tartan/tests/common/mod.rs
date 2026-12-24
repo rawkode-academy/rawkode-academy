@@ -161,9 +161,35 @@ pub const ENGINE: &str = "http://127.0.0.1:6420";
 #[derive(Debug, Default)]
 pub struct TestClock {
     offset_ms: AtomicI64,
+    frozen_wall_ms: AtomicI64,
+}
+
+#[must_use = "the clock resumes when the guard is dropped"]
+pub struct FrozenWall<'a>(&'a TestClock);
+
+impl Drop for FrozenWall<'_> {
+    fn drop(&mut self) {
+        self.0.frozen_wall_ms.store(0, Ordering::SeqCst);
+    }
 }
 
 impl TestClock {
+    fn wall_ms() -> i64 {
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_millis();
+        i64::try_from(wall).expect("fits")
+    }
+
+    /// Pause elapsed wall time for a set of requests. Explicit advances still work.
+    pub fn freeze_wall(&self) -> FrozenWall<'_> {
+        self.frozen_wall_ms
+            .compare_exchange(0, Self::wall_ms(), Ordering::SeqCst, Ordering::SeqCst)
+            .expect("clock already frozen");
+        FrozenWall(self)
+    }
+
     /// Moves the forge's time forward by `by`.
     pub fn advance(&self, by: Duration) {
         let by =
@@ -174,11 +200,11 @@ impl TestClock {
 
 impl Clock for TestClock {
     fn now_ms(&self) -> i64 {
-        let wall = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("after 1970")
-            .as_millis();
-        i64::try_from(wall).expect("fits") + self.offset_ms()
+        let wall = match self.frozen_wall_ms.load(Ordering::SeqCst) {
+            0 => Self::wall_ms(),
+            millis => millis,
+        };
+        wall + self.offset_ms()
     }
 
     fn offset_ms(&self) -> i64 {

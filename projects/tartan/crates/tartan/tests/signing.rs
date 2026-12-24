@@ -941,29 +941,33 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
     assert_eq!(world.judged(&second.sha).await["status"], "verified");
     assert_eq!(world.judged(&first.sha).await["status"], "verified");
 
-    // A signer's re-checks count toward the per-DID `self` rate limit (bursts of 100).
-    let mut limited_after = None;
-    for call in 0..150 {
-        let response = reqwest::Client::new()
-            .post(format!(
-                "{}/-/api/tree/acme/api/-/commits/{}/signature/recheck",
-                world.forge.base, first.sha
-            ))
-            .bearer_auth(&bob_session)
-            .send()
-            .await
-            .expect("answers");
-        match response.status().as_u16() {
-            404 => {}
-            429 => {
-                assert!(response.headers().contains_key("retry-after"));
-                limited_after = Some(call);
-                break;
-            }
-            other => panic!("re-check {call}: {other}"),
+    // The bucket starts full after the earlier clock advances. A slow CI
+    // worker must not earn a refill while sending a single burst.
+    {
+        let _frozen = world.forge.clock.freeze_wall();
+        let client = reqwest::Client::new();
+        let url = format!(
+            "{}/-/api/tree/acme/api/-/commits/{}/signature/recheck",
+            world.forge.base, first.sha
+        );
+        let recheck = async || {
+            client
+                .post(&url)
+                .bearer_auth(&bob_session)
+                .send()
+                .await
+                .expect("answers")
+        };
+        for call in 0..100 {
+            assert_eq!(recheck().await.status(), 404, "re-check {call}");
         }
+        let limited = recheck().await;
+        assert_eq!(limited.status(), 429);
+        assert!(limited.headers().contains_key("retry-after"));
+        world.forge.clock.advance(Duration::from_secs(6));
+        assert_eq!(recheck().await.status(), 404);
+        assert_eq!(recheck().await.status(), 429);
     }
-    assert!(limited_after.is_some_and(|n| n <= 100), "{limited_after:?}");
 
     // Two overlapping `verify` wakes judge an update once.
     let twice = world.unsigned(&[], "twice");
