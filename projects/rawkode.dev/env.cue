@@ -43,6 +43,7 @@ let _deployInputs = [
 	"flake.nix",
 	"package.json",
 	"panda.config.ts",
+	"patches/**",
 	"postcss.config.cjs",
 	"public/**",
 	"scripts/**",

@@ -1531,6 +1531,9 @@
     "vue-demi",
     "workerd",
   ],
+  "patchedDependencies": {
+    "@alteran-social/astro@0.10.4": "projects/rawkode.dev/patches/@alteran-social%2Fastro@0.10.4.patch",
+  },
   "overrides": {
     "kysely": "0.28.17",
     "picomatch": "^3.0.2",
