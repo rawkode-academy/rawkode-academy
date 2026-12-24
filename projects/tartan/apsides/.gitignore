@@ -1,0 +1,4 @@
+# Written by prepare.sh.
+/.aps/
+/apsides.lock.json
+/out*/
