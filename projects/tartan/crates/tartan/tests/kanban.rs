@@ -156,8 +156,8 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
     assert_eq!(
         registered,
         vec![
-            "issues.tartan.rawkode.academy@0.13.0",
-            "kanban.tartan.rawkode.academy@0.4.6"
+            "issues.tartan.rawkode.academy@0.14.0",
+            "kanban.tartan.rawkode.academy@0.4.7"
         ],
         "{report:?}"
     );
@@ -184,7 +184,7 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
     // Issues alone first: an issue filed before Kanban is installed still reaches its boards.
     push(&forge, "acme/api", &config(ISSUES)).await;
     forge
-        .until_installed("acme/api", &["issues.tartan.rawkode.academy@0.13.0"])
+        .until_installed("acme/api", &["issues.tartan.rawkode.academy@0.14.0"])
         .await;
     let issues_tool = |tool: &str| {
         format!("/-/api/tree/acme/api/-/extensions/issues.tartan.rawkode.academy/tools/{tool}")
@@ -223,8 +223,8 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
         .until_installed(
             "acme/api",
             &[
-                "issues.tartan.rawkode.academy@0.13.0",
-                "kanban.tartan.rawkode.academy@0.4.6",
+                "issues.tartan.rawkode.academy@0.14.0",
+                "kanban.tartan.rawkode.academy@0.4.7",
             ],
         )
         .await;

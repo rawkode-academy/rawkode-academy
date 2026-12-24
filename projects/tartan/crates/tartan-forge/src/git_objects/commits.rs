@@ -24,6 +24,8 @@ pub struct CommitRange {
     pub path: Option<String>,
     /// The most commits to list.
     pub limit: usize,
+    /// Issues needs complete lines at the end of the message, never a truncated first page.
+    pub closing_lines: bool,
 }
 
 /// One listed commit.
@@ -108,6 +110,7 @@ fn list(
         .all()
         .map_err(chain)?;
     let mut page = CommitPage::default();
+    let mut budget = MAX_MESSAGE.saturating_mul(range.limit);
     for (looked_at, info) in walk.enumerate() {
         if looked_at >= MAX_WALK {
             page.truncated = true;
@@ -123,7 +126,13 @@ fn list(
             page.truncated = true;
             break;
         }
-        page.commits.push(read(repo, info.id)?);
+        let commit = read(repo, info.id, range.closing_lines)?;
+        if commit.message.len() > budget {
+            page.truncated = true;
+            break;
+        }
+        budget -= commit.message.len();
+        page.commits.push(commit);
     }
     Ok(page)
 }
@@ -160,12 +169,17 @@ fn touches(repo: &gix::Repository, commit: gix::ObjectId, path: &str) -> Result<
     Ok(true)
 }
 
-fn read(repo: &gix::Repository, id: gix::ObjectId) -> Result<ListedCommit> {
+fn read(repo: &gix::Repository, id: gix::ObjectId, closing_lines: bool) -> Result<ListedCommit> {
     let (_, raw) = read_checked(repo, id)?;
     let commit = repo.find_commit(id).map_err(chain)?;
     let author = commit.author().map_err(chain)?;
     let seconds = commit.time().map_err(chain)?.seconds;
     let message = String::from_utf8_lossy(commit.message_raw().map_err(chain)?).into_owned();
+    let message = if closing_lines {
+        closing_paragraph(&message)
+    } else {
+        message
+    };
     let mut end = message.len().min(MAX_MESSAGE);
     while !message.is_char_boundary(end) {
         end -= 1;
@@ -177,6 +191,43 @@ fn read(repo: &gix::Repository, id: gix::ObjectId) -> Result<ListedCommit> {
         time_ms: u64::try_from(seconds)
             .unwrap_or_default()
             .saturating_mul(1000),
-        message: message[..end].to_owned(),
+        message: if closing_lines {
+            message
+        } else {
+            message[..end].to_owned()
+        },
     })
+}
+
+/// Keep only potential closing lines in the final paragraph. Inspect the original message
+/// before shortening it. A cut-off line could otherwise become an unintended instruction.
+/// Enforce the same bound across the range as for other Git readers.
+fn closing_paragraph(message: &str) -> String {
+    let mut lines: Vec<_> = message
+        .lines()
+        .rev()
+        .skip_while(|line| line.trim().is_empty())
+        .take_while(|line| !line.trim().is_empty())
+        .filter(|line| {
+            line.get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("Closes: "))
+        })
+        .collect();
+    lines.reverse();
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::closing_paragraph;
+
+    #[test]
+    fn never_treat_a_truncated_message_as_a_closing_line() {
+        let long = "x".repeat(16_384);
+        let early = format!("Closes: WEB-1\n\n{long}");
+        assert_eq!(closing_paragraph(&early), "");
+        let late = format!("{long}\n\nCloses: WEB-1\r\ncloses: #2\n \n");
+        assert_eq!(closing_paragraph(&late), "Closes: WEB-1\ncloses: #2");
+        assert_eq!(closing_paragraph("  Closes: WEB-1"), "");
+    }
 }

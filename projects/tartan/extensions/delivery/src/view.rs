@@ -120,9 +120,10 @@ fn queue(ctx: &SlotContext) -> Result<Value, Error> {
                 .collect::<Vec<_>>(),
         ),
     ];
+    let keys = tartan_ext::issues::IssueKeys::from_context(ctx);
     for work in &cards {
         let mut row = vec![ui::link(
-            format!("#{} {}", work.number, work.title),
+            format!("{} {}", keys.key(work.number), work.title),
             format!("issue/{}", work.number),
         )];
         row.extend(indicators(work));
@@ -246,7 +247,11 @@ fn detail(ctx: &SlotContext, number: u32, panel: bool) -> Result<Value, Error> {
     let mut nodes = vec![];
     if !panel && let Some(base) = context::base_path(ctx, true) {
         nodes.push(ui::link(
-            format!("#{} {}", number, work.title),
+            format!(
+                "{} {}",
+                tartan_ext::issues::IssueKeys::from_context(ctx).key(number),
+                work.title
+            ),
             format!("{base}/x/issues.tartan.rawkode.academy/{number}"),
         ));
     }

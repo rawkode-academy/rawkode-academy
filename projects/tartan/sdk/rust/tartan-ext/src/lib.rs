@@ -47,6 +47,7 @@ pub mod effects;
 pub mod gate;
 pub mod git;
 pub mod host;
+pub mod issues;
 pub mod sql;
 pub mod ui;
 

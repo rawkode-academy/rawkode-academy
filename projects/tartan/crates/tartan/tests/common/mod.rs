@@ -822,6 +822,8 @@ pub struct FakeGitHost {
     pub failing: std::sync::atomic::AtomicBool,
     /// How many times objects were read.
     pub reads: AtomicU64,
+    /// Commit ranges explicitly supplied by a test, indexed by path and head.
+    pub commit_pages: Mutex<HashMap<(String, String), tartan_forge::CommitPage>>,
 }
 
 impl FakeGitHost {
@@ -870,6 +872,26 @@ impl FakeGitHost {
 
 #[async_trait]
 impl GitHost for FakeGitHost {
+    async fn commits(
+        &self,
+        owner: &str,
+        name: &str,
+        range: &tartan_forge::CommitRange,
+    ) -> Result<tartan_forge::CommitPage> {
+        let mut page = self
+            .commit_pages
+            .lock()
+            .expect("never poisoned")
+            .get(&(self.key(owner, name), range.until.clone()))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing test commit range"))?;
+        if page.commits.len() > range.limit {
+            page.truncated = true;
+            page.commits.truncate(range.limit);
+        }
+        Ok(page)
+    }
+
     async fn create_repo(&self, owner: &str, name: &str) -> Result<()> {
         self.created
             .lock()

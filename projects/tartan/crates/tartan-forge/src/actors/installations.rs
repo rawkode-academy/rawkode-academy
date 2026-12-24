@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::actors::extension::{Apply, Disable, InstallationSpec};
+use crate::actors::issue_keys;
 use crate::actors::repo::{Repo, RepoNode};
 use crate::event_log::{append, append_all};
 use crate::outbox::{Flush, Outbox, SubscriberSource};
@@ -23,6 +24,11 @@ use crate::{EventPattern, PackageInfo, PackageQuery, extension_handle, forge_han
 /// again finds its id and its data. `project` is the name of the project the installation is
 /// on, `''` for the repository's own.
 pub(crate) const INSTALLATIONS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS issue_prefixes (
+        prefix TEXT PRIMARY KEY,
+        project TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS issue_prefixes_by_project ON issue_prefixes(project);
     CREATE TABLE IF NOT EXISTS installations (
         project TEXT NOT NULL DEFAULT '',
         extension_id TEXT NOT NULL,
@@ -95,12 +101,26 @@ pub(crate) async fn migrate(db: &rivetkit::SqliteDb) -> Result<()> {
 }
 
 /// A project as installations on it know it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ProjectRef {
     /// Its name.
     pub name: String,
     /// Its directory, relative to the repository root.
     pub root: String,
+    /// The current CUE issue prefix. Absent on pre-prefix plans.
+    #[serde(
+        default,
+        rename = "issuePrefix",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub issue_prefix: Option<String>,
+    /// The prefix reservations supplied to Issues alone.
+    #[serde(
+        default,
+        rename = "issueAliases",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub issue_aliases: Vec<String>,
 }
 
 /// An extension installed on a repository or one of its projects.
@@ -250,6 +270,11 @@ impl<'a> Packages<'a> {
             match &self.known[&name] {
                 None => problems.push(format!("{name} is not registered")),
                 Some(package) => {
+                    if extension_id == tartan_config::issues::ID
+                        && !issue_keys::supported(&want.config, &package.manifest)
+                    {
+                        problems.push(format!("{name}: upgrade Issues before using settings.prefix or settings.closeFromCommits"));
+                    }
                     problems.extend(missing_requirements(package, wanted));
                     packages.insert(extension_id.clone(), package.clone());
                 }
@@ -304,6 +329,7 @@ pub(crate) struct Plan {
 #[derive(Debug, Default)]
 pub(crate) struct Changes {
     own: Option<Applied>,
+    reservations: Vec<Value>,
     rows: Vec<Value>,
     events: Vec<(String, Value)>,
     // The changed installations that registered for `settings.changed`.
@@ -361,6 +387,13 @@ impl Plan {
             .collect()
     }
 
+    /// Store an uncontested first claim with this project's plan and events.
+    pub(crate) fn reserve(&mut self, prefix: &str, project: &str) {
+        self.changes
+            .reservations
+            .push(json!({"prefix":prefix,"project":project}));
+    }
+
     /// Makes the installations of the repository (`project` `None`) or of a project match
     /// `wanted`, its configuration at commit `sha`, whose `packages` were resolved.
     ///
@@ -374,6 +407,15 @@ impl Plan {
     ) -> Result<()> {
         let scope = project.map_or("", |project| project.name.as_str());
         let root = project.map(|project| project.root.clone());
+        // A prefix change affects sibling views even when their own CUE did not change.
+        let old_issues = self
+            .rows
+            .get(&(scope.to_owned(), tartan_config::issues::ID.into()))
+            .filter(|r| r.enabled)
+            .map(|r| serde_json::from_str::<Value>(&r.config))
+            .transpose()?;
+        let keys_changed = project.is_some()
+            && old_issues.as_ref().and_then(|v| v["prefix"].as_str()) != issue_keys::prefix(wanted);
         let mut summary = Vec::new();
         for extension_id in install_order(packages) {
             let Some(want) = wanted.get(&extension_id) else {
@@ -387,7 +429,11 @@ impl Plan {
                 Some(row) if row.enabled && row.info.digest != package.digest => Some("upgraded"),
                 Some(row) if row.enabled && row.config != config => Some("configured"),
                 // A project that moved: its installations are told the new directory.
-                Some(row) if row.enabled && row.root != root && project.is_some() => None,
+                Some(row)
+                    if row.enabled && (keys_changed || (row.root != root && project.is_some())) =>
+                {
+                    None
+                }
                 Some(row) if row.enabled => continue,
                 _ => Some("installed"),
             };
@@ -410,7 +456,12 @@ impl Plan {
                 config,
                 enabled: true,
                 root: root.clone(),
-                registrations: Some(registrations(&package.manifest, before, self.now_ms)?),
+                registrations: Some(registrations(
+                    &package.manifest,
+                    before,
+                    self.now_ms,
+                    project.is_none(),
+                )?),
             };
             let sync = current.filter(|row| !row.enabled).map(|_| Sync::Apply);
             if let Some(change) = change {
@@ -513,6 +564,13 @@ impl Changes {
     /// Stores the rows and the events in the push's transaction, in as many statements for a
     /// hundred projects as for two unless they are large.
     pub(crate) async fn store(self, tx: &SqliteTransaction) -> Result<()> {
+        crate::sql::insert_json(
+            tx,
+            "INSERT INTO issue_prefixes(prefix,project)
+            SELECT value ->> 'prefix',value ->> 'project' FROM json_each(?)",
+            self.reservations,
+        )
+        .await?;
         if let Some(own) = self.own {
             own.store(tx).await?;
         }
@@ -603,7 +661,7 @@ pub(crate) async fn backfill<A: Actor>(ctx: &Ctx<A>) -> Result<()> {
     let missing = ctx
         .sql()
         .query(
-            "SELECT DISTINCT extension_id, version FROM installations
+            "SELECT DISTINCT extension_id, version, project = '' FROM installations
              WHERE registrations IS NULL AND enabled = 1",
             None,
         )
@@ -615,9 +673,10 @@ pub(crate) async fn backfill<A: Actor>(ctx: &Ctx<A>) -> Result<()> {
             tracing::warn!(extension = %id, %version, "an installed package is not registered");
             continue;
         };
-        let registrations = registrations(&package.manifest, &[], 0)?;
+        let repository = integer(row, 2)? != 0;
+        let registrations = registrations(&package.manifest, &[], 0, repository)?;
         found.push(json!({
-            "id": id, "version": version, "registrations": json!(registrations).to_string(),
+            "id": id, "version": version, "repository": repository, "registrations": json!(registrations).to_string(),
         }));
     }
     if !found.is_empty() {
@@ -627,6 +686,7 @@ pub(crate) async fn backfill<A: Actor>(ctx: &Ctx<A>) -> Result<()> {
                  FROM json_each(?) AS package
                  WHERE installations.registrations IS NULL
                    AND installations.extension_id = package.value ->> 'id'
+                   AND (installations.project = '') = (package.value ->> 'repository')
                    AND installations.version = package.value ->> 'version'",
                 Some(vec![param_text(Value::Array(found).to_string())]),
             )
@@ -655,11 +715,12 @@ pub(crate) async fn entry(
         return Ok(None);
     };
     let row = row_from(row)?;
-    let project = match (row.info.project.as_str(), row.root) {
+    let mut project = match (row.info.project.as_str(), row.root) {
         ("", _) => None,
         (name, Some(root)) => Some(ProjectRef {
             name: name.to_owned(),
             root,
+            ..Default::default()
         }),
         // Installed before the plan held roots.
         (name, None) => crate::actors::projects::present(ctx)
@@ -667,6 +728,9 @@ pub(crate) async fn entry(
             .into_iter()
             .find(|project| project.name == name),
     };
+    if let Some(project) = &mut project {
+        issue_keys::decorate(ctx, project, &row.info.extension_id).await?;
+    }
     let registrations = row.registrations.unwrap_or_default();
     let sources = if registrations
         .iter()
@@ -909,9 +973,13 @@ fn registrations(
     manifest: &Value,
     before: &[Registration],
     now_ms: i64,
+    repository: bool,
 ) -> Result<Vec<Registration>> {
     let mut registrations = Vec::new();
     for entry in manifest["subscribe"].as_array().into_iter().flatten() {
+        if !repository && entry["repositoryOnly"] == true {
+            continue;
+        }
         let Some(event) = entry["event"].as_str() else {
             continue;
         };
@@ -1053,6 +1121,20 @@ pub(crate) async fn list_all<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<InstallationI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_repository_subscribes_to_pushes_for_issues() {
+        let manifest = json!({"subscribe":[
+            {"event":"ref.updated","repositoryOnly":true},
+            {"event":"x.build.schedule.*","history":true}
+        ]});
+        let root = registrations(&manifest, &[], 10, true).expect("root");
+        let project = registrations(&manifest, &[], 10, false).expect("project");
+        assert_eq!(root.len(), 2);
+        assert_eq!(project.len(), 1);
+        assert!(project[0].history);
+        assert_eq!(root[1], project[0]);
+    }
 
     fn package(id: &str, requires: Value) -> PackageInfo {
         PackageInfo {

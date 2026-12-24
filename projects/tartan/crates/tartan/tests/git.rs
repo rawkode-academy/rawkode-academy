@@ -1021,8 +1021,8 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     assert_eq!(
         registered,
         vec![
-            "issues.tartan.rawkode.academy@0.13.0",
-            "kanban.tartan.rawkode.academy@0.4.6"
+            "issues.tartan.rawkode.academy@0.14.0",
+            "kanban.tartan.rawkode.academy@0.4.7"
         ],
         "{report:?}"
     );

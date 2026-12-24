@@ -1,6 +1,10 @@
 # Issues (issues.tartan.rawkode.academy)
 
-Each repository has its own numbered issues (`#1`, `#2`, …), open or closed. An issue may belong to a project, named by its root path (`crates/lsp`), and has the typed properties the repository's configuration defines.
+Each repository or project installation has its own numbered issues. Use the returned `key` for display (`WEB-1` or `#1`) and the integer `number` for writes, routes and pagination. The optional `project` field is a directory filter. It never selects an installation.
+
+Pass exactly one of `number` and `key` to `issues_get`. The latter accepts `#1`, current keys and retired aliases such as `web-1` in the selected installation. Use `q` on `issues_list` to include matching titles too. Issue numbers run from 1 through 2147483647. Callers cannot set `number` or `key` when opening an issue.
+
+In Markdown, `WEB-1` links within the repository and `other/wiki#WEB-1` selects a different repository. Only an eligible landed commit with a final line such as `Closes: WEB-1` can close an issue automatically. The repository must enable the destination in `settings.closeFromCommits`. A foreign path never triggers a close.
 
 - `issues_properties` lists the repository's properties: each one's `name`, `kind` (`shorttext`, `longtext`, `number`, `date`, `boolean`, `select`, `multiselect`, `person`, `url` or `money`) and its constraints (`options`, `labels`, `min`, `max`, `maxLength`, `currency`, `default`). Read it before setting properties.
 - `issues_list` lists a repository's issues, newest first (`state`: `open` by default, `closed` or `all`; `limit` ≤ 100; `project` for one project's, with its counts). It returns no bodies; `issues_get` returns one issue with its body and its `comments`, oldest first.

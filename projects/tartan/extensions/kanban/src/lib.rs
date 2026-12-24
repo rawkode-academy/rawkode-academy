@@ -235,6 +235,7 @@ fn board_doc(
     boards: &[Board],
     defs: Vec<Value>,
     can_move: bool,
+    keys: &tartan_ext::issues::IssueKeys,
 ) -> Result<Value, Error> {
     Ok(view_doc(
         board,
@@ -242,6 +243,7 @@ fn board_doc(
         &board.view(&cards()?),
         defs,
         can_move,
+        keys,
     ))
 }
 
@@ -285,6 +287,7 @@ fn view_doc(
     view: &Value,
     defs: Vec<Value>,
     can_move: bool,
+    keys: &tartan_ext::issues::IssueKeys,
 ) -> Value {
     let columns: Vec<ui::Column> = board
         .columns
@@ -341,7 +344,7 @@ fn view_doc(
                         lane: laned.then_some(lane_id.as_str()),
                         group: group_title,
                         title: card["title"].as_str().unwrap_or_default().to_owned(),
-                        reference: Some(format!("#{}", card["number"])),
+                        reference: Some(keys.key(&card["number"])),
                         href: None,
                         entity: Some(("issue", card["number"].to_string())),
                         payload: Some(json!({ "number": card["number"] })),
@@ -473,18 +476,20 @@ impl Extension for Kanban {
             .or_else(|| props["board"].as_str().map(str::to_owned));
         let repo = ctx.repo.as_deref();
         let can_move = has_right(&ctx, "write");
+        let keys = tartan_ext::issues::IssueKeys::from_context(&ctx);
         let doc = match chosen {
             Some(id) => {
                 let board = board_arg(&json!({ "board": id }), repo)?;
                 let (boards, _) = boards(repo)?;
-                board_doc(&board, &boards, property_defs(repo), can_move)?
+                board_doc(&board, &boards, property_defs(repo), can_move, &keys)?
             }
             None => {
                 // The first board, with any invalid definitions named above it.
                 let (boards, invalid) = boards(repo)?;
                 match boards.first() {
                     Some(first) => {
-                        let mut doc = board_doc(first, &boards, property_defs(repo), can_move)?;
+                        let mut doc =
+                            board_doc(first, &boards, property_defs(repo), can_move, &keys)?;
                         if let Some(children) = doc["root"]["children"].as_array_mut() {
                             for (at, alert) in invalid_alerts(&invalid).into_iter().enumerate() {
                                 children.insert(at, alert);
@@ -506,7 +511,10 @@ impl Extension for Kanban {
         let moved = move_card(&parse(&payload)?, ctx.repo.as_deref())?;
         let toast = ui::result::toast(
             ui::Tone::Success,
-            &format!("Moved #{}", moved["card"]["number"]),
+            &format!(
+                "Moved {}",
+                tartan_ext::issues::IssueKeys::from_context(&ctx).key(&moved["card"]["number"])
+            ),
         );
         Ok(ui::result::and(toast, ui::result::invalidate(&["board"])).to_string())
     }
@@ -546,6 +554,7 @@ mod tests {
             &board.view(&[card]),
             defs.clone(),
             true,
+            &tartan_ext::issues::IssueKeys::from_project(&json!({"issuePrefix":"WEB"})),
         );
         assert_eq!(doc["refreshOn"], json!([REFRESH_ON]));
         assert_eq!(
@@ -555,7 +564,7 @@ mod tests {
         let node = &doc["root"]["children"][1];
         assert_eq!(node["defs"], json!(defs));
         assert_eq!(node["cards"][0]["title"], "One");
-        assert_eq!(node["cards"][0]["ref"], "#1");
+        assert_eq!(node["cards"][0]["ref"], "WEB-1");
         assert_eq!(
             node["cards"][0]["entity"],
             json!({"kind": "issue", "id": "1"})
@@ -572,7 +581,14 @@ mod tests {
             node["onMove"],
             json!({"id": "move", "payload": {"board": "triage"}})
         );
-        let read_only = view_doc(&board, &[], &board.view(&[]), Vec::new(), false);
+        let read_only = view_doc(
+            &board,
+            &[],
+            &board.view(&[]),
+            Vec::new(),
+            false,
+            &Default::default(),
+        );
         assert!(read_only["root"]["children"][1].get("onMove").is_none());
         assert!(read_only["root"]["children"][1].get("defs").is_none());
     }

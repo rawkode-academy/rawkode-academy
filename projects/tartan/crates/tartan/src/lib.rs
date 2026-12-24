@@ -43,6 +43,7 @@ mod git_proxy;
 mod git_sign_in;
 mod http_metrics;
 pub mod import;
+mod issue_references;
 pub mod jetstream;
 mod mcp_oauth;
 mod mcp_server;

@@ -7,6 +7,7 @@ pub(crate) mod group;
 pub(crate) mod identity;
 pub(crate) mod inbox;
 pub(crate) mod installations;
+pub(crate) mod issue_keys;
 #[cfg(feature = "legacy-org-seed")]
 pub(crate) mod legacy;
 pub(crate) mod oci;

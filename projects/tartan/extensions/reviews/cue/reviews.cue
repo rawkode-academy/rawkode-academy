@@ -13,7 +13,7 @@ import "list"
 // An installation of Reviews.
 #Extension: {
 	id:       "reviews.tartan.rawkode.academy"
-	version:  "0.2.0"
+	version:  "0.2.1"
 	settings: #Settings
 }
 

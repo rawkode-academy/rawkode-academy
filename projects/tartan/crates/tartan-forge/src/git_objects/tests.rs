@@ -873,6 +873,7 @@ fn commits_are_listed_between_two_and_under_a_path() {
         let range = CommitRange {
             since: since.map(str::to_owned),
             until: sibling.clone(),
+            closing_lines: false,
             path: path.map(str::to_owned),
             limit,
         };

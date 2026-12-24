@@ -110,6 +110,7 @@ pub fn list(
 	filter: Filter,
 	project: Option<&str>,
 	search: Option<&str>,
+	keys: &tartan_ext::issues::IssueKeys,
 	before: Option<u32>,
 	limit: u32,
 ) -> Result<Vec<Issue>, Error> {
@@ -120,12 +121,12 @@ pub fn list(
 			.replace('\\', "\\\\")
 			.replace('%', "\\%")
 			.replace('_', "\\_");
-		match search.trim_start_matches('#').parse::<u32>() {
-			Ok(number) => {
+		match search.parse::<u32>().ok().or_else(|| keys.lookup(search).ok()) {
+			Some(number) => {
 				conditions.push("(number = ? OR title LIKE ? ESCAPE '\\')");
 				bound.push(Value::from(number));
 			}
-			Err(_) => conditions.push("title LIKE ? ESCAPE '\\'"),
+			None => conditions.push("title LIKE ? ESCAPE '\\'"),
 		}
 		bound.push(Value::from(format!("%{escaped}%")));
 	}
@@ -320,7 +321,8 @@ fn next_number() -> Result<u32, Error> {
 	sql::first("SELECT COALESCE(MAX(number), 0) + 1 AS n FROM issues", &[])?
 		.and_then(|r| r.int("n"))
 		.and_then(|n| u32::try_from(n).ok())
-		.ok_or_else(|| Error::internal("no next issue number"))
+		.filter(|n| (1..=crate::issue::NUMBER_MAX).contains(n))
+		.ok_or_else(|| Error::conflict("issue number limit reached"))
 }
 
 /// Imports `issue` with its own number (or the next free one), times, state and author, then its

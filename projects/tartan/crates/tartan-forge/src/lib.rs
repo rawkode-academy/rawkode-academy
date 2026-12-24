@@ -77,6 +77,7 @@ pub use crate::actors::inbox::{Inbox, ListNotifications, MarkRead, Notification,
 pub use crate::actors::installations::{
     InstallationInfo, InstallationQuery, ListInstallations, ProjectRef,
 };
+pub use crate::actors::issue_keys::IssueOwners;
 #[cfg(feature = "legacy-org-seed")]
 pub use crate::actors::legacy::LegacySeed;
 pub use crate::actors::oci::{

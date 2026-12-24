@@ -97,6 +97,8 @@ pub enum Resource {
     Project(String),
     /// `-/issues/<number>/move`: moves an issue to another Issues installation.
     MoveIssue(u32),
+    /// Read-only issue links in this repository, checked for the viewer.
+    IssueReferences,
     /// `-/ci/dispatch`: manually dispatches a CI run.
     CiDispatch,
     /// `-/ci/runs`: lists CI runs for the repository.
@@ -215,6 +217,7 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
     }
     let parts: Vec<&str> = decoded.iter().map(String::as_str).collect();
     Some(match parts.as_slice() {
+        ["issue-references"] => Resource::IssueReferences,
         ["extensions"] => Resource::Extensions,
         ["tools"] => Resource::Tools,
         ["events"] => Resource::Events(None),
@@ -321,6 +324,7 @@ struct CreateBody {
 
 #[derive(Debug, Default, Deserialize)]
 struct TreeQuery {
+    keys: Option<String>,
     #[serde(rename = "ref")]
     ref_name: Option<String>,
     /// The activity page's cursor: events before this sequence number.
@@ -405,6 +409,7 @@ fn body_limit(method: &Method, resource: &Resource) -> Option<usize> {
         | Resource::Signatures
         | Resource::ConfigStatus
         | Resource::Activity
+        | Resource::IssueReferences
         | Resource::Code(_)
         | Resource::Projects
         | Resource::Project(_)
@@ -566,6 +571,16 @@ async fn handle(
     };
     let scope = target.project.as_deref().unwrap_or_default();
     match (&target.resource, reading) {
+        (Resource::IssueReferences, true) => {
+            let links =
+                crate::issue_references::resolve(state, principal, &repo, query.keys.as_deref())
+                    .await?;
+            Ok((
+                [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+                Json(links),
+            )
+                .into_response())
+        }
         (Resource::Projects, true) => crate::project_routes::list(state, &repo)
             .await
             .map(IntoResponse::into_response),
@@ -1188,6 +1203,21 @@ mod tests {
 
     #[test]
     fn resources() {
+        let reference = parse(
+            "/-/api/tree/org/team/repo/-/issue-references",
+            Some("keys=WEB-1"),
+        )
+        .expect("reference");
+        assert_eq!(reference.resource, Resource::IssueReferences);
+        assert_eq!(body_limit(&Method::GET, &reference.resource), Some(0));
+        assert_eq!(body_limit(&Method::POST, &reference.resource), None);
+        assert!(
+            parse(
+                "/-/api/tree/org/team/repo/-/projects/api/issue-references",
+                None
+            )
+            .is_none()
+        );
         let call = parse(
             "/-/api/tree/acme/platform/api/-/extensions/issues/tools/list",
             None,

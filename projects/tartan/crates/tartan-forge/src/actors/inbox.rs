@@ -192,7 +192,7 @@ fn named(event: &Envelope) -> Vec<String> {
 
 /// Whether `id` names a person: a forge account or a DID. A Git host principal such as the
 /// forge's own (`tartan`) or `anon` does not.
-fn is_person(id: &str) -> bool {
+pub(super) fn is_person(id: &str) -> bool {
     id.starts_with("acct_") || id.starts_with("did:")
 }
 

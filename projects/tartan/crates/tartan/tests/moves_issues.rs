@@ -14,7 +14,7 @@ use tartan_forge::{MoveQuery, MoveState, StartMove, forge_handle};
 
 const ISSUES: &str = "issues.tartan.rawkode.academy";
 const CONFIG: &str = r#"package tartan
-extensions: "issues.tartan.rawkode.academy": version: "0.13.0"
+extensions: "issues.tartan.rawkode.academy": version: "0.14.0"
 "#;
 
 async fn moves(forge: &Forge, from: &str, to: &str) {
@@ -96,7 +96,7 @@ async fn issues_and_notifications_follow_a_repository() {
     push["pusher"] = json!(owner);
     assert_eq!(forge.hook(&json!([push])).await, 204);
     forge
-        .until_installed(path, &["issues.tartan.rawkode.academy@0.13.0"])
+        .until_installed(path, &["issues.tartan.rawkode.academy@0.14.0"])
         .await;
     let session = common::cli_session(&forge, &forge.identity.owner).await;
     let inbox = async || {

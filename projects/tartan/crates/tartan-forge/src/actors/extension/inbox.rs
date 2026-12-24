@@ -533,6 +533,21 @@ impl Extension {
             ctx.sql().execute(DONE, Some(done(envelope)?)).await?;
             return Ok(true);
         }
+        if closing::reader(&spec, envelope) {
+            if closing::pusher(&spec.repo_id, envelope).is_none() {
+                ctx.sql().execute(DONE, Some(done(envelope)?)).await?;
+                return Ok(true);
+            }
+            if closing::pending(envelope) {
+                return match self
+                    .resume_closing(ctx, &spec, &loaded, envelope, waiting.attempts)
+                    .await
+                {
+                    Ok(completed) => Ok(completed),
+                    Err(error) => postpone(ctx, &waiting, &format!("{error:#}")).await,
+                };
+            }
+        }
         let span = tracing::info_span!(
             "extension.deliver_event",
             installation = %self.id,
@@ -564,7 +579,20 @@ impl Extension {
             self.environment(spec, loaded, CallEntry::Event, self.tx_sql(ctx, tx.clone()));
         env.git = self.git(ctx, spec, loaded, None);
         env.builds = self.builds(ctx, spec, loaded, Starter::Nobody);
-        let outcome = match loaded.component.on_event(env, &event).await {
+        let mut batches = None;
+        let mut result = loaded.component.on_event(env, &event).await;
+        if closing::reader(spec, envelope)
+            && let Ok(outcome) = &mut result
+            && outcome.result.is_ok()
+        {
+            match closing::bind(ctx, spec, &mut outcome.effects).await {
+                Ok(work) => batches = work,
+                Err(error) => {
+                    outcome.result = Err(ExtensionError::Unavailable(format!("{error:#}")))
+                }
+            }
+        }
+        let outcome = match result {
             Ok(CallOutcome {
                 result: Ok(()),
                 effects,
@@ -594,7 +622,16 @@ impl Extension {
         match outcome {
             EventOutcome::Succeeded(staged) => {
                 reach(ctx, &self.id, "handled")?;
-                let stored = match tx.execute(DONE, Some(done(envelope)?)).await {
+                // Move this push to the dispatch phase in the same transaction as the read.
+                // Keeping its source/seq in the inbox preserves the existing alarm and order.
+                let (query, params) = if let Some(batches) = &batches {
+                    let mut values = vec![param_text(closing::save(envelope, batches)?)];
+                    values.extend(done(envelope)?);
+                    (REPLACE, values)
+                } else {
+                    (DONE, done(envelope)?)
+                };
+                let stored = match tx.execute(query, Some(params)).await {
                     Ok(_) => tx.commit().await,
                     Err(error) => Err(error),
                 };
@@ -604,36 +641,40 @@ impl Extension {
                 }
                 reach(ctx, &self.id, "committed")?;
                 self.finish_committed_effects(ctx, staged).await?;
-                Ok(true)
+                Ok(batches.is_none())
             }
             EventOutcome::Transient(message) => {
                 let _ = tx.rollback().await;
                 let since = waiting.failing_since.unwrap_or_else(now_ms);
                 if now_ms() - since >= GIVE_UP_MS {
+                    if closing::reader(spec, envelope) {
+                        self.closing_failure(
+                            ctx,
+                            spec,
+                            loaded,
+                            envelope,
+                            "Could not read this push after repeated attempts.",
+                        )
+                        .await?;
+                    }
                     self.set_aside(ctx, envelope, format!("unavailable: {message}"))
                         .await?;
                     return Ok(true);
                 }
-                let attempts = waiting.attempts.saturating_add(1);
-                tracing::warn!(installation = %self.id, source = %envelope.source,
-                    seq = envelope.seq, attempts, %message, "on-event put an event off");
-                ctx.sql()
-                    .execute(
-                        "UPDATE _tartan_inbox SET attempts = ?, next_at = ?, failing_since = ?
-                         WHERE source = ? AND seq = ?",
-                        Some(vec![
-                            param_integer(i64::from(attempts)),
-                            param_integer(retry_at(attempts)),
-                            param_integer(since),
-                            param_text(envelope.source.as_str()),
-                            param_integer(i64::try_from(envelope.seq)?),
-                        ]),
-                    )
-                    .await?;
-                Ok(false)
+                postpone(ctx, waiting, &message).await
             }
             EventOutcome::DeadLetter(reason) => {
                 let _ = tx.rollback().await;
+                if closing::reader(spec, envelope) {
+                    self.closing_failure(
+                        ctx,
+                        spec,
+                        loaded,
+                        envelope,
+                        "Could not process the closing lines in this push.",
+                    )
+                    .await?;
+                }
                 self.set_aside(ctx, envelope, reason).await?;
                 Ok(true)
             }
@@ -666,10 +707,35 @@ impl Extension {
     }
 }
 
-const DONE: &str = "DELETE FROM _tartan_inbox WHERE source = ? AND seq = ?";
+async fn postpone(ctx: &Ctx<Extension>, waiting: &Waiting, message: &str) -> Result<bool> {
+    let envelope = &waiting.envelope;
+    let since = waiting.failing_since.unwrap_or_else(now_ms);
+    let attempts = waiting.attempts.saturating_add(1);
+    tracing::warn!(source = %envelope.source,
+                    seq = envelope.seq, attempts, %message, "on-event put an event off");
+    ctx.sql()
+        .execute(
+            "UPDATE _tartan_inbox SET attempts = ?, next_at = ?, failing_since = ?
+                         WHERE source = ? AND seq = ?",
+            Some(vec![
+                param_integer(i64::from(attempts)),
+                param_integer(retry_at(attempts)),
+                param_integer(since),
+                param_text(envelope.source.as_str()),
+                param_integer(i64::try_from(envelope.seq)?),
+            ]),
+        )
+        .await?;
+    Ok(false)
+}
+
+pub(super) const REPLACE: &str =
+    "UPDATE _tartan_inbox SET body = ?, attempts = 0, next_at = 0, failing_since = NULL
+     WHERE source = ? AND seq = ?";
+pub(super) const DONE: &str = "DELETE FROM _tartan_inbox WHERE source = ? AND seq = ?";
 
 /// The parameters of [`DONE`].
-fn done(envelope: &Envelope) -> Result<Vec<BindParam>> {
+pub(super) fn done(envelope: &Envelope) -> Result<Vec<BindParam>> {
     Ok(vec![
         param_text(envelope.source.as_str()),
         param_integer(i64::try_from(envelope.seq)?),

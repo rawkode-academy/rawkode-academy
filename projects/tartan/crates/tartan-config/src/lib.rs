@@ -44,6 +44,7 @@ pub mod did;
 mod files;
 pub mod identity_ref;
 pub mod inputs;
+pub mod issues;
 mod projects;
 mod providers;
 pub mod remotes;
@@ -373,6 +374,10 @@ pub fn valid_image_path(path: &str) -> bool {
 
 /// Checks an exported configuration's shape and reads it.
 pub fn check(value: Value) -> Result<Config, ConfigError> {
+    check_scope(value, false)
+}
+
+fn check_scope(value: Value, project: bool) -> Result<Config, ConfigError> {
     let invalid = |message: String| Err(ConfigError::Invalid(message));
     if let Some(path) = first_null(&value) {
         return invalid(format!(
@@ -399,7 +404,7 @@ pub fn check(value: Value) -> Result<Config, ConfigError> {
             return invalid("projects is not a struct".into());
         }
         // Checked as a project's configuration would be, so a mistake shows on the commit.
-        let defaults = check(projects.clone())?;
+        let defaults = check_scope(projects.clone(), true)?;
         if defaults.signing.is_some() {
             return invalid("projects.signing: the signing rule is the repository's".into());
         }
@@ -488,6 +493,9 @@ pub fn check(value: Value) -> Result<Config, ConfigError> {
             return invalid(format!(
                 "extensions.{id:?} has {key:?}: an entry has only id, version and settings"
             ));
+        }
+        if id == issues::ID {
+            issues::check(&settings, project)?;
         }
         config
             .extensions

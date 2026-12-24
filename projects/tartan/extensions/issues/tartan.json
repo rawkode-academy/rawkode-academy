@@ -3,7 +3,7 @@
 	"id": "issues.tartan.rawkode.academy",
 	"name": "Issues",
 	"description": "Per-repository issues and comments with typed properties (tartan.rawkode.academy/types), optionally filed against a project; every write emits the issue as x.issues.tartan.rawkode.academy.issue.created or .updated, so other extensions can build on them",
-	"version": "0.13.0",
+	"version": "0.14.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"storage": {
@@ -15,15 +15,22 @@
 			"migrations/0004_properties.sql",
 			"migrations/0005_comments.sql",
 			"migrations/0006_moves.sql",
-			"migrations/0007_schedules.sql"
+			"migrations/0007_schedules.sql",
+			"migrations/0008_commit_closures.sql"
 		]
 	},
 	"subscribe": [
 		{
+			"event": "ref.updated",
+			"repositoryOnly": true
+		},
+		{
 			"event": "x.cuenv-build.tartan.rawkode.academy.schedule.*"
 		}
 	],
-	"permissions": {},
+	"permissions": {
+		"git": ["read"]
+	},
 	"access": {
 		"manage": {
 			"description": "Edit, close, reopen and move anybody's issue, and set its properties"
@@ -201,7 +208,7 @@
 						"q": {
 							"type": "string",
 							"maxLength": 200,
-							"description": "Only issues whose title contains this (ignoring case), or the issue of this number (12 or #12)"
+							"description": "Text in the title or a whole local issue key or number"
 						},
 						"before": {
 							"type": "integer",
@@ -254,7 +261,8 @@
 									"updatedAt",
 									"closedAt",
 									"properties",
-									"version"
+									"version",
+									"key"
 								],
 								"properties": {
 									"number": {
@@ -327,6 +335,10 @@
 												"type": "string"
 											}
 										}
+									},
+									"key": {
+										"type": "string",
+										"description": "The current project issue key, or #N for an unprefixed installation"
 									}
 								}
 							}
@@ -408,13 +420,10 @@
 			},
 			{
 				"name": "get",
-				"description": "One issue by its number, with its body and its comments, oldest first; with project, not found unless it is that project's.",
+				"description": "Get one issue and its comments in this installation. Supply either the integer number or an issue key such as WEB-12 or #12.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
-					"required": [
-						"number"
-					],
 					"properties": {
 						"number": {
 							"type": "integer",
@@ -426,8 +435,24 @@
 							"minLength": 1,
 							"maxLength": 512,
 							"description": "The project it must belong to: a root path (crates/lsp), as the kernel passes it"
+						},
+						"key": {
+							"type": "string",
+							"description": "A scoped key such as WEB-12 or #12. Current and earlier prefixes match ignoring case."
 						}
-					}
+					},
+					"oneOf": [
+						{
+							"required": [
+								"number"
+							]
+						},
+						{
+							"required": [
+								"key"
+							]
+						}
+					]
 				},
 				"export": "issues@1",
 				"access": "read",
@@ -453,7 +478,8 @@
 								"closedAt",
 								"properties",
 								"version",
-								"body"
+								"body",
+								"key"
 							],
 							"properties": {
 								"number": {
@@ -529,6 +555,10 @@
 											"type": "string"
 										}
 									}
+								},
+								"key": {
+									"type": "string",
+									"description": "The current project issue key, or #N for an unprefixed installation"
 								}
 							}
 						},
@@ -653,7 +683,8 @@
 								"closedAt",
 								"properties",
 								"version",
-								"body"
+								"body",
+								"key"
 							],
 							"properties": {
 								"number": {
@@ -729,6 +760,10 @@
 											"type": "string"
 										}
 									}
+								},
+								"key": {
+									"type": "string",
+									"description": "The current project issue key, or #N for an unprefixed installation"
 								}
 							}
 						}
@@ -784,7 +819,8 @@
 								"updatedAt",
 								"closedAt",
 								"properties",
-								"version"
+								"version",
+								"key"
 							],
 							"properties": {
 								"number": {
@@ -857,6 +893,10 @@
 											"type": "string"
 										}
 									}
+								},
+								"key": {
+									"type": "string",
+									"description": "The current project issue key, or #N for an unprefixed installation"
 								}
 							}
 						},
@@ -915,7 +955,8 @@
 								"updatedAt",
 								"closedAt",
 								"properties",
-								"version"
+								"version",
+								"key"
 							],
 							"properties": {
 								"number": {
@@ -988,6 +1029,10 @@
 											"type": "string"
 										}
 									}
+								},
+								"key": {
+									"type": "string",
+									"description": "The current project issue key, or #N for an unprefixed installation"
 								}
 							}
 						},
@@ -1080,7 +1125,8 @@
 								"updatedAt",
 								"closedAt",
 								"properties",
-								"version"
+								"version",
+								"key"
 							],
 							"properties": {
 								"number": {
@@ -1153,6 +1199,10 @@
 											"type": "string"
 										}
 									}
+								},
+								"key": {
+									"type": "string",
+									"description": "The current project issue key, or #N for an unprefixed installation"
 								}
 							}
 						},
@@ -1541,6 +1591,10 @@
 								}
 							},
 							"description": "By number, the properties left out because the repository does not have them or their values do not fit"
+						},
+						"key": {
+							"type": "string",
+							"description": "The current project issue key, or #N for an unprefixed installation"
 						}
 					}
 				}
@@ -1755,7 +1809,8 @@
 								"updatedAt",
 								"closedAt",
 								"properties",
-								"version"
+								"version",
+								"key"
 							],
 							"properties": {
 								"number": {
@@ -1828,6 +1883,10 @@
 											"type": "string"
 										}
 									}
+								},
+								"key": {
+									"type": "string",
+									"description": "The current project issue key, or #N for an unprefixed installation"
 								}
 							}
 						},
@@ -1843,6 +1902,7 @@
 	"limits": {
 		"render_cpu_ms": 100,
 		"action_cpu_ms": 200,
-		"tool_cpu_ms": 200
+		"tool_cpu_ms": 200,
+		"event_cpu_ms": 500
 	}
 }

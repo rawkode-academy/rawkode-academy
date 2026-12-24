@@ -47,7 +47,7 @@ fn summary(ctx: &SlotContext, review: &Review, detail: bool) -> Value {
     }
     if let (Some(number), Some(base)) = (review.issue, context::base_path(ctx, true)) {
         row.push(ui::link(
-            format!("#{number}"),
+            tartan_ext::issues::IssueKeys::from_context(ctx).key(number),
             format!("{base}/x/{}/{number}", store::ISSUES),
         ));
     }

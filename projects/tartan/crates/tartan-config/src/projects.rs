@@ -15,8 +15,8 @@ use serde_json::Value;
 
 use crate::inputs::PipelineInput;
 use crate::{
-    Config, ConfigError, ConfigFiles, LANGUAGE_VERSION, MODULE_FILE, PACKAGE, check, classify,
-    evaluate_module_package, language_version, newer, write,
+    Config, ConfigError, ConfigFiles, LANGUAGE_VERSION, MODULE_FILE, PACKAGE, check_scope,
+    classify, evaluate_module_package, language_version, newer, write,
 };
 
 /// The cuenv package projects are declared in.
@@ -479,7 +479,7 @@ pub async fn evaluate_project(
         .map_err(|error| ConfigError::Evaluator(error.to_string()))??
     } else {
         match defaults {
-            Some(defaults) => check(defaults)?,
+            Some(defaults) => check_scope(defaults, true)?,
             None => Config::default(),
         }
     };
@@ -544,7 +544,7 @@ fn evaluate_project_blocking(
     }
     let target = temp.path().join(root);
     let value = evaluate_module_package(&target, PACKAGE).map_err(classify)?;
-    check(value)
+    check_scope(value, true)
 }
 
 #[cfg(test)]

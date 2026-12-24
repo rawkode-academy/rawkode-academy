@@ -418,7 +418,7 @@ fn destination(repo: &NodeInfo, principal: &Principal) -> anyhow::Result<git::Re
     let mut headers = Vec::new();
     if let Some(token) = git_host_forwarding_token()? {
         headers.push(format!("Authorization: Bearer {token}"));
-        headers.push(format!("X-Walgit-Principal: {}", principal.account));
+        headers.push(format!("X-Walgit-Principal: {};import", principal.account));
     }
     let (traceparent, tracestate) = tartan_telemetry::current_trace_headers();
     if let Some(tp) = traceparent {

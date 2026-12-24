@@ -3,6 +3,7 @@
 
 mod branch_updates;
 mod builds;
+mod closing;
 mod gates;
 mod inbox;
 
@@ -546,6 +547,7 @@ impl Actor for Extension {
         Badges,
         crate::plan::Notify,
         inbox::RunInbox,
+        closing::CloseIssues,
         Timer,
         RunBranchUpdates,
         crate::ref_gates::GateRefs,

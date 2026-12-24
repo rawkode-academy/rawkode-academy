@@ -18,6 +18,7 @@ use crate::actors::installations::{
     self, Applied, INSTALLATIONS_SCHEMA, InstallationInfo, InstallationQuery, ListInstallations,
     Packages, Plan,
 };
+use crate::actors::issue_keys::IssueOwners;
 use crate::actors::oci::{
     ListOciTagged, ListOciTags, OCI_SCHEMA, OciBlobQuery, PromoteOciImage, PutOciManifest,
     RecordOciBlob, ResolveOciManifest,
@@ -311,6 +312,7 @@ crate::actors::action_set!(
         ListOciTagged,
         PromoteOciImage,
         InstallationQuery,
+        IssueOwners,
         ListInstallations,
         ListProjects,
         ProjectQuery,
@@ -714,6 +716,9 @@ impl Repo {
                 let mut queued = false;
                 for (seq, event) in events {
                     let (pusher, trusted) = crate::walgit::read_pusher(&event.pusher);
+                    // Preserve attribution and CI trust, but a mirror import never closes issues.
+                    let imported = pusher.strip_suffix(";import");
+                    let pusher = imported.unwrap_or(pusher);
                     let seq_param = param_integer(i64::try_from(seq)?);
                     let new_push = tx
                         .execute(
@@ -747,6 +752,9 @@ impl Repo {
                             "new": event.new,
                             "pusher": pusher,
                         });
+                        if imported.is_some() {
+                            data["imported"] = json!(true);
+                        }
                         if !trusted {
                             data["trusted"] = json!(false);
                         }

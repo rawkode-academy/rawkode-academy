@@ -297,7 +297,14 @@ pub(crate) async fn move_item(
         })
         .unwrap_or_default();
 
-    let target = format!("{} #{new_number}", place(to));
+    // A retried move can return the already imported number under a new prefix.
+    let mut key = format!("#{new_number}");
+    if extension_id == LEGACY_ISSUES_EXTENSION
+        && let Some(label) = imported["key"].as_str()
+    {
+        key = label.to_owned();
+    }
+    let target = format!("{} {key}", place(to));
     let link = item_path(&repo.path.to_string(), to, extension_id, new_number);
     let mut note = format!("Moved to [{target}]({link}).");
     if !dropped.is_empty() {
@@ -322,10 +329,14 @@ pub(crate) async fn move_item(
         principal,
     )
     .await?;
+    let mut destination = json!({ "project": to, "number": new_number, "path": link });
+    if extension_id == LEGACY_ISSUES_EXTENSION {
+        destination["key"] = json!(key);
+    }
     Ok(Json(json!({
         "extension": extension_id,
         "from": { "project": scope, "number": number },
-        "to": { "project": to, "number": new_number, "path": link },
+        "to": destination,
         "dropped": dropped,
         "changed": marked["changed"],
     })))

@@ -524,6 +524,9 @@ fn body_of(value: &Value) -> Result<String, Error> {
 /// `create` arguments: a trimmed, non-empty one-line title, an optional body and
 /// values of the repository's properties.
 pub fn new_issue(args: &Value, defs: &[PropertyDef]) -> Result<NewIssue, Error> {
+	if args.get("number").is_some() || args.get("key").is_some() {
+		return Err(Error::invalid("Issues assigns the number and key"));
+	}
 	let mut properties = checked_properties(&args["properties"], defs)?;
 	properties.retain(|_, value| !value.is_null());
 	Ok(NewIssue {
@@ -692,6 +695,15 @@ pub fn number_arg(args: &Value) -> Result<u32, Error> {
 		.ok_or_else(|| Error::invalid(format!("number is an integer from 1 to {NUMBER_MAX}")))
 }
 
+/// The read tool accepts either spelling. All writes continue to require a number.
+pub fn get_number(args: &Value, keys: &tartan_ext::issues::IssueKeys) -> Result<u32, Error> {
+	match (args.get("number"), args.get("key")) {
+		(Some(_), None) => number_arg(args),
+		(None, Some(Value::String(key))) => keys.lookup(key),
+		_ => Err(Error::invalid("supply either number or key")),
+	}
+}
+
 /// The `list` tool's `before`: only issues numbered below it.
 pub fn before_arg(args: &Value) -> Result<Option<u32>, Error> {
 	match &args["before"] {
@@ -763,9 +775,15 @@ fn author_json(a: &Author) -> Value {
 }
 
 /// An issue as a tool returns it; `list` leaves the body out.
-pub fn issue_json(i: &Issue, with_body: bool, defs: &[PropertyDef]) -> Value {
+pub fn issue_json(
+	i: &Issue,
+	with_body: bool,
+	defs: &[PropertyDef],
+	keys: &tartan_ext::issues::IssueKeys,
+) -> Value {
 	let mut v = json!({
 		"number": i.number,
+		"key": keys.key(i.number),
 		"title": i.title,
 		"project": i.project,
 		"state": i.state.as_str(),
@@ -1008,9 +1026,9 @@ pub fn list_doc(counts: (i64, i64), view: &ListView, projects: &[String], can_op
 		},
 		ui::Filter {
 			name: SEARCH_FILTER,
-			label: Some("Search titles or #number"),
+			label: Some("Search titles or issue keys"),
 			kind: "text",
-			placeholder: Some("Search titles or #number"),
+			placeholder: Some("Search titles or issue keys"),
 			value: view.search.as_ref().map(|s| json!(s)),
 			..Default::default()
 		},
@@ -1072,8 +1090,9 @@ pub fn list_doc(counts: (i64, i64), view: &ListView, projects: &[String], can_op
 				..Default::default()
 			},
 			ui::QueryColumn {
-				key: "number",
-				title: "Number",
+				key: "key",
+				title: "Issue",
+				prefix: Some(""),
 				kind: Some("id"),
 				..Default::default()
 			},
@@ -1199,14 +1218,14 @@ fn activity(i: &Issue, comments: &[Comment]) -> ui::Node {
 /// description (edited in place) and its activity with a composer for a comment, beside its
 /// properties, each edited on its own. Editing is for those who may write, the composer for
 /// those who may participate.
-pub fn issue_doc(i: &Issue, comments: &[Comment], defs: &[PropertyDef], access: Access) -> Value {
+pub fn issue_doc(i: &Issue, comments: &[Comment], defs: &[PropertyDef], access: Access, key: &str) -> Value {
 	let can_write = access.write;
 	let target = json!({ "number": i.number });
 	let update = can_write.then(|| ui::action(UPDATE_ACTION, Some(target.clone()), None));
 	let title = ui::heading_editable(
 		&i.title,
 		2,
-		Some(&format!("#{}", i.number)),
+		Some(key),
 		"title",
 		Some(TITLE_MAX_CHARS as u32),
 		update.clone(),
@@ -1278,18 +1297,18 @@ pub const REOPEN_ACTION: &str = "reopen";
 pub const COMMENT_ACTION: &str = "comment";
 
 /// A comment's result: a toast and the issue rendered again.
-pub fn commented_result(number: u32) -> Value {
+pub fn commented_result(key: &str) -> Value {
 	ui::result::and(
-		ui::result::toast(Tone::Success, &format!("Commented on #{number}")),
+		ui::result::toast(Tone::Success, &format!("Commented on {key}")),
 		ui::result::invalidate(&["issue"]),
 	)
 }
 
 /// The create action's result: a toast, the list rendered again, and the new issue's page.
-pub fn created_result(issue: &Issue) -> Value {
+pub fn created_result(issue: &Issue, key: &str) -> Value {
 	ui::result::and(
 		ui::result::and(
-			ui::result::toast(Tone::Success, &format!("Opened #{}", issue.number)),
+			ui::result::toast(Tone::Success, &format!("Opened {key}")),
 			ui::result::invalidate(&["issues"]),
 		),
 		ui::result::navigate(&issue.number.to_string()),
@@ -1298,11 +1317,11 @@ pub fn created_result(issue: &Issue) -> Value {
 
 /// A change's result: a toast when something changed, and the issue and the
 /// list rendered again.
-pub fn changed_result(number: u32, changed: bool) -> Value {
+pub fn changed_result(key: &str, changed: bool) -> Value {
 	let toast = if changed {
-		ui::result::toast(Tone::Success, &format!("Updated #{number}"))
+		ui::result::toast(Tone::Success, &format!("Updated {key}"))
 	} else {
-		ui::result::toast(Tone::Neutral, &format!("#{number} is unchanged"))
+		ui::result::toast(Tone::Neutral, &format!("{key} is unchanged"))
 	};
 	ui::result::and(toast, ui::result::invalidate(&["issues", "issue"]))
 }
@@ -1466,9 +1485,39 @@ mod tests {
 	}
 
 	#[test]
+	fn keys_select_only_local_issues_and_do_not_change_transfer_identity() {
+		let keys = tartan_ext::issues::IssueKeys::from_project(
+			&json!({"issuePrefix":"SITE","issueAliases":["WEB"]}),
+		);
+		let i = issue(3, State::Open);
+		assert_eq!(issue_json(&i, false, &[], &keys)["key"], "SITE-3");
+		assert!(export_json(&i, &[]).get("key").is_none());
+		assert_eq!(get_number(&json!({"key":" web-3 "}), &keys).unwrap(), 3);
+		assert_eq!(get_number(&json!({"number":3}), &keys).unwrap(), 3);
+		assert!(matches!(
+			get_number(&json!({"key":"API-3"}), &keys),
+			Err(Error::NotFound(_))
+		));
+		for input in [
+			json!({}),
+			json!({"key":1}),
+			json!({"number":3, "key":"SITE-3"}),
+			json!({"key":"other/wiki#WEB-3"}),
+			json!({"key":"WEB-03"}),
+		] {
+			assert!(matches!(get_number(&input, &keys), Err(Error::Invalid(_))));
+		}
+		for field in ["key", "number"] {
+			assert!(new_issue(&json!({"title":"create",field:3}), &[]).is_err());
+		}
+		assert_eq!(created_result(&i, "SITE-3")["toast"]["text"], "Opened SITE-3");
+		assert_eq!(created_result(&i, "SITE-3")["navigate"], "3");
+	}
+
+	#[test]
 	fn issue_json_has_the_body_only_when_asked() {
 		let i = issue(3, State::Open);
-		let full = issue_json(&i, true, &[]);
+		let full = issue_json(&i, true, &[], &Default::default());
 		assert_eq!(full["number"], 3);
 		assert_eq!(full["state"], "open");
 		assert_eq!(full["project"], Value::Null);
@@ -1477,12 +1526,17 @@ mod tests {
 		assert_eq!(full["closedAt"], Value::Null);
 		assert_eq!(full["properties"], json!({}));
 		assert!(full.get("fields").is_none());
-		assert!(issue_json(&i, false, &[]).get("body").is_none());
+		assert!(issue_json(&i, false, &[], &Default::default())
+			.get("body")
+			.is_none());
 		let scoped = Issue {
 			project: Some("crates/lsp".into()),
 			..i
 		};
-		assert_eq!(issue_json(&scoped, false, &[])["project"], "crates/lsp");
+		assert_eq!(
+			issue_json(&scoped, false, &[], &Default::default())["project"],
+			"crates/lsp"
+		);
 	}
 
 	#[test]
@@ -1594,14 +1648,14 @@ mod tests {
 
 	#[test]
 	fn action_results() {
-		let r = created_result(&issue(4, State::Open));
+		let r = created_result(&issue(4, State::Open), "#4");
 		assert_eq!(r["v"], 2);
 		assert_eq!(r["toast"]["text"], "Opened #4");
 		assert_eq!(r["invalidate"], json!(["issues"]));
 		assert_eq!(r["navigate"], "4");
-		let changed = changed_result(4, true);
+		let changed = changed_result("#4", true);
 		assert_eq!(changed["invalidate"], json!(["issues", "issue"]));
-		assert_eq!(changed_result(4, false)["toast"]["tone"], "neutral");
+		assert_eq!(changed_result("#4", false)["toast"]["tone"], "neutral");
 		assert_eq!(refused_result("title is required")["toast"]["tone"], "danger");
 	}
 
@@ -1854,7 +1908,7 @@ mod tests {
 			.as_object()
 			.unwrap()
 			.clone();
-		let doc = issue_doc(&i, &[], &defs, WRITER);
+		let doc = issue_doc(&i, &[], &defs, WRITER, "#5");
 		let split = &doc["root"];
 		assert_eq!(split["t"], "split");
 		let children = split["main"].as_array().unwrap();
@@ -1887,7 +1941,7 @@ mod tests {
 			json!({ "id": "update", "payload": { "number": 5 } })
 		);
 
-		let read = issue_doc(&i, &[], &defs, Access::default());
+		let read = issue_doc(&i, &[], &defs, Access::default(), "#5");
 		let children = read["root"]["main"].as_array().unwrap();
 		assert_eq!(children[1]["t"], "heading", "no close button");
 		assert!(children[1].get("onSave").is_none(), "nor an editable title");
@@ -1962,7 +2016,7 @@ mod tests {
 		};
 		let mut closed = issue(3, State::Closed);
 		closed.closed_at = Some(1_762_200_000_000);
-		let doc = issue_doc(&closed, std::slice::from_ref(&comment), &[], participant);
+		let doc = issue_doc(&closed, std::slice::from_ref(&comment), &[], participant, "#3");
 		let main = doc["root"]["main"].as_array().unwrap();
 		assert_eq!(main[1]["t"], "heading", "no close button");
 		assert!(doc["root"].get("aside").is_none(), "no properties");
@@ -1978,7 +2032,7 @@ mod tests {
 		assert_eq!(composer["variant"], "composer");
 		assert_eq!(composer["onSave"]["id"], COMMENT_ACTION);
 		assert_eq!(composer["onSave"]["payload"]["number"], 3);
-		let read = issue_doc(&i, &[], &[], Access::default());
+		let read = issue_doc(&i, &[], &[], Access::default(), "#3");
 		assert_eq!(
 			read["root"]["main"].as_array().map(Vec::len),
 			Some(5),

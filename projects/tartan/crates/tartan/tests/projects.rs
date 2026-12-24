@@ -25,7 +25,9 @@ import (
 	"tartan.rawkode.academy/issues"
 )
 
-extensions: "issues.tartan.rawkode.academy": issues.#Extension
+extensions: "issues.tartan.rawkode.academy": issues.#Extension & {
+    settings: closeFromCommits: {repository: true, projects: ["site"]}
+}
 
 projects: extensions: "issues.tartan.rawkode.academy": issues.#Extension & {settings: properties: {
 	status: types.#Select & {options: ["todo", "done"], default: "todo"}
@@ -45,6 +47,10 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
 }
 "#;
 
+fn site_config(prefix: &str) -> String {
+    format!("package tartan\nextensions: \"{ISSUES_ID}\": settings: prefix: \"{prefix}\"\n")
+}
+
 fn files(with_site: bool) -> Vec<(&'static str, String)> {
     let mut files = vec![
         ("cue.mod/module.cue", repository_module()),
@@ -58,6 +64,7 @@ fn files(with_site: bool) -> Vec<(&'static str, String)> {
         ("services/api/tartan.cue", API.to_owned()),
     ];
     if with_site {
+        files.push(("site/tartan.cue", site_config("WEB")));
         files.push((
             "site/env.cue",
             "package cuenv\n\nname: \"site\"\n".to_owned(),
@@ -95,6 +102,58 @@ fn names(list: &Value, key: &str) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// A real webhook and Git range. The pusher, never the authorship field, controls the close.
+async fn land(forge: &Forge, old: &str, account: &str, message: &str, count: usize) -> String {
+    let seq = forge.next_seq();
+    let landed = forge.git.insert(
+        "acme/mono",
+        "commit",
+        common::commit_bytes(&[old], message, common::commit_time(seq)),
+    );
+    forge.git.set_files(
+        "acme/mono",
+        &landed,
+        files(true)
+            .into_iter()
+            .map(|(p, v)| (p.to_owned(), v))
+            .collect(),
+    );
+    forge.git.commit_pages.lock().expect("pages").insert(
+        ("acme/mono".into(), landed.clone()),
+        tartan_forge::CommitPage {
+            truncated: false,
+            commits: (0..count)
+                .map(|i| tartan_forge::ListedCommit {
+                    id: if i == 0 {
+                        landed.clone()
+                    } else {
+                        format!("{i:040x}")
+                    },
+                    change_id: None,
+                    author: "Somebody else".into(),
+                    time_ms: 1,
+                    message: message.into(),
+                })
+                .collect(),
+        },
+    );
+    let mut event = common::ref_event("acme/mono", seq, "refs/heads/main", old, &landed);
+    event["pusher"] = json!(account);
+    assert_eq!(forge.hook(&json!([event])).await, 204);
+    landed
+}
+
+async fn closing_notice(forge: &Forge, expected: &str) {
+    let page = format!("{REPO}/extensions/{ISSUES_ID}/render/issues");
+    forge
+        .until(
+            "issue closing report",
+            async || forge.post(&page, json!({"route":""})).await.1,
+            |doc| doc.to_string().contains(expected),
+        )
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -286,6 +345,17 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
         )
         .await;
     assert_eq!(site_issue["issue"]["number"], 1, "{site_issue}");
+    assert_eq!(site_issue["issue"]["key"], "WEB-1");
+    assert_eq!(api_issue["issue"]["key"], "#1");
+    assert_eq!(
+        forge
+            .get(&format!("{REPO}/issue-references?keys=WEB-1,WEB-9,API-1"))
+            .await,
+        (
+            200,
+            json!({"WEB-1":format!("/acme/mono/-/p/site/x/{ISSUES_ID}/1")})
+        )
+    );
 
     forge
         .until(
@@ -381,10 +451,35 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
         .and_then(|c| c.last())
         .and_then(|c| c["body"].as_str())
         .unwrap_or_default();
-    assert!(note.contains("project site #2"), "{original}");
+    assert_eq!(moved["to"]["key"], "WEB-2");
+    assert!(note.contains("project site WEB-2"), "{original}");
     assert!(
         note.contains("/acme/mono/-/p/site/x/issues.tartan.rawkode.academy/2"),
         "{note}"
+    );
+
+    // No new issue or version when only the prefix and directory change.
+    let updated = site_config("SITE");
+    let mut renamed: Vec<_> = same
+        .iter()
+        .copied()
+        .filter(|(p, _)| !p.starts_with("site/"))
+        .collect();
+    renamed.push(("apps/web/env.cue", "package cuenv\nname: \"site\"\n"));
+    renamed.push(("apps/web/tartan.cue", &updated));
+    let sha = forge.push_files("acme/mono", &renamed).await;
+    assert_eq!(completed(&sha).await["state"], "ready");
+    let renamed_issue = forge
+        .ok(&tool("site", ISSUES_ID, "get"), json!({"key":"web-2"}))
+        .await;
+    assert_eq!(renamed_issue["issue"]["key"], "SITE-2");
+    assert_eq!(renamed_issue["issue"]["version"], there["issue"]["version"]);
+    let url = format!("/acme/mono/-/p/site/x/{ISSUES_ID}/2");
+    assert_eq!(
+        forge
+            .get(&format!("{REPO}/issue-references?keys=WEB-2,SITE-2"))
+            .await,
+        (200, json!({"WEB-2":url,"SITE-2":url}))
     );
 
     // Moving it again finds the issue moved before.
@@ -395,6 +490,7 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
         )
         .await;
     assert_eq!(again["to"]["number"], 2, "{again}");
+    assert_eq!(again["to"]["key"], "SITE-2");
     assert_eq!(again["changed"], false, "{again}");
     // Nowhere to move to, or no such issue, answers 404 and changes nothing.
     let (status, _) = forge
@@ -432,6 +528,12 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
         vec![ISSUES_ID, KANBAN_ID]
     );
 
+    assert_eq!(
+        forge
+            .get(&format!("{REPO}/issue-references?keys=WEB-1"))
+            .await,
+        (200, json!({}))
+    );
     // It comes back, with its issues, when its name does.
     push(&forge, true).await;
     forge
@@ -446,6 +548,155 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
             |list| list["issues"].as_array().is_some_and(|i| i.len() == 2),
         )
         .await;
+
+    let restored = forge
+        .ok(&tool("site", ISSUES_ID, "get"), json!({"key":"SITE-2"}))
+        .await;
+    assert_eq!(restored["issue"]["key"], "WEB-2");
+
+    // Multiple spellings resolve to one eligible issue. A foreign path cannot close WEB-2.
+    let owner = common::account(&forge.base, &forge.identity.devnet, &forge.identity.owner).await;
+    let message = "Squash the fix\n\nCloses: Site#1\nCloses: WEB-1\nCloses: acme/mono#SITE-1\nCloses: other/wiki#WEB-2\nCloses: api#1\nCloses: #2";
+    let old = forge.head("acme/mono").expect("head");
+    let nobody = common::account(
+        &forge.base,
+        &forge.identity.devnet,
+        &common::subject_ref("bob"),
+    )
+    .await;
+    let refused = land(&forge, &old, &nobody, "Closes: WEB-2", 1).await;
+    closing_notice(&forge, "does not have permission").await;
+    let oversized = land(&forge, &refused, &owner, "Closes: WEB-2", 501).await;
+    closing_notice(&forge, "500-commit").await;
+    let second = forge
+        .ok(
+            &tool("", ISSUES_ID, "create"),
+            json!({"title":"Repository second"}),
+        )
+        .await;
+    assert_eq!(second["issue"]["number"], 2);
+    let landed = land(&forge, &oversized, &owner, message, 1).await;
+    forge
+        .until(
+            "repository close",
+            async || {
+                forge
+                    .post(&tool("", ISSUES_ID, "get"), json!({"number":2}))
+                    .await
+                    .1
+            },
+            |got| got["issue"]["state"] == "closed",
+        )
+        .await;
+    let closed = forge
+        .until(
+            "closed by the lander",
+            async || {
+                forge
+                    .post(&tool("site", ISSUES_ID, "get"), json!({"number":1}))
+                    .await
+                    .1
+            },
+            |got| got["issue"]["state"] == "closed",
+        )
+        .await;
+    assert_eq!(closed["comments"].as_array().expect("comments").len(), 1);
+    assert_eq!(closed["comments"][0]["author"]["id"], owner);
+    assert!(
+        closed["comments"][0]["body"]
+            .as_str()
+            .expect("body")
+            .contains(&landed)
+    );
+    for (project, n) in [("api", 1), ("site", 2)] {
+        let untouched = forge
+            .ok(&tool(project, ISSUES_ID, "get"), json!({"number":n}))
+            .await;
+        assert_eq!(untouched["issue"]["state"], "open");
+    }
+
+    // The same spelling belongs to another project in a private repository. Anonymous
+    // readers learn nothing of its URL. A lookup in mono still finds the closed issue.
+    forge
+        .ok("/-/api/tree/acme", json!({"kind":"repo","slug":"wiki"}))
+        .await;
+    let root = format!("{ROOT}\nprivate: true\n");
+    let module = repository_module();
+    forge
+        .push_files(
+            "acme/wiki",
+            &[
+                ("cue.mod/module.cue", &module),
+                ("tartan.cue", &root),
+                ("docs/env.cue", "package cuenv\nname: \"docs\"\n"),
+                ("docs/tartan.cue", &site_config("WEB")),
+            ],
+        )
+        .await;
+    let wiki = "/-/api/tree/acme/wiki/-";
+    let project = format!("{wiki}/projects/docs/extensions");
+    forge
+        .until(
+            "private wiki Issues",
+            async || forge.get(&project).await.1,
+            |list| names(list, "extension_id") == [ISSUES_ID],
+        )
+        .await;
+    forge
+        .ok(
+            &format!("{project}/{ISSUES_ID}/tools/create"),
+            json!({"title":"Private"}),
+        )
+        .await;
+    let path = format!("{wiki}/issue-references?keys=WEB-1");
+    assert_eq!(
+        forge.get(&path).await,
+        (
+            200,
+            json!({"WEB-1":format!("/acme/wiki/-/p/docs/x/{ISSUES_ID}/1")})
+        )
+    );
+    assert_eq!(
+        forge
+            .get(&format!("{REPO}/issue-references?keys=WEB-1"))
+            .await,
+        (
+            200,
+            json!({"WEB-1":format!("/acme/mono/-/p/site/x/{ISSUES_ID}/1")})
+        )
+    );
+    let guest = forge
+        .http
+        .get(format!("{}{path}", forge.base))
+        .send()
+        .await
+        .expect("guest read");
+    assert!(matches!(guest.status().as_u16(), 401 | 403 | 404));
+    assert!(!guest.text().await.expect("body").contains("/p/docs/"));
+
+    // Competing first claims must both fail. The previous project settings still apply.
+    let conflicting = site_config("DUP");
+    let mut clash: Vec<_> = same
+        .iter()
+        .copied()
+        .filter(|(p, _)| !p.ends_with("/tartan.cue"))
+        .collect();
+    clash.push(("site/tartan.cue", &conflicting));
+    clash.push(("services/api/tartan.cue", &conflicting));
+    let conflict = forge.push_files("acme/mono", &clash).await;
+    let partial = completed(&conflict).await;
+    assert_eq!(partial["state"], "partial", "{partial}");
+    assert!(partial["problems"].to_string().contains("DUP"), "{partial}");
+    assert_eq!(
+        forge
+            .get(&format!("{REPO}/issue-references?keys=DUP-1"))
+            .await,
+        (200, json!({}))
+    );
+    let retained = forge
+        .ok(&tool("site", ISSUES_ID, "get"), json!({"number":1}))
+        .await;
+    assert_eq!(retained["issue"]["key"], "WEB-1");
 
     // One malformed project must be visible without hiding the working installations.
     same.push(("broken/env.cue", "package cuenv\nname: \"NOT-VALID\"\n"));

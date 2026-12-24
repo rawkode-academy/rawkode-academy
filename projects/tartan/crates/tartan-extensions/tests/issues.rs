@@ -226,3 +226,247 @@ fn a_component_outside_the_world_is_refused() {
     let runtime = ExtensionRuntime::new().expect("runtime");
     assert!(runtime.compile(b"not wasm").is_err());
 }
+
+fn project(sql: &Arc<MemorySql>, name: Option<&str>) -> CallEnvironment {
+    let mut environment = env(sql, CallLimits::default());
+    environment.installation = json!({"repositoryPath":"acme/shop","project":{
+        "name":"web","root":"apps/web","issuePrefix":name,"issueAliases":["WEB","SITE"]
+    }})
+    .to_string();
+    environment
+}
+
+async fn issue_tool(
+    component: &tartan_extensions::ExtensionComponent,
+    environment: CallEnvironment,
+    name: &str,
+    args: Value,
+) -> Value {
+    let outcome = component
+        .call_tool(environment, name, &args.to_string(), &context())
+        .await
+        .expect("call");
+    serde_json::from_str(&outcome.result.expect("success")).expect("json")
+}
+
+#[tokio::test]
+#[ignore = "needs TARTAN_ISSUES_PACKAGE; run scripts/e2e.sh"]
+async fn project_keys_are_derived_and_search_preserves_titles_filters_and_numbers() {
+    let package = package();
+    let component = ExtensionRuntime::new()
+        .expect("runtime")
+        .compile(&package.component)
+        .expect("compile");
+    let sql = MemorySql::new();
+    apply_migrations(sql.as_ref(), &package.migrations)
+        .await
+        .expect("migrate");
+    let first = issue_tool(
+        &component,
+        env(&sql, CallLimits::default()),
+        "create",
+        json!({"title":"Retry uploads"}),
+    )
+    .await;
+    assert_eq!(first["issue"]["key"], "#1");
+    let second = issue_tool(
+        &component,
+        project(&sql, Some("WEB")),
+        "create",
+        json!({"title":"Related to WEB-1"}),
+    )
+    .await;
+    assert_eq!(second["issue"]["key"], "WEB-2");
+    for args in [
+        json!({"number":1}),
+        json!({"key":" web-1 "}),
+        json!({"key":"#1"}),
+        json!({"key":"SITE-1"}),
+    ] {
+        let got = issue_tool(&component, project(&sql, Some("SITE")), "get", args).await;
+        assert_eq!(got["issue"]["key"], "SITE-1");
+        assert_eq!(got["issue"]["number"], 1);
+        assert_eq!(got["issue"]["version"], first["issue"]["version"]);
+    }
+    for args in [
+        json!({"key":"other/repo#WEB-1"}),
+        json!({"key":"WEB-01"}),
+        json!({"key":"WEB-1","number":1}),
+        json!({"key":"OTHER-1"}),
+        json!({}),
+    ] {
+        let got = component
+            .call_tool(
+                project(&sql, Some("SITE")),
+                "get",
+                &args.to_string(),
+                &context(),
+            )
+            .await
+            .expect("call");
+        assert!(got.result.is_err());
+        assert!(got.effects.is_empty());
+    }
+    let found = issue_tool(
+        &component,
+        project(&sql, Some("SITE")),
+        "list",
+        json!({"q":"web-1"}),
+    )
+    .await;
+    assert_eq!(found["issues"].as_array().expect("results").len(), 2);
+    let found = issue_tool(
+        &component,
+        project(&sql, None),
+        "list",
+        json!({"q":"WEB-1","before":2}),
+    )
+    .await;
+    assert_eq!(found["issues"][0]["key"], "#1");
+    let closed = issue_tool(
+        &component,
+        project(&sql, Some("SITE")),
+        "close",
+        json!({"number":1}),
+    )
+    .await;
+    assert_eq!(closed["issue"]["key"], "SITE-1");
+    let found = issue_tool(
+        &component,
+        project(&sql, Some("SITE")),
+        "list",
+        json!({"q":"web-1","state":"closed"}),
+    )
+    .await;
+    assert_eq!(found["issues"].as_array().expect("results").len(), 1);
+    assert_eq!(found["issues"][0]["number"], 1);
+    let exported = issue_tool(
+        &component,
+        project(&sql, Some("SITE")),
+        "export",
+        json!({"number":1}),
+    )
+    .await;
+    assert!(exported["issue"].get("key").is_none());
+    sql.exec_script("UPDATE issues SET number = 2147483647 WHERE number = 2")
+        .await
+        .expect("limit");
+    let refused = component
+        .call_tool(
+            project(&sql, None),
+            "create",
+            r#"{"title":"overflow"}"#,
+            &context(),
+        )
+        .await
+        .expect("call");
+    assert!(refused.result.is_err());
+    assert!(refused.effects.is_empty());
+}
+
+fn landed(sha: &str, numbers: std::ops::RangeInclusive<u32>) -> tartan_extensions::Event {
+    tartan_extensions::Event {
+        id: "push".into(),
+        seq: 1,
+        kind: "issues.close".into(),
+        source: "repo:r".into(),
+        node: "r".into(),
+        repo: Some("r".into()),
+        subject: None,
+        actor: Actor {
+            kind: ActorKind::User,
+            id: "acct_lander".into(),
+            on_behalf_of: None,
+        },
+        caused_by: None,
+        correlation: None,
+        time_ms: 1,
+        depth: 0,
+        shadow: false,
+        data: json!({"targets":numbers.map(|n|(sha,n)).collect::<Vec<_>>()}).to_string(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TARTAN_ISSUES_PACKAGE; run scripts/e2e.sh"]
+async fn interrupted_batch_replays_once_and_rebase_has_a_new_identity() {
+    let package = package();
+    let component = ExtensionRuntime::new()
+        .expect("runtime")
+        .compile(&package.component)
+        .expect("compile");
+    let sql = MemorySql::new();
+    apply_migrations(sql.as_ref(), &package.migrations)
+        .await
+        .expect("migrate");
+    sql.exec_script(
+        "WITH RECURSIVE nums(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM nums WHERE n<257)
+        INSERT INTO issues (number,title,author_kind,author_id,created_at,updated_at)
+        SELECT n,'Open me','user','acct_author',1,1 FROM nums;",
+    )
+    .await
+    .expect("257 issues");
+    let sha = "a".repeat(40);
+    let limits = package
+        .manifest
+        .limits_for(tartan_extensions::CallEntry::Event);
+    let mut invalid = landed(&sha, 1..=1);
+    invalid.actor.kind = ActorKind::System;
+    assert!(
+        component
+            .on_event(env(&sql, limits), &invalid)
+            .await
+            .expect("call")
+            .result
+            .is_err()
+    );
+    for start in (1..=257).step_by(50) {
+        let event = landed(&sha, start..=(start + 49).min(257));
+        let batch = component
+            .on_event(env(&sql, limits), &event)
+            .await
+            .expect("close");
+        batch.result.expect("batch committed");
+        assert!(!batch.effects.is_empty() && batch.effects.len() <= 256);
+        // The reader crashed before acknowledging the commit, then resumed.
+        let retry = component
+            .on_event(env(&sql, limits), &event)
+            .await
+            .expect("retry");
+        retry.result.expect("batch replayed");
+        assert!(retry.effects.is_empty());
+    }
+    let counts = issue_tool(&component, project(&sql, None), "list", json!({})).await;
+    assert_eq!(counts["closed"], 257);
+    let got = issue_tool(&component, project(&sql, None), "get", json!({"number":1})).await;
+    assert_eq!(got["comments"][0]["author"]["id"], "acct_lander");
+    assert!(
+        got["comments"][0]["body"]
+            .as_str()
+            .expect("comment")
+            .contains(&sha)
+    );
+    issue_tool(
+        &component,
+        project(&sql, None),
+        "reopen",
+        json!({"number":1}),
+    )
+    .await;
+    for (commit, expected) in [(sha, "open"), ("b".repeat(40), "closed")] {
+        component
+            .on_event(env(&sql, limits), &landed(&commit, 1..=1))
+            .await
+            .expect("call")
+            .result
+            .expect("handled");
+        let found = issue_tool(
+            &component,
+            project(&sql, Some("SITE")),
+            "get",
+            json!({"key":"WEB-1"}),
+        )
+        .await;
+        assert_eq!(found["issue"]["state"], expected);
+    }
+}

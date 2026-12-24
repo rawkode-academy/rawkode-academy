@@ -3,7 +3,7 @@
 	"id": "reviews.tartan.rawkode.academy",
 	"name": "Reviews",
 	"description": "Review pull requests and pushed commits. A rule can hold files on the default branch until a person approves them.",
-	"version": "0.2.0",
+	"version": "0.2.1",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],

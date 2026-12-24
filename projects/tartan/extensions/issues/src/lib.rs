@@ -30,16 +30,18 @@
 //! - failing schedules: Cuenv Build beside it, when set to, reports scheduled runs that fail, and
 //!   Issues keeps one issue per pipeline (`schedules`).
 //!
-//! It needs no permission: everything lives in its own SQLite, one database
-//! per repository (`storage.scope: "repo"`), and the author of an issue is
+//! The repository installation reads Git for opt-in closing lines. Each installation
+//! keeps its own SQLite database. The author of an issue is
 //! the actor the host gives the call, or Cuenv Build for a failing schedule.
 
+mod closing;
 pub mod import;
 pub mod issue;
 pub mod schedules;
 pub mod store;
 
 use serde_json::{json, Value};
+use tartan_ext::issues::IssueKeys;
 use tartan_ext::serde_json;
 use tartan_ext::{export, parse_json, route_param, Actor, Error, Event, Extension, Json, SlotContext};
 
@@ -52,6 +54,10 @@ fn not_found(number: u32) -> Error {
 /// The issue called for, unless a `project` was given and it is another's.
 fn scoped(args: &Value) -> Result<Issue, Error> {
 	let number = issue::number_arg(args)?;
+	scoped_number(args, number)
+}
+
+fn scoped_number(args: &Value, number: u32) -> Result<Issue, Error> {
 	let project = issue::project_arg(args)?;
 	store::get(number)?
 		.filter(|found| project.is_none() || found.project == project)
@@ -62,10 +68,10 @@ fn defs() -> Vec<PropertyDef> {
 	issue::property_defs(&tartan_ext::host::config())
 }
 
-fn change(args: &Value, change: &Change, defs: &[PropertyDef]) -> Result<Value, Error> {
+fn change(args: &Value, change: &Change, defs: &[PropertyDef], keys: &IssueKeys) -> Result<Value, Error> {
 	let number = scoped(args)?.number;
 	let (issue, changed) = store::apply(number, change)?.ok_or_else(|| not_found(number))?;
-	Ok(json!({ "issue": issue::issue_json(&issue, false, defs), "changed": changed }))
+	Ok(json!({ "issue": issue::issue_json(&issue, false, defs, keys), "changed": changed }))
 }
 
 /// A tool call; `actor` is the caller and `access` what it may do. The host has already
@@ -73,13 +79,24 @@ fn change(args: &Value, change: &Change, defs: &[PropertyDef]) -> Result<Value, 
 /// who may only participate.
 pub fn tool(name: &str, args: &Value, actor: Option<&Actor>, access: Access) -> Result<Value, Error> {
 	let defs = defs();
+	let keys = IssueKeys::from_project(&tartan_ext::host::installation()["project"]);
+	if name != "get" && args.get("key").is_some() {
+		return Err(Error::invalid("key is only accepted by get"));
+	}
 	match name {
 		"list" => {
 			let (filter, limit) = issue::list_args(args)?;
 			let project = issue::project_arg(args)?;
 			let before = issue::before_arg(args)?;
 			let search = issue::search_arg(args)?;
-			let issues = store::list(filter, project.as_deref(), search.as_deref(), before, limit)?;
+			let issues = store::list(
+				filter,
+				project.as_deref(),
+				search.as_deref(),
+				&keys,
+				before,
+				limit,
+			)?;
 			let (open, closed) = store::counts(project.as_deref())?;
 			let next_before = (issues.len() == limit as usize)
 				.then(|| issues.last().map(|i| i.number))
@@ -87,7 +104,7 @@ pub fn tool(name: &str, args: &Value, actor: Option<&Actor>, access: Access) -> 
 			Ok(json!({
 				"state": filter.as_str(),
 				"project": project,
-				"issues": issues.iter().map(|i| issue::issue_json(i, false, &defs)).collect::<Vec<_>>(),
+				"issues": issues.iter().map(|i| issue::issue_json(i, false, &defs, &keys)).collect::<Vec<_>>(),
 				"open": open,
 				"closed": closed,
 				"properties": issue::defs_json(&defs),
@@ -95,10 +112,10 @@ pub fn tool(name: &str, args: &Value, actor: Option<&Actor>, access: Access) -> 
 			}))
 		}
 		"get" => {
-			let found = scoped(args)?;
+			let found = scoped_number(args, issue::get_number(args, &keys)?)?;
 			let comments = store::comments(found.number, COMMENTS_SHOWN)?;
 			Ok(json!({
-				"issue": issue::issue_json(&found, true, &defs),
+				"issue": issue::issue_json(&found, true, &defs, &keys),
 				"comments": comments.iter().map(issue::comment_json).collect::<Vec<_>>(),
 			}))
 		}
@@ -108,11 +125,11 @@ pub fn tool(name: &str, args: &Value, actor: Option<&Actor>, access: Access) -> 
 			issue::properties_allowed(&new, access)?;
 			let project = issue::project_arg(args)?;
 			let created = store::create(&new, project.as_deref(), &issue::author_of(actor)?)?;
-			Ok(json!({ "issue": issue::issue_json(&created, true, &defs) }))
+			Ok(json!({ "issue": issue::issue_json(&created, true, &defs, &keys) }))
 		}
-		"update" => change(args, &issue::change_args(args, &defs)?, &defs),
-		"close" => change(args, &state_change(State::Closed), &defs),
-		"reopen" => change(args, &state_change(State::Open), &defs),
+		"update" => change(args, &issue::change_args(args, &defs)?, &defs, &keys),
+		"close" => change(args, &state_change(State::Closed), &defs, &keys),
+		"reopen" => change(args, &state_change(State::Open), &defs, &keys),
 		"comment" => {
 			let body = issue::comment_body(args)?;
 			let found = scoped(args)?;
@@ -134,7 +151,13 @@ pub fn tool(name: &str, args: &Value, actor: Option<&Actor>, access: Access) -> 
 					store::Imported::Skipped(number) => skipped.push(number),
 				}
 			}
-			Ok(json!({ "imported": imported, "skipped": skipped, "dropped": dropped }))
+			let mut result = json!({ "imported": imported, "skipped": skipped, "dropped": dropped });
+			if args["source"] == "tartan" && imported.len() + skipped.len() == 1 {
+				if let Some(number) = imported.first().or_else(|| skipped.first()) {
+					result["key"] = json!(keys.key(number));
+				}
+			}
+			Ok(result)
 		}
 		"export" => {
 			let found = scoped(args)?;
@@ -147,7 +170,7 @@ pub fn tool(name: &str, args: &Value, actor: Option<&Actor>, access: Access) -> 
 			let note = issue::comment_body(&json!({ "body": args["note"] }))?;
 			let (moved, changed) = store::mark_moved(number, &to, &note, &issue::author_of(actor)?)?
 				.ok_or_else(|| not_found(number))?;
-			Ok(json!({ "issue": issue::issue_json(&moved, false, &defs), "changed": changed }))
+			Ok(json!({ "issue": issue::issue_json(&moved, false, &defs, &keys), "changed": changed }))
 		}
 		_ => Err(Error::not_found(format!("tool {name}"))),
 	}
@@ -157,7 +180,12 @@ struct Issues;
 
 impl Extension for Issues {
 	fn on_event(event: Event) -> Result<(), Error> {
-		schedules::on_event(&event)
+		match event.kind.as_str() {
+			"ref.updated" => closing::read(&event),
+			"issues.close" => closing::apply(&event),
+			"issues.closing-failed" => closing::failed(&event),
+			_ => schedules::on_event(&event),
+		}
 	}
 
 	fn render(renderer: String, ctx: SlotContext, props: Json) -> Result<Json, Error> {
@@ -168,7 +196,9 @@ impl Extension for Issues {
 				let view = issue::ListView::from_props(&props);
 				let counts = store::counts(view.project.as_deref())?;
 				let projects = store::projects()?;
-				Ok(issue::list_doc(counts, &view, &projects, access.participate).to_string())
+				let mut doc = issue::list_doc(counts, &view, &projects, access.participate);
+				closing::notices(&mut doc)?;
+				Ok(doc.to_string())
 			}
 			"new" => Ok(issue::new_doc(&defs(), access, props["dialog"] == true).to_string()),
 			"issue" => {
@@ -178,7 +208,14 @@ impl Extension for Issues {
 					.unwrap_or_else(|| props["number"].clone());
 				let found = scoped(&json!({ "number": number }))?;
 				let comments = store::comments(found.number, COMMENTS_SHOWN)?;
-				Ok(issue::issue_doc(&found, &comments, &defs(), access).to_string())
+				Ok(issue::issue_doc(
+					&found,
+					&comments,
+					&defs(),
+					access,
+					&IssueKeys::from_context(&ctx).key(found.number),
+				)
+				.to_string())
 			}
 			_ => Err(Error::not_found(format!("renderer {renderer}"))),
 		}
@@ -191,6 +228,7 @@ impl Extension for Issues {
 
 	fn on_action(action: String, payload: Json, ctx: SlotContext) -> Result<Json, Error> {
 		let payload = parse_json(&payload)?;
+		let keys = IssueKeys::from_context(&ctx);
 		let access = Access::of(&ctx.rights);
 		if action == CREATE_ACTION {
 			let all = defs();
@@ -203,13 +241,13 @@ impl Extension for Issues {
 				Err(e) => return Err(e),
 			};
 			let created = store::create(&new, None, &issue::author_of(ctx.viewer.as_ref())?)?;
-			return Ok(issue::created_result(&created).to_string());
+			return Ok(issue::created_result(&created, &keys.key(created.number)).to_string());
 		}
 		if action == issue::COMMENT_ACTION {
 			return match tool(&action, &payload, ctx.viewer.as_ref(), access) {
 				Ok(result) => {
 					let number = result["comment"]["number"].as_u64().unwrap_or_default() as u32;
-					Ok(issue::commented_result(number).to_string())
+					Ok(issue::commented_result(&keys.key(number)).to_string())
 				}
 				Err(Error::Invalid(message)) => Ok(issue::refused_result(&message).to_string()),
 				Err(e) => Err(e),
@@ -224,7 +262,7 @@ impl Extension for Issues {
 		match tool(&action, &payload, ctx.viewer.as_ref(), access) {
 			Ok(result) => {
 				let number = result["issue"]["number"].as_u64().unwrap_or_default() as u32;
-				Ok(issue::changed_result(number, result["changed"] == true).to_string())
+				Ok(issue::changed_result(&keys.key(number), result["changed"] == true).to_string())
 			}
 			Err(Error::Invalid(message)) => Ok(issue::refused_result(&message).to_string()),
 			Err(e) => Err(e),

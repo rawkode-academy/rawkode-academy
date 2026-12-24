@@ -267,6 +267,9 @@ pub struct Subscription {
     /// installation starts with the first event after the push that installed it.
     #[serde(default)]
     pub history: bool,
+    /// Subscribe only at the repository root, even when projects install the same package.
+    #[serde(default, rename = "repositoryOnly")]
+    pub repository_only: bool,
 }
 
 /// A packaged extension: its manifest, its component and its migrations.

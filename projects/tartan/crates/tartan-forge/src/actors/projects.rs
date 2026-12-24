@@ -253,6 +253,7 @@ pub(crate) async fn present<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<ProjectRef>> {
             Ok(ProjectRef {
                 name: text(row, 0)?,
                 root: text(row, 1)?,
+                ..Default::default()
             })
         })
         .collect()
@@ -260,7 +261,7 @@ pub(crate) async fn present<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<ProjectRef>> {
 
 /// Raised when discovery starts to read something it did not, so the next push reads it even if
 /// it changes no CUE.
-const DISCOVERY_VERSION: u32 = 5;
+const DISCOVERY_VERSION: u32 = 6;
 
 /// Include projects with no enabled extensions. Keep the enabled check in the join so
 /// disabling the last installation never removes a project from the switcher.
@@ -388,6 +389,7 @@ fn graph_change(before: &[ProjectRef], after: &[ProjectRef]) -> GraphChange {
                 ProjectRef {
                     name: project.name.clone(),
                     root: (*root).to_owned(),
+                    ..Default::default()
                 },
                 project.root.clone(),
             )),
@@ -399,6 +401,7 @@ fn graph_change(before: &[ProjectRef], after: &[ProjectRef]) -> GraphChange {
             change.removed.push(ProjectRef {
                 name: name.to_owned(),
                 root: root.to_owned(),
+                ..Default::default()
             });
         }
     }
@@ -561,6 +564,7 @@ impl Repo {
             .map(|p| ProjectRef {
                 name: p.name.clone(),
                 root: p.root.clone(),
+                ..Default::default()
             })
             .collect();
         let before = present(ctx).await?;
@@ -590,6 +594,8 @@ impl Repo {
         let done = applied_at(ctx, sha).await?;
         let mut unfinished: Vec<String> = Vec::new();
         let mut configured: Vec<Value> = Vec::new();
+        let mut claims = crate::actors::issue_keys::Claims::load(ctx).await?;
+        let mut candidates = Vec::new();
         for project in after.iter().filter(|p| !done.contains(&p.name)) {
             let evaluating =
                 tartan_config::evaluate_project(files.clone(), &project.root, defaults.clone());
@@ -610,10 +616,12 @@ impl Repo {
                 root => format!("{root}/{image}"),
             });
             let wanted = wanted(config.extensions);
-            let applied = match packages.resolve(ctx, &wanted).await? {
+            match packages.resolve(ctx, &wanted).await? {
                 Ok(packages) => {
-                    changed.configure(Some(project), sha, &wanted, &packages)?;
-                    true
+                    if let Some(prefix) = crate::actors::issue_keys::prefix(&wanted) {
+                        claims.add(prefix, &project.name);
+                    }
+                    candidates.push((project, image, wanted, packages));
                 }
                 Err(refused) => {
                     changed.refuse(&project.name, sha, &refused);
@@ -621,10 +629,27 @@ impl Repo {
                         "{}: the forge refused the project's extension configuration",
                         project.name
                     ));
-                    false
+                    configured.push(json!({"name":project.name,"image":image,"applied":false}));
                 }
-            };
-            configured.push(json!({"name": project.name, "image": image, "applied": applied}));
+            }
+        }
+        // A pending evaluation may have a competing first claim. It cannot displace a
+        // recorded owner. Revisit new, unassigned prefixes on the next complete pass.
+        for (project, image, wanted, packages) in candidates {
+            if let Some(prefix) = crate::actors::issue_keys::prefix(&wanted) {
+                match claims.check(prefix, &project.name) {
+                    Err(problem) => {
+                        problems.push(format!("{}: {problem}", project.name));
+                        changed.refuse(&project.name, sha, &[problem]);
+                        continue;
+                    }
+                    Ok(true) if !unfinished.is_empty() => continue,
+                    Ok(true) => changed.reserve(prefix, &project.name),
+                    Ok(false) => {}
+                }
+            }
+            changed.configure(Some(project), sha, &wanted, &packages)?;
+            configured.push(json!({"name":project.name,"image":image,"applied":true}));
         }
         // A project that is gone has its installations disabled, with their data kept.
         let present_names: BTreeSet<&str> = after.iter().map(|p| p.name.as_str()).collect();
@@ -634,7 +659,11 @@ impl Repo {
                     .iter()
                     .find(|p| p.name == name)
                     .map_or_else(String::new, |p| p.root.clone());
-                let gone = ProjectRef { name, root };
+                let gone = ProjectRef {
+                    name,
+                    root,
+                    ..Default::default()
+                };
                 changed.configure(Some(&gone), sha, &BTreeMap::new(), &BTreeMap::new())?;
             }
         }
@@ -799,6 +828,7 @@ mod tests {
         ProjectRef {
             name: name.into(),
             root: root.into(),
+            ..Default::default()
         }
     }
 

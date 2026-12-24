@@ -124,6 +124,7 @@ impl GitAccess for RepoGit {
                     until: query.until.clone(),
                     path: query.path.clone(),
                     limit: usize::try_from(query.limit)?,
+                    closing_lines: self.spec.extension_id == tartan_config::issues::ID,
                 },
             )
             .await?;
@@ -934,6 +935,7 @@ mod tests {
         spec.project = Some(crate::actors::installations::ProjectRef {
             name: "web".into(),
             root: "web".into(),
+            ..Default::default()
         });
         assert!(update_refusal(&spec, &update, Some(&grant(&write))).is_some());
     }

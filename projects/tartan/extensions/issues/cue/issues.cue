@@ -15,12 +15,21 @@ import "tartan.rawkode.academy/types"
 // An installation of Issues on a repository.
 #Extension: {
 	id:       "issues.tartan.rawkode.academy"
-	version:  "0.13.0"
+	version:  "0.14.0"
 	settings: #Settings
 }
 
 // Issues' settings.
 #Settings: {
+	// A project owns its current prefix and any it previously used in this repository.
+	prefix?: string & =~"^[A-Z][A-Z0-9]{0,9}$"
+
+	// Only on the repository's installation. Omitted scopes are off.
+	closeFromCommits?: {
+		repository?: bool
+		projects?:   [...string & =~"^[a-z0-9][a-z0-9._-]{0,99}$"]
+	}
+
 	// The properties every issue of the repository may have, by name. Each
 	// property records its own name, so another extension's configuration can
 	// refer to the property itself (`settings.properties.status`) and CUE
