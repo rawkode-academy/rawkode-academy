@@ -11,7 +11,7 @@ let issues = extensions."issues.tartan.rawkode.academy"
 
 extensions: "issues.tartan.rawkode.academy": {
 	id:      "issues.tartan.rawkode.academy"
-	version: "0.12.0"
+	version: "0.13.0"
 	settings: properties: {
 		// What an issue is. No default: an issue without one has not been sorted yet.
 		type: {
@@ -111,7 +111,7 @@ extensions: "adr.tartan.rawkode.academy": {
 let build = extensions."cuenv-build.tartan.rawkode.academy"
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.7.2"
+	version: "0.8.0"
 	settings: {}
 }
 
@@ -121,7 +121,7 @@ projects: extensions: "cuenv-build.tartan.rawkode.academy": build
 // and reaches its hosts besides those every run may. Infisical gives each environment's secrets to
 // the runs in it: see infrastructure/bootstrap.
 extensions: "environments.tartan.rawkode.academy": {
-	version: "0.1.0"
+	version: "0.2.0"
 	settings: environments: {
 		production: hosts: ["api.cloudflare.com"]
 		infrastructure: hosts: _infrastructureHosts
