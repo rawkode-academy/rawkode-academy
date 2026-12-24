@@ -37,7 +37,7 @@ The store SHALL be with another provider than the bucket it copies. For 30 days 
 - **THEN** the provider refuses, and the backup can still be restored
 
 ### Requirement: Only holders of the key can read backups
-Backups SHALL be encrypted before they leave the cluster. The key SHALL be in David's 1Password and in one Infisical folder that only the namespace `backups` can read.
+Backups SHALL be encrypted before they leave the cluster. The key SHALL be in one Infisical folder, which only the namespace `backups` can read in the cluster, and in the state of the infrastructure that made it, at another company.
 
 #### Scenario: Only the bucket
 - **WHEN** someone can read the bucket but doesn't have the key
@@ -45,7 +45,7 @@ Backups SHALL be encrypted before they leave the cluster. The key SHALL be in Da
 
 #### Scenario: Without the cluster
 - **WHEN** the cluster and Infisical are gone
-- **THEN** David restores any backup on his computer with the key from 1Password
+- **THEN** David restores any backup on his computer with the key from the infrastructure's state
 
 ### Requirement: Retention
 The store SHALL keep hourly backups for 2 days, daily ones for 30 days and monthly ones for 12 months, for each source.

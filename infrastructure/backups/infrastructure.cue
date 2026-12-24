@@ -8,12 +8,14 @@ import (
 
 	"github.com/cuenv/cuenv/schema"
 	"registry.terraform.io/cloudflare/cloudflare:cloudflare_provider"
+	"registry.terraform.io/hashicorp/random:random_provider"
 	"registry.terraform.io/infisical/infisical:infisical_provider"
 	"registry.terraform.io/scaleway/scaleway:scaleway_provider"
 	account_token "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_account_token"
 	permission_groups "registry.terraform.io/cloudflare/cloudflare/data/cloudflare_account_api_token_permission_groups_list"
 	r2_bucket "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_bucket"
 	r2_managed_domain "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_managed_domain"
+	random_password "registry.terraform.io/hashicorp/random/resources/random_password"
 	infisical_identity_kubernetes_auth "registry.terraform.io/infisical/infisical/resources/infisical_identity_kubernetes_auth"
 	infisical_project_role "registry.terraform.io/infisical/infisical/resources/infisical_project_role"
 	infisical_project_scoped_identity "registry.terraform.io/infisical/infisical/resources/infisical_project_scoped_identity"
@@ -24,6 +26,7 @@ import (
 	iam_application "registry.terraform.io/scaleway/scaleway/resources/scaleway_iam_application"
 	iam_policy "registry.terraform.io/scaleway/scaleway/resources/scaleway_iam_policy"
 	object_bucket "registry.terraform.io/scaleway/scaleway/resources/scaleway_object_bucket"
+	baremetal_server "registry.terraform.io/scaleway/scaleway/data/scaleway_baremetal_server"
 	api_key "registry.terraform.io/scaleway/scaleway/data/scaleway_iam_api_key"
 	object_bucket_policy "registry.terraform.io/scaleway/scaleway/resources/scaleway_object_bucket_policy"
 	object_bucket_lock "registry.terraform.io/scaleway/scaleway/resources/scaleway_object_bucket_lock_configuration"
@@ -36,8 +39,8 @@ import (
 //   provider never loses both. For 30 days nobody can delete or change what was written to it.
 // - a small R2 bucket for the notes: when each backup last worked. It holds nothing else.
 // - keys that only read Tartan's and Warpgate's buckets.
-// - a folder in Infisical with all of these and a copy of the store's passphrase, and an identity
-//   for the cluster that can read that folder and nothing else. Its ID goes in
+// - a folder in Infisical with all of these and the store's passphrase, and an identity for the
+//   cluster that can read that folder and nothing else. Its ID goes in
 //   projects/rawkode.cloud/gitops/config/secrets.yaml.
 // - a second folder with a key that only reads the notes, for the alarm.
 
@@ -54,6 +57,9 @@ _infisical: {
 	environment: "production"
 	parent:      "/projects/rawkode-cloud"
 }
+
+// Any server of Rawkode Cloud: it tells which Scaleway organization this belongs to.
+_server: "c8f6cc6d-05c6-451a-9c2e-e16a54693944"
 
 _kubernetesHost: "https://kubernetes.rawkode.cloud:6443"
 // The same certificate as in projects/rawkode.cloud/kubeconfig.yaml, which CUE can't read from here.
@@ -143,10 +149,13 @@ infrastructure: {
 		endpoint:        "https://\(_account).r2.cloudflarestorage.com"
 		accessKeyId:     schema.#OnePasswordRef & {ref: "op://sa.rawkode.academy/cuenv-state/username"}
 		secretAccessKey: schema.#OnePasswordRef & {ref: "op://sa.rawkode.academy/cuenv-state/password"}
+		// The state holds the second copy of the passphrase, so keep more than the usual ten versions.
+		history: 100
 	}
 
 	providers: {
 		cloudflare: cloudflare_provider.#Provider
+		random:     random_provider.#Provider
 		infisical: infisical_provider.#Provider & {
 			configuration: {
 				host: "https://app.infisical.com"
@@ -163,6 +172,12 @@ infrastructure: {
 		applies: api_key.#DataSource & {
 			configuration: access_key: schema.#OnePasswordRef & {ref: "op://rawkode.cloud/scaleway/username"}
 		}
+		server: baremetal_server.#DataSource & {
+			configuration: {
+				server_id: _server
+				zone:      "fr-par-1"
+			}
+		}
 		for k, n in _permissionNames {
 			(k): permission_groups.#DataSource & {
 				configuration: {
@@ -178,8 +193,9 @@ infrastructure: {
 		// A project of its own, because Scaleway limits a key to projects and not to buckets.
 		project: account_project.#Resource & {
 			configuration: {
-				name:        "backups"
-				description: "Backups of Rawkode Cloud. Nothing else belongs here."
+				name:            "backups"
+				organization_id: infrastructure.data.server.outputs.organization_id
+				description:     "Backups of Rawkode Cloud. Nothing else belongs here."
 			}
 		}
 
@@ -231,14 +247,16 @@ infrastructure: {
 		// The jobs' key for the store. store_rules narrows what it may do.
 		store_user: iam_application.#Resource & {
 			configuration: {
-				name:        "rawkode-cloud-backups"
-				description: "The backup jobs on rawkode.cloud"
+				name:            "rawkode-cloud-backups"
+				organization_id: infrastructure.data.server.outputs.organization_id
+				description:     "The backup jobs on rawkode.cloud"
 			}
 		}
 		store_policy: iam_policy.#Resource & {
 			configuration: {
-				name:           "rawkode-cloud-backups"
-				application_id: infrastructure.resources.store_user.outputs.id
+				name:            "rawkode-cloud-backups"
+				organization_id: infrastructure.data.server.outputs.organization_id
+				application_id:  infrastructure.resources.store_user.outputs.id
 				rule: [{
 					project_ids: [infrastructure.resources.project.outputs.id]
 					permission_set_names: [
@@ -336,15 +354,24 @@ infrastructure: {
 			}
 		}
 
-		// A copy of the key to every backup. The one in 1Password is the one that counts: without it
-		// nobody can read a backup once Infisical is lost. Plakar can't change a store's passphrase,
-		// so never replace it.
+		// The key to every backup. Whoever loses it loses them all, and Plakar can't change it, so
+		// never touch these two resources: any change to the first makes a new password.
+		// - It is in Infisical and in this project's state, which are at different companies.
+		// - `cuenv i destroy` gets no credentials here (env.cue), and deletes this one last.
+		// - Stop if a plan shows either as anything but unchanged, once they exist. If it did happen,
+		//   take the old password from Infisical's version history or `cuenv i state restore`.
+		store_password: random_password.#Resource & {
+			configuration: {
+				length:  64
+				special: false
+			}
+		}
+		// Not write-only, so that a plan shows, and an apply repairs, a change made in Infisical.
 		passphrase: infisical_secret.#Resource & {
 			dependsOn: ["folder_backups"]
 			configuration: _secret.backups & {
-				name:             "PLAKAR_PASSPHRASE"
-				value_wo:         schema.#OnePasswordRef & {ref: "op://rawkode.cloud/plakar/password"}
-				value_wo_version: 1
+				name:  "PLAKAR_PASSPHRASE"
+				value: infrastructure.resources.store_password.outputs.result
 			}
 		}
 

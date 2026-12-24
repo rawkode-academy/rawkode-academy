@@ -10,8 +10,8 @@
 
 - [ ] 2.1 `infrastructure/backups`: the store's bucket with object lock, a bucket for the notes, and a key for each
 - [ ] 2.2 Read-only keys for Tartan's and Warpgate's buckets
-- [ ] 2.3 The Infisical folder, the copy of the key, and an identity that can read only that folder
-- [ ] 2.4 David makes the key and applies it (steps 1 and 2)
+- [ ] 2.3 The Infisical folder, the key, and an identity that can read only that folder
+- [ ] 2.4 David applies it (steps 1 and 2)
 
 ## 3. Jobs
 

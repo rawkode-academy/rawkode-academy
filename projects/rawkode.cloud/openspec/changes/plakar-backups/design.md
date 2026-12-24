@@ -5,7 +5,7 @@ Each has a suggested answer, and the rest of this change is written as if it wer
 | Question | Suggested | Why |
 | --- | --- | --- |
 | 1. Where are backups stored? | Scaleway Object Storage in Amsterdam | The originals are in R2, so a second bucket there would share their account. The servers are at Scaleway in Paris. Losing either provider leaves Tartan's data at the other. A bucket in R2 is simpler to set up. |
-| 2. Who holds the encryption key? | David, in 1Password. The cluster gets a copy through Infisical | Without the key no backup can be read, by anyone. It must outlive the cluster. |
+| 2. Who holds the encryption key? | Infisical. `infrastructure/backups` makes it, and its state in R2 holds a second copy | Without the key no backup can be read, by anyone. It must outlive the cluster and Infisical. David decided on 24 December that it doesn't go into 1Password |
 | 3. Does Plakar replace Warpgate's Litestream? | No. Plakar backs up Litestream's copy | Warpgate has no disk and starts from that copy, at most a second old. Plakar can't do that. It adds a second provider and a longer history. |
 | 4. What happens to Tartan's hourly archives? | They stay, and Plakar collects them from the bucket | They are how a usable copy of a running engine is made, and the way back from them exists. Replacing them restarts the engines and gains nothing. |
 | 5. How often, and for how long? | Every hour. Kept: hourly for 2 days, daily for 30, monthly for a year. Nothing can be deleted for 30 days | One rule for everything. Plakar stores only what changed. |
@@ -85,7 +85,11 @@ That proves the files. Whether Tartan runs from them is tried by hand, once befo
 Plakar's ready-made integrations need an account at plakar.io. The image builds Plakar and the S3 integration from source at fixed versions, adds Litestream and `talosctl`, and turns off Plakar's daily check for updates. No account and no Plakar service is used.
 
 ### D7 The key
-David makes the key in 1Password. The apply copies it to a folder in Infisical that only the namespace `backups` can read, together with the buckets' keys. Plakar has no command to change a store's key, so a new key means a new store.
+`infrastructure/backups` makes the key and writes it to a folder in Infisical that only the namespace `backups` can read, together with the buckets' keys. Plakar has no command to change a store's key, so a new key means a new store.
+
+The key is in two places, at two companies: Infisical, and the project's state in Cloudflare R2. Neither is in the cluster, or at Scaleway beside the backups. If one is lost, the other still has it. If both are lost at the same time, nobody can read the backups again.
+
+Nothing in the configuration makes a new key as long as its resource isn't changed. `cuenv i destroy` gets no credentials there. cuenv can't mark a resource as never to be replaced, so whoever applies must still read the plan. If the key was replaced anyway, the jobs can't open the store and fail, and the old key is in Infisical's version history and in the last 100 versions of the state.
 
 ## Rollout
 
@@ -102,7 +106,7 @@ Nothing is taken away before step 5, and the cluster's database comes last becau
 
 | Step | What | Undo |
 | --- | --- | --- |
-| 1. The key and Scaleway access | A new key in 1Password, and an API key for Object Storage | Delete both, before the first backup |
+| 1. Scaleway access | The API key that's already in 1Password. It must be David's own, with rights for projects, IAM and Object Storage | Nothing changes |
 | 2. Apply the infrastructure | `cuenv i apply` in `infrastructure/backups`, after reading its plan. It must show new resources only | Apply the commit before. The bucket stays until its 30 days are over |
 | 3. Release the bundle | `kubectl apply -f manifests/flux-sync.yaml` | Apply the digest before |
 | 4. Let the backup read etcd | `cuenv -e production i apply` in `projects/rawkode.cloud`, after the note in the README is gone and the plan shows only this | Apply the commit before |
@@ -119,7 +123,7 @@ The README gets the exact commands. In short:
 | One server for good, or the cluster | Restore the snapshot from Plakar and start Talos from it (`talosctl bootstrap --recover-from`). Volumes come back empty, so Tartan's engines follow |
 | A deleted or damaged thing | Any earlier hour, day or month |
 
-David's computer, the key from 1Password and Scaleway access are enough to read every backup. The cluster isn't needed.
+David's computer, Scaleway access and the key, from Infisical or from the state, are enough to read every backup. The cluster isn't needed.
 
 ## Limits
 

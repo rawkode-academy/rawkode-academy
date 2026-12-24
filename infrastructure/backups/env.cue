@@ -7,7 +7,8 @@ import "github.com/cuenv/cuenv/schema"
 _ownEnvironment:     true
 _ownCloudflareToken: true
 
-let _infrastructure = [{allowInfrastructure: ["plan", "apply", "import", "destroy"]}]
+// Without "destroy", because that would take the key to every backup with it.
+let _infrastructure = [{allowInfrastructure: ["plan", "apply", "import"]}]
 
 schema.#Project & {
 	name:        "infrastructure-backups"
@@ -33,10 +34,6 @@ schema.#Project & {
 		}
 		SCW_SECRET_KEY: {
 			value:    schema.#OnePasswordRef & {ref: "op://rawkode.cloud/scaleway/password"}
-			policies: _infrastructure
-		}
-		SCW_DEFAULT_ORGANIZATION_ID: {
-			value:    schema.#OnePasswordRef & {ref: "op://rawkode.cloud/scaleway/organization-id"}
 			policies: _infrastructure
 		}
 	}
