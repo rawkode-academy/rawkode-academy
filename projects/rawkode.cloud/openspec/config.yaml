@@ -1,0 +1,12 @@
+schema: spec-driven
+
+context: |
+  Rawkode Cloud is a Talos Kubernetes cluster on Scaleway Elastic Metal, declared in
+  infrastructure.cue and applied by hand with `cuenv -e production i apply`.
+  Flux applies gitops/ from an OCI bundle pinned by digest in manifests/flux-sync.yaml. An admin
+  applies a new digest.
+  Websites are served by Cilium's Gateway on ports 80 and 443 of every node, with certificates
+  from cert-manager. Secrets come from Infisical through External Secrets. Volumes are local to a
+  node and have no copies.
+  People sign in with Rawkode Academy ID (id.rawkode.academy).
+  The repository is public: no secrets, and no weaknesses that aren't public already.
