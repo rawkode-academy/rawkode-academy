@@ -402,6 +402,7 @@ async fn m1_ci_ledger_end_to_end() {
     test_stop_and_drain_admissions_switch(&env).await;
     test_stale_success_fencing_out_of_order_completion(&env).await;
     test_image_lane_quarantine_and_promotion(&env).await;
+    check_automatic_reconcile(&env).await;
     test_jobs_get_a_signed_identity(&env).await;
     test_security_and_failover_hardening(&env).await;
     // Filling 256 MiB takes three minutes: `TARTAN_TEST_FULL_LEDGER=1` runs it.
@@ -417,6 +418,66 @@ async fn m1_ci_ledger_end_to_end() {
     );
 
     actors.shutdown().await;
+}
+
+async fn check_automatic_reconcile(env: &CiTestEnv) {
+    let head = "ab".repeat(20);
+    env.fake.script_for_head(&head, FakeScript::default());
+    let ledger = ci_ledger_handle(&env.client, &env.repo_id, None).expect("ledger");
+    let reply = ledger
+        .send(ManualDispatchCi {
+            project: "web".into(),
+            project_root: None,
+            pipeline: "ci".into(),
+            ref_name: "refs/heads/automatic".into(),
+            head_sha: head,
+            base_sha: Some(SHA_B.into()),
+            no_base_reason: None,
+            idempotency_key: None,
+            deadline_secs: None,
+            policy_revision: None,
+            trust_tier: None,
+            requested_by: "alice".into(),
+            schedule_reconcile: false,
+        })
+        .await
+        .expect("dispatch");
+    let DispatchCiReply::Created(detail) = reply else {
+        panic!("expected a new run");
+    };
+    // Only drive the initial dispatch. Poll read-only status for longer
+    // than both the standard (5 s) and retry (30 s) reconciliation periods.
+    let previous_creates = env.fake.create_calls().len();
+    // Stop the actor at the post-dispatch query. Its restart has to recover
+    // from the durable attempt even though this pass failed.
+    tartan_forge::faults::arm(&env.repo_id, "ci_work_query");
+    let first = ledger
+        .send(ReconcileCi {
+            sync_repo_events: false,
+        })
+        .await;
+    assert!(first.is_err(), "the query failure must be surfaced");
+    assert!(tartan_forge::faults::armed().is_empty());
+    assert_eq!(env.fake.create_calls().len(), previous_creates + 1);
+    let start = std::time::Instant::now();
+    loop {
+        let current: CiRunDetail = env
+            .get_run(&env.writer_token, &detail.run.run_id)
+            .await
+            .json()
+            .await
+            .expect("status");
+        if current.run.state == "passed" {
+            assert_eq!(env.fake.create_calls().len(), previous_creates + 1);
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(50),
+            "without another push or manual reconcile the run remained {}",
+            current.run.state
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 async fn test_authorization_and_validation(env: &CiTestEnv) {

@@ -64,6 +64,8 @@ pub struct TartanMetrics {
     pub http_client_duration: Histogram<f64>,
     /// Jetstream events processed (`tartan.jetstream.events`).
     pub jetstream_events: Counter<u64>,
+    /// Reconciliation failures by bounded operation name.
+    pub ci_wake_failures: Counter<u64>,
     /// CI orphan sweeper reaped instances (`tartan.ci.sweeper.reaped`).
     pub ci_sweeper_reaped: Counter<u64>,
     /// Identity authentication attempts (`tartan.identity.auth`).
@@ -182,6 +184,10 @@ impl TartanMetrics {
             jetstream_events: meter
                 .u64_counter("tartan.jetstream.events")
                 .with_description("Jetstream events processed by the gateway")
+                .build(),
+            ci_wake_failures: meter
+                .u64_counter("tartan.ci.wake.failures")
+                .with_description("Failed CI reconciliation and wake operations")
                 .build(),
             ci_sweeper_reaped: meter
                 .u64_counter("tartan.ci.sweeper.reaped")
@@ -445,6 +451,12 @@ impl TartanMetrics {
         if let Some(in_use) = granted {
             self.ci_slots_at_grant.record(u64::from(in_use), &[]);
         }
+    }
+
+    /// Count failures by stage. Repository identifiers stay in logs.
+    pub fn record_ci_wake_failure(&self, stage: &'static str) {
+        self.ci_wake_failures
+            .add(1, &[KeyValue::new("stage", stage)]);
     }
 
     /// Records orphaned CI runner instances reaped by the periodic sweeper.

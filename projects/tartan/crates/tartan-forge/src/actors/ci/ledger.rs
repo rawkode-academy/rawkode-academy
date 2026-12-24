@@ -37,7 +37,6 @@ use crate::ci::backend::{
 };
 use crate::ci::report::{AttemptOutcome, ExpectedReportContext, MAX_REPORT_BYTES, classify_exit};
 use crate::clients::{ci_control_handle, repo_handle};
-use crate::clock::real_time_ms;
 use crate::event_log::{
     self, EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent,
 };
@@ -50,6 +49,8 @@ use crate::sql::{
     param_text, text,
 };
 use crate::{PullEvents, Pulled};
+
+mod wake;
 
 /// Default concurrency lease TTL (5 minutes), renewed while an attempt is running. It also
 /// bounds how long a slot stays taken after a forge dies mid-attempt.
@@ -252,7 +253,7 @@ pub struct CiLedger {
     repo_id: String,
     outbox: Arc<Outbox>,
     driving: tokio::sync::Mutex<()>,
-    schedule_lock: tokio::sync::Mutex<()>,
+    wake: wake::Wake,
     /// When the ledger last looked whether it has to delete old build output, in milliseconds.
     trimmed_at: AtomicI64,
     /// The runner backend had no machine to give: none is asked for before this.
@@ -1103,7 +1104,7 @@ impl Actor for CiLedger {
             repo_id,
             outbox,
             driving: tokio::sync::Mutex::new(()),
-            schedule_lock: tokio::sync::Mutex::new(()),
+            wake: wake::Wake::default(),
             trimmed_at: AtomicI64::new(0),
             no_machine_until: AtomicI64::new(0),
         })
@@ -1115,8 +1116,8 @@ impl Actor for CiLedger {
             tracing::warn!(repo_id = %self.repo_id, %error, "could not backfill CI run snapshots");
         }
         self.outbox.flush_later(&ctx, SubscriberSource::Forge);
-        if self.has_active_attempts(&ctx).await.unwrap_or(false) {
-            let _ = self.ensure_reconcile_at(&ctx, now_ms()).await;
+        if let Err(error) = self.schedule_work(&ctx, None).await {
+            self.retry_reconcile(&ctx, "startup", &error).await;
         }
         Ok(())
     }
@@ -1242,15 +1243,6 @@ impl CiLedger {
         });
     }
 
-    /// Reconciles, if anything is under way, at `at` or before.
-    async fn reconcile_soon(&self, ctx: &Ctx<Self>, at: i64) {
-        if self.has_active_attempts(ctx).await.unwrap_or(false)
-            && let Err(error) = self.ensure_reconcile_at(ctx, at).await
-        {
-            tracing::warn!(repo_id = %self.repo_id, %error, "could not schedule a reconcile");
-        }
-    }
-
     /// [`CiLedger::run_reconcile`], which schedules the next one only when it succeeds: after a
     /// failure another is due later, or nothing would go on with the builds.
     async fn reconcile(
@@ -1260,9 +1252,8 @@ impl CiLedger {
     ) -> Result<ReconcileSummary> {
         self.trim_later(ctx);
         let result = self.run_reconcile(ctx, sync_repo_events).await;
-        if result.is_err() {
-            self.reconcile_soon(ctx, now_ms().saturating_add(RECONCILE_RETRY_MS))
-                .await;
+        if let Err(error) = &result {
+            self.retry_reconcile(ctx, "reconcile", error).await;
         }
         result
     }
@@ -1296,84 +1287,26 @@ impl CiLedger {
     }
 
     async fn has_active_attempts(&self, ctx: &Ctx<Self>) -> Result<bool> {
-        self.has_more_to_do(ctx, 0).await
+        Ok(self.active_count(ctx, 0).await? != 0)
     }
 
-    /// Whether the ledger has more to follow up than `held` attempts.
-    async fn has_more_to_do(&self, ctx: &Ctx<Self>, held: u32) -> Result<bool> {
+    /// Read at most one item beyond the held set, enough to decide the cadence.
+    async fn active_count(&self, ctx: &Ctx<Self>, held: u32) -> Result<usize> {
         let rows = ctx
             .sql()
             .query(
                 "SELECT 1 FROM ci_attempts
-                 WHERE state IN ('queued', 'dispatching', 'running', 'cancelling')
-                 UNION ALL
-                 SELECT 1 FROM ci_pending_reaps
-                 UNION ALL
-                 SELECT 1 FROM ci_pending_promotions WHERE attempts < ?
-                 LIMIT ?",
+             WHERE state IN ('queued', 'dispatching', 'running', 'cancelling')
+             UNION ALL SELECT 1 FROM ci_pending_reaps
+             UNION ALL SELECT 1 FROM ci_pending_promotions WHERE attempts < ?
+             LIMIT ?",
                 Some(vec![
                     param_integer(MAX_PROMOTION_RETRIES),
                     param_integer(i64::from(held) + 1),
                 ]),
             )
             .await?;
-        Ok(rows.rows.len() > usize::try_from(held)?)
-    }
-
-    async fn cancel_reconcile_schedule(&self, ctx: &Ctx<Self>) {
-        let _lock = self.schedule_lock.lock().await;
-        if let Ok(stored) = ctx
-            .sql()
-            .query(
-                "SELECT event_id FROM ci_reconcile_schedule WHERE id = 1",
-                None,
-            )
-            .await
-            && let Some(row) = stored.rows.first()
-            && let Ok(event_id) = text(row, 0)
-        {
-            let _ = ctx.schedule().cancel(&event_id).await;
-            let _ = ctx
-                .sql()
-                .execute("DELETE FROM ci_reconcile_schedule WHERE id = 1", None)
-                .await;
-        }
-    }
-
-    async fn ensure_reconcile_at(&self, ctx: &Ctx<Self>, at: i64) -> Result<()> {
-        let _lock = self.schedule_lock.lock().await;
-        let stored = ctx
-            .sql()
-            .query(
-                "SELECT event_id, at FROM ci_reconcile_schedule WHERE id = 1",
-                None,
-            )
-            .await?;
-        if let Some(row) = stored.rows.first() {
-            let (event_id, pending_at) = (text(row, 0)?, integer(row, 1)?);
-            if ctx.schedule().get(&event_id).await?.is_some() {
-                if pending_at <= at {
-                    return Ok(());
-                }
-                ctx.schedule().cancel(&event_id).await?;
-            }
-            ctx.sql()
-                .execute("DELETE FROM ci_reconcile_schedule WHERE id = 1", None)
-                .await?;
-        }
-        let real = real_time_ms(services()?.clock.as_ref(), at);
-        let args = rivetkit::action::encode_positional(&ReconcileCi {
-            sync_repo_events: true,
-        })?;
-        let event_id = ctx.schedule().at(real, ReconcileCi::NAME, &args).await?;
-        ctx.sql()
-            .execute(
-                "INSERT INTO ci_reconcile_schedule (id, event_id, at) VALUES (1, ?, ?)
-                 ON CONFLICT (id) DO UPDATE SET event_id = excluded.event_id, at = excluded.at",
-                Some(vec![param_text(event_id.as_str()), param_integer(at)]),
-            )
-            .await?;
-        Ok(())
+        Ok(rows.rows.len())
     }
 
     fn is_repo_allowed(&self, is_manual: bool) -> Result<bool> {
@@ -1778,7 +1711,7 @@ impl CiLedger {
                     .ok()
                     .is_some_and(|s| s.ci_runner.availability().is_enabled())
             {
-                let _ = self.ensure_reconcile_at(ctx, now_ms()).await;
+                self.reconcile_soon(ctx, now_ms()).await;
             }
         }
         Ok(reply)
@@ -3037,7 +2970,7 @@ impl CiLedger {
             }
             Some(false) => {
                 ctx.sql().execute("DELETE FROM ci_held", None).await?;
-                self.ensure_reconcile_at(ctx, now_ms()).await?;
+                self.reconcile_soon(ctx, now_ms()).await;
             }
             None => {}
         }
@@ -4327,27 +4260,7 @@ impl CiLedger {
         let dispatched = self.dispatch_queued(ctx).await?;
         summary.queued_dispatched = dispatched.started;
 
-        if self.has_active_attempts(ctx).await.unwrap_or(false)
-            && services()
-                .ok()
-                .is_some_and(|s| s.ci_runner.availability().is_enabled())
-        {
-            let poll = if self
-                .has_more_to_do(ctx, dispatched.held)
-                .await
-                .unwrap_or(true)
-            {
-                RECONCILE_POLL_MS
-            } else {
-                HELD_POLL_MS
-            };
-            let _ = self
-                .ensure_reconcile_at(ctx, now_ms().saturating_add(poll))
-                .await;
-        } else {
-            self.cancel_reconcile_schedule(ctx).await;
-        }
-
+        self.schedule_work(ctx, Some(dispatched.held)).await?;
         Ok(summary)
     }
 }
@@ -4734,7 +4647,7 @@ impl Handler<RerunCiRun> for CiLedger {
                 .ok()
                 .is_some_and(|s| s.ci_runner.availability().is_enabled())
             {
-                let _ = self.ensure_reconcile_at(&ctx, now_ms()).await;
+                self.reconcile_soon(&ctx, now_ms()).await;
             }
             Ok(CiRunMutationReply::Updated(Box::new(detail)))
         })
@@ -4981,7 +4894,7 @@ impl Handler<RecordRunnerResult> for CiLedger {
                 ]),
             )
             .await?;
-        self.ensure_reconcile_at(&ctx, now_ms()).await?;
+        self.reconcile_soon(&ctx, now_ms()).await;
         Ok(true)
     }
 }
