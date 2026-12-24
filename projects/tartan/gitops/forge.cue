@@ -112,6 +112,8 @@ ci: {
 		"01majcr7he0gk2cavg4xxem2sd", // applications/eloquawk
 		"01majcrjb2yyh46wpp3d6h3a6x", // applications/flipper
 		"01m9h4xz7fb5vnqwzcft0gewt8", // applications/rockhopper
+		"01mam6v8q8zcw14sj4xg6ewd9k", // applications/sough
+		"01mam6vqbmsrwrbhzed2yszshz", // applications/dern
 		"01majcpwtsrhf418f7x8rmf48k", // atproto/alteran
 		"01majcs7b93qrseyq5z4p77ksa", // kubernetes/kubectl-ditto
 	]
