@@ -148,11 +148,7 @@ tokens without a grant retain their scopes.
 
 ### Requirement: Hosted MCP
 
-The forge MUST serve MCP only at its own `/mcp` endpoint with OAuth. An MCP grant MUST reach
-repository reads, extension renders and extension tool calls through the tree API, with the
-account's current rights narrowed to the granted scope and never administration. The server
-SHOULD offer MCP Events with poll delivery over the repository and extension event feeds.
-
+The forge MUST serve MCP only at its own `/mcp` endpoint with OAuth.
 A sign-in MUST use PKCE and return only to an address the deployment lists. A listed local address
 (`http` on `127.0.0.1`, `[::1]` or `localhost`) without a port MUST admit any port and MUST match
 exactly otherwise. The consent page MUST say where access goes and MUST NOT show the name a client
@@ -171,6 +167,12 @@ claims.
 - **THEN** the answer holds only those the deployment lists
 - **AND** the forge refuses the registration when none is listed
 
+### Requirement: MCP grant scope
+
+An MCP grant MUST reach repository reads, extension renders and extension tool calls through
+the tree API, with the account's current rights narrowed to the granted scope and never
+administration.
+
 #### Scenario: A read grant calls a write tool
 
 - **GIVEN** a client granted `repo:read`
@@ -183,9 +185,40 @@ claims.
 - **WHEN** an MCP grant calls account, token, subscriber or administration routes
 - **THEN** the forge refuses it whatever the account may do in the browser
 
+### Requirement: MCP event delivery
+
+The server SHOULD offer MCP Events with poll delivery over the repository and extension event
+feeds. When a dedicated webhook key is configured, it MUST also offer signed webhook delivery
+over the same authenticated `/mcp` endpoint. The forge MUST encrypt callback URLs and signing
+keys at rest. Each subscription MUST be scoped to the authorized account, source and filters.
+
 #### Scenario: An agent polls events
 
 - **WHEN** a client polls `repository.event` with no cursor
 - **THEN** it receives no events and a cursor at the newest event
 - **AND** later polls return events after that cursor, oldest first
 - **AND** a changed event source resumes from now with `truncated` set
+
+#### Scenario: A cloud task subscribes to a branch, pull or build
+
+- **WHEN** a client lists events with webhook delivery enabled
+- **THEN** it sees typed events and filter schemas for default branch updates and pull requests
+- **AND** a grant that can read builds can also subscribe to CI run creation and attempt completion
+- **WHEN** the client subscribes with an authorized repository and valid filters
+- **THEN** the forge verifies the public HTTPS callback with a signed, single-use challenge
+- **AND** every connection uses only validated public addresses and rejects redirects
+- **AND** the forge delivers only matching identifiers, refs, commits and status from the source record
+
+#### Scenario: A receiver is unavailable during a push
+
+- **WHEN** delivery fails transiently
+- **THEN** Git and CI continue independently and the forge retries with bounded backoff
+- **AND** retries use the same event ID and a fresh Standard Webhooks signature
+- **AND** a restart resumes from durable progress without skipping the pending event
+- **AND** refreshing with the same account, URL, event and arguments preserves the subscription and progress
+
+#### Scenario: A subscription ends
+
+- **WHEN** the owner unsubscribes, the subscription expires, the connector is revoked or access is lost
+- **THEN** the forge stops sending events
+- **AND** repeated removal by the owner succeeds even after the source has gone

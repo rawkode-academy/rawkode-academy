@@ -18,6 +18,7 @@ mod secrets;
 mod sessions;
 mod signatures;
 pub(crate) mod tokens;
+pub mod webhooks;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -231,6 +232,12 @@ impl Actor for Identity {
         WatchedDids,
         GetJetstreamCursor,
         SetJetstreamCursor,
+        webhooks::Lookup,
+        webhooks::Subscribe,
+        webhooks::Unsubscribe,
+        webhooks::Claim,
+        webhooks::Check,
+        webhooks::Finish,
         ReadEvents,
         Flush,
     );
@@ -243,6 +250,7 @@ impl Actor for Identity {
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
+        apply_schema(ctx.sql(), webhooks::SCHEMA).await?;
         crate::actors::add_column(ctx.sql(), "tokens", "tool_grant", "TEXT").await?;
         crate::actors::add_column(
             ctx.sql(),

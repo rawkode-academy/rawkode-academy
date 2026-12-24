@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// The extension that keeps pull requests.
-const EXTENSION: &str = "pulls.tartan.rawkode.academy";
+pub(crate) const EXTENSION: &str = "pulls.tartan.rawkode.academy";
 
 /// A draft to open.
 pub(crate) struct Proposal {

@@ -7647,6 +7647,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "ssh-key",
+ "subtle",
  "tartan-atproto",
  "tartan-attempt-bootstrap",
  "tartan-config",

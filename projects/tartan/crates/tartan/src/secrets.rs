@@ -149,30 +149,18 @@ enum Opened {
 /// Secrets as objects under `secrets/` in the forge's object store.
 pub struct ObjectSecrets {
     store: Arc<dyn ObjectStore>,
-    cipher: Option<XChaCha20Poly1305>,
+    cipher: Option<Sealer>,
     migrate_unsealed: bool,
 }
 
 impl ObjectSecrets {
     /// Secrets in `store`, sealed under `key` (base64 of 32 bytes) when one is given.
     pub fn new(store: Arc<dyn ObjectStore>, key: Option<&str>) -> Result<Self> {
-        let cipher = match key.map(str::trim).filter(|k| !k.is_empty()) {
-            None => None,
-            Some(key) => {
-                let bytes = Zeroizing::new(
-                    base64::engine::general_purpose::STANDARD
-                        .decode(key)
-                        .with_context(|| format!("{KEY_VARIABLE} is not base64"))?,
-                );
-                if bytes.len() != 32 {
-                    bail!(
-                        "{KEY_VARIABLE} must be 32 bytes, base64; it is {}",
-                        bytes.len()
-                    );
-                }
-                Some(XChaCha20Poly1305::new_from_slice(&bytes).expect("32 bytes"))
-            }
-        };
+        let cipher = key
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(|key| Sealer::new(key, KEY_VARIABLE))
+            .transpose()?;
         Ok(Self {
             store,
             cipher,
@@ -212,18 +200,7 @@ impl ObjectSecrets {
         let Some(cipher) = &self.cipher else {
             return Ok(value.to_vec());
         };
-        let mut nonce = [0u8; NONCE];
-        getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
-        let sealed = cipher
-            .encrypt(
-                XNonce::from_slice(&nonce),
-                Payload {
-                    msg: value,
-                    aad: name.as_bytes(),
-                },
-            )
-            .map_err(|_| anyhow::anyhow!("could not seal {name}"))?;
-        Ok([SEALED, &nonce, &sealed].concat())
+        cipher.seal(name, value)
     }
 
     fn open(&self, name: &str, stored: &[u8]) -> Result<Opened> {
@@ -236,23 +213,59 @@ impl ObjectSecrets {
                 "{name} is unsealed, but {KEY_VARIABLE} is configured; refusing plaintext secret"
             ),
             (Some(_), None) => bail!("{name} is sealed, and {KEY_VARIABLE} is not set"),
-            (Some(rest), Some(cipher)) => {
-                if rest.len() < NONCE {
-                    bail!("{name} is damaged");
-                }
-                let (nonce, sealed) = rest.split_at(NONCE);
-                cipher
-                    .decrypt(
-                        XNonce::from_slice(nonce),
-                        Payload {
-                            msg: sealed,
-                            aad: name.as_bytes(),
-                        },
-                    )
-                    .map(|plain| Opened::Plaintext(Zeroizing::new(plain)))
-                    .map_err(|_| anyhow::anyhow!("{name} does not open with {KEY_VARIABLE}"))
-            }
+            (Some(_), Some(cipher)) => cipher.open(name, stored).map(Opened::Plaintext),
         }
+    }
+}
+
+/// Authenticated encryption shared by object secrets and durable MCP subscriptions.
+/// Bind each ciphertext to its purpose and identity, so two rows cannot be swapped.
+pub(crate) struct Sealer(XChaCha20Poly1305);
+
+impl Sealer {
+    pub(crate) fn new(key: &str, variable: &str) -> Result<Self> {
+        let bytes = Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(key.trim())
+                .with_context(|| format!("{variable} is not base64"))?,
+        );
+        let cipher = XChaCha20Poly1305::new_from_slice(&bytes).map_err(|_| {
+            anyhow::anyhow!("{variable} must be 32 bytes, base64; it is {}", bytes.len())
+        })?;
+        Ok(Self(cipher))
+    }
+
+    pub(crate) fn seal(&self, name: &str, value: &[u8]) -> Result<Vec<u8>> {
+        let mut nonce = [0u8; NONCE];
+        getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+        let sealed = self
+            .0
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: value,
+                    aad: name.as_bytes(),
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("could not seal {name}"))?;
+        Ok([SEALED, &nonce, &sealed].concat())
+    }
+
+    pub(crate) fn open(&self, name: &str, stored: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let (nonce, sealed) = stored
+            .strip_prefix(SEALED)
+            .and_then(|bytes| bytes.split_at_checked(NONCE))
+            .with_context(|| format!("{name} is damaged"))?;
+        self.0
+            .decrypt(
+                XNonce::from_slice(nonce),
+                Payload {
+                    msg: sealed,
+                    aad: name.as_bytes(),
+                },
+            )
+            .map(Zeroizing::new)
+            .map_err(|_| anyhow::anyhow!("{name} does not open with the configured key"))
     }
 }
 

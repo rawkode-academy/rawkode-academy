@@ -6,8 +6,9 @@
 //! - Calls Tartan's internal tree, pull, project, activity, signature, code, and extension
 //!   handlers in-process while enforcing repository restrictions, OAuth scopes, and read-only
 //!   tool pins.
-//! - Advertises and serves MCP Events (`io.modelcontextprotocol/events`) with resumable poll
-//!   cursors.
+//! - Serves MCP Events with resumable polling and signed webhook subscriptions.
+
+pub(crate) mod webhooks;
 
 use std::net::SocketAddr;
 use std::time::Instant;
@@ -76,6 +77,10 @@ pub(crate) struct ExtensionToolCall<'a> {
 /// in-process; unit tests can plug in a mock implementation.
 #[async_trait]
 pub(crate) trait McpBackend: Send + Sync {
+    fn webhook_client(&self) -> Option<webhooks::Client<'_>> {
+        None
+    }
+
     fn origin(&self) -> &str;
     fn repo_restriction(&self) -> Option<&NodePath>;
     fn now_ms(&self) -> i64;
@@ -154,6 +159,10 @@ impl GatewayBackend<'_> {
 
 #[async_trait]
 impl McpBackend for GatewayBackend<'_> {
+    fn webhook_client(&self) -> Option<webhooks::Client<'_>> {
+        webhooks::Client::new(self.state, &self.session)
+    }
+
     fn origin(&self) -> &str {
         &self.origin
     }
@@ -479,6 +488,8 @@ fn canonical_mcp_method(method: &str) -> &'static str {
         "tools/call" => "tools/call",
         "events/list" => "events/list",
         "events/poll" => "events/poll",
+        "events/subscribe" => "events/subscribe",
+        "events/unsubscribe" => "events/unsubscribe",
         m if m.starts_with("notifications/") => "notification",
         _ => "unknown",
     }
@@ -509,8 +520,9 @@ async fn handle_jsonrpc_bytes(
     let started = Instant::now();
     let request: JsonRpcRequest = match serde_json::from_slice(body) {
         Ok(req) => req,
-        Err(err) => {
-            tracing::debug!(error = %err, "rejected malformed MCP JSON-RPC body");
+        Err(_) => {
+            // Parse diagnostics may contain parts of a subscription's callback or key.
+            tracing::debug!("rejected malformed MCP JSON-RPC body");
             tartan_telemetry::metrics().record_mcp_request(
                 "parse_error",
                 None,
@@ -617,8 +629,14 @@ async fn dispatch_rpc(
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
         "tools/call" => handle_tool_call(backend, caller_token, params).await,
-        "events/list" => Ok(handle_events_list()),
+        "events/list" => Ok(handle_events_list(backend)),
         "events/poll" => handle_events_poll(backend, params).await,
+        "events/subscribe" | "events/unsubscribe" => {
+            let client = backend
+                .webhook_client()
+                .ok_or_else(|| RpcError::new(-32601, "Webhook delivery is not configured"))?;
+            client.handle(method, params).await
+        }
         _ => Err(RpcError::new(-32601, "Method not found")),
     }
 }
@@ -635,6 +653,7 @@ fn handle_initialize(params: Option<Value>) -> Value {
         "protocolVersion": version,
         "capabilities": {
             "tools": { "listChanged": false },
+            "events": {},
             "extensions": {
                 EVENTS_EXTENSION: { "listChanged": false }
             }
@@ -992,6 +1011,10 @@ fn is_valid_source(s: &str) -> bool {
     else {
         return false;
     };
+    valid_source_id(rest)
+}
+
+fn valid_source_id(rest: &str) -> bool {
     !rest.is_empty()
         && rest.len() <= 255
         && rest
@@ -1793,15 +1816,22 @@ fn encode_cursor(source: &str, after: u64) -> String {
 }
 
 fn decode_cursor(cursor: &str) -> Option<(String, u64)> {
+    let decoded = parse_cursor(cursor)?;
+    is_valid_source(&decoded.s).then_some((decoded.s, decoded.a))
+}
+
+fn parse_cursor(cursor: &str) -> Option<EncodedCursor> {
     if cursor.len() > 1024 {
         return None;
     }
     let bytes = URL_SAFE_NO_PAD.decode(cursor).ok()?;
     let decoded: EncodedCursor = serde_json::from_slice(&bytes).ok()?;
-    if !is_valid_source(&decoded.s) || decoded.a > i64::MAX as u64 {
-        return None;
-    }
-    Some((decoded.s, decoded.a))
+    let known = is_valid_source(&decoded.s)
+        || decoded
+            .s
+            .strip_prefix("ci_ledger:")
+            .is_some_and(valid_source_id);
+    (known && decoded.a <= i64::MAX as u64).then_some(decoded)
 }
 
 #[derive(Deserialize)]
@@ -1823,8 +1853,8 @@ struct FeedEvent {
     data: Option<Value>,
 }
 
-fn handle_events_list() -> Value {
-    json!({
+fn handle_events_list(backend: &dyn McpBackend) -> Value {
+    let mut list = json!({
         "resultType": "complete",
         "events": [
             {
@@ -1881,7 +1911,14 @@ fn handle_events_list() -> Value {
                 }
             }
         ]
-    })
+    });
+    if let Some(client) = backend.webhook_client() {
+        list["events"]
+            .as_array_mut()
+            .expect("event list")
+            .extend(client.definitions());
+    }
+    list
 }
 
 #[derive(Deserialize)]
@@ -2903,6 +2940,12 @@ mod tests {
         assert_eq!(evs.len(), 2);
         assert_eq!(evs[0]["name"], "repository.event");
         assert_eq!(evs[1]["name"], "extension.event");
+        for method in ["events/subscribe", "events/unsubscribe"] {
+            let err = dispatch_rpc(&backend, &test_token(), method, Some(json!({})))
+                .await
+                .expect_err("poll-only installation");
+            assert_eq!(err.code, -32601);
+        }
 
         let first = dispatch_rpc(
             &backend,

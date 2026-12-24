@@ -65,7 +65,42 @@ The tool moves no branch and never fetches from GitHub. To bring commits over fr
 
 ## Subscribe to events
 
-The server supports the [MCP Events](https://modelcontextprotocol.io/extensions/events/overview) extension (`io.modelcontextprotocol/events`) with poll delivery. Clients that support it can subscribe instead of calling `read_events`.
+### Monitor a repository in ChatGPT
+
+When the forge [enables webhooks](/deploying/#mcp-event-delivery), a ChatGPT Dot or cloud task can react to an update without polling. Connect **Rawkode Code** to the forge's `/mcp` endpoint and sign in through Tartan. In a cloud chat or Dot with access to the plugin, ask for the event and what to do when it arrives.
+
+> Use Rawkode Code to subscribe to default branch updates in `acme/web`. Each time `main` changes, tell me the new commit and summarize the affected projects. Only read the repository.
+
+Check that ChatGPT confirms a subscription. Push to a different branch, then to `main`. Only the second push should trigger the task. Compare the reported commit with the branch tip. To stop, ask in the same conversation.
+
+> Stop monitoring default branch updates in `acme/web` and remove that Rawkode Code subscription.
+
+Confirm removal and push again to check that no task runs. Ending the connector under **Settings → Sessions** also stops delivery for that session.
+
+### Choose an event
+
+`events/list` describes the available events and their JSON schemas. Each webhook takes a required `repository` path. Optional filters match exactly and all must match. Every payload includes the repository path.
+
+| Event | Optional filters | Other payload fields |
+| --- | --- | --- |
+| `repository.default_branch.updated` | None | `ref` (`refs/heads/main`), `commit` |
+| `pull.created`, `pull.updated` | `number`, `head_sha`, `state` | `number`, `head_sha`, `state` |
+| `ci.run.created` | `project`, `run_id`, `head_sha` | `project`, `run_id`, `head_sha`, `state` |
+| `ci.attempt.completed` | `project`, `run_id`, `head_sha`, `outcome` | `project`, `run_id`, `head_sha`, `attempt`, `outcome` |
+
+For example, ask to watch pull request 36 for changes, or to report failed attempts of a specific CI run. A pull needs the repository's Pull requests installation. An external pull's head can be `null` before its first fetch. CI needs `builds.read` and a connector granted `repo:write`. A rerun keeps the run ID and has its own attempt number.
+
+Events omit titles, descriptions, build logs and author details. To follow up, use `list_extension_tools` in the repository or project, then `call_extension_tool` with `get` on `pulls.tartan.rawkode.academy` with `number`, or on `cuenv-build.tartan.rawkode.academy` with `run_id`. Compare the head and attempt with the event since the record may have changed.
+
+### Implement a webhook client
+
+Follow the [MCP Events webhook protocol](https://developers.openai.com/plugins/build/mcp-events). ChatGPT supplies the callback and signing secret itself. Other clients send `events/subscribe` with the event `name`, `arguments` and a `delivery` object containing `mode: "webhook"`, a public HTTPS `url` and a `whsec_` secret. Verify the Standard Webhooks signature over the original bytes and echo the signed verification challenge as JSON. Reject stale signatures and deduplicate deliveries by `eventId` per subscription.
+
+Save the cursor after processing an event. The first subscription without a cursor starts at the current tip. Refresh before `refreshBefore` with the same account, URL, name and arguments. An active refresh preserves pending deliveries. Supply the last saved `cursor` when resubscribing after expiry. If `truncated` is true, check current state using the read tools. To remove a subscription, send `events/unsubscribe` with the same name, arguments, delivery mode and URL. Omit the secret.
+
+### Poll the event feeds
+
+The [MCP Events](https://modelcontextprotocol.io/extensions/events/overview) extension (`io.modelcontextprotocol/events`) also supports poll delivery. Clients can still call `read_events`.
 
 | Event type | Arguments | Payload |
 | --- | --- | --- |

@@ -49,6 +49,7 @@ tartan-runner-namespace.workspace = true
 tartan-telemetry.workspace = true
 chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
 zeroize = "1.8"
+subtle = "2.6"
 # Unpack what extensions store, to measure it (`extension_files::intake`).
 liblzma = { version = "0.4", features = ["static"] }
 zstd = { version = "0.13", default-features = false }

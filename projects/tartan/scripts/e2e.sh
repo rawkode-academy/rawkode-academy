@@ -180,6 +180,9 @@ export TARTAN_TYPES_V0_1_MODULE
 "$root/extensions/kanban/cue/test.sh" "$TARTAN_MODULE_SOURCE"
 
 cargo test -p tartan-extensions -- --include-ignored
+# Alongside the regular webhook lifecycle, exercise Pull requests and Cuenv Build with the
+# packages and source registry set up above.
+cargo test -p tartan --features dev-identity --lib authenticated_webhooks_over_durable_feeds
 cargo test -p tartan --features dev-identity --test extensions -- --include-ignored
 cargo test -p tartan --features dev-identity --test subscriptions -- --include-ignored
 cargo test -p tartan --features dev-identity --test kanban -- --include-ignored

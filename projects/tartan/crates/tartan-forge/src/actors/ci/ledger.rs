@@ -1042,6 +1042,7 @@ type CiLedgerActions = (
     HoldBuilds,
     ReadEvents,
     ReadRecentEvents,
+    crate::ReadWebhookEvents,
     Flush,
     PullEvents,
     Destroy,
@@ -1196,7 +1197,7 @@ struct Dispatched {
 }
 
 impl CiLedger {
-    fn source(&self) -> String {
+    pub(crate) fn source(&self) -> String {
         format!("ci_ledger:{}", self.repo_id)
     }
 

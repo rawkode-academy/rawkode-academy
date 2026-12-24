@@ -316,6 +316,7 @@ crate::actors::action_set!(
         ProjectQuery,
         ReadEvents,
         ReadRecentEvents,
+        crate::ReadWebhookEvents,
         Flush,
         PlanQuery,
         WhoWants,

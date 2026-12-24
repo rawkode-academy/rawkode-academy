@@ -72,6 +72,7 @@ pub use crate::actors::group::{
     ResolveChild, ResolveLocation,
 };
 pub use crate::actors::identity::Identity;
+pub use crate::actors::identity::webhooks as mcp_webhooks;
 pub use crate::actors::inbox::{Inbox, ListNotifications, MarkRead, Notification, UnreadCount};
 pub use crate::actors::installations::{
     InstallationInfo, InstallationQuery, ListInstallations, ProjectRef,
@@ -108,6 +109,7 @@ pub use crate::clients::{
 };
 pub use crate::clock::{Clock, SystemClock, real_time_ms};
 pub use crate::envelope::Envelope;
+pub use crate::event_log::webhooks::{ReadWebhookEvents, WebhookPage};
 pub use crate::event_log::{ReadEvents, ReadRecentEvents};
 pub use crate::event_pattern::{EventPattern, EventPatternError};
 pub use crate::extensions::{Extensions, Loaded, RegisterError, register_package};

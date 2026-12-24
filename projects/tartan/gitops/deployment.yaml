@@ -88,6 +88,13 @@ spec:
                 secretKeyRef:
                   name: tartan
                   key: TARTAN_ENGINE_TOKEN
+            - name: TARTAN_MCP_EVENTS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tartan
+                  key: TARTAN_MCP_EVENTS_KEY
+                  # Keep OAuth and polling available during initial provisioning.
+                  optional: true
             - name: TARTAN_S3_ACCESS_KEY
               valueFrom:
                 secretKeyRef:

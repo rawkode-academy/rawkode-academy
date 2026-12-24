@@ -25,6 +25,7 @@
 //! | `TARTAN_S3_ACCESS_KEY`, `TARTAN_S3_SECRET_KEY` | its credentials |
 //! | `TARTAN_S3_REGION` | optional, default `us-east-1` |
 //! | `TARTAN_SECRETS_KEY` | optional: 32 bytes, base64, sealing the secrets the forge keeps in the object store, such as deploy keys |
+//! | `TARTAN_MCP_EVENTS_KEY` | optional: 32 bytes, base64, enabling encrypted MCP webhook subscriptions |
 //! | `TARTAN_SECRETS_MIGRATE_UNSEALED` | optional: `1` re-seals legacy unsealed secrets in place on read when `TARTAN_SECRETS_KEY` is set |
 //! | `TARTAN_ALLOW_UNSEALED_SECRETS` | optional: `1` allows unsealed local secrets outside development when `TARTAN_SECRETS_KEY` is unset |
 //! | `RIVET_ENDPOINT`, `RIVET_TOKEN`, `RIVET_NAMESPACE`, `RIVET_POOL` | the Rivet engine and the pool this process serves |
@@ -287,6 +288,9 @@ async fn main() -> Result<()> {
             let repo = std::env::var("TARTAN_MCP_REPO").ok();
             if repo.is_some() || std::env::var_os("TARTAN_MCP_REDIRECT_URI").is_some() {
                 access.enable_mcp(repo.as_deref(), &std::env::var("TARTAN_MCP_REDIRECT_URI")?)?;
+                if let Ok(key) = std::env::var("TARTAN_MCP_EVENTS_KEY") {
+                    access.enable_mcp_webhooks(&key)?;
+                }
             }
             access
         }),
@@ -370,6 +374,7 @@ async fn main() -> Result<()> {
         }
     });
 
+    let webhooks = tartan::spawn_mcp_webhooks(state.clone(), shutdown.clone());
     let gateway = axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
@@ -386,6 +391,9 @@ async fn main() -> Result<()> {
     gateway.await.context("gateway")?;
     shutdown.cancel();
     owner_log.abort();
+    if let Some(webhooks) = webhooks {
+        let _ = webhooks.await;
+    }
     if let Some(jetstream) = jetstream_task {
         let _ = jetstream.await;
     }

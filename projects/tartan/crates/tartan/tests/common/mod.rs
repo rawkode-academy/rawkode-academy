@@ -21,6 +21,7 @@
 // Each test binary uses part of this module.
 #![allow(dead_code)]
 
+pub mod mcp;
 pub mod signed;
 pub mod tt;
 
@@ -815,6 +816,8 @@ pub struct FakeGitHost {
     objects: Mutex<HashMap<String, Arc<tartan_forge::MemoryObjects>>>,
     /// `owner/name` to the commit its `main` is at, for tests that ask the host.
     pub mains: Mutex<HashMap<String, String>>,
+    /// Other branch tips for tests that resolve a pull request's head.
+    pub branches: Mutex<HashMap<(String, String), String>>,
     /// While set, reading objects fails as an unreachable host does.
     pub failing: std::sync::atomic::AtomicBool,
     /// How many times objects were read.
@@ -962,19 +965,29 @@ impl GitHost for FakeGitHost {
         _query: Option<&str>,
         _if_none_match: Option<&str>,
     ) -> Result<tartan_forge::BrowseReply> {
-        anyhow::ensure!(rest == "resolve/main", "git.test does not serve {rest}");
-        let main = self
-            .mains
-            .lock()
-            .expect("never poisoned")
-            .get(&self.key(owner, name))
-            .cloned();
-        let body = main.as_ref().map_or(
+        let branch = rest
+            .strip_prefix("resolve/")
+            .ok_or_else(|| anyhow::anyhow!("git.test does not serve {rest}"))?;
+        let path = self.key(owner, name);
+        let head = if branch == "main" {
+            self.mains
+                .lock()
+                .expect("never poisoned")
+                .get(&path)
+                .cloned()
+        } else {
+            self.branches
+                .lock()
+                .expect("never poisoned")
+                .get(&(path, branch.to_owned()))
+                .cloned()
+        };
+        let body = head.as_ref().map_or(
             json!({}),
-            |sha| json!({"kind": "branch", "ref": "main", "path": "", "sha": sha}),
+            |sha| json!({"kind": "branch", "ref": branch, "path": "", "sha": sha}),
         );
         Ok(tartan_forge::BrowseReply {
-            status: if main.is_some() { 200 } else { 404 },
+            status: if head.is_some() { 200 } else { 404 },
             content_type: None,
             cache_control: None,
             etag: None,
@@ -1522,6 +1535,17 @@ impl Forge {
         };
         serve(listener, router(state));
         base
+    }
+
+    /// Restart the actor host against the same persisted data.
+    pub async fn restart_actors(&mut self) {
+        let mut registry = Registry::new();
+        register_actors(&mut registry);
+        self.actors
+            .as_mut()
+            .expect("forge actors")
+            .restart(registry)
+            .await;
     }
 
     pub async fn stop(mut self) {

@@ -552,6 +552,7 @@ impl Actor for Extension {
         crate::run_gates::GateRun,
         ReadEvents,
         ReadRecentEvents,
+        crate::ReadWebhookEvents,
         Flush,
         PullEvents,
         PushOpenIssues,
@@ -987,7 +988,7 @@ impl Extension {
         Ok(())
     }
 
-    fn outbox_source(&self) -> String {
+    pub(crate) fn outbox_source(&self) -> String {
         format!("extension:{}", self.id)
     }
 

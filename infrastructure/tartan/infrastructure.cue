@@ -25,8 +25,9 @@ import (
 //   write-only too, from the token's output: only the token's own record
 //   holds its value, as the provider returns it.
 // - the ES256 key native CI signs in to Namespace with, as its own JWKS, and
-//   the password between the forge and its Rivet engine. Both are random and
-//   write-only.
+//   the password between the forge and its Rivet engine.
+// - the gateway's independent key for sealing MCP webhook destinations and
+//   signing secrets. All three are random and write-only.
 //
 // infrastructure/bootstrap creates the Infisical folder and lets this
 // project's apply write it. Merging creates the bucket and the token.
@@ -180,6 +181,19 @@ infrastructure: {
 				value_wo: schema.#WriteOnly & schema.#ExecSecret & {
 					command: "sh"
 					args:    ["-c", "cd \"$(git rev-parse --show-toplevel)/infrastructure/tartan\" && cuenv exec -- bun oauth-keygen.ts"]
+				}
+				value_wo_version: 1
+			}
+		}
+
+		// Keep this stable across gateway restarts. Losing it prevents delivery
+		// for existing subscriptions until their owners subscribe again.
+		mcp_events_key: infisical_secret.#Resource & {
+			configuration: _tartanSecret & {
+				name: "TARTAN_MCP_EVENTS_KEY"
+				value_wo: schema.#WriteOnly & schema.#ExecSecret & {
+					command: "sh"
+					args:    ["-c", "head -c 32 /dev/urandom | base64 | tr -d '\\n'"]
 				}
 				value_wo_version: 1
 			}

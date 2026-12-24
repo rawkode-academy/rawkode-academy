@@ -162,6 +162,18 @@ People sign in with a listed OpenID provider and link their ATProto account; the
 2. Replace scripts' admin token with an operator token from `tt admin token create`.
 3. List `tartan.rawkode.academy/types@v0.2.1` and the matching Issues and Kanban versions in `modules`, and bump repositories' dependencies when they want people stored as account ids or DIDs; repositories on `v0.1.0` keep working.
 
+## MCP event delivery
+
+To enable webhooks, configure MCP OAuth and set `TARTAN_MCP_EVENTS_KEY` to a separate 32-byte random key in base64. Generate it once with `openssl rand -base64 32` and keep it in the deployment's secret manager. Every gateway must use the same key across restarts. It seals the callback, signing keys and filters in the identity actor. Losing it requires removing and re-creating affected subscriptions. Without this key the forge continues serving tools and polling.
+
+Provision the key before restarting the gateway. In this repository, `infrastructure/tartan` writes it to Infisical and the ExternalSecret supplies it to the forge. Check that the secret has synced before restarting. Allow outbound DNS and HTTPS to public receivers. The gateway rejects non-public addresses and redirects, including during retries.
+
+After deployment, check that `initialize` advertises `events` and `events/list` includes `repository.default_branch.updated` with webhook delivery. Rescan the MCP server from the **Rawkode Code** plugin settings in ChatGPT. Verify that the new events appear alongside the tools on the plugin page. Follow the [subscription walkthrough](/agents/#monitor-a-repository-in-chatgpt) in a disposable repository. Also test a pull update and a completed CI attempt. Compare the delivered number or run ID, head and state with the extension's `get` response.
+
+The gateway grants up to 24 hours per subscription and caches a successful challenge for the same account and URL for ten minutes. During signing key rotation it signs with both keys for five minutes. A recipient can acknowledge with any 2xx status or end delivery with 410. Transient failures retry up to eight attempts with exponential backoff. Other rejected or exhausted events advance the cursor so later events can proceed. If a worker stops before recording an acknowledgement, a replacement can retry the same event ID after its one-minute lease expires.
+
+Check `tartan.mcp.requests` and `tartan.mcp.duration` with `method=webhook`. The outcomes are `accepted`, `retry`, `stopped`, `rejected` and `exhausted`. Use subscription and event IDs in gateway warnings to investigate failures. Keep callback URLs and signing keys out of logs.
+
 ## The forge's registry
 
 The gateway serves the OCI Distribution API at `/v2/`. It holds two kinds of repository: CUE modules, whose name's first element has a dot (`tartan.rawkode.academy/issues`), and the images people push under a repository's path (see [Images](/images/)). For modules it serves the read half, manifests, blobs and tag lists, `GET` and `HEAD`. It is what `CUE_REGISTRY` points at, both for the forge and for people:

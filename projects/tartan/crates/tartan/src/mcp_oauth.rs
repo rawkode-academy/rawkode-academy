@@ -229,6 +229,7 @@ impl OAuthGrantStore for InMemoryGrantStore {
 
 pub(crate) struct Server {
     pub(crate) repo: Option<NodePath>,
+    pub(crate) webhooks: Option<crate::mcp_server::webhooks::Webhooks>,
     redirects: Vec<Callback>,
     grants: Arc<dyn OAuthGrantStore>,
     register_limit: RateLimiter,
@@ -302,6 +303,7 @@ impl Access {
         let clock = self.config.clock.clone();
         self.mcp = Some(Server {
             repo: path,
+            webhooks: None,
             redirects: urls,
             grants: Arc::new(InMemoryGrantStore::new()),
             register_limit: RateLimiter::new(20, 3_000, clock.clone()),
@@ -347,6 +349,7 @@ struct Entry {
 pub(crate) struct McpSession {
     pub(crate) user: User,
     pub(crate) principal: Principal,
+    pub(crate) session_id: String,
 }
 
 /// A short-lived Git-only bearer grant minted for `get_git_credentials`.
@@ -556,20 +559,25 @@ async fn current(
 }
 
 fn narrow_mcp_principal(mut principal: Principal, user: &User) -> Principal {
-    principal.reach.change &= user.write;
-    principal.rights.write &= user.write;
+    narrow(
+        &mut principal,
+        user.write,
+        user.restriction.as_ref().map(|(path, _)| path),
+    );
+    principal
+}
+
+pub(crate) fn narrow(principal: &mut Principal, write: bool, repo: Option<&NodePath>) {
+    principal.reach.change &= write;
+    principal.rights.write &= write;
     // Only an owner's agent participates everywhere; anybody else's where `access` says so.
     principal.rights.participate &= principal.rights.write;
     principal.rights.admin = false;
     principal.kind = PrincipalKind::Token {
         id: CLIENT.to_owned(),
-        repos: user
-            .restriction
-            .as_ref()
-            .map(|(path, _)| vec![path.to_string()]),
+        repos: repo.map(|path| vec![path.to_string()]),
         tool_grant: None,
     };
-    principal
 }
 
 /// Resolves an MCP bearer token directly in-process without an intermediate token exchange.
@@ -582,9 +590,17 @@ pub(crate) async fn authenticate_mcp(
         return Err(ApiError::Unauthorized);
     }
     let user = server(state)?.access(secret, Audience::Mcp, now(state))?;
-    let principal =
-        narrow_mcp_principal(current(state, &user.session, user.credential).await?, &user);
-    Ok(McpSession { user, principal })
+    let principal = current(state, &user.session, user.credential).await?;
+    let session_id = principal
+        .session_id()
+        .ok_or(ApiError::Unauthorized)?
+        .to_owned();
+    let principal = narrow_mcp_principal(principal, &user);
+    Ok(McpSession {
+        user,
+        principal,
+        session_id,
+    })
 }
 
 /// Resolves `path` to a repository node while enforcing any fixed-repository installation

@@ -16,6 +16,11 @@
 //! Each gateway process also runs the [`jetstream`] task, which turns Jetstream events into
 //! identity refreshes and signature re-proofs.
 
+// Use the integration harness from the in-crate webhook test without exposing a callback
+// transport override on the gateway's public API.
+#[cfg(all(test, feature = "dev-identity"))]
+extern crate self as tartan;
+
 pub mod access;
 mod account_routes;
 mod activity_routes;
@@ -69,6 +74,7 @@ pub use crate::access::{Access, AccessConfig, Principal, Rights};
 pub use crate::api_error::ApiError;
 pub use crate::ci_oidc::CiSelfIssuerPublic;
 pub use crate::gateway::{GatewayState, router};
+pub use crate::mcp_server::webhooks::spawn_mcp_webhooks;
 pub use crate::registry::RegistryStore;
 pub use crate::repo_rights::Reach;
 pub use crate::sync::{Problem, SyncReport, SyncTargets, sync_modules};
