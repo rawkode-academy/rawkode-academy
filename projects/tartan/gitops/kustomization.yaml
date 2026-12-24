@@ -40,6 +40,9 @@ configMapGenerator:
       - OTEL_EXPORTER_OTLP_ENDPOINT=http://tartan-collector:4317
       - OTEL_EXPORTER_OTLP_PROTOCOL=grpc
       - OTEL_METRIC_EXPORT_INTERVAL=30000
+      # Changes, not running totals: the collector would convert those and lose the minimum and
+      # maximum of every histogram.
+      - OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta
       - TARTAN_METRICS_LISTEN=0.0.0.0:9464
       - TARTAN_LOG_FORMAT=json
   - name: tartan-engine-env

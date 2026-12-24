@@ -12,6 +12,10 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use object_store::ObjectStoreExt as _;
+use opentelemetry_sdk::metrics::{
+    InMemoryMetricExporter, InMemoryMetricExporterBuilder, PeriodicReader, SdkMeterProvider,
+    Temporality, data,
+};
 use rivetkit::Registry;
 use serde_json::{Value, json};
 use tartan::{GatewayState, RegistryStore, router};
@@ -235,6 +239,14 @@ async fn m1_ci_ledger_end_to_end() {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("after 1970")
         .as_nanos();
+    // Before anything measures: the forge's instruments are bound to the first meter they find.
+    let exported = InMemoryMetricExporterBuilder::new()
+        .with_temporality(Temporality::Delta)
+        .build();
+    let meters = SdkMeterProvider::builder()
+        .with_reader(PeriodicReader::builder(exported.clone()).build())
+        .build();
+    opentelemetry::global::set_meter_provider(meters.clone());
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let extensions = Arc::new(Extensions::new(
         tartan_extensions::ExtensionRuntime::new().expect("runtime"),
@@ -345,6 +357,7 @@ async fn m1_ci_ledger_end_to_end() {
     test_rerun_creates_new_attempt_and_cancels_prior(&env).await;
     test_cancellation_and_timeout(&env).await;
     test_repositories_take_turns(&env).await;
+    test_slots_are_measured(&env, &meters, &exported).await;
     test_stop_and_drain_admissions_switch(&env).await;
     test_stale_success_fencing_out_of_order_completion(&env).await;
     test_image_lane_quarantine_and_promotion(&env).await;
@@ -1413,6 +1426,92 @@ async fn test_repositories_take_turns(env: &CiTestEnv) {
     assert!(ask("holder", "d").await);
     release("d").await;
     limit(2).await;
+}
+
+/// Slots in use are counted at each grant and at nothing else, and the limit whenever somebody asks
+/// or changes it.
+async fn test_slots_are_measured(
+    env: &CiTestEnv,
+    meters: &SdkMeterProvider,
+    exported: &InMemoryMetricExporter,
+) {
+    // The count of grants and the most slots in use, and the limit, since the last call.
+    let measured = || {
+        meters.force_flush().expect("flush");
+        let exports = exported.get_finished_metrics().expect("metrics");
+        exported.reset();
+        let (mut grants, mut limit) = ((0, None), None);
+        for metric in exports
+            .iter()
+            .flat_map(|export| &export.scope_metrics)
+            .flat_map(|scope| &scope.metrics)
+        {
+            let any = metric.data.as_any();
+            match metric.name.as_ref() {
+                "tartan.ci.slots.at_grant" => {
+                    let histogram = any.downcast_ref::<data::Histogram<u64>>();
+                    for point in &histogram.expect("histogram").data_points {
+                        grants = (grants.0 + point.count, grants.1.max(point.max));
+                    }
+                }
+                "tartan.ci.slots.limit" => {
+                    let gauge = any.downcast_ref::<data::Gauge<u64>>().expect("gauge");
+                    limit = gauge.data_points.last().map(|point| point.value);
+                }
+                "tartan.ci.slots.in_use" => panic!("replaced by at_grant"),
+                _ => {}
+            }
+        }
+        (grants, limit)
+    };
+    let admissions = async |enabled: bool, max: u32| {
+        let reply = env
+            .set_admissions(&env.owner_token, enabled, false, Some(max))
+            .await;
+        assert_eq!(reply.status(), 200);
+    };
+    let control = ci_control_handle(&env.client).expect("control");
+    // One repository each, so that none waits for another's turn.
+    let ask = async |attempt: &str| {
+        control
+            .send(AcquireCiSlot {
+                repo_id: format!("measured-{attempt}"),
+                run_id: format!("run_measured_{attempt}"),
+                attempt_id: format!("att_measured_{attempt}"),
+                lease_token: format!("lease_measured_{attempt}"),
+                lease_ttl_ms: 300_000,
+                pool: None,
+            })
+            .await
+            .expect("ask for a slot")
+    };
+    let granted = |reply| matches!(reply, SlotAcquireResult::Acquired { .. });
+
+    measured();
+    admissions(true, 3).await;
+    assert_eq!(measured(), ((0, None), Some(3)), "a changed limit");
+
+    for attempt in ["a", "b", "c"] {
+        assert!(granted(ask(attempt).await));
+    }
+    assert!(granted(ask("a").await), "a renewal");
+    assert!(!granted(ask("d").await), "no slot is free");
+    for attempt in ["a", "b", "c"] {
+        control
+            .send(ReleaseCiSlot {
+                lease_token: format!("lease_measured_{attempt}"),
+            })
+            .await
+            .expect("release");
+    }
+    assert_eq!(measured(), ((3, Some(3)), Some(3)), "the peak is kept");
+
+    admissions(false, 3).await;
+    assert!(!granted(ask("e").await), "admissions are off");
+    assert_eq!(measured(), ((0, None), Some(3)));
+    admissions(true, 2).await;
+    // The one that was refused has stopped asking, and loses its place in the line.
+    env.clock.advance(Duration::from_secs(301));
 }
 
 async fn test_stop_and_drain_admissions_switch(env: &CiTestEnv) {

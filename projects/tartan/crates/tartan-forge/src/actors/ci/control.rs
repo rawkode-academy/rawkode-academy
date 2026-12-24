@@ -499,6 +499,7 @@ impl Handler<SetCiAdmissions> for CiControl {
                 })
                 .await?;
 
+            tartan_telemetry::metrics().record_ci_slots(status.max_concurrent, None);
             self.outbox.flush_later(&ctx, SubscriberSource::Forge);
 
             if drain
@@ -558,18 +559,21 @@ impl Handler<AcquireCiSlot> for CiControl {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, "ci_control", AcquireCiSlot::NAME, async move {
             let ttl = action.lease_ttl_ms.max(1_000);
-            crate::sql::run_tx(ctx.sql(), "acquire_ci_slot", move |tx| async move {
+            let asked = crate::sql::run_tx(ctx.sql(), "acquire_ci_slot", move |tx| async move {
                 Self::ensure_row(&tx).await?;
                 let now = now_ms();
                 Self::prune_expired(&tx, now).await?;
                 let status = Self::read_status(&tx).await?;
-                tartan_telemetry::metrics()
-                    .ci_slots_in_use
-                    .record(u64::from(status.active_slots), &[]);
+                let limit = status.max_concurrent;
                 if !status.admissions_enabled {
-                    return Ok(SlotAcquireResult::AdmissionsDisabled);
+                    return Ok((SlotAcquireResult::AdmissionsDisabled, limit, None));
                 }
                 let expires_at_ms = now.saturating_add(ttl);
+
+                let full = SlotAcquireResult::CapacityFull {
+                    active: status.active_slots,
+                    max_concurrent: limit,
+                };
 
                 // Idempotent renewal if this attempt already holds the same lease_token.
                 let existing = tx
@@ -589,20 +593,14 @@ impl Handler<AcquireCiSlot> for CiControl {
                             ]),
                         )
                         .await?;
-                        return Ok(SlotAcquireResult::Acquired { expires_at_ms });
+                        return Ok((SlotAcquireResult::Acquired { expires_at_ms }, limit, None));
                     }
-                    return Ok(SlotAcquireResult::CapacityFull {
-                        active: status.active_slots,
-                        max_concurrent: status.max_concurrent,
-                    });
+                    return Ok((full, limit, None));
                 }
 
                 let free = status.max_concurrent.saturating_sub(status.active_slots);
                 if !Self::is_next(&tx, &action.repo_id, free, now).await? {
-                    return Ok(SlotAcquireResult::CapacityFull {
-                        active: status.active_slots,
-                        max_concurrent: status.max_concurrent,
-                    });
+                    return Ok((full, limit, None));
                 }
 
                 // Its next build waits behind the repositories that are in line now.
@@ -626,9 +624,18 @@ impl Handler<AcquireCiSlot> for CiControl {
                     ]),
                 )
                 .await?;
-                Ok(SlotAcquireResult::Acquired { expires_at_ms })
+                let in_use = status.active_slots.saturating_add(1);
+                Ok((
+                    SlotAcquireResult::Acquired { expires_at_ms },
+                    limit,
+                    Some(in_use),
+                ))
             })
-            .await
+            .await?;
+            // Only now that the grant is saved: a transaction can fail.
+            let (result, limit, in_use) = asked;
+            tartan_telemetry::metrics().record_ci_slots(limit, in_use);
+            Ok(result)
         })
         .await
     }

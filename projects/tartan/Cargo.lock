@@ -7637,6 +7637,8 @@ dependencies = [
  "oci-client",
  "oci-spec",
  "openidconnect",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "p256 0.13.2",
  "regex",
  "reqwest 0.12.28",

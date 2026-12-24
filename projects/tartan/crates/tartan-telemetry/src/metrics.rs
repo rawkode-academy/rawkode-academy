@@ -17,6 +17,11 @@ const LONG_SECONDS: [f64; 15] = [
     1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 180.0, 300.0, 450.0, 600.0, 900.0, 1_200.0, 1_800.0,
     2_700.0, 3_600.0,
 ];
+/// One boundary per CI slot, up to the 16 builds of 4 vCPU that the Namespace account's 64 vCPU can
+/// run. They don't follow `max_concurrent`: points with other boundaries can't be added up.
+const CI_SLOTS: [f64; 16] = [
+    1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
+];
 /// Boundaries in Wasmtime fuel units.
 const FUEL: [f64; 11] = [1e4, 1e5, 5e5, 1e6, 5e6, 1e7, 5e7, 1e8, 5e8, 1e9, 1e10];
 /// Boundaries in bytes.
@@ -103,8 +108,10 @@ pub struct TartanMetrics {
     pub ci_queue_duration: Histogram<f64>,
     /// Time the runner backend took to create an instance (`tartan.ci.dispatch.duration`).
     pub ci_dispatch_duration: Histogram<f64>,
-    /// CI runner slots held when one was last asked for (`tartan.ci.slots.in_use`).
-    pub ci_slots_in_use: Gauge<u64>,
+    /// CI runner slots in use at each grant, the new one included (`tartan.ci.slots.at_grant`).
+    pub ci_slots_at_grant: Histogram<u64>,
+    /// The limit of CI runner slots when it was last looked at (`tartan.ci.slots.limit`).
+    pub ci_slots_limit: Gauge<u64>,
     /// Pushes to other Git hosts by what came of them (`tartan.remote_push.results`).
     pub remote_push_results: Counter<u64>,
     /// Age of the newest Jetstream event received (`tartan.jetstream.lag`).
@@ -293,9 +300,14 @@ impl TartanMetrics {
                 .with_unit("s")
                 .with_boundaries(SECONDS.to_vec())
                 .build(),
-            ci_slots_in_use: meter
-                .u64_gauge("tartan.ci.slots.in_use")
-                .with_description("CI runner slots held when one was last asked for")
+            ci_slots_at_grant: meter
+                .u64_histogram("tartan.ci.slots.at_grant")
+                .with_description("CI runner slots in use at each grant, the new one included")
+                .with_boundaries(CI_SLOTS.to_vec())
+                .build(),
+            ci_slots_limit: meter
+                .u64_gauge("tartan.ci.slots.limit")
+                .with_description("Limit of CI runner slots, when one is asked for or it changes")
                 .build(),
             remote_push_results: meter
                 .u64_counter("tartan.remote_push.results")
@@ -424,6 +436,15 @@ impl TartanMetrics {
                 KeyValue::new("outcome", outcome.to_owned()),
             ],
         );
+    }
+
+    /// Records the limit of CI runner slots, and the slots in use if one was just granted, the new
+    /// one included.
+    pub fn record_ci_slots(&self, limit: u32, granted: Option<u32>) {
+        self.ci_slots_limit.record(u64::from(limit), &[]);
+        if let Some(in_use) = granted {
+            self.ci_slots_at_grant.record(u64::from(in_use), &[]);
+        }
     }
 
     /// Records orphaned CI runner instances reaped by the periodic sweeper.
@@ -598,7 +619,10 @@ pub fn metrics() -> Arc<TartanMetrics> {
 mod tests {
     use super::*;
     use opentelemetry::metrics::MeterProvider as _;
-    use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
+    use opentelemetry_sdk::metrics::{
+        InMemoryMetricExporter, InMemoryMetricExporterBuilder, PeriodicReader, SdkMeterProvider,
+        Temporality, data,
+    };
 
     #[test]
     fn core_metrics_register_and_export() {
@@ -685,6 +709,73 @@ mod tests {
                 "missing metric {expected} in {names:?}"
             );
         }
+        let _ = provider.shutdown();
+    }
+
+    /// With delta metrics, a peak between two exports is kept, more slots than buckets still give
+    /// the true maximum, and up-and-down counters stay totals.
+    #[test]
+    fn ci_slots_keep_their_peak() {
+        let exporter = InMemoryMetricExporterBuilder::new()
+            .with_temporality(Temporality::Delta)
+            .build();
+        let reader = PeriodicReader::builder(exporter.clone()).build();
+        let provider = SdkMeterProvider::builder().with_reader(reader).build();
+        let m = TartanMetrics::new(&provider.meter("tartan-test"));
+
+        for in_use in [1, 2, 3] {
+            m.record_ci_slots(6, Some(in_use));
+        }
+        m.record_ci_slots(6, None);
+        m.http_server_active.add(2, &[]);
+        provider.force_flush().expect("flush");
+        m.record_ci_slots(24, Some(20));
+        m.http_server_active.add(1, &[]);
+        provider.force_flush().expect("flush");
+        provider.force_flush().expect("flush");
+
+        let exports = exporter.get_finished_metrics().expect("metrics");
+        let find = |name: &str| -> Vec<_> {
+            exports
+                .iter()
+                .flat_map(|export| &export.scope_metrics)
+                .flat_map(|scope| &scope.metrics)
+                .filter(|metric| metric.name == name)
+                .collect()
+        };
+        let grants: Vec<_> = find("tartan.ci.slots.at_grant")
+            .iter()
+            .flat_map(|metric| {
+                let data = metric.data.as_any().downcast_ref::<data::Histogram<u64>>();
+                data.expect("histogram").data_points.clone()
+            })
+            .collect();
+        assert_eq!(grants.len(), 2, "nothing is exported without a grant");
+        assert_eq!((grants[0].count, grants[0].max), (3, Some(3)));
+        assert_eq!(grants[0].bucket_counts[..4], [1, 1, 1, 0]);
+        assert_eq!((grants[1].count, grants[1].max), (1, Some(20)));
+        assert_eq!(grants[1].bucket_counts[16], 1);
+        assert_eq!(grants[0].bounds, grants[1].bounds);
+
+        let limits: Vec<_> = find("tartan.ci.slots.limit")
+            .iter()
+            .flat_map(|metric| {
+                let data = metric.data.as_any().downcast_ref::<data::Gauge<u64>>();
+                data.expect("gauge").data_points.clone()
+            })
+            .map(|point| point.value)
+            .collect();
+        assert_eq!(limits, [6, 24], "no reading while nothing asks");
+
+        let active: Vec<_> = find("http.server.active_requests")
+            .iter()
+            .flat_map(|metric| {
+                let data = metric.data.as_any().downcast_ref::<data::Sum<i64>>();
+                data.expect("sum").data_points.clone()
+            })
+            .map(|point| point.value)
+            .collect();
+        assert_eq!(active, [2, 3, 3], "a total, not a change");
         let _ = provider.shutdown();
     }
 }

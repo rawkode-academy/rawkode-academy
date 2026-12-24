@@ -70,6 +70,9 @@ tartan-forge = { workspace = true, features = ["legacy-org-seed", "test-utils"] 
 tartan-atproto = { workspace = true, features = ["dev-identity"] }
 tartan-attempt-bootstrap.workspace = true
 tartan-devnet.workspace = true
+# Reads what the forge measured.
+opentelemetry.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 # Calls a router without a listener.
 tower.workspace = true
 chrono.workspace = true

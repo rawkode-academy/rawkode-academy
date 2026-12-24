@@ -12,7 +12,7 @@ The forge records OpenTelemetry metrics and traces, and sends them nowhere until
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | a collector that accepts OTLP; unset, nothing is sent |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` (the default), `http/json` or `grpc` |
 | `OTEL_EXPORTER_OTLP_COMPRESSION` | optional: `gzip` |
-| `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` | `cumulative` (the default) or `delta`, for a store that adds points up itself |
+| `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` | `cumulative` (the default) or `delta`, for a store that adds points up itself. Histograms then carry the minimum and maximum of each interval |
 | `OTEL_EXPORTER_OTLP_HEADERS` | optional: headers for the collector, such as its credential |
 | `OTEL_SERVICE_NAME` | the service's name, default `tartan-gateway` |
 | `OTEL_RESOURCE_ATTRIBUTES` | optional: attributes for everything sent, such as `deployment.environment.name=production` |
@@ -82,7 +82,8 @@ The user agent itself is on each request's span, as `user_agent.original`. The w
 | `tartan.extension.call.duration`, `tartan.extension.fuel.consumed`, `tartan.extension.lock.wait` | calls into extensions, and how long they waited for the installation to be free |
 | `tartan.extension.cache.requests`, `tartan.extension.component.size` | whether a compiled extension was in memory, and the size of those compiled |
 | `tartan.outbox.delivery.lag`, `tartan.outbox.retries` | events on their way between actors |
-| `tartan.ci.queue.duration`, `tartan.ci.dispatch.duration`, `tartan.ci.slots.in_use`, `tartan.ci.attempt.duration`, `tartan.ci.attempt.outcomes`, `tartan.ci.sweeper.reaped` | native CI |
+| `tartan.ci.queue.duration`, `tartan.ci.dispatch.duration`, `tartan.ci.attempt.duration`, `tartan.ci.attempt.outcomes`, `tartan.ci.sweeper.reaped` | native CI |
+| `tartan.ci.slots.at_grant`, `tartan.ci.slots.limit` | how many build slots are in use each time a build gets one, that one included, and the limit. The limit is read when a build asks for a slot and when it is changed, so with `delta` there is none while nothing asks |
 | `tartan.remote_push.results` | pushes to other Git hosts, by what came of them: `pushed`, `partly_refused` or why nothing was pushed |
 | `tartan.jetstream.lag`, `tartan.jetstream.events` | how far behind Jetstream the forge is |
 | `tartan.git_cache.duration`, `tartan.git_cache.ops`, `tartan.proof_cache.requests` | caches |
