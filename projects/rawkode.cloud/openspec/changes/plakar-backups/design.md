@@ -37,10 +37,15 @@ Plakar 1.1.8 and its S3 integration 1.1.2 were built from source and tried on 24
 | A bucket that forbids deleting | Works. Plakar's own cleaning up doesn't fail, and the locked data stays |
 | Notice damage | `plakar check` fails |
 | Schedule | None. 1.1.8 has no scheduler command, although older documentation describes one. Kubernetes starts the jobs |
+| **A backup whose own record is damaged** | **It disappears from Plakar's lists, and `plakar check` passes without it.** The weekly restore compares the number of backups in the store with the number that can be read |
+| **Restoring something damaged** | **Can end as a success.** A restore counts only after `plakar check` |
+| Cleaning up while something else runs | Refused. Its lock can stay for up to ten minutes, so the jobs wait for it |
 | **A file that can't be read** | **The backup says "1 error" and still ends as a success** |
 | SQLite, Litestream, Rivet | No integration found. They need a consistent copy first |
 | Kubernetes volumes | The version found is a beta, and its preferred way needs volume snapshots, which `local-path` doesn't have. Not used |
 | etcd | The version found (1.1.0-beta.4) can't sign in with a certificate, which Talos's etcd needs. Not used |
+
+**The lock covers each piece from when it was written.** A new backup points at pieces that are already there, and those can be older than 30 days. So the jobs' key must also be unable to delete old versions of an object, which needs a rule on the bucket. How Scaleway names that right isn't confirmed. Task 1.1 settles it before the first real backup.
 
 **Not confirmed:** Plakar with the real R2 and Scaleway, Scaleway's object lock in Amsterdam, the size of Tartan's bucket and the time and memory a copy of it needs (a 60 MB copy took up to 500 MB), and whether Tartan starts from a copy of its whole bucket. Tasks 1.1 to 1.4 answer these before anything depends on them. Plakar's website couldn't be opened from here, so this rests on its source, the manual in it and search results.
 
