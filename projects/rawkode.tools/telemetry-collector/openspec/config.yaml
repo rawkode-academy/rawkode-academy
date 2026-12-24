@@ -1,0 +1,14 @@
+schema: spec-driven
+
+context: |
+  The telemetry collector is a Cloudflare Worker (src/) that stores errors, logs, metrics and spans
+  in Basin (R2 Iceberg), in the `telemetry` namespace of the analytics lake `rawkode-analytics`.
+  The lake's streams, sinks and tokens live in ../observability-collector/infrastructure.cue.
+  Jobs over the stored tables are Python with PyIceberg, in basin/. They run as scheduled
+  pipelines in env.cue, and their tests use a disposable SQLite catalog without credentials.
+  Rows arrive at least once and are deduplicated by id. The README is the documentation.
+
+rules:
+  tasks:
+    - Include a task to update README.md for any change to what is stored or for how long
+    - End with a task to run the project's tests, `bun run test` and those in basin/
