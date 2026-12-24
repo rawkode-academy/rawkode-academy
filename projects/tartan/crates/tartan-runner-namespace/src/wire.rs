@@ -292,6 +292,39 @@ pub struct InstanceResponse {
     /// Flat `termination_reason` fallback.
     #[serde(alias = "terminationReason", default)]
     pub termination_reason: Option<String>,
+    /// Why Namespace stopped the instance (`DescribeInstance` only, usually one entry).
+    #[serde(alias = "shutdownReasons", default)]
+    pub shutdown_reasons: Vec<ShutdownReason>,
+}
+
+/// `DescribeInstanceResponse.ShutdownReason`: one cause of an instance's end.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShutdownReason {
+    /// Exit code of the container that ended the instance, `0` when it was something else.
+    #[serde(alias = "errorCode", default)]
+    pub error_code: i32,
+    /// Namespace's own words.
+    #[serde(alias = "errorMessage", default)]
+    pub error_message: String,
+    /// Why the container failed, e.g. that it ran out of memory.
+    #[serde(alias = "containerFailedReason", default)]
+    pub container_failed_reason: String,
+}
+
+impl std::fmt::Display for ShutdownReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let words: Vec<String> = [&self.container_failed_reason, &self.error_message]
+            .into_iter()
+            .map(|part| public_words(part))
+            .filter(|part| !part.is_empty())
+            .collect();
+        match (words.is_empty(), self.error_code) {
+            (true, 0) => f.write_str("no reason given"),
+            (true, code) => write!(f, "exit code {code}"),
+            (false, 0) => f.write_str(&words.join(": ")),
+            (false, code) => write!(f, "{} (exit code {code})", words.join(": ")),
+        }
+    }
 }
 
 impl InstanceResponse {
@@ -317,8 +350,20 @@ impl InstanceResponse {
     }
 
     /// Normalizes either nested `metadata` or top-level fields into [`InstanceMetadata`].
+    ///
+    /// Namespace says why an instance ended beside its metadata, in `shutdown_reasons`: they
+    /// become the termination reason unless the metadata has its own.
     pub fn into_metadata(self) -> InstanceMetadata {
-        if let Some(meta) = self.metadata {
+        let shutdown_reason = (!self.shutdown_reasons.is_empty()).then(|| {
+            let reasons: Vec<String> = self
+                .shutdown_reasons
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            format!("the build machine stopped: {}", reasons.join("; "))
+        });
+        if let Some(mut meta) = self.metadata {
+            meta.termination_reason = meta.termination_reason.or(shutdown_reason);
             return meta;
         }
         InstanceMetadata {
@@ -330,9 +375,22 @@ impl InstanceResponse {
             bootstrap_envelope: self.bootstrap_envelope,
             stdout: self.stdout,
             exit_code: self.exit_code,
-            termination_reason: self.termination_reason,
+            termination_reason: self.termination_reason.or(shutdown_reason),
         }
     }
+}
+
+/// Namespace's text as anyone who can read the repository may see it: at most 40 words, without
+/// the ones that could carry a credential (addresses, assignments, and long strings).
+fn public_words(text: &str) -> String {
+    text.split_whitespace()
+        .take(40)
+        .map(|word| {
+            let plain = word.len() <= 32 && !word.contains("://") && !word.contains(['=', '@']);
+            if plain { word } else { "[hidden]" }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `InstanceExtendedMetadata` (only the fields Tartan uses).
@@ -461,4 +519,52 @@ pub fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(raw.trim())
         .ok()
         .map(|dt| dt.timestamp_millis())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InstanceResponse;
+
+    fn termination_reason(response: serde_json::Value) -> Option<String> {
+        serde_json::from_value::<InstanceResponse>(response)
+            .expect("an instance response")
+            .into_metadata()
+            .termination_reason
+    }
+
+    #[test]
+    fn a_stopped_instance_keeps_the_reason_namespace_gives() {
+        assert_eq!(
+            termination_reason(serde_json::json!({
+                "metadata": { "instanceId": "i1", "status": "DESTROYED" },
+                "shutdownReasons": [
+                    { "errorCode": 137, "containerFailedReason": "OOMKilled" },
+                    { "errorMessage": "deadline reached" },
+                ],
+            }))
+            .as_deref(),
+            Some("the build machine stopped: OOMKilled (exit code 137); deadline reached")
+        );
+        assert_eq!(
+            termination_reason(serde_json::json!({
+                "metadata": { "instanceId": "i1", "status": "DESTROYED" },
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn a_shown_reason_carries_no_credentials() {
+        let token = format!("eyJ{}", "a".repeat(60));
+        let reason = termination_reason(serde_json::json!({
+            "metadata": { "instanceId": "i1", "status": "DESTROYED" },
+            "shutdownReasons": [{
+                "errorMessage": format!("pull https://user:pw@nscr.io/x?sig=abc key=abc {token} failed"),
+            }],
+        }));
+        assert_eq!(
+            reason.as_deref(),
+            Some("the build machine stopped: pull [hidden] [hidden] [hidden] failed")
+        );
+    }
 }

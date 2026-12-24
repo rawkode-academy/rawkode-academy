@@ -41,6 +41,8 @@ Exit code `0` alone never greens a check. Every zero-exit attempt must produce a
 
 When the runner backend has no machine to give, such as when other work has used up the account's limit, the attempt isn't failed. It goes back to the queue, shows why it waits, and gives its slot back. The ledger asks for a machine again every 30 seconds. If it gets none at all for two hours, the attempt ends as `infra_error`. Cancelling the run or pushing again ends the wait as for any queued run.
 
+When a build machine stops halfway, the run shows the reason the runner backend gives, such as a container that ran out of memory and its exit code.
+
 ## HTTP API
 
 Repository routes live under `/-/api/tree/<repo>/-/ci/` and inherit repository token scoping:
