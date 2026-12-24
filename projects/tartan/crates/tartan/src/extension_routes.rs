@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use tartan_extensions::contributions::{Right, SlotKind, SlotScope};
 use tartan_extensions::{Contributes, Held, SLOT_CATALOGUE};
 use tartan_forge::{
-    Act, Badges, CallReply, CallTool, InstallationInfo, InstallationQuery, ListInstallations,
-    ListPackages, NodeInfo, PackageInfo, PackageQuery, ProjectInfo, Render, ViewContext,
-    ViewEntity, extension_handle, forge_handle, repo_handle,
+    Act, Badges, CallReply, CallTool, Caller, InstallationInfo, InstallationQuery,
+    ListInstallations, ListPackages, NodeInfo, PackageInfo, PackageQuery, ProjectInfo, Render,
+    ViewContext, ViewEntity, extension_handle, forge_handle, repo_handle,
 };
 
 use crate::ApiError;
@@ -339,7 +339,7 @@ pub(crate) async fn call_read_tool(
     state: &GatewayState,
     target: (&NodeInfo, &InstallationInfo),
     (tool, args): (&str, Value),
-    principal: &Principal,
+    viewer: Caller,
 ) -> Result<CallReply, ApiError> {
     let (repo, installation) = target;
     let handle = extension_handle(
@@ -354,7 +354,7 @@ pub(crate) async fn call_read_tool(
             granted: false,
             tool: tool.to_owned(),
             args,
-            viewer: principal.caller(),
+            viewer,
             rights: vec![Right::Read.as_str().to_owned()],
         })
         .await?)

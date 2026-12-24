@@ -12,7 +12,7 @@ Nix cache (`nix-cache.tartan.rawkode.academy`) makes a repository a [Nix binary 
 ```cue
 package tartan
 
-extensions: "nix-cache.tartan.rawkode.academy": version: "0.1.0"
+extensions: "nix-cache.tartan.rawkode.academy": version: "0.2.0"
 ```
 
 The cache is then at `https://<forge>/-/nix/<repository>`, and its public key at `/public-key` below that. The operator must publish the module, list it in the forge's `modules`, and give the forge a key service to sign with. Without one the forge refuses to store packages. A forge in development signs with keys it keeps itself.
@@ -51,6 +51,37 @@ nix copy --to "https://code.example.com/-/nix/acme/web?compression=zstd" ./resul
 Nix sends the package and everything it needs, except what is already here or at `cache.nixos.org`. `xz`, the default compression, and `none` work too.
 
 The forge checks each package's archive against the hash and size its description gives, and signs the description itself, so no machine that pushes needs a signing key. It can't check that a package really is what its source builds. So give push access only to people and builds you trust, and never to builds of pull requests.
+
+### From a build
+
+A build on the forge pushes with [its own identity](/ci/#signing-in-from-a-job), so it needs no stored token. Name the branches whose builds may push:
+
+```cue
+extensions: "nix-cache.tartan.rawkode.academy": {
+	version: "0.2.0"
+	settings: push: branches: ["main"]
+}
+```
+
+No build may push unless its branch is named, because what a branch builds is up to whoever pushed it. Any build that gets an identity may read the cache of its own repository, also a private one.
+
+The build asks for a token whose audience is the cache's address, and gives it to Nix as the netrc password:
+
+```sh
+cache=https://code.example.com/-/nix/acme/web
+token=$(curl --fail --silent -X POST "$TARTAN_ID_TOKEN_URL" \
+  -H "Authorization: Bearer $TARTAN_ID_TOKEN_SECRET" \
+  -H "Content-Type: application/json" \
+  -d "{\"audience\": \"$cache\"}" | jq -r .token)
+printf 'machine code.example.com\nlogin tartan\npassword %s\n' "$token" > netrc
+nix copy --netrc-file netrc --to "$cache?compression=zstd" ./result
+```
+
+The token starts requests for five minutes. If a large push fails after that, ask for another one and push again: what is stored already is skipped.
+
+A build that pushes must not share its `/nix` with builds of other branches, because Nix doesn't check again what is there.
+
+### What is stored
 
 A package that is stored stays as it is. Pushing another build of the same store path changes nothing.
 

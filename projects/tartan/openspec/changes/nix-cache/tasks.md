@@ -18,7 +18,8 @@
 
 ## 4. Use
 
-- [ ] 4.1 Push from builds of listed branches only, with the job's token
+- [x] 4.1 Push from builds of listed branches only, with the job's token
+- [ ] 4.4 Push from the monorepo's builds on main
 - [ ] 4.2 A size limit per repository: the oldest first, never what a kept package needs
 - [ ] 4.3 Page with the address, the key and what is stored
 

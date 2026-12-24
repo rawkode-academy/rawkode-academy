@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jose_jwk::{EcCurves, Jwk, Key};
-use p256::ecdsa::signature::Signer as _;
+use p256::ecdsa::signature::{Signer as _, Verifier as _};
 use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{Value, json};
 use tartan_config::deployment::{
@@ -643,6 +643,24 @@ impl SelfIssuerOidcSource {
         )
     }
 
+    /// The job that `token` names, when [`Self::job_token`] made it for `audience` and it hasn't
+    /// expired.
+    pub fn job_of(&self, token: &str, audience: &str) -> Option<JobIdentity> {
+        let (signed, signature) = token.rsplit_once('.')?;
+        let (_, claims) = signed.split_once('.')?;
+        let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
+        self.signing_key
+            .verifying_key()
+            .verify(signed.as_bytes(), &Signature::from_slice(&signature).ok()?)
+            .ok()?;
+        let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
+        let meant = claims["iss"] == self.issuer.as_str()
+            && claims["aud"] == audience
+            && claims["exp"].as_i64()? > self.clock.now_ms() / 1000;
+        // The tokens the forge signs in with itself name no job.
+        meant.then(|| serde_json::from_value(claims).ok()).flatten()
+    }
+
     /// Signs a token for `subject` with `claims` beside the registered ones, which win.
     fn sign(
         &self,
@@ -872,7 +890,6 @@ fn parse_jwt_exp_ms(token: &str) -> Option<i64> {
 mod tests {
     use super::*;
     use p256::ecdsa::VerifyingKey;
-    use p256::ecdsa::signature::Verifier as _;
     use tokio::net::{TcpListener, UnixListener};
 
     #[derive(Debug)]
@@ -1126,6 +1143,40 @@ mod tests {
         assert_eq!(claims["environment"], "production");
         assert_eq!(claims["event"], "push");
         assert!(source.job_token(&job, " ").is_err());
+
+        // The forge knows its own tokens again: for that audience, unchanged and in time.
+        let read =
+            |by: &SelfIssuerOidcSource, token: &str| by.job_of(token, "https://infisical.example");
+        assert_eq!(read(&source, &token.token), Some(job.clone()));
+        assert_eq!(source.job_of(&token.token, "https://other.example"), None);
+        let own = source
+            .sign("tartan-ci", "https://infisical.example", 240, json!({}))
+            .expect("sign");
+        assert_eq!(read(&source, &own.token), None);
+        let another = source
+            .job_token(
+                &JobIdentity {
+                    ref_name: "refs/heads/main".into(),
+                    ..job
+                },
+                "https://infisical.example",
+            )
+            .expect("sign");
+        let (signed, _) = another.token.rsplit_once('.').expect("a token");
+        let (_, signature) = token.token.rsplit_once('.').expect("a token");
+        assert_eq!(read(&source, &format!("{signed}.{signature}")), None);
+        let at = |issuer: &str, jwks: &str, now_ms: i64| {
+            let clock = Arc::new(FixedClock(now_ms));
+            SelfIssuerOidcSource::from_jwks_str(issuer.into(), "tartan-ci".into(), jwks, 240, clock)
+                .expect("build self issuer")
+        };
+        let issuer = "https://code.rawkode.academy";
+        let in_time = at(issuer, &jwks, 1_700_000_299_000);
+        assert!(read(&in_time, &token.token).is_some());
+        let late = at(issuer, &jwks, 1_700_000_300_000);
+        assert_eq!(read(&late, &token.token), None);
+        let other_forge = at("https://other.example", &jwks, 1_700_000_000_000);
+        assert_eq!(read(&other_forge, &token.token), None);
     }
 
     #[test]

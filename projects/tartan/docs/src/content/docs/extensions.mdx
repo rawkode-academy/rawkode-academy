@@ -173,6 +173,7 @@ An extension on a repository can keep files in the forge's bucket and serve them
     "key": "public-key",
     "fallback": "https://cache.nixos.org",
     "allow": ["push"],
+    "builds": "push.branches",
     "static": {
       "nix-cache-info": { "content_type": "text/x-nix-cache-info", "body": "StoreDir: /nix/store\n" }
     },
@@ -194,7 +195,7 @@ An extension on a repository can keep files in the forge's bucket and serve them
 - `key` is the address of the installation's Ed25519 public key, as `<key name>:<base64>`. The private half stays in the forge's key service. A forge without one refuses documents that need a signature.
 - `fallback` is where a client is redirected for an object or document that isn't here.
 
-Who may browse the repository may read its files. Storing them takes `branches.push`, `tags.push` or one of the extension's own permissions listed in `allow`. Clients sign in with a Tartan access token as the Basic password. A download of an object is a redirect to a link into the bucket that works for five minutes.
+Who may browse the repository may read its files. Storing them takes `branches.push`, `tags.push` or one of the extension's own permissions listed in `allow`. A build of the repository may read them with its [identity token](/ci/#signing-in-from-a-job) for the audience `<forge>/-/<prefix>/<repository>`, and store them if the setting that `builds` names lists its branch. Clients sign in with a Tartan access token as the Basic password. A download of an object is a redirect to a link into the bucket that works for five minutes.
 
 [Nix cache](/nix-cache/) is built on this.
 

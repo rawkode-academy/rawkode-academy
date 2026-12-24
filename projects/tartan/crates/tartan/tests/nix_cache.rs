@@ -19,7 +19,7 @@ const PUBLIC: &str = "acme/web";
 const PRIVATE: &str = "acme/secret";
 
 fn config(rest: &str) -> String {
-    format!("package tartan\n{rest}\nextensions: {EXTENSION:?}: version: \"0.1.0\"\n")
+    format!("package tartan\n{rest}\nextensions: {EXTENSION:?}: version: \"0.2.0\"\n")
 }
 
 struct World {
@@ -143,13 +143,13 @@ async fn nix_pushes_packages_and_fetches_them_signed() {
         let body = json!({"kind": "repo", "slug": slug});
         forge.ok("/-/api/tree/acme", body).await;
     }
+    let builds =
+        format!("private: true\nextensions: {EXTENSION:?}: settings: push: branches: [\"main\"]");
     forge.push_config(PUBLIC, Some(&config(""))).await;
-    forge
-        .push_config(PRIVATE, Some(&config("private: true")))
-        .await;
+    forge.push_config(PRIVATE, Some(&config(&builds))).await;
     for repo in [PUBLIC, PRIVATE] {
         forge
-            .until_installed(repo, &[&format!("{EXTENSION}@0.1.0")])
+            .until_installed(repo, &[&format!("{EXTENSION}@0.2.0")])
             .await;
     }
     let host = forge.base.trim_start_matches("http://").to_owned();
@@ -363,5 +363,76 @@ async fn nix_pushes_packages_and_fetches_them_signed() {
         .fetch((PRIVATE, &small), "two", (Some(&own), true))
         .await
         .expect("fetches");
+
+    builds_push_from_the_branches_named(&world, &large).await;
     world.forge.stop().await;
+}
+
+/// Every build of a repository reads its cache. Only those of the branches its settings name push.
+async fn builds_push_from_the_branches_named(world: &World, package: &str) {
+    let signer = common::job_signer(&world.forge.base, world.forge.clock.clone());
+    let token = async |(repo, ref_name): (&str, &str), audience: &str| {
+        let (_, node) = world.forge.get(&format!("/-/api/tree/{repo}")).await;
+        let job = tartan_forge::JobIdentity {
+            repository: repo.to_owned(),
+            repository_id: node["id"].as_str().expect("an id").to_owned(),
+            project: "web".to_owned(),
+            project_root: ".".to_owned(),
+            pipeline: "nix".to_owned(),
+            ref_name: ref_name.to_owned(),
+            sha: "a".repeat(40),
+            environment: None,
+            event: "push".to_owned(),
+            run_id: "run_1".to_owned(),
+            attempt_id: "att_1".to_owned(),
+        };
+        let audience = format!("{}/-/nix/{audience}", world.forge.base);
+        signer.sign(&job, &audience).expect("signs").token
+    };
+    let main = token((PRIVATE, "refs/heads/main"), PRIVATE).await;
+    let topic = token((PRIVATE, "refs/heads/topic"), PRIVATE).await;
+    let tag = token((PRIVATE, "refs/tags/main"), PRIVATE).await;
+    let elsewhere = token((PRIVATE, "refs/heads/main"), PUBLIC).await;
+    let stranger = token((PUBLIC, "refs/heads/main"), PRIVATE).await;
+    let unnamed = token((PUBLIC, "refs/heads/main"), PUBLIC).await;
+    let name = format!("nar/{}.nar", to_nix32(&sha256(b"built")));
+    for (repo, secret, reads, stores) in [
+        (PRIVATE, &topic, 200, 403),
+        (PRIVATE, &tag, 200, 403),
+        (PRIVATE, &elsewhere, 401, 401),
+        (PRIVATE, &stranger, 401, 401),
+        (PUBLIC, &unnamed, 200, 403),
+        (PRIVATE, &main, 200, 201),
+    ] {
+        let ask = async |method: Method, path: &str| {
+            let request = world.http.request(method, world.url(repo, path));
+            let request = request.basic_auth("tartan", Some(secret)).body("built");
+            request.send().await.expect("answers").status().as_u16()
+        };
+        let got = (
+            ask(Method::GET, "nix-cache-info").await,
+            ask(Method::PUT, &name).await,
+        );
+        assert_eq!(got, (reads, stores), "{repo}");
+    }
+
+    // Nix itself, with the build's token as its password.
+    let machine = world.forge.base.trim_start_matches("http://");
+    let machine = machine.split(':').next().unwrap_or_default();
+    let netrc = format!("machine {machine}\nlogin tartan\npassword {main}\n");
+    std::fs::write(world.path("netrc"), netrc).expect("netrc");
+    let to = world.url(PRIVATE, "");
+    let pushed = world
+        .nix(&["copy", "--to", to.trim_end_matches('/'), package], true)
+        .await;
+    pushed.expect("pushes");
+    let narinfo = format!("{}.narinfo", hash_part(package));
+    let stored = world
+        .http
+        .get(world.url(PRIVATE, &narinfo))
+        .basic_auth("tartan", Some(&main))
+        .send()
+        .await
+        .expect("answers");
+    assert_eq!(stored.status(), StatusCode::OK);
 }

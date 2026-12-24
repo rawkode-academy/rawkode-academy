@@ -292,7 +292,7 @@ async fn m1_ci_ledger_end_to_end() {
         web_dir: None,
         imports: Default::default(),
         ci_self_issuer: None,
-        ci_job_signer: Some(job_signer(&base, clock.clone())),
+        ci_job_signer: Some(common::job_signer(&base, clock.clone())),
         refused_crawlers: std::sync::Arc::default(),
     };
     common::serve(listener, router(state));
@@ -1706,30 +1706,6 @@ async fn test_image_lane_quarantine_and_promotion(env: &CiTestEnv) {
             && e.data["promoted_from"] == format!("{repo}/ci/{attempt}/tartan")),
         "the promotion is an event"
     );
-}
-
-/// Signs job identities as the deployment's `self_issuer` does.
-fn job_signer(base: &str, clock: Arc<common::TestClock>) -> Arc<tartan::ci_oidc::JobSigner> {
-    let secret = p256::SecretKey::from_slice(&[9_u8; 32]).expect("scalar");
-    let point = p256::EncodedPoint::from(secret.public_key());
-    let jwk = json!({
-        "kty": "EC", "crv": "P-256", "alg": "ES256", "kid": "job-key",
-        "x": URL_SAFE_NO_PAD.encode(point.x().expect("x")),
-        "y": URL_SAFE_NO_PAD.encode(point.y().expect("y")),
-        "d": URL_SAFE_NO_PAD.encode(secret.to_bytes()),
-    });
-    let source = tartan_forge::oidc_source::SelfIssuerOidcSource::from_jwks_str(
-        base.to_owned(),
-        "tartan-ci".to_owned(),
-        &jwk.to_string(),
-        300,
-        clock,
-    )
-    .expect("issuer");
-    Arc::new(tartan::ci_oidc::JobSigner::new(
-        Arc::new(source),
-        "federation.namespaceapis.com".to_owned(),
-    ))
 }
 
 async fn ask_identity(

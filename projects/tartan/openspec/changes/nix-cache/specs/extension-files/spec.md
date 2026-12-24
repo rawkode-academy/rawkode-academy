@@ -39,6 +39,16 @@ The forge SHALL sign with an Ed25519 key of the installation's own and SHALL giv
 ### Requirement: Files follow the repository's access
 Reading SHALL take what browsing the repository takes. Storing SHALL take `branches.push`, `tags.push` or a permission the declaration's `allow` names.
 
+A build SHALL be able to read its repository's files with an identity token whose audience is the address of those files, and to store files only if the setting the declaration's `builds` names lists its branch.
+
+#### Scenario: Build of another branch
+- **WHEN** a build of a branch that isn't listed stores a file
+- **THEN** it gets 403
+
+#### Scenario: Token for something else
+- **WHEN** a build's token is for another audience or another repository
+- **THEN** it counts as no credential
+
 #### Scenario: Private repository
 - **WHEN** a client without a credential asks for a private repository's file
 - **THEN** it gets 401 with a Basic challenge

@@ -28,14 +28,14 @@ use serde::Deserialize;
 use serde_json::json;
 use tartan_extensions::files::{Address, DocumentRoute, Files, ObjectRoute};
 use tartan_forge::{
-    CallReply, InstallationInfo, ListInstallations, NodeInfo, NodeKind, NodePath, repo_handle,
+    CallReply, Caller, CallerKind, InstallationInfo, JobIdentity, ListInstallations, NodeInfo,
+    NodeKind, NodePath, PlanQuery, repo_handle,
 };
 use tokio::sync::Semaphore;
 
 use self::intake::{Facts, Target};
 pub use self::signing::{KeyOwner, LocalSigner, PublicKey, Signature, Signer};
 use crate::ApiError;
-use crate::access::Principal;
 use crate::gateway::GatewayState;
 use crate::git_proxy::{PUSH, Refusal};
 
@@ -78,6 +78,8 @@ struct Seen {
 struct Claim {
     installation: InstallationInfo,
     files: Files,
+    /// The branches whose builds may store files.
+    branches: Vec<String>,
 }
 
 /// Why a request was not answered: a status and one line of text, which clients print.
@@ -216,8 +218,9 @@ impl ExtensionFiles {
             return Ok(seen);
         }
         let private = crate::tree_routes::is_private(state, repo).await?;
-        let mut installations = repo_handle(&state.client, &repo.id, repo.pool.clone())
-            .context("the repository")?
+        let handle =
+            repo_handle(&state.client, &repo.id, repo.pool.clone()).context("the repository")?;
+        let mut installations = handle
             .send(ListInstallations::default())
             .await
             .context("list installations")?;
@@ -228,10 +231,29 @@ impl ExtensionFiles {
             let manifest =
                 crate::extension_routes::installed_manifest(state, &installation).await?;
             let files = manifest.and_then(|manifest| Files::deserialize(&manifest["files"]).ok());
-            claims.extend(files.map(|files| Claim {
+            let Some(files) = files else {
+                continue;
+            };
+            let mut branches = Vec::new();
+            if files.builds.is_some() {
+                let query = PlanQuery {
+                    installation_id: installation.installation_id.clone(),
+                };
+                let planned = handle
+                    .send(query)
+                    .await
+                    .context("an extension's settings")?;
+                if let Some(entry) = planned {
+                    branches = files.build_branches(
+                        &serde_json::from_str(&entry.spec.config).context("settings")?,
+                    );
+                }
+            }
+            claims.push(Claim {
                 installation,
                 files,
-            }));
+                branches,
+            });
         }
         let seen = Seen {
             private,
@@ -292,7 +314,9 @@ async fn find(
     };
     let seen = state.files.look(state, &repo).await?;
     // Somebody who may not know of the repository learns nothing of what it keeps either.
-    if let Some(headers) = reader {
+    if let Some(headers) = reader
+        && job(state, headers, (prefix, &repo)).is_none()
+    {
         let person = crate::git_proxy::git_person(state, headers, &repo, None).await?;
         if person.is_none() && seen.private {
             return Err(Failure::new(
@@ -306,6 +330,21 @@ async fn find(
         .iter()
         .find(|claim| claim.files.prefix == prefix);
     Ok(claim.map(|claim| (repo, claim.clone(), path.to_owned())))
+}
+
+/// The build a request is from: a job of `repo` that has a token of the forge for the address of the
+/// repository's files under `prefix`.
+fn job(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    (prefix, repo): (&str, &NodeInfo),
+) -> Option<JobIdentity> {
+    let signer = state.ci_job_signer.as_ref()?;
+    let token = crate::git_proxy::presented_secret(headers)?;
+    let origin = state.access.config.public_url.origin();
+    let audience = format!("{origin}/-/{prefix}/{}", repo.path);
+    let job = signer.job_of(&token, &audience)?;
+    (job.repository_id == repo.id).then_some(job)
 }
 
 /// The shortest start of `rest` that is a repository, and what follows it.
@@ -342,9 +381,9 @@ impl Visit<'_> {
                 self.put_object(route, digest, request).await
             }
             (&Method::PUT, Some(Address::Document(route, name))) => {
-                let person = self.writer(request.headers()).await?;
+                let writer = self.writer(request.headers()).await?;
                 let body = limited(request, route.max_bytes).await?;
-                self.put_document(route, name, (&body, &person)).await
+                self.put_document(route, name, (&body, writer)).await
             }
             _ => Err(Failure::new(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -354,7 +393,21 @@ impl Visit<'_> {
     }
 
     /// Who is storing a file, once they may.
-    async fn writer(&self, headers: &HeaderMap) -> Result<Principal, Failure> {
+    async fn writer(&self, headers: &HeaderMap) -> Result<Caller, Failure> {
+        if let Some(job) = job(self.state, headers, (&self.claim.files.prefix, self.repo)) {
+            let branch = job.ref_name.strip_prefix("refs/heads/");
+            if !branch.is_some_and(|branch| self.claim.branches.iter().any(|b| b == branch)) {
+                return Err(Failure::new(
+                    StatusCode::FORBIDDEN,
+                    "builds of this branch may not store files here",
+                ));
+            }
+            return Ok(Caller {
+                kind: CallerKind::Agent,
+                id: format!("job:{}", job.attempt_id),
+                on_behalf_of: None,
+            });
+        }
         let area = tartan_config::access::extension_area(&self.claim.installation.extension_id);
         let own: Vec<String> = self
             .claim
@@ -369,6 +422,7 @@ impl Visit<'_> {
             .collect();
         crate::git_proxy::git_person(self.state, headers, self.repo, Some(&allowed))
             .await?
+            .map(|person| person.caller())
             .ok_or_else(|| {
                 Failure::new(
                     StatusCode::UNAUTHORIZED,
@@ -480,7 +534,7 @@ impl Visit<'_> {
         &self,
         route: &DocumentRoute,
         name: &str,
-        (body, person): (&Bytes, &Principal),
+        (body, writer): (&Bytes, Caller),
     ) -> Result<Response, Failure> {
         let invalid = |message: &str| Failure::new(StatusCode::BAD_REQUEST, message);
         let document =
@@ -517,7 +571,7 @@ impl Visit<'_> {
             self.state,
             target,
             (&route.tool, args),
-            person,
+            writer,
         )
         .await?;
         let checked: Checked = match reply {

@@ -87,6 +87,11 @@ impl JobSigner {
         );
         self.source.job_token(job, audience.trim())
     }
+
+    /// The job a token names that this signer made for `audience`.
+    pub(crate) fn job_of(&self, token: &str, audience: &str) -> Option<JobIdentity> {
+        self.source.job_of(token, audience)
+    }
 }
 
 /// Public unauthenticated CI `self_issuer` discovery and JWKS routes.

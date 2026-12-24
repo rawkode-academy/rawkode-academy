@@ -11,6 +11,7 @@
 //!     "key": "public-key",
 //!     "fallback": "https://cache.nixos.org",
 //!     "allow": ["push"],
+//!     "builds": "push.branches",
 //!     "static": {"nix-cache-info": {"content_type": "text/plain", "body": "StoreDir: /nix/store\n"}},
 //!     "objects": [{"path": "nar/{sha256.nix32}.nar.zst", "unpack": "zstd",
 //!                  "content_type": "application/zstd", "max_bytes": 1000, "max_unpacked_bytes": 9000}],
@@ -53,6 +54,10 @@ pub struct Files {
     /// Permissions of the extension's own that allow storing files, besides pushing to Git.
     #[serde(default)]
     pub allow: Vec<String>,
+    /// The setting that lists the branches whose builds may store files, such as `push.branches`.
+    /// Without it no build may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builds: Option<String>,
     /// Fixed texts, by address.
     #[serde(default, rename = "static")]
     pub fixed: BTreeMap<String, FixedFile>,
@@ -185,6 +190,13 @@ impl Files {
         {
             return Err(format!("files.allow {name:?} is not in access"));
         }
+        if let Some(setting) = &self.builds
+            && !safe_path(&setting.replace('.', "/"))
+        {
+            return Err(format!(
+                "files.builds {setting:?} is not the name of a setting"
+            ));
+        }
         for path in self.key.iter().chain(self.fixed.keys()) {
             if path.contains(['{', '}']) || !safe_path(path) {
                 return Err(format!("files: {path:?} is not an address"));
@@ -233,6 +245,19 @@ impl Files {
             }
         }
         Ok(())
+    }
+}
+
+impl Files {
+    /// The branches whose builds may store files, by an installation's `settings`.
+    pub fn build_branches(&self, settings: &serde_json::Value) -> Vec<String> {
+        let Some(setting) = &self.builds else {
+            return Vec::new();
+        };
+        let listed = settings.pointer(&format!("/{}", setting.replace('.', "/")));
+        listed
+            .and_then(|listed| Vec::deserialize(listed).ok())
+            .unwrap_or_default()
     }
 }
 
@@ -425,6 +450,23 @@ mod tests {
     }
 
     #[test]
+    fn a_setting_lists_the_branches_whose_builds_store_files() {
+        let mut files = files();
+        let settings = json!({"push": {"branches": ["main", "next"]}});
+        assert!(files.build_branches(&settings).is_empty());
+        files.builds = Some("push.branches".into());
+        assert_eq!(check(&files), Ok(()));
+        assert_eq!(files.build_branches(&settings), ["main", "next"]);
+        for other in [
+            json!({}),
+            json!({"push": {"branches": "main"}}),
+            json!(null),
+        ] {
+            assert!(files.build_branches(&other).is_empty(), "{other}");
+        }
+    }
+
+    #[test]
     fn refuses_what_it_cannot_serve() {
         let refused = |change: &dyn Fn(&mut Files)| {
             let mut files = files();
@@ -434,6 +476,7 @@ mod tests {
         assert!(refused(&|f| f.prefix = "api".into()).contains("prefix"));
         assert!(refused(&|f| f.fallback = Some("http://a.example".into())).contains("fallback"));
         assert!(refused(&|f| f.allow = vec!["other".into()]).contains("allow"));
+        assert!(refused(&|f| f.builds = Some("push..branches".into())).contains("builds"));
         assert!(refused(&|f| f.key = Some("../key".into())).contains("address"));
         assert!(refused(&|f| f.objects[0].path = "nar/{name}.nar".into()).contains("sha256"));
         assert!(refused(&|f| f.objects[0].max_bytes = u64::MAX).contains("max_bytes"));

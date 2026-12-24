@@ -3,7 +3,7 @@
 	"id": "nix-cache.tartan.rawkode.academy",
 	"name": "Nix cache",
 	"description": "Keep the packages a repository builds, for Nix to fetch instead of building them again.",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
@@ -25,6 +25,7 @@
 		"allow": [
 			"push"
 		],
+		"builds": "push.branches",
 		"static": {
 			"nix-cache-info": {
 				"content_type": "text/x-nix-cache-info",
