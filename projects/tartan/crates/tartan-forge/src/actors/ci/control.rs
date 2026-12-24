@@ -193,6 +193,19 @@ impl Action for RenewCiSlot {
     const NAME: &'static str = "renewCiSlot";
 }
 
+/// Accounts for an already allocated machine pending destruction. This
+/// action can never authorize a runner, even when admissions are closed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RetainCleanupSlot {
+    pub(crate) slot: AcquireCiSlot,
+}
+
+impl Action for RetainCleanupSlot {
+    type Output = ();
+
+    const NAME: &'static str = "retainCleanupSlot";
+}
+
 /// Releases a held lease slot (idempotent).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReleaseCiSlot {
@@ -221,6 +234,7 @@ type CiControlActions = (
     SetCiAdmissions,
     AcquireCiSlot,
     RenewCiSlot,
+    RetainCleanupSlot,
     ReleaseCiSlot,
     ListCiSlots,
     ReadEvents,
@@ -664,6 +678,45 @@ impl Handler<RenewCiSlot> for CiControl {
                 Ok(updated.changes == 1)
             })
             .await
+        })
+        .await
+    }
+}
+
+impl Handler<RetainCleanupSlot> for CiControl {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RetainCleanupSlot) -> Result<()> {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "ci_control", RetainCleanupSlot::NAME, async move {
+            let slot = action.slot;
+            let now = now_ms();
+            let expires = now.saturating_add(slot.lease_ttl_ms.max(1_000));
+            // Restore a pruned lease even if a new build already took that
+            // place. Never evict another holder or change its fence.
+            let result = ctx
+                .sql()
+                .execute(
+                    "INSERT INTO ci_lease_slots
+                 (lease_token, repo_id, run_id, attempt_id, acquired_at_ms, expires_at_ms, pool)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(lease_token) DO UPDATE SET expires_at_ms = excluded.expires_at_ms
+                 WHERE ci_lease_slots.repo_id = excluded.repo_id
+                   AND ci_lease_slots.run_id = excluded.run_id
+                   AND ci_lease_slots.attempt_id = excluded.attempt_id",
+                    Some(vec![
+                        param_text(slot.lease_token),
+                        param_text(slot.repo_id),
+                        param_text(slot.run_id),
+                        param_text(slot.attempt_id),
+                        param_integer(now),
+                        param_integer(expires),
+                        param_optional_text(slot.pool),
+                    ]),
+                )
+                .await?;
+            if result.changes != 1 {
+                bail!("cleanup reservation did not match the held lease");
+            }
+            Ok(())
         })
         .await
     }

@@ -404,7 +404,7 @@ async fn m1_ci_ledger_end_to_end() {
     test_image_lane_quarantine_and_promotion(&env).await;
     check_automatic_reconcile(&env).await;
     test_jobs_get_a_signed_identity(&env).await;
-    test_security_and_failover_hardening(&env).await;
+    test_security_and_failover_hardening(&env, &mut actors).await;
     // Filling 256 MiB takes three minutes: `TARTAN_TEST_FULL_LEDGER=1` runs it.
     if std::env::var_os("TARTAN_TEST_FULL_LEDGER").is_some() {
         test_a_full_ledger_makes_room_for_itself(&env, &mut actors).await;
@@ -2290,7 +2290,7 @@ async fn test_jobs_get_a_signed_identity(env: &CiTestEnv) {
     env.reconcile(&env.repo_id, false).await;
 }
 
-async fn test_security_and_failover_hardening(env: &CiTestEnv) {
+async fn test_security_and_failover_hardening(env: &CiTestEnv, actors: &mut common::Actors) {
     let ledger = ci_ledger_handle(&env.client, &env.repo_id, None).expect("ledger");
     // Use fresh SHAs not bound in `scripts_by_head_sha` by earlier tests.
     let sha_sec = "1111111111111111111111111111111111111111";
@@ -2415,7 +2415,25 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv) {
         panic!("expected Created for reap-retry");
     };
     env.reconcile(&env.repo_id, false).await; // queued -> running
-    env.fake.fail_next_reaps(1);
+    assert_eq!(
+        env.set_admissions(&env.owner_token, true, false, Some(1))
+            .await
+            .status(),
+        200
+    );
+    // Keep the backend unavailable across scheduled ticks and an actor restart.
+    env.fake.fail_next_reaps(1000);
+    tartan_forge::faults::arm(&env.repo_id, "ci_pending_reap_write");
+    let failed = ledger
+        .send(ReconcileCi {
+            sync_repo_events: false,
+        })
+        .await;
+    assert!(
+        failed.is_err(),
+        "failed cleanup insert must abort the transition"
+    );
+    assert!(!tartan_forge::faults::armed().contains(&env.repo_id));
     env.reconcile(&env.repo_id, false).await; // running -> passed, reap fails!
 
     let reap_done: CiRunDetail = env
@@ -2440,15 +2458,92 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv) {
         "slot must stay held while reap is pending"
     );
 
-    // Next reconcile retries the pending reap, succeeds, and releases the slot!
+    let control = ci_control_handle(&env.client).expect("control");
+    let slots = async || {
+        control
+            .send(GetCiAdmissions {})
+            .await
+            .expect("status")
+            .active_slots
+    };
+    let id = env.fake.active_instances()[0].instance_id.clone();
+    for step in 0..3 {
+        env.clock.advance(Duration::from_secs(110));
+        if step == 1 {
+            let mut registry = Registry::new();
+            register_actors(&mut registry);
+            actors.restart(registry).await;
+        }
+        env.reconcile(&env.repo_id, false).await;
+        assert_eq!(slots().await, 1);
+    }
+    assert_eq!(env.fake.active_instances().len(), 1);
+    let other = control
+        .send(AcquireCiSlot {
+            repo_id: env.repo_id.clone(),
+            run_id: "other_run".into(),
+            attempt_id: "other_attempt".into(),
+            lease_token: "other_lease".into(),
+            lease_ttl_ms: 300_000,
+            pool: None,
+        })
+        .await
+        .expect("competing acquisition");
+    assert!(matches!(other, SlotAcquireResult::CapacityFull { .. }));
+
+    // A truly abandoned lease is still pruned. Resuming the ledger must
+    // account for the outstanding machine even with admissions disabled.
+    env.clock.advance(Duration::from_secs(310));
+    assert_eq!(slots().await, 0);
+    assert_eq!(
+        env.set_admissions(&env.owner_token, false, false, None)
+            .await
+            .status(),
+        200
+    );
+    env.reconcile(&env.repo_id, false).await;
+    assert_eq!(slots().await, 1);
+
+    // Simulate the orphan sweep winning the destruction race.
+    env.fake.fail_next_reaps(0);
+    tartan_forge::ci::RunnerBackend::reap(env.fake.as_ref(), &id)
+        .await
+        .expect("sweeper");
+    env.reconcile(&env.repo_id, false).await;
     env.reconcile(&env.repo_id, false).await;
     assert!(env.fake.active_instances().is_empty());
-    let ctrl_released = ci_control_handle(&env.client)
-        .expect("ctrl")
-        .send(tartan_forge::GetCiAdmissions {})
+    assert_eq!(slots().await, 0);
+    assert_eq!(
+        env.fake
+            .reaped_instances()
+            .iter()
+            .filter(|i| **i == id)
+            .count(),
+        1
+    );
+    let events = ledger
+        .send(tartan_forge::ReadRecentEvents {
+            before: None,
+            limit: 100,
+        })
         .await
-        .expect("status");
-    assert_eq!(ctrl_released.active_slots, 0);
+        .expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(
+                |e| e.kind == "ci.attempt.completed" && e.data["run_id"] == reap_detail.run.run_id
+            )
+            .count(),
+        1,
+        "one committed outcome"
+    );
+    assert_eq!(
+        env.set_admissions(&env.owner_token, true, false, Some(2))
+            .await
+            .status(),
+        200
+    );
 
     // 4. A ledger that stalls past its lease keeps the slot while no other attempt has taken
     //    it; a lease another attempt displaced (`RenewCiSlot -> false`) must cancel/abort the

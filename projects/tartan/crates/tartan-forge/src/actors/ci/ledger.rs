@@ -2613,18 +2613,17 @@ impl CiLedger {
         let attempts = self.load_attempts_by_state(ctx, "cancelling").await?;
         let mut count = 0_u32;
 
-        for attempt in attempts {
+        for mut attempt in attempts {
             count += 1;
-            let instance_id = match &attempt.instance_id {
-                Some(id) => Some(id.clone()),
-                None => backend
+            // Cancellation can race recording the instance. A failed lookup
+            // is inconclusive and must leave the attempt eligible for retry.
+            if attempt.instance_id.is_none() {
+                attempt.instance_id = backend
                     .find_by_attempt(&attempt.attempt_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|h| h.instance_id),
-            };
-            if let Some(id) = &instance_id
+                    .await?
+                    .map(|handle| handle.instance_id);
+            }
+            if let Some(id) = &attempt.instance_id
                 && let Err(error) = backend.cancel(id).await
             {
                 tracing::warn!(
@@ -2650,13 +2649,7 @@ impl CiLedger {
                 None,
             )
             .await?;
-            self.reap_and_release(
-                ctx,
-                instance_id.as_deref(),
-                &attempt.attempt_id,
-                &attempt.lease_token,
-            )
-            .await;
+            self.finish_cleanup(ctx, &attempt).await?;
         }
 
         Ok(count)
@@ -2713,13 +2706,7 @@ impl CiLedger {
                     None,
                 )
                 .await?;
-                self.reap_and_release(
-                    ctx,
-                    Some(instance_id),
-                    &attempt.attempt_id,
-                    &attempt.lease_token,
-                )
-                .await;
+                self.finish_cleanup(ctx, &attempt).await?;
                 completed += 1;
                 continue;
             }
@@ -2768,13 +2755,7 @@ impl CiLedger {
                             None,
                         )
                         .await?;
-                        self.reap_and_release(
-                            ctx,
-                            Some(instance_id),
-                            &attempt.attempt_id,
-                            &attempt.lease_token,
-                        )
-                        .await;
+                        self.finish_cleanup(ctx, &attempt).await?;
                         completed += 1;
                         continue;
                     }
@@ -2801,13 +2782,7 @@ impl CiLedger {
                                 None,
                             )
                             .await?;
-                            self.reap_and_release(
-                                ctx,
-                                Some(instance_id),
-                                &attempt.attempt_id,
-                                &attempt.lease_token,
-                            )
-                            .await;
+                            self.finish_cleanup(ctx, &attempt).await?;
                             completed += 1;
                             continue;
                         }
@@ -2833,13 +2808,7 @@ impl CiLedger {
                         )
                         .await?;
                         backend.ack_result(instance_id).await;
-                        self.reap_and_release(
-                            ctx,
-                            Some(instance_id),
-                            &attempt.attempt_id,
-                            &attempt.lease_token,
-                        )
-                        .await;
+                        self.finish_cleanup(ctx, &attempt).await?;
                         completed += 1;
                     }
                     InstancePhase::Exited {
@@ -2906,13 +2875,7 @@ impl CiLedger {
                         )
                         .await?;
                         backend.ack_result(instance_id).await;
-                        self.reap_and_release(
-                            ctx,
-                            Some(instance_id),
-                            &attempt.attempt_id,
-                            &attempt.lease_token,
-                        )
-                        .await;
+                        self.finish_cleanup(ctx, &attempt).await?;
                         completed += 1;
                     }
                 },
@@ -2930,13 +2893,7 @@ impl CiLedger {
                     )
                     .await?;
                     backend.ack_result(instance_id).await;
-                    self.reap_and_release(
-                        ctx,
-                        Some(instance_id),
-                        &attempt.attempt_id,
-                        &attempt.lease_token,
-                    )
-                    .await;
+                    self.finish_cleanup(ctx, &attempt).await?;
                     completed += 1;
                 }
                 Err(error) => {
@@ -3842,6 +3799,8 @@ impl CiLedger {
         let failure_reason = outcome.failure_reason().map(str::to_owned);
         let diagnostics_cloned = diagnostics.cloned();
 
+        #[cfg(any(test, feature = "test-utils"))]
+        let fault_ctx = ctx.clone();
         let (attempt_updated, check_was_updated) =
             crate::sql::run_tx(ctx.sql(), "commit_attempt_outcome", move |tx| async move {
                 let now = now_ms();
@@ -3871,6 +3830,24 @@ impl CiLedger {
                         .await?;
                     if updated_attempt.changes != 1 {
                         return Ok((false, false));
+                    }
+
+                    // A failed insert must roll back the terminal state and
+                    // events. Only acknowledge the runner after this commit.
+                    if let Some(instance_id) = &attempt.instance_id {
+                        #[cfg(any(test, feature = "test-utils"))]
+                        crate::faults::reach(&fault_ctx, &repo_id, "ci_pending_reap_write")?;
+                        tx.execute(
+                            "INSERT INTO ci_pending_reaps
+                             (instance_id, attempt_id, lease_token, created_at_ms)
+                             VALUES (?, ?, ?, ?)",
+                            Some(vec![
+                                param_text(instance_id.as_str()),
+                                param_text(attempt.attempt_id.as_str()),
+                                param_text(attempt.lease_token.as_str()),
+                                param_integer(now),
+                            ]),
+                        ).await?;
                     }
 
                     // Update ci_runs only when this attempt is still the latest attempt.
@@ -4098,78 +4075,99 @@ impl CiLedger {
         Ok(())
     }
 
-    /// Attempts to reap `instance_id` and releases the concurrency slot ONLY once the instance is
-    /// confirmed destroyed (or `NotFound`). On reap error, persists a durable `ci_pending_reaps`
-    /// record and retains the concurrency slot until a subsequent reconcile reaps the instance.
+    async fn finish_cleanup(&self, ctx: &Ctx<Self>, attempt: &ActiveAttemptRow) -> Result<()> {
+        if let Some(instance) = &attempt.instance_id {
+            self.reap_and_release(
+                ctx,
+                instance,
+                &attempt.run_id,
+                &attempt.attempt_id,
+                &attempt.lease_token,
+            )
+            .await
+        } else {
+            self.release_slot(ctx, &attempt.lease_token).await;
+            Ok(())
+        }
+    }
+
+    /// Every caller has a durable cleanup row. Keep it until the backend
+    /// confirms absence and the control actor acknowledges release.
     async fn reap_and_release(
         &self,
         ctx: &Ctx<Self>,
-        instance_id: Option<&str>,
+        instance_id: &str,
+        run_id: &str,
         attempt_id: &str,
         lease_token: &str,
-    ) {
-        let Some(instance_id) = instance_id else {
-            self.release_slot(ctx, lease_token).await;
-            return;
-        };
-        let Ok(svc) = services() else {
-            return;
-        };
-        match svc.ci_runner.reap(instance_id).await {
+    ) -> Result<()> {
+        let control = ci_control_handle(&ctx.client()?)?;
+        match services()?.ci_runner.reap(instance_id).await {
             Ok(()) | Err(BackendError::NotFound(_)) => {
-                let _ = ctx
-                    .sql()
+                control
+                    .send(ReleaseCiSlot {
+                        lease_token: lease_token.to_owned(),
+                    })
+                    .await?;
+                ctx.sql()
                     .execute(
-                        "DELETE FROM ci_pending_reaps WHERE instance_id = ?",
-                        Some(vec![param_text(instance_id)]),
+                        "DELETE FROM ci_pending_reaps WHERE instance_id = ? AND lease_token = ?",
+                        Some(vec![param_text(instance_id), param_text(lease_token)]),
                     )
-                    .await;
-                self.release_slot(ctx, lease_token).await;
+                    .await?;
             }
             Err(error) => {
                 tracing::warn!(
-                    repo_id = %self.repo_id,
-                    attempt_id = %attempt_id,
-                    instance_id = %instance_id,
-                    %error,
-                    "backend.reap failed; deferring slot release and queueing retry"
+                    repo_id = %self.repo_id, %attempt_id, %instance_id, %error,
+                    "runner destruction unconfirmed, retaining capacity"
                 );
-                let _ = ctx
-                    .sql()
-                    .execute(
-                        "INSERT INTO ci_pending_reaps
-                         (instance_id, attempt_id, lease_token, created_at_ms, last_error)
-                         VALUES (?, ?, ?, ?, ?)
-                         ON CONFLICT (instance_id) DO UPDATE SET
-                             last_error = excluded.last_error",
-                        Some(vec![
-                            param_text(instance_id),
-                            param_text(attempt_id),
-                            param_text(lease_token),
-                            param_integer(now_ms()),
-                            param_optional_text(Some(error.to_string())),
-                        ]),
-                    )
-                    .await;
+                control
+                    .send(super::control::RetainCleanupSlot {
+                        slot: AcquireCiSlot {
+                            repo_id: self.repo_id.clone(),
+                            run_id: run_id.to_owned(),
+                            attempt_id: attempt_id.to_owned(),
+                            lease_token: lease_token.to_owned(),
+                            lease_ttl_ms: LEASE_TTL_MS,
+                            pool: self.pool(ctx),
+                        },
+                    })
+                    .await?;
+                ctx.sql().execute(
+                    "UPDATE ci_pending_reaps SET last_error = ? WHERE instance_id = ? AND lease_token = ?",
+                    Some(vec![param_text(error.to_string()), param_text(instance_id), param_text(lease_token)]),
+                ).await?;
             }
         }
+        Ok(())
     }
 
     async fn reconcile_pending_reaps(&self, ctx: &Ctx<Self>) -> Result<()> {
         let rows = ctx
             .sql()
             .query(
-                "SELECT instance_id, attempt_id, lease_token FROM ci_pending_reaps
-                 ORDER BY created_at_ms ASC",
+                "SELECT p.instance_id, p.attempt_id, p.lease_token, a.run_id
+             FROM ci_pending_reaps p JOIN ci_attempts a ON a.attempt_id = p.attempt_id
+             ORDER BY p.created_at_ms ASC",
                 None,
             )
             .await?;
+        let mut failure = None;
         for row in &rows.rows {
-            let instance_id = text(row, 0)?;
-            let attempt_id = text(row, 1)?;
-            let lease_token = text(row, 2)?;
-            self.reap_and_release(ctx, Some(&instance_id), &attempt_id, &lease_token)
-                .await;
+            let instance = text(row, 0)?;
+            let attempt = text(row, 1)?;
+            let token = text(row, 2)?;
+            let run = text(row, 3)?;
+            if let Err(error) = self
+                .reap_and_release(ctx, &instance, &run, &attempt, &token)
+                .await
+            {
+                tracing::warn!(repo_id = %self.repo_id, %instance, %error, "cleanup will retry");
+                failure = Some(error);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
         }
         Ok(())
     }
