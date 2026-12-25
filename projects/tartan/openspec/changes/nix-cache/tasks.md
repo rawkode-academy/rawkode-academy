@@ -13,8 +13,9 @@
 
 ## 3. Signing in a deployment
 
-- [ ] 3.1 Test that the key service signs 16 KB messages with Ed25519
-- [ ] 3.2 `Signer` on it, with the forge's service account, and its block in `forge.cue`
+- [x] 3.1a Exercise the KMS protocol and verify 16 KiB and 64 KiB Ed25519 signatures against a local service
+- [ ] 3.1b Run `kms_probe` against a provisioned Google Cloud KMS test key and verify a 16 KiB message
+- [x] 3.2 `Signer` on it, with the forge's service account, and its block in `forge.cue`
 
 ## 4. Use
 

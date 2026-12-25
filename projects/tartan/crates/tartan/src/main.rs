@@ -172,8 +172,18 @@ async fn run(tasks: &mut supervisor::Background) -> Result<()> {
     tracing::info!(backend = secrets.kind(), "secrets backend");
     let mut files =
         tartan::extension_files::ExtensionFiles::new(store.clone()).with_links(links, STORE_PREFIX);
-    if !non_dev {
-        // A deployed forge holds no signing keys, so there it takes a key service to sign.
+    if let Some(config) = &deployment.file_signing {
+        let identity = token_source_from_config(
+            &config.identity,
+            &|name| std::env::var(name).ok(),
+            Arc::new(SystemClock),
+        )
+        .context("the file signing workload identity")?;
+        files = files.with_signer(Arc::new(tartan::extension_files::KmsSigner::new(
+            config, identity,
+        )?));
+    } else if !non_dev {
+        // Local signing is available only when a development forge has no configured signer.
         files = files.with_signer(Arc::new(tartan::extension_files::LocalSigner::new(
             store.clone(),
             secrets.clone(),

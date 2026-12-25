@@ -8,7 +8,6 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -20,13 +19,11 @@ use tartan_forge::oidc_source::OidcTokenSource;
 use tartan_telemetry::HttpCall;
 use zeroize::Zeroizing;
 
-use super::cache::CredentialCache;
+use super::google::{GoogleSession, json_or_error, string_field};
 use super::names::escape_restricted;
-use super::{SecretStore, check_name, http_client};
+use super::{SecretStore, check_name};
+use tartan_config::secret_backends::GoogleFederation;
 
-const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
-/// How long an impersonated service account token lasts.
-const IMPERSONATION_SECS: u64 = 3600;
 /// The largest value Secret Manager stores.
 const MAX_VALUE_BYTES: usize = 65_536;
 
@@ -78,16 +75,14 @@ pub fn default_audience(workload_identity_provider: &str) -> String {
 /// Secrets in Google Cloud Secret Manager.
 pub struct GcpSecretManager {
     options: GcpSecretManagerOptions,
-    identity: Arc<dyn OidcTokenSource>,
-    http: reqwest::Client,
-    token: CredentialCache<String>,
+    session: GoogleSession,
 }
 
 impl fmt::Debug for GcpSecretManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GcpSecretManager")
             .field("options", &self.options)
-            .field("identity", &self.identity.kind())
+            .field("identity", &self.session.identity_kind())
             .finish_non_exhaustive()
     }
 }
@@ -98,85 +93,31 @@ impl GcpSecretManager {
         options: GcpSecretManagerOptions,
         identity: Arc<dyn OidcTokenSource>,
     ) -> Result<Self> {
-        Ok(Self {
-            options,
+        let session = GoogleSession::new(
+            GoogleFederation {
+                workload_identity_provider: options.workload_identity_provider.clone(),
+                service_account: options.service_account.clone(),
+                audience: options.audience.clone(),
+            },
             identity,
-            http: http_client()?,
-            token: CredentialCache::new(),
-        })
-    }
-
-    async fn access_token(&self) -> Result<String> {
-        self.token
-            .get(|| async {
-                let jwt = self
-                    .identity
-                    .fetch_token(&self.options.audience)
-                    .await
-                    .context("fetch the OIDC token for Google STS")?;
-                let request = self
-                    .http
-                    .post(format!("{}/v1/token", self.options.endpoints.sts))
-                    .json(&json!({
-                        "grantType": "urn:ietf:params:oauth:grant-type:token-exchange",
-                        "audience": self.options.workload_identity_provider,
-                        "scope": CLOUD_PLATFORM_SCOPE,
-                        "requestedTokenType": "urn:ietf:params:oauth:token-type:access_token",
-                        "subjectTokenType": "urn:ietf:params:oauth:token-type:jwt",
-                        "subjectToken": jwt.token,
-                    }))
-                    .send();
-                let response = HttpCall::post("google-sts")
-                    .send(request, |response| response.status().as_u16())
-                    .await
-                    .context("call Google STS token exchange")?;
-                let federated = json_or_error(response, "Google STS token exchange").await?;
-                let access_token = string_field(&federated, "access_token")?;
-                let lifetime = federated
-                    .get("expires_in")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(IMPERSONATION_SECS);
-
-                let Some(account) = &self.options.service_account else {
-                    return Ok((access_token, Duration::from_secs(lifetime)));
-                };
-                let request = self
-                    .http
-                    .post(format!(
-                        "{}/v1/projects/-/serviceAccounts/{account}:generateAccessToken",
-                        self.options.endpoints.iam_credentials
-                    ))
-                    .bearer_auth(&access_token)
-                    .json(&json!({
-                        "scope": [CLOUD_PLATFORM_SCOPE],
-                        "lifetime": format!("{IMPERSONATION_SECS}s"),
-                    }))
-                    .send();
-                let response = HttpCall::post("google-iam")
-                    .send(request, |response| response.status().as_u16())
-                    .await
-                    .context("call Google IAM generateAccessToken")?;
-                let impersonated = json_or_error(
-                    response,
-                    &format!("Google IAM generateAccessToken for {account}"),
-                )
-                .await?;
-                Ok((
-                    string_field(&impersonated, "accessToken")?,
-                    Duration::from_secs(IMPERSONATION_SECS),
-                ))
-            })
-            .await
+            options.endpoints.sts.clone(),
+            options.endpoints.iam_credentials.clone(),
+        )?;
+        Ok(Self { options, session })
     }
 
     /// Calls Secret Manager. Returns `None` for a 404.
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Option<Value>> {
-        let token = self.access_token().await?;
+        let token = self.session.access_token().await?;
         let url = format!(
             "{}/v1/projects/{}/{path}",
             self.options.endpoints.secret_manager, self.options.project
         );
-        let mut request = self.http.request(method.clone(), &url).bearer_auth(token);
+        let mut request = self
+            .session
+            .http
+            .request(method.clone(), &url)
+            .bearer_auth(token);
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -303,8 +244,9 @@ impl SecretStore for GcpSecretManager {
 
 impl GcpSecretManager {
     async fn create_secret(&self, id: &str) -> Result<()> {
-        let token = self.access_token().await?;
+        let token = self.session.access_token().await?;
         let request = self
+            .session
             .http
             .post(format!(
                 "{}/v1/projects/{}/secrets?secretId={id}",
@@ -331,29 +273,4 @@ impl GcpSecretManager {
         .await?;
         Ok(())
     }
-}
-
-/// The JSON body of a successful response, or an error with Google's message.
-async fn json_or_error(response: reqwest::Response, what: &str) -> Result<Value> {
-    let status = response.status();
-    let text = response.text().await?;
-    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    if status.is_success() {
-        return Ok(value);
-    }
-    let message = value
-        .pointer("/error/message")
-        .or_else(|| value.get("error_description"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| text.trim().to_owned());
-    bail!("{what} returned {status}: {message}")
-}
-
-fn string_field(value: &Value, field: &str) -> Result<String> {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| anyhow!("Google response has no {field}"))
 }

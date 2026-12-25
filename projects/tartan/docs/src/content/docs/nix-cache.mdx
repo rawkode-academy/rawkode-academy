@@ -19,6 +19,52 @@ The cache is then at `https://<forge>/-/nix/<repository>`, and its public key at
 
 It cannot be installed on a [project](/projects/).
 
+## Configure a signing key
+
+An operator provisions one asymmetric signing key per installation in Google Cloud KMS.
+Choose `EC_SIGN_ED25519` with software protection. Give the gateway's workload identity
+permission to view that key's public key and use it to sign. The gateway needs neither
+a service account key file nor permission to create keys.
+
+Read the Nix cache extension's `installation_id` from
+`GET /-/api/tree/<repository>/-/extensions`. In the deployment's `forge.cue`, bind
+that ID to a stable name and the full key **version**. Replace the sample values,
+including the provider, token path, installation ID and resource name.
+
+```cue
+file_signing: {
+    kind: "gcp-kms"
+    identity: {kind: "file", path: "/var/run/tartan/google-token"}
+    workload_identity_provider: "//iam.googleapis.com/projects/12345/locations/global/workloadIdentityPools/tartan/providers/forge"
+    installations: "01m9grwzpabn2ftstev9z0j6w4": {
+        name: "code.example.com/acme/web-1"
+        version: "projects/example/locations/global/keyRings/forge/cryptoKeys/acme-web/cryptoKeyVersions/1"
+    }
+}
+```
+
+Mount a workload identity token with the provider's HTTPS audience. Set `audience`
+if the provider expects a different one. For impersonation, set `service_account`
+to the target account email and grant the federated principal access to it.
+
+Before rollout, run the following from `projects/tartan` with a separate test key
+and a test deployment. This makes one signing request and verifies a fixed 16 KiB
+message locally. It changes no keys and publishes no packages.
+
+```sh
+cargo run --locked -p tartan --example kms_probe -- path/to/test/forge.cue 01m9grwzpabn2ftstev9z0j6w4
+```
+
+Restart the gateway after configuration changes and check `/public-key` before
+trusting it. Keep the same name and version across a repository move. A rotation
+needs a new name and a client trust update. Keep the previous public key trusted
+for packages already signed. An unlisted installation cannot use another installation's
+key. A configured signer never falls back to a development key.
+
+The forge sends the exact fingerprint to [Cloud KMS](https://cloud.google.com/kms/docs/reference/rest/v1/projects.locations.keyRings.cryptoKeys.cryptoKeyVersions/asymmetricSign).
+It refuses messages over 64 KiB and checks the returned resource, checksums and
+signature before saving the package description.
+
 ## Fetch from it
 
 Add the cache and the key to `nix.conf`:

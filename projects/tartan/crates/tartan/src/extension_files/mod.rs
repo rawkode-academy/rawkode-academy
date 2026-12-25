@@ -10,6 +10,7 @@
 //! at an address stays.
 
 mod intake;
+mod kms;
 mod signing;
 
 use std::collections::HashMap;
@@ -34,6 +35,7 @@ use tartan_forge::{
 use tokio::sync::Semaphore;
 
 use self::intake::{Facts, Target};
+pub use self::kms::KmsSigner;
 pub use self::signing::{KeyOwner, LocalSigner, PublicKey, Signature, Signer};
 use crate::ApiError;
 use crate::gateway::GatewayState;

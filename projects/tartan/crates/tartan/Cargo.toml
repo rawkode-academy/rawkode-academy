@@ -17,6 +17,8 @@ anyhow.workspace = true
 thiserror.workspace = true
 axum.workspace = true
 base64.workspace = true
+crc-fast = "1.10.0"
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["pem", "std"] }
 # Jetstream's WebSocket stream is split into a sink and a stream (design D10).
 futures-util.workspace = true
 getrandom.workspace = true

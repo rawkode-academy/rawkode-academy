@@ -34,6 +34,7 @@ mod cache;
 #[cfg(test)]
 mod cloud_tests;
 pub mod gcp;
+pub(crate) mod google;
 pub mod infisical;
 mod names;
 pub mod sigv4;

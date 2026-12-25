@@ -191,32 +191,13 @@ fn parse_cloud_backend(
         }
         "gcp" => {
             let project = token(fields, prefix, "project")?;
-            let workload_identity_provider = token(fields, prefix, "workload_identity_provider")?;
-            if !workload_identity_provider.starts_with("//iam.googleapis.com/projects/")
-                || !workload_identity_provider.contains("/workloadIdentityPools/")
-                || !workload_identity_provider.contains("/providers/")
-            {
-                return invalid(format!(
-                    "{prefix}.workload_identity_provider {workload_identity_provider:?} is not \
-                     //iam.googleapis.com/projects/<number>/locations/global/\
-                     workloadIdentityPools/<pool>/providers/<provider>"
-                ));
-            }
-            let service_account = optional_token(fields, prefix, "service_account")?;
-            if let Some(account) = &service_account
-                && !account.contains('@')
-            {
-                return invalid(format!(
-                    "{prefix}.service_account {account:?} is not a service account email"
-                ));
-            }
+            let google = parse_google_federation(prefix, fields)?;
             let name_prefix = name_prefix(fields, prefix, DEFAULT_GCP_PREFIX)?;
             CloudSecretBackend::Gcp(GcpSecretsConfig {
                 project,
-                audience: optional_token(fields, prefix, "audience")?
-                    .unwrap_or_else(|| format!("https:{workload_identity_provider}")),
-                workload_identity_provider,
-                service_account,
+                audience: google.audience,
+                workload_identity_provider: google.workload_identity_provider,
+                service_account: google.service_account,
                 prefix: name_prefix,
                 identity,
             })
@@ -251,6 +232,48 @@ fn parse_cloud_backend(
         ));
     }
     Ok(Some(backend))
+}
+
+/// Workload identity federation parameters shared by Secret Manager and Cloud KMS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoogleFederation {
+    /// Full provider resource starting with //iam.googleapis.com/projects/.
+    pub workload_identity_provider: String,
+    /// Service account to impersonate if the federated principal has no direct access.
+    pub service_account: Option<String>,
+    /// Audience of the subject token.
+    pub audience: String,
+}
+
+pub(crate) fn parse_google_federation(
+    prefix: &str,
+    fields: &mut Map<String, Value>,
+) -> Result<GoogleFederation, DeploymentError> {
+    let workload_identity_provider = token(fields, prefix, "workload_identity_provider")?;
+    if !workload_identity_provider.starts_with("//iam.googleapis.com/projects/")
+        || !workload_identity_provider.contains("/workloadIdentityPools/")
+        || !workload_identity_provider.contains("/providers/")
+    {
+        return invalid(format!(
+            "{prefix}.workload_identity_provider {workload_identity_provider:?} is not \
+             //iam.googleapis.com/projects/<number>/locations/global/\
+             workloadIdentityPools/<pool>/providers/<provider>"
+        ));
+    }
+    let service_account = optional_token(fields, prefix, "service_account")?;
+    if let Some(account) = &service_account
+        && !account.contains('@')
+    {
+        return invalid(format!(
+            "{prefix}.service_account {account:?} is not a service account email"
+        ));
+    }
+    Ok(GoogleFederation {
+        audience: optional_token(fields, prefix, "audience")?
+            .unwrap_or_else(|| format!("https:{workload_identity_provider}")),
+        workload_identity_provider,
+        service_account,
+    })
 }
 
 fn invalid<T>(message: String) -> Result<T, DeploymentError> {

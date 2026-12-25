@@ -41,6 +41,7 @@ pub mod access;
 mod ci_deployment;
 pub mod deployment;
 pub mod did;
+pub mod file_signing;
 mod files;
 pub mod identity_ref;
 pub mod inputs;
