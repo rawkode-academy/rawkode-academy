@@ -21,6 +21,7 @@ mod oauth;
 mod paths;
 mod pds;
 mod queue;
+mod release;
 mod setup;
 mod sign;
 mod signcmd;
@@ -128,6 +129,7 @@ async fn run(args: Vec<String>) -> i32 {
         },
         Command::AllowMain(args) => git_sign_in::allow_main(&ctx, args).await,
         Command::Git(git) => signcmd::run_git(&ctx, git).await,
+        Command::Release(args) => release::run(&ctx, args).await,
         Command::Signature(signature) => signcmd::run_signature(&ctx, signature).await,
         Command::Admin(_) => Ok(0),
     };

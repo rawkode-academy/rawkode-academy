@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use wasmtime::StoreLimits;
 
-use crate::bindings::{builds, calls, effects, git, host, kv, sql, types};
+use crate::bindings::{builds, calls, effects, git, host, kv, sql, statements, types};
 use crate::{BuildAccess, GitAccess, SqlBackend, SqlRows, SqlValue, ToolCaller, check_statement};
 
 /// Whether a call may change the installation's data.
@@ -147,6 +147,7 @@ pub(crate) struct HostState {
     pub(crate) git: Option<Arc<dyn GitAccess>>,
     /// Lists and starts pipelines; `None` where that is not offered.
     pub(crate) builds: Option<Arc<dyn BuildAccess>>,
+    pub(crate) statements: Option<Arc<dyn crate::StatementVerifier>>,
     kv_ready: bool,
     /// Whether the call asked about commits the repository doesn't have.
     pub(crate) missing_commits: bool,
@@ -174,6 +175,7 @@ impl HostState {
             caller,
             git,
             builds: None,
+            statements: None,
             kv_ready: false,
             missing_commits: false,
         }
@@ -846,6 +848,35 @@ impl HostState {
         self.effects_bytes += size;
         self.effects.push(effect);
         Ok(())
+    }
+}
+
+impl statements::Host for HostState {
+    async fn verify(
+        &mut self,
+        namespace: String,
+        payload: Vec<u8>,
+        signatures: Vec<String>,
+    ) -> wasmtime::Result<Result<Vec<statements::Signer>, types::Error>> {
+        // One bounded batch per invocation. A loop inside a guest cannot start
+        // unbounded outbound work or stall all other users of this installation.
+        let Some(verifier) = self
+            .statements
+            .take()
+            .filter(|_| self.kind == CallKind::ReadWrite)
+        else {
+            return Ok(Err(types::Error::Denied("statements.verify".into())));
+        };
+        if payload.is_empty()
+            || payload.len() > 128 * 1024
+            || !(1..=8).contains(&signatures.len())
+            || signatures.iter().any(|s| s.len() > 1024)
+        {
+            return Ok(Err(types::Error::Invalid(
+                "expected 1–8 signatures on at most 128 KiB".into(),
+            )));
+        }
+        Ok(verifier.verify(&namespace, &payload, &signatures).await)
     }
 }
 

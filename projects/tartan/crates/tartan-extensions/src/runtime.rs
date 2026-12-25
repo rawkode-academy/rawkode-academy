@@ -194,6 +194,8 @@ pub struct CallEnvironment {
     pub git: Option<Arc<dyn crate::GitAccess>>,
     /// Serves the `builds` import; without one, it is refused.
     pub builds: Option<Arc<dyn crate::BuildAccess>>,
+    /// Only supplied for an explicitly permitted write operation.
+    pub statements: Option<Arc<dyn crate::StatementVerifier>>,
 }
 
 impl ExtensionRuntime {
@@ -549,6 +551,7 @@ impl ExtensionComponent {
         );
         state.installation = env.installation;
         state.builds = env.builds;
+        state.statements = env.statements;
         let mut store = Store::new(self.pre.engine(), state);
         store.limiter(|state| &mut state.limits);
         store.set_fuel(clamped.fuel)?;

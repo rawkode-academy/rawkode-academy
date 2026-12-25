@@ -10,6 +10,7 @@
 pub mod block;
 pub mod git;
 pub mod record;
+pub mod statement;
 pub mod tid;
 
 /// The NSID of the signature record.

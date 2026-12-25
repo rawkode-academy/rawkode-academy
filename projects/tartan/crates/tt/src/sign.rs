@@ -148,6 +148,25 @@ pub struct Signed {
 /// Signs `payload` as the account `key` chooses.
 #[tracing::instrument(skip(ctx, payload), fields(payload_bytes = payload.len()))]
 pub async fn sign(ctx: &Ctx, key: &str, payload: &[u8]) -> Result<Signed> {
+    submit(ctx, key, payload, Purpose::Git).await
+}
+
+/// A release signature is immediately presented to the verifier. An offline
+/// record would have no usable proof and must never enter the Git signing queue.
+pub async fn release(ctx: &Ctx, did: &str, payload: &[u8]) -> Result<SignatureBlock> {
+    if !did.is_empty() {
+        Did::parse(did, ctx.mode)?;
+    }
+    Ok(submit(ctx, did, payload, Purpose::Release).await?.block)
+}
+
+#[derive(Clone, Copy)]
+enum Purpose {
+    Git,
+    Release,
+}
+
+async fn submit(ctx: &Ctx, key: &str, payload: &[u8], purpose: Purpose) -> Result<Signed> {
     let config = Config::load(&ctx.dirs.config)?;
     let did = choose_account(ctx, &config, key)?;
     let session = SigningSession::load(ctx, &did)?.ok_or_else(|| {
@@ -159,7 +178,10 @@ pub async fn sign(ctx: &Ctx, key: &str, payload: &[u8]) -> Result<Signed> {
     let created_unix = jacquard_common::deps::chrono::DateTime::parse_from_rfc3339(&created_at)
         .map(|time| time.timestamp())
         .unwrap_or_default();
-    let record = SignatureRecord::for_git(payload, &salt, created_at);
+    let record = match purpose {
+        Purpose::Git => SignatureRecord::for_git(payload, &salt, created_at),
+        Purpose::Release => SignatureRecord::for_release(payload, &salt, created_at),
+    };
     let cid = record.cid();
     let rkey = Tid::now();
     let parsed_did = Did::parse(&did, mode_for(ctx))?;
@@ -178,7 +200,7 @@ pub async fn sign(ctx: &Ctx, key: &str, payload: &[u8]) -> Result<Signed> {
         queued_at: state::now_ms(),
     };
     let queue = Queue::new(ctx, &did);
-    let offline = config.file.sign.offline;
+    let offline = matches!(purpose, Purpose::Git).then_some(config.file.sign.offline);
     let started = tokio::time::Instant::now();
 
     // A rate-limit or back-off window: queue at once, without contacting the PDS.
@@ -321,6 +343,15 @@ pub async fn sign(ctx: &Ctx, key: &str, payload: &[u8]) -> Result<Signed> {
         });
     }
 
+    let signed = Signed {
+        block,
+        created_unix,
+        queued: None,
+    };
+    if matches!(purpose, Purpose::Release) {
+        return Ok(signed);
+    }
+
     // Written: drain what waits, with what remains of the time, if nobody else is.
     if let Ok(Some(lock)) = queue.try_lock()
         && lock.read().is_ok_and(|entries| !entries.is_empty())
@@ -328,14 +359,21 @@ pub async fn sign(ctx: &Ctx, key: &str, payload: &[u8]) -> Result<Signed> {
         let deadline = started + WRITE_TIMEOUT;
         let _ = queue::drain(ctx, &lock, Some(session), deadline).await;
     }
-    Ok(Signed {
-        block,
-        created_unix,
-        queued: None,
-    })
+    Ok(signed)
 }
 
-fn queue_or_fail(queue: &Queue, entry: &Entry, offline: Offline, note: String) -> Result<String> {
+fn queue_or_fail(
+    queue: &Queue,
+    entry: &Entry,
+    offline: Option<Offline>,
+    note: String,
+) -> Result<String> {
+    let Some(offline) = offline else {
+        bail!(
+            "release signing needs a live PDS record. {}",
+            note.replace("was queued", "could not be confirmed")
+        );
+    };
     if offline == Offline::Fail {
         bail!("{note}; sign.offline is \"fail\", so signing failed");
     }

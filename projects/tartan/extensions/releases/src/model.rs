@@ -172,6 +172,9 @@ pub fn sort_key(version: &Version) -> String {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Asset {
+    /// Existing snapshots and form submissions describe files.
+    #[serde(default)]
+    pub kind: tartan_release_statement::Kind,
     pub name: String,
     pub url: String,
     /// `sha256:` and 64 hexadecimal digits.
@@ -201,6 +204,9 @@ impl Asset {
                 .any(|c| c.is_control() || c.is_whitespace())
         {
             return Err(Error::invalid("a file's address must be an https:// URL"));
+        }
+        if self.kind == tartan_release_statement::Kind::Image && self.digest.is_none() {
+            return Err(Error::invalid("an image needs its manifest digest"));
         }
         if let Some(digest) = &self.digest
             && !digest
@@ -243,6 +249,9 @@ pub struct Release {
     pub notes_edited: bool,
     #[serde(default)]
     pub assets: Vec<Asset>,
+    /// The original statement and verified identities. Absent in older releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<crate::signatures::Approvals>,
     pub created_ms: u64,
     pub updated_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -324,8 +333,15 @@ impl Release {
         Ok(())
     }
 
+    pub fn editable_assets(&self) -> bool {
+        self.state == State::Draft || (self.is_out() && self.approvals.is_none())
+    }
+
     /// Adds a file, or replaces the one with its name.
     pub fn attach(&mut self, asset: Asset) -> Result<(), Error> {
+        if !self.editable_assets() {
+            return Err(self.refuse("changed after signing or during publication"));
+        }
         let asset = asset.check()?;
         match self.assets.iter().position(|a| a.name == asset.name) {
             Some(at) => self.assets[at] = asset,
@@ -337,15 +353,20 @@ impl Release {
             None => self.assets.push(asset),
         }
         self.assets.sort_by(|a, b| a.name.cmp(&b.name));
+        self.approvals = None;
         Ok(())
     }
 
     pub fn detach(&mut self, name: &str) -> Result<(), Error> {
+        if !self.editable_assets() {
+            return Err(self.refuse("changed after signing or during publication"));
+        }
         let before = self.assets.len();
         self.assets.retain(|asset| asset.name != name);
         if self.assets.len() == before {
             return Err(Error::not_found(format!("file {name}")));
         }
+        self.approvals = None;
         Ok(())
     }
 }
@@ -431,6 +452,7 @@ mod tests {
             notes: String::new(),
             notes_edited: false,
             assets: vec![],
+            approvals: None,
             created_ms: 0,
             updated_ms: 0,
             published_ms: None,
@@ -466,6 +488,7 @@ mod tests {
     fn files_are_checked_and_replaced_by_name() {
         let mut release = release(State::Published);
         let asset = |name: &str, url: &str, digest: Option<&str>| Asset {
+            kind: tartan_release_statement::Kind::File,
             name: name.into(),
             url: url.into(),
             digest: digest.map(str::to_owned),

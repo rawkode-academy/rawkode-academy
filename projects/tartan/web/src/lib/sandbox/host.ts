@@ -551,6 +551,11 @@ export class RepositoryHost {
 					if (current()?.readOnly) throw witError("denied", "read-only");
 				},
 			},
+			"tartan:ext/statements": {
+				verify: () => {
+					throw witError("unavailable", "the sandbox cannot verify public statements");
+				},
+			},
 			// The sandbox has no commits to read.
 			"tartan:ext/git": Object.fromEntries(
 				["resolve", "isAncestor", "changedPaths", "commits"].map((name) => [name, () => {

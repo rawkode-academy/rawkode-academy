@@ -113,11 +113,12 @@ dependencies = [
 
 [[package]]
 name = "releases"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "semver",
  "serde",
  "tartan-ext",
+ "tartan-release-statement",
 ]
 
 [[package]]
@@ -197,6 +198,14 @@ version = "0.2.0"
 dependencies = [
  "serde_json",
  "wit-bindgen",
+]
+
+[[package]]
+name = "tartan-release-statement"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

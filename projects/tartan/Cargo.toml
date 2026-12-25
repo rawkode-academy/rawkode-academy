@@ -77,6 +77,7 @@ tartan-atproto = { path = "crates/tartan-atproto" }
 tartan-attempt-bootstrap = { path = "crates/tartan-attempt-bootstrap" }
 tartan-identity-api = { path = "crates/tartan-identity-api" }
 tartan-config = { path = "crates/tartan-config" }
+tartan-release-statement = { path = "crates/tartan-release-statement" }
 tartan-devnet = { path = "crates/tartan-devnet" }
 tartan-extensions = { path = "crates/tartan-extensions" }
 tartan-forge = { path = "crates/tartan-forge" }

@@ -430,6 +430,18 @@ interface builds {
   start-with: func(request: start-request, inputs: list<tuple<string, string>>) -> result<_, error>;
 }
 
+// A publisher supplies Tartan signature blocks. The host proves the current
+// public records, including the namespace and exact payload, in input order.
+// No signing key, URL or access token crosses this interface.
+interface statements {
+  use types.{error};
+  record signer {
+    did: string,
+    handle: option<string>,
+  }
+  verify: func(namespace: string, payload: list<u8>, signatures: list<string>) -> result<list<signer>, error>;
+}
+
 world extension {
   use types.{slot-context, event, error, json, gate-decision};
 
@@ -440,6 +452,7 @@ world extension {
   import calls;
   import git;
   import builds;
+  import statements;
 
   export init: func() -> result<_, error>;
   export on-event: func(e: event) -> result<_, error>;

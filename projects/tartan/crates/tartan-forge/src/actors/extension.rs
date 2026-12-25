@@ -1,6 +1,7 @@
 //! The extension actor: one per installation. Its SQLite database is the installation's own;
 //! the host keeps its tables there under the `_tartan_` prefix, which the extension cannot reach.
 
+mod attestations;
 mod branch_updates;
 mod builds;
 mod closing;
@@ -736,6 +737,7 @@ impl Extension {
             caller: None,
             git: None,
             builds: None,
+            statements: None,
         }
     }
 
@@ -1188,6 +1190,7 @@ impl Extension {
             held: &Held::new(&action.rights, manifest),
         };
         env.git = self.git(&ctx, &spec, &loaded, Some(&git_grant));
+        env.statements = attestations::allowed(&loaded.package.manifest.permissions);
         env.builds = self.builds(&ctx, &spec, &loaded, Starter::Person(&git_grant));
         let by = CalledBy {
             viewer: &action.viewer,
@@ -1894,6 +1897,7 @@ impl Handler<Act> for Extension {
                 held: &held,
             };
             env.git = self.git(&ctx, &spec, &loaded, Some(&git_grant));
+            env.statements = attestations::allowed(&loaded.package.manifest.permissions);
             env.builds = self.builds(&ctx, &spec, &loaded, Starter::Person(&git_grant));
             let by = CalledBy {
                 viewer: &action.viewer,
@@ -2166,7 +2170,8 @@ fn to_extension_event(envelope: &Envelope, spec: &InstallationSpec) -> tartan_ex
 
 /// Where an installation is, as extensions read it.
 fn installed_at(spec: &InstallationSpec) -> String {
-    json!({"repositoryPath": spec.path, "project": spec.project}).to_string()
+    json!({"repositoryPath": spec.path, "repositoryId": spec.repo_id, "project": spec.project})
+        .to_string()
 }
 
 /// The context of a call: the installation's repository and the principal calling.

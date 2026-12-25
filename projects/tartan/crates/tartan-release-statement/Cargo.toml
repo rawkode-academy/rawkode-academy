@@ -1,0 +1,15 @@
+[package]
+name = "tartan-release-statement"
+description = "The release statement format shared by tt and the Releases guest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

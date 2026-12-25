@@ -8,7 +8,7 @@ package releases
 // An installation of Releases on a repository or a project.
 #Extension: {
 	id:       "releases.tartan.rawkode.academy"
-	version:  "0.2.0"
+	version:  "0.3.0"
 	settings: #Settings
 }
 
@@ -20,4 +20,9 @@ package releases
 	tag?: =~"^[^{}]*(\\{project\\}[^{}]*)?\\{version\\}[^{}]*$"
 	// The branch releases are made from, "main" unless named.
 	branch?: string & !=""
+	// Signing uses stable DIDs. A positive threshold requires an explicit list.
+	signatures?: {
+		signers:  [...(string & =~"^did:(plc|web):.+$")]
+		required: *0 | (int & >=0 & <=8 & <=len(signers))
+	}
 }

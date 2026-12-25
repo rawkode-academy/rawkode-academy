@@ -64,6 +64,9 @@ pub mod bindings {
 }
 
 pub use bindings::tartan::ext::kv;
+/// Verify one batch of signed statements during a write tool or action.
+/// Requires `permissions.statements: ["verify"]` in the manifest.
+pub use bindings::tartan::ext::statements;
 pub use bindings::tartan::ext::types::{
 	Actor, ActorKind, EntityRef, Error, Event, GateDecision, InstallMode, NotifyOptions, Severity,
 	SlotContext, Verdict,

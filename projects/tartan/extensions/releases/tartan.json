@@ -3,7 +3,7 @@
 	"id": "releases.tartan.rawkode.academy",
 	"name": "Releases",
 	"description": "Version a repository or one of its projects: notes written from the commits, a Git tag and the files that go with it.",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
@@ -23,6 +23,9 @@
 		"git": [
 			"read",
 			"tag"
+		],
+		"statements": [
+			"verify"
 		]
 	},
 	"access": {
@@ -56,7 +59,7 @@
 			{
 				"id": "attach",
 				"route": ":version/attach",
-				"title": "Add file",
+				"title": "Add artifact",
 				"render": "attach"
 			},
 			{
@@ -123,7 +126,7 @@
 				"allow": [
 					"publish"
 				],
-				"description": "Start a release from a branch or a full commit id in `ref` (the release branch when left out). Without `version` it is the next one the commits call for; without `notes` they are written from the commits. A version whose tag exists already is recorded as published.",
+				"description": "Start a release from a branch or a full commit id in `ref` (the release branch when left out). Without `version` it is the next one the commits call for; without `notes` they are written from the commits. An existing tag may be imported when signatures are optional.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -358,7 +361,7 @@
 				"allow": [
 					"publish"
 				],
-				"description": "Add a file to a release, or replace the one with its name. The file stays where it is: `url` is its https address and `digest` its `sha256:…`.",
+				"description": "Attach a file or image or OCI image with its name, HTTPS link and SHA-256 digest. Images and signed releases require a digest.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -381,6 +384,13 @@
 						"digest": {
 							"type": "string",
 							"maxLength": 71
+						},
+						"kind": {
+							"type": "string",
+							"enum": [
+								"file",
+								"image"
+							]
 						}
 					},
 					"required": [
@@ -473,6 +483,43 @@
 					"required": [
 						"releases",
 						"before"
+					]
+				}
+			},
+			{
+				"name": "statement",
+				"access": "read",
+				"description": "Return the complete release statement and signature blocks for independent verification. All attachments need a digest.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						}
+					},
+					"required": [
+						"version"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"statement": {
+							"type": "object"
+						},
+						"signatures": {
+							"type": "array",
+							"items": {
+								"type": "string"
+							}
+						}
+					},
+					"required": [
+						"statement",
+						"signatures"
 					]
 				}
 			},
@@ -589,7 +636,7 @@
 				"allow": [
 					"publish"
 				],
-				"description": "Start a release from a branch or a full commit id in `ref` (the release branch when left out). Without `version` it is the next one the commits call for; without `notes` they are written from the commits. A version whose tag exists already is recorded as published.",
+				"description": "Start a release from a branch or a full commit id in `ref` (the release branch when left out). Without `version` it is the next one the commits call for; without `notes` they are written from the commits. An existing tag may be imported when signatures are optional.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -872,7 +919,7 @@
 				"allow": [
 					"publish"
 				],
-				"description": "Add a file to a release, or replace the one with its name. The file stays where it is: `url` is its https address and `digest` its `sha256:…`.",
+				"description": "Attach a file or image or OCI image with its name, HTTPS link and SHA-256 digest. Images and signed releases require a digest.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -895,6 +942,13 @@
 						"digest": {
 							"type": "string",
 							"maxLength": 71
+						},
+						"kind": {
+							"type": "string",
+							"enum": [
+								"file",
+								"image"
+							]
 						}
 					},
 					"required": [
@@ -953,7 +1007,81 @@
 						"release"
 					]
 				}
+			},
+			{
+				"name": "sign",
+				"access": "write",
+				"allow": [
+					"publish"
+				],
+				"description": "Attach a public AT Protocol signature to the current draft after proving the release statement. Use tt release sign.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						},
+						"signature": {
+							"type": "string",
+							"maxLength": 1024
+						}
+					},
+					"required": [
+						"version",
+						"signature"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"release": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"release"
+					]
+				}
+			},
+			{
+				"name": "clear_signatures",
+				"access": "write",
+				"allow": [
+					"publish"
+				],
+				"description": "Clear a draft's approvals so publishers can sign again. Published releases cannot be changed.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"version": {
+							"type": "string",
+							"minLength": 5,
+							"maxLength": 130
+						}
+					},
+					"required": [
+						"version"
+					]
+				},
+				"output": {
+					"type": "object",
+					"properties": {
+						"release": {
+							"type": "object"
+						}
+					},
+					"required": [
+						"release"
+					]
+				}
 			}
 		]
+	},
+	"limits": {
+		"timeout_ms": 10000
 	}
 }

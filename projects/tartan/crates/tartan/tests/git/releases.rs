@@ -15,7 +15,7 @@ const ID: &str = "releases.tartan.rawkode.academy";
 const REPO: &str = "/-/api/tree/acme/shipping/-";
 const WEB: &str = "/-/api/tree/acme/shipping/-/projects/web";
 const CONFIG: &str = r#"package tartan
-extensions: "releases.tartan.rawkode.academy": {version: "0.2.0", settings: {}}
+extensions: "releases.tartan.rawkode.academy": {version: "0.3.0", settings: {}}
 "#;
 
 impl World<'_> {
@@ -74,6 +74,7 @@ pub(super) async fn releases(
     http: &Client,
     base: &str,
     dir: &Path,
+    identity: &common::IdentityWorld,
     sync: impl AsyncFn(&common::ModuleSource) -> SyncReport,
 ) {
     let modules = common::ModuleSource::default();
@@ -82,7 +83,7 @@ pub(super) async fn releases(
     modules.publish(&package, &package.manifest.raw, None).await;
     let report = sync(&modules).await;
     assert!(
-        report.registered.contains(&format!("{ID}@0.2.0")),
+        report.registered.contains(&format!("{ID}@0.3.0")),
         "{report:?}"
     );
 
@@ -147,6 +148,7 @@ pub(super) async fn releases(
         let doc = api(http, base, &path, json!({"route": route})).await;
         assert_eq!(doc["v"], 2, "{page}: {doc}");
     }
+    signed_releases(&repo, identity).await;
 }
 
 async fn drafts_and_publishes(repo: &World<'_>) {
@@ -290,4 +292,201 @@ async fn withdraws(repo: &World<'_>) {
             "restored"
         ]
     );
+}
+
+/// Real PDS proof, current signer policy, Wasm and Git. The CLI verifier only
+/// has the downloaded proof, an expected signer and the public devnet.
+async fn signed_releases(repo: &World<'_>, identity: &common::IdentityWorld) {
+    use common::tt::{Answer, Machine, text, tt_binary};
+    use sha2::{Digest, Sha256};
+    use tartan_atproto::signature::{COLLECTION, block::SignatureBlock};
+
+    let alice = &identity.owner_did;
+    let policy = json!({"signatures":{"required":1,"signers":[alice]}});
+    let config = CONFIG.replace("settings: {}", &format!("settings: {policy}"));
+    let head = repo
+        .commit("tartan.cue", &config, "require a publisher")
+        .await;
+    repo.push("main").await;
+    let wait = Instant::now();
+    loop {
+        let status: Value = repo
+            .http
+            .get(format!("{}{REPO}/config/status", repo.base))
+            .bearer_auth(token())
+            .send()
+            .await
+            .expect("status")
+            .json()
+            .await
+            .expect("applied config");
+        if status["applied"]["commit"] == head {
+            break;
+        }
+        assert!(wait.elapsed() < DEADLINE, "{status}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    let version = json!({"version":"2.0.0"});
+    repo.tool("draft", version.clone()).await;
+    assert_eq!(repo.refused("publish", version.clone(), true).await, 409);
+    assert!(repo.tagged("v2.0.0").await.is_empty());
+    let bytes = b"downloaded binary";
+    let hash = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+    repo.tool(
+        "attach",
+        json!({"name":"app","version":"2.0.0","url":"https://example.com/app","digest":hash}),
+    )
+    .await;
+    let laptop = Machine::on_network(&tt_binary(), identity.devnet.url(), "release-signing");
+    let session = common::sign_in_oidc(repo.base, "alice", "/", None)
+        .await
+        .session();
+    let login = laptop
+        .login(
+            &["login", "--forge", repo.base, "--no-open", "--no-signing"],
+            vec![Answer::Forge {
+                base: repo.base,
+                session: &session,
+                approve: true,
+            }],
+        )
+        .await;
+    assert!(login.status.success(), "{}", text(&login));
+    let consent = laptop
+        .login(
+            &[
+                "login",
+                "--signing",
+                "--handle",
+                "alice.test",
+                "--forge",
+                repo.base,
+                "--no-open",
+            ],
+            vec![Answer::Follow { extra: "" }],
+        )
+        .await;
+    assert!(consent.status.success(), "{}", text(&consent));
+    let save = |args: &[&str], name: &str| {
+        let result = laptop.run(args, None);
+        assert!(result.status.success(), "{args:?}: {}", text(&result));
+        std::fs::write(laptop.cwd.join(name), &result.stdout).expect("save");
+        serde_json::from_slice::<Value>(&result.stdout).expect("proof")
+    };
+    let statement = [
+        "release",
+        "statement",
+        "acme/shipping",
+        "2.0.0",
+        "--forge",
+        repo.base,
+    ];
+    let sign = ["release", "sign", "draft.json", "--forge", repo.base];
+    save(&statement, "draft.json");
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(b"{}")));
+    repo.tool("attach",json!({"name":"oci","version":"2.0.0","kind":"image","url":"https://example.com/image","digest":digest})).await;
+    let stale = laptop.run(&sign, None);
+    assert!(
+        !stale.status.success() && text(&stale).contains("changed"),
+        "{}",
+        text(&stale)
+    );
+    save(&statement, "draft.json");
+    let signed = save(&sign, "signed.json");
+    assert_eq!(signed["statement"]["commit"], head);
+    assert_eq!(
+        signed["signatures"].as_array().expect("signatures").len(),
+        1
+    );
+    let consumer = Machine::on_network(&tt_binary(), identity.devnet.url(), "no-forge");
+    std::fs::copy(
+        laptop.cwd.join("signed.json"),
+        consumer.cwd.join("signed.json"),
+    )
+    .expect("download proof");
+    let file = consumer.cwd.join("artifact");
+    std::fs::write(&file, bytes).expect("download");
+    let verify = |did: &str| {
+        consumer.run(
+            &[
+                "release",
+                "verify",
+                "signed.json",
+                "--signer",
+                did,
+                "--repository",
+                "acme/shipping",
+                "--name",
+                "app",
+                "--file",
+                "artifact",
+                "--version",
+                "2.0.0",
+                "--commit",
+                &head,
+            ],
+            None,
+        )
+    };
+    let result = verify(alice);
+    assert!(result.status.success(), "{}", text(&result));
+    let image = consumer.run(
+        &[
+            "release",
+            "verify",
+            "signed.json",
+            "--signer",
+            alice,
+            "--name",
+            "oci",
+            "--image-digest",
+            &digest,
+        ],
+        None,
+    );
+    assert!(image.status.success(), "{}", text(&image));
+    let bob = identity.devnet.did("bob.test").await.expect("bob");
+    assert!(!verify(&bob).status.success());
+    std::fs::write(&file, b"changed").expect("tamper");
+    assert!(!verify(alice).status.success());
+    std::fs::write(&file, bytes).expect("restore");
+
+    // A deleted record cannot authorize publication, even with a valid stored approval.
+    let block = SignatureBlock::parse(
+        signed["signatures"][0]
+            .as_str()
+            .expect("signature")
+            .as_bytes(),
+        identity.resolver.mode(),
+    )
+    .expect("signature");
+    identity
+        .devnet
+        .delete_record("alice.test", COLLECTION, block.rkey.as_str(), None)
+        .await
+        .expect("delete");
+    assert!(!verify(alice).status.success());
+    assert!((400..500).contains(&repo.refused("publish", version.clone(), true).await));
+    assert!(repo.tagged("v2.0.0").await.is_empty());
+    let renewed = save(&sign, "signed.json");
+    assert_eq!(
+        renewed["signatures"].as_array().expect("signatures").len(),
+        1
+    );
+    repo.publishes("2.0.0").await;
+    assert_eq!(repo.tagged("v2.0.0").await, head);
+    assert_eq!(repo.tool("statement", version).await, renewed);
+    let path = format!("{REPO}/extensions/{ID}/render/release");
+    let doc = api(repo.http, repo.base, &path, json!({"route":"2.0.0"})).await;
+    assert!(doc.to_string().contains("Signed by @alice.test"), "{doc}");
+    assert!(!laptop.run(&sign, None).status.success());
+    let detach = json!({"version":"2.0.0","name":"app"});
+    assert_eq!(repo.refused("detach", detach, true).await, 409);
+
+    repo.git(&["tag", "v2.0.1"]).await;
+    repo.push("v2.0.1").await;
+    let external = json!({"version":"2.0.1"});
+    assert_eq!(repo.refused("draft", external.clone(), true).await, 409);
+    assert_eq!(repo.refused("get", external, true).await, 404);
 }

@@ -1,9 +1,10 @@
 //! Releases for Tartan: a version, its notes and its Git tag, for a repository or one of its
 //! projects. The tag is what counts: the host creates it when a draft is published, and a tag
-//! pushed by hand is a release too.
+//! pushed by hand can create a release when policy permits it.
 
 mod model;
 mod notes;
+mod signatures;
 mod store;
 mod view;
 
@@ -33,6 +34,8 @@ struct Withdraw {
 #[serde(deny_unknown_fields)]
 struct Attach {
     version: String,
+    #[serde(default)]
+    kind: tartan_release_statement::Kind,
     name: String,
     url: String,
     digest: Option<String>,
@@ -45,6 +48,13 @@ struct Detach {
     name: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sign {
+    version: String,
+    signature: String,
+}
+
 fn mutate(op: &str, args: Value, ctx: &SlotContext) -> Result<Release, Error> {
     let named = |args| decode::<Named>(args).map(|named| named.version);
     match op {
@@ -52,6 +62,21 @@ fn mutate(op: &str, args: Value, ctx: &SlotContext) -> Result<Release, Error> {
         "edit" => store::edit(decode(args)?, ctx),
         "write_notes" => store::write_notes(&named(args)?, ctx),
         "update" => store::update(&named(args)?, ctx),
+        "sign" => {
+            let Sign { version, signature } = decode(args)?;
+            store::sign(&version, signature, ctx)
+        }
+        "clear_signatures" => store::change(
+            &named(args)?,
+            "signatures_cleared",
+            Value::Null,
+            ctx,
+            |release| {
+                release.drafted("cleared of signatures")?;
+                release.approvals = None;
+                Ok(())
+            },
+        ),
         "publish" => store::publish(decode(args)?, ctx),
         "discard" => store::discard(&named(args)?, ctx),
         "withdraw" => {
@@ -61,16 +86,14 @@ fn mutate(op: &str, args: Value, ctx: &SlotContext) -> Result<Release, Error> {
                 release.withdraw(&reason)
             })
         }
-        "restore" => store::change(
-            &named(args)?,
-            "restored",
-            Value::Null,
-            ctx,
-            Release::restore,
-        ),
+        "restore" => store::change(&named(args)?, "restored", Value::Null, ctx, |release| {
+            signatures::authorize(release)?;
+            release.restore()
+        }),
         "attach" => {
             let input: Attach = decode(args)?;
             let asset = Asset {
+                kind: input.kind,
                 name: input.name,
                 url: input.url,
                 digest: input.digest,
@@ -132,6 +155,10 @@ impl Extension for Releases {
                     .map(|release| view::listed(release, latest.as_deref()))
                     .collect();
                 json!({"releases": releases, "before": next})
+            }
+            "statement" => {
+                let release = store::read(&decode::<Named>(input)?.version)?;
+                json!(signatures::proof(&release)?)
             }
             "get" => {
                 let release = store::read(&decode::<Named>(input)?.version)?;

@@ -343,6 +343,20 @@ pub fn judge_signature(
     block: &SignatureBlock,
     payload: &[u8],
 ) -> SignatureJudgement {
+    judge_in_namespace(
+        outcome,
+        block,
+        crate::signature::record::NAMESPACE_GIT,
+        payload,
+    )
+}
+
+pub(crate) fn judge_in_namespace(
+    outcome: ProofOutcome,
+    block: &SignatureBlock,
+    namespace: &str,
+    payload: &[u8],
+) -> SignatureJudgement {
     match outcome {
         ProofOutcome::Present {
             record_cid,
@@ -359,7 +373,7 @@ pub fn judge_signature(
                 Ok(decoded) => decoded,
                 Err(error) => return SignatureJudgement::Mismatch(error.to_string()),
             };
-            match decoded.check(payload, &block.salt) {
+            match decoded.check_in(namespace, payload, &block.salt) {
                 Ok(()) => SignatureJudgement::Verified {
                     record: decoded,
                     commit,

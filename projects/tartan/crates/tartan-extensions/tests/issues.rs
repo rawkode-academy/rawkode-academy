@@ -123,6 +123,7 @@ fn env(sql: &Arc<MemorySql>, limits: CallLimits) -> CallEnvironment {
         caller: None,
         git: None,
         builds: None,
+        statements: None,
     }
 }
 

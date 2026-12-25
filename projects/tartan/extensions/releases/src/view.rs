@@ -240,15 +240,25 @@ fn page(title: &str, back: Option<&str>, form: Value, in_dialog: bool) -> Value 
 fn attach(version: &str, in_dialog: bool) -> Value {
     let form = ui::form(
         vec![
+            ui::select(
+                "kind",
+                Some("Artifact"),
+                &[("file", "File"), ("image", "OCI image")],
+                Some("file"),
+            ),
             ui::input("name", Some("Name"), true),
             ui::input("url", Some("Address (https://…)"), true),
-            ui::input("digest", Some("Digest (sha256:…), if known"), false),
+            ui::input(
+                "digest",
+                Some("SHA-256 digest (required for images and signing)"),
+                false,
+            ),
         ],
-        "Add file",
+        "Add artifact",
         ui::action("attach", Some(json!({"version": version})), None),
     );
     page(
-        &format!("Add a file to {version}"),
+        &format!("Add an artifact to {version}"),
         Some(version),
         form,
         in_dialog,
@@ -306,6 +316,11 @@ fn moment(entry: Entry) -> ui::Moment {
             ),
             Some(Tone::Warning),
         ),
+        "signed" => (
+            format!("signed the release as {}", text("did")),
+            Some(Tone::Success),
+        ),
+        "signatures_cleared" => ("cleared draft signatures".into(), None),
         "attached" => (format!("added {}", text("name")), None),
         "detached" => (format!("removed {}", text("name")), None),
         "withdrawn" => (
@@ -350,7 +365,12 @@ fn controls(release: &Release) -> Vec<Value> {
     };
     let add = || {
         ui::in_dialog(
-            ui::link_button("Add file", format!("{version}/attach"), Some("plus"), false),
+            ui::link_button(
+                "Add artifact",
+                format!("{version}/attach"),
+                Some("plus"),
+                false,
+            ),
             None,
         )
     };
@@ -380,7 +400,11 @@ fn controls(release: &Release) -> Vec<Value> {
         State::Publishing => vec![],
         State::Published => vec![
             write_notes(),
-            add(),
+            if release.editable_assets() {
+                add()
+            } else {
+                ui::badge("Signed artifacts", Tone::Success)
+            },
             ui::in_dialog(
                 ui::link_button("Withdraw", format!("{version}/withdraw"), None, false),
                 None,
@@ -393,7 +417,12 @@ fn controls(release: &Release) -> Vec<Value> {
 fn files(release: &Release, write: bool) -> Value {
     let row = |asset: &Asset| {
         let mut cells = vec![
-            ui::link(&asset.name, &asset.url),
+            match asset.kind {
+                tartan_release_statement::Kind::File => ui::link(&asset.name, &asset.url),
+                tartan_release_statement::Kind::Image => {
+                    ui::link(format!("Image · {}", asset.name), &asset.url)
+                }
+            },
             asset
                 .digest
                 .as_ref()
@@ -411,12 +440,12 @@ fn files(release: &Release, write: bool) -> Value {
         cells
     };
     let columns: &[&str] = if write {
-        &["File", "Digest", ""]
+        &["Artifact", "Digest", ""]
     } else {
-        &["File", "Digest"]
+        &["Artifact", "Digest"]
     };
     ui::section(
-        "Files",
+        "Artifacts",
         vec![ui::table(columns, release.assets.iter().map(row).collect())],
     )
 }
@@ -496,6 +525,28 @@ fn detail(ctx: &SlotContext, version: &str) -> Result<Value, Error> {
     let mut badges = state_badges(&release, latest);
     badges.push(ui::mono(&release.tag));
     let mut main = alerts(&release, write);
+    if let Some(approvals) = &release.approvals {
+        for approval in &approvals.entries {
+            let name = approval
+                .handle
+                .as_ref()
+                .map_or_else(|| approval.did.clone(), |handle| format!("@{handle}"));
+            main.push(ui::row(vec![
+                ui::badge(format!("Signed by {name}"), Tone::Success),
+                ui::mono(&approval.did),
+            ]));
+        }
+    }
+    if release.state == State::Draft {
+        let policy = crate::signatures::Policy::current()?;
+        if policy.required > 0 {
+            let count = release.approvals.as_ref().map_or(0, |s| s.entries.len());
+            main.push(ui::text(format!(
+                "{count} of {} signatures collected. Use tt release sign to sign this draft.",
+                policy.required
+            )));
+        }
+    }
     if write {
         main.push(ui::markdown_editor(
             "notes",
@@ -515,7 +566,7 @@ fn detail(ctx: &SlotContext, version: &str) -> Result<Value, Error> {
         main.push(ui::markdown(&release.notes));
     }
     if !release.assets.is_empty() {
-        main.push(files(&release, write));
+        main.push(files(&release, write && release.editable_assets()));
     }
     main.push(ui::timeline(
         store::history(&release.version)?

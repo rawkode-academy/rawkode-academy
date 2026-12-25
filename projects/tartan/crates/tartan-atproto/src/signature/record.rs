@@ -23,8 +23,10 @@ use sha2::Sha256;
 use crate::ipld::cid_for_dag_cbor;
 use crate::signature::COLLECTION;
 
-/// The only namespace verifiers accept.
+/// Namespace reserved for Git object signatures.
 pub const NAMESPACE_GIT: &str = "git";
+/// A versioned release manifest.
+pub const NAMESPACE_RELEASE: &str = "release";
 /// The only algorithm verifiers accept.
 pub const ALGORITHM_HMAC_SHA256: &str = "hmac-sha256";
 
@@ -92,7 +94,7 @@ fn hmac_for(salt: &Salt) -> Hmac<Sha256> {
 /// A signature record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignatureRecord {
-    /// What kind of payload is signed (`git`).
+    /// What kind of payload is signed, for example `git` or `release`.
     pub namespace: String,
     /// How `digest` is computed (`hmac-sha256`).
     pub algorithm: String,
@@ -116,8 +118,8 @@ pub enum RecordError {
 /// Why a decoded record does not sign a payload.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MismatchError {
-    /// The namespace is not `git`.
-    #[error("the record's namespace is `{0}`, not git")]
+    /// The namespace differs from the one requested by the verifier.
+    #[error("unexpected record namespace `{0}`")]
     Namespace(String),
     /// The algorithm is not `hmac-sha256`.
     #[error("the record's algorithm is `{0}`, not hmac-sha256")]
@@ -131,8 +133,17 @@ impl SignatureRecord {
     /// The record for a Git payload: `namespace` `git`, `algorithm` `hmac-sha256`, the keyed
     /// digest of `payload` under `salt`, and `created_at` (RFC 3339, whole seconds, `Z`).
     pub fn for_git(payload: &[u8], salt: &Salt, created_at: String) -> Self {
+        Self::for_payload(NAMESPACE_GIT, payload, salt, created_at)
+    }
+
+    /// A release statement. Git verification is deliberately confined to its own namespace.
+    pub fn for_release(payload: &[u8], salt: &Salt, created_at: String) -> Self {
+        Self::for_payload(NAMESPACE_RELEASE, payload, salt, created_at)
+    }
+
+    fn for_payload(namespace: &str, payload: &[u8], salt: &Salt, created_at: String) -> Self {
         SignatureRecord {
-            namespace: NAMESPACE_GIT.to_owned(),
+            namespace: namespace.to_owned(),
             algorithm: ALGORITHM_HMAC_SHA256.to_owned(),
             digest: keyed_digest(salt, payload),
             created_at,
@@ -196,7 +207,16 @@ impl SignatureRecord {
     /// Checks that the record signs `payload` under `salt`: namespace `git`, algorithm
     /// `hmac-sha256`, and the digest compared in constant time.
     pub fn check(&self, payload: &[u8], salt: &Salt) -> Result<(), MismatchError> {
-        if self.namespace != NAMESPACE_GIT {
+        self.check_in(NAMESPACE_GIT, payload, salt)
+    }
+
+    pub(crate) fn check_in(
+        &self,
+        namespace: &str,
+        payload: &[u8],
+        salt: &Salt,
+    ) -> Result<(), MismatchError> {
+        if self.namespace != namespace {
             return Err(MismatchError::Namespace(self.namespace.clone()));
         }
         if self.algorithm != ALGORITHM_HMAC_SHA256 {
@@ -373,6 +393,22 @@ mod tests {
     }
 
     #[test]
+    fn payloads_are_not_interchangeable_between_namespaces() {
+        let salt = Salt::generate().expect("salt");
+        let git = SignatureRecord::for_git(b"same", &salt, created_at_now());
+        let release = SignatureRecord::for_release(b"same", &salt, created_at_now());
+        assert_ne!(git.cid(), release.cid());
+        assert!(release.check(b"same", &salt).is_err());
+        assert!(git.check_in(NAMESPACE_RELEASE, b"same", &salt).is_err());
+        assert!(
+            release
+                .check_in(NAMESPACE_RELEASE, b"changed", &salt)
+                .is_err()
+        );
+        assert!(release.check_in(NAMESPACE_RELEASE, b"same", &salt).is_ok());
+    }
+
+    #[test]
     fn salts() {
         let a = Salt::generate().expect("rng");
         let b = Salt::generate().expect("rng");
@@ -407,7 +443,10 @@ mod tests {
         let main = &lexicon["defs"]["main"];
         assert_eq!(main["key"], "tid");
         let properties = &main["record"]["properties"];
-        assert_eq!(properties["namespace"]["knownValues"][0], NAMESPACE_GIT);
+        assert_eq!(
+            properties["namespace"]["knownValues"],
+            serde_json::json!([NAMESPACE_GIT, NAMESPACE_RELEASE])
+        );
         assert_eq!(
             properties["algorithm"]["knownValues"][0],
             ALGORITHM_HMAC_SHA256

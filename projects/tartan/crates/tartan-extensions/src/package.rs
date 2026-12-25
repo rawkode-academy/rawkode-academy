@@ -72,6 +72,9 @@ pub struct Permissions {
     /// What the extension may do with the repository's CI.
     #[serde(default)]
     pub builds: BTreeSet<BuildPermission>,
+    /// Public signed-statement verification. Never grants access to a private key.
+    #[serde(default)]
+    pub statements: BTreeSet<StatementPermission>,
 }
 
 /// A permission of the extension's own, declared in a manifest's `access`.
@@ -168,6 +171,14 @@ impl GatePoint {
             Self::CiStart => "ci.start",
         }
     }
+}
+
+/// A capability on public AT Protocol statements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatementPermission {
+    /// Prove a set of signatures on an exact payload.
+    Verify,
 }
 
 /// One use of the `builds` import a manifest's `permissions.builds` allows.
@@ -596,6 +607,17 @@ impl Manifest {
                         ));
                     }
                 }
+                "tartan:ext/statements@0.2.0" => {
+                    if !self
+                        .permissions
+                        .statements
+                        .contains(&StatementPermission::Verify)
+                    {
+                        return Err(PackageError::Manifest(
+                            "component imports tartan:ext/statements@0.2.0 without permissions.statements.verify".into(),
+                        ));
+                    }
+                }
                 "tartan:ext/builds@0.2.0" => {
                     if self.permissions.builds.is_empty() {
                         return Err(PackageError::Manifest(
@@ -947,6 +969,21 @@ mod tests {
         .expect("valid");
         assert!(with_git.check_imports(["tartan:ext/git@0.2.0"]).is_ok());
         assert!(with_git.check_imports(["tartan:ext/builds@0.2.0"]).is_err());
+        assert!(
+            with_git
+                .check_imports(["tartan:ext/statements@0.2.0"])
+                .is_err()
+        );
+        let mut verified = with_git.clone();
+        verified
+            .permissions
+            .statements
+            .insert(StatementPermission::Verify);
+        assert!(
+            verified
+                .check_imports(["tartan:ext/statements@0.2.0"])
+                .is_ok()
+        );
 
         let with_builds = Manifest::parse(
             br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.2.0",

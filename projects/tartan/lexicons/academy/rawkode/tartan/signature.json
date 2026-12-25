@@ -12,9 +12,9 @@
         "properties": {
           "namespace": {
             "type": "string",
-            "knownValues": ["git"],
+            "knownValues": ["git", "release"],
             "maxLength": 64,
-            "description": "What kind of payload is signed. `git`: a Git object without its signature, as Git hands it to its signing program."
+            "description": "The `git` namespace covers a Git object without its signature. The `release` namespace covers the exact bytes of a versioned release manifest."
           },
           "algorithm": {
             "type": "string",

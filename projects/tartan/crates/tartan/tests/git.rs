@@ -1427,7 +1427,7 @@ extensions: "issues.tartan.rawkode.academy": settings: prefix: "WEB"
         common::sync(&modules.deployment(), &registry, &client, &extensions).await
     })
     .await;
-    releases::releases(&http, &base, dir, async |modules| {
+    releases::releases(&http, &base, dir, &identity, async |modules| {
         common::sync(&modules.deployment(), &registry, &client, &extensions).await
     })
     .await;

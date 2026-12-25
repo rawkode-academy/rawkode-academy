@@ -11,6 +11,7 @@ use crate::model::{
     Asset, Author, Place, Problem, Release, State, check_notes, parse_version, sort_key,
 };
 use crate::notes::{self, Change};
+use crate::signatures::{self, Policy};
 
 const OUT: &str = "state IN ('published','withdrawn')";
 const PAGE: u32 = 30;
@@ -303,6 +304,11 @@ pub fn draft(input: DraftInput, ctx: &SlotContext) -> Result<Release, Error> {
     let tag = place.tag(&version);
     let now = host::now_ms();
     if let Some(commit) = tagged_commit(&tag)? {
+        if !Policy::current()?.permits_tag_import() {
+            return Err(Error::conflict(
+                "this tag already exists and policy requires signing a draft",
+            ));
+        }
         let mut release = came_out(&place, &version, tag, commit, now);
         release.published_ms = None;
         if !notes.is_empty() {
@@ -330,6 +336,7 @@ pub fn draft(input: DraftInput, ctx: &SlotContext) -> Result<Release, Error> {
         notes: if notes_edited { notes } else { written },
         notes_edited,
         assets: vec![],
+        approvals: None,
         created_ms: now,
         updated_ms: now,
         published_ms: None,
@@ -368,6 +375,7 @@ fn came_out(place: &Place, version: &Version, tag: String, commit: String, at: u
         notes,
         notes_edited: false,
         assets: vec![],
+        approvals: None,
         created_ms: at,
         updated_ms: at,
         published_ms: Some(at),
@@ -426,6 +434,7 @@ pub fn update(version: &str, ctx: &SlotContext) -> Result<Release, Error> {
         return Ok(release);
     }
     release.commit = commit;
+    release.approvals = None;
     if !release.notes_edited {
         let (previous, notes) = written(&place(), &parse_version(version)?, &release.commit)?;
         release.previous = previous;
@@ -449,6 +458,16 @@ pub struct PublishInput {
     expected_commit: Option<String>,
 }
 
+/// Store only a proof of the current draft, recording the accountable caller.
+pub fn sign(version: &str, block: String, ctx: &SlotContext) -> Result<Release, Error> {
+    let author = Author::of(ctx.viewer.as_ref())?;
+    let mut release = read(version)?;
+    let did = signatures::sign(&mut release, block)?;
+    release.updated_ms = host::now_ms();
+    save(&release, "signed", Some(&author), json!({"did":did}))?;
+    Ok(release)
+}
+
 /// Asks the host for the tag. The answer is a `git.tagged` event.
 pub fn publish(input: PublishInput, ctx: &SlotContext) -> Result<Release, Error> {
     let author = Author::of(ctx.viewer.as_ref())?;
@@ -465,6 +484,7 @@ pub fn publish(input: PublishInput, ctx: &SlotContext) -> Result<Release, Error>
             release.version
         )));
     }
+    signatures::authorize(&mut release)?;
     let title = place().title(&parse_version(&release.version)?);
     let job = host::ulid();
     git::create_tag(&TagRequest {
@@ -593,6 +613,31 @@ fn tag_moved(event: &Event, data: &Value) -> Result<(), Error> {
             _ => Ok(()),
         };
     };
+    // Direct pushes cannot supply a fresh proof. Under a threshold policy,
+    // only our own verified publication's git.tagged receipt can publish.
+    // Keep the unsigned, unprotected workflow compatible with earlier releases.
+    let protected = !Policy::current().is_ok_and(|p| p.permits_tag_import())
+        || known.as_ref().is_some_and(|r| r.approvals.is_some());
+    if protected {
+        if let Some(mut release) = known
+            && release.is_out()
+            && release.commit != commit
+        {
+            release.state = State::Draft;
+            release.approvals = None;
+            release.published_by = None;
+            release.published_ms = None;
+            release.withdrawn = None;
+            release.job = None;
+            release.updated_ms = event.time_ms;
+            release.problem = Some(Problem {
+                code: "tag_moved".into(),
+                message: "The protected tag moved. Review the release before signing again.".into(),
+            });
+            save(&release, "publish_failed", None, json!(release.problem))?;
+        }
+        return Ok(());
+    }
     match known {
         None => {
             let release = came_out(&place, &version, tag.to_owned(), commit, event.time_ms);
@@ -648,14 +693,24 @@ fn answered(event: &Event, data: &Value) -> Result<(), Error> {
         )?;
         return Ok(());
     }
-    if data["ok"] == true {
+    if data["ok"] == true
+        && signatures::still_authorized(&release)
+        && tagged_commit(&release.tag)?.as_ref() == Some(&release.commit)
+    {
         let commit = release.commit.clone();
         return published(release, commit, event.time_ms);
     }
     let text = |key: &str| data[key].as_str().unwrap_or_default().to_owned();
-    let problem = Problem {
-        code: text("code"),
-        message: text("message"),
+    let problem = if data["ok"] == true {
+        Problem {
+            code: "publication_changed".into(),
+            message: "The tag or signer policy changed while publishing. Review the draft.".into(),
+        }
+    } else {
+        Problem {
+            code: text("code"),
+            message: text("message"),
+        }
     };
     release.state = State::Draft;
     release.published_by = None;

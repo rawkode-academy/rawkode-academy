@@ -29,6 +29,7 @@ mod migrations;
 mod package;
 mod runtime;
 mod sql;
+mod statements;
 
 pub use crate::bindings::builds::{
     Input as BuildInput, Pipeline as BuildPipeline, PipelineInputs as BuildInputs,
@@ -39,6 +40,7 @@ pub use crate::bindings::git::{
     PushMode as GitPushMode, PushRequest as GitPush, Strategy as GitStrategy, TagRequest as GitTag,
     UpdateRequest as GitUpdate,
 };
+pub use crate::bindings::statements::Signer as StatementSigner;
 pub use crate::bindings::types::{
     Actor, ActorKind, EntityRef, Error as ExtensionError, Event, GateDecision, InstallMode,
     SlotContext, Verdict,
@@ -50,8 +52,8 @@ pub use crate::host_state::{CallKind, Effect};
 pub use crate::migrations::apply_migrations;
 pub use crate::package::{
     AccessPermission, BuildPermission, COMPONENT_FILE, Egress, ExtensionPackage, GatePoint,
-    GitPermission, Manifest, ManifestLimits, PackageError, Permissions, Storage, StorageScope,
-    Subscription,
+    GitPermission, Manifest, ManifestLimits, PackageError, Permissions, StatementPermission,
+    Storage, StorageScope, Subscription,
 };
 pub use crate::runtime::{
     CallEntry, CallEnvironment, CallLimits, CallOutcome, ExtensionComponent, ExtensionRuntime,
@@ -60,6 +62,7 @@ pub use crate::sql::{
     BuildAccess, GitAccess, SqlBackend, SqlRows, SqlValue, ToolCaller, check_statement,
     validate_migration_script,
 };
+pub use crate::statements::StatementVerifier;
 
 /// The extension API this host implements.
 pub const EXTENSION_API: &str = "tartan:ext@0.2.0";

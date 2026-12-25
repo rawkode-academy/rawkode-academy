@@ -64,6 +64,7 @@ modules: [
 	"tartan.rawkode.academy/releases@v0.1.0",
 	"tartan.rawkode.academy/releases@v0.1.1",
 	"tartan.rawkode.academy/releases@v0.2.0",
+	"tartan.rawkode.academy/releases@v0.3.0",
 	"tartan.rawkode.academy/mirrors@v0.1.0",
 	"tartan.rawkode.academy/mirrors@v0.1.2",
 	"tartan.rawkode.academy/mirrors@v0.1.3",

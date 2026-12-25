@@ -48,6 +48,7 @@ async fn openspec_tab_renders_the_repository_layout() -> Result<()> {
         caller: None,
         git: None,
         builds: None,
+        statements: None,
     };
     let mut context = SlotContext {
         slot: Some(tab.slot),

@@ -5,7 +5,7 @@ sidebar:
   order: 9.45
 ---
 
-Releases (`releases.tartan.rawkode.academy`) gives a repository, and each [project](/projects/) in it, its own list of releases. A release is a version, its notes and a Git tag. It adds a **Releases** tab, a page for each release and a card with the latest one on the overview. The forge creates the tags; everything else is this extension.
+Releases (`releases.tartan.rawkode.academy`) gives a repository, and each [project](/projects/) in it, its own list of releases. A release is a version, its notes and a Git tag. It adds a **Releases** tab, a page for each release and a card with the latest one on the overview. The forge creates the tags. The extension manages the release and decides who can sign it.
 
 ## Install it
 
@@ -15,7 +15,7 @@ Add it to the repository's `tartan.cue`. The operator must publish the module an
 package tartan
 
 extensions: "releases.tartan.rawkode.academy": {
-	version: "0.2.0"
+	version: "0.3.0"
 	settings: {}
 }
 ```
@@ -26,8 +26,10 @@ For one project, put the same lines in the `tartan.cue` of the project's own dir
 | --- | --- | --- |
 | `tag` | `v{version}` on a repository, `{project}/v{version}` on a project | names the Git tag of a version |
 | `branch` | `main` | the branch releases are made from |
+| `signatures.signers` | `[]` | DIDs allowed to sign. An empty list allows any signer for optional signatures. |
+| `signatures.required` | `0` | minimum distinct allowed signers, up to eight |
 
-Tags that match `tag` when you install it become releases too. Their notes start empty; **Write notes from commits** fills them.
+By default, tags that match `tag` when you install it become releases too. Their notes start empty. **Write notes from commits** fills them.
 
 ## Make one
 
@@ -37,7 +39,7 @@ Tags that match `tag` when you install it become releases too. Their notes start
 
 Publishing asks the forge for an annotated tag whose message is the notes. It takes a moment, and the page updates when it finishes. If the tag exists already or something refuses it, the release stays a draft and the page says why.
 
-You can also push the tag yourself. A tag such as `v1.2.0` publishes that version's draft, or a new release if there is none. Deleting the tag turns the release back into a draft.
+With optional signing and no signatures on the draft, you can also push the tag yourself. A tag such as `v1.2.0` publishes that version's draft, or a new release if there is none. Deleting the tag turns the release back into a draft.
 
 ## Versions and notes
 
@@ -55,9 +57,48 @@ Notes and the next version come from the commits since the previous release. On 
 
 Before `1.0.0`, a breaking change raises the minor version. The first release is `0.1.0` unless you name another.
 
-## Files
+## Sign a release
 
-A release can list files, each with a name, an `https://` address and optionally a `sha256:` digest. The files stay where they are, such as in an [image registry](/images/) or a bucket. Tartan does not store them.
+The operator must update the forge, publish Releases 0.3.0 and make that version available before changing the installation. For example, to require two signatures, set the following in the installation's `settings`. Replace both examples with independently confirmed DIDs.
+
+```cue
+signatures: {
+	signers: [
+		"did:plc:abcdefghijklmnopqrstuvwx",
+		"did:plc:zyxwvutsrqponmlkjihgfedc",
+	]
+	required: 2
+}
+```
+
+1. Draft the release. Use **Add artifact** to give each file or image a unique name, an HTTPS address and a `sha256:` digest. For an image use the digest of the exact OCI manifest or index. Store the bytes in a bucket or [image registry](/images/).
+2. Sign in with `tt login`. Publishers need `releases.publish` to submit signatures and a signing session with their AT Protocol account. Each publisher reviews the draft independently. Add `--project web` to the first command to select a project.
+3. Check the repository and project, version, tag, full commit ID, names, kinds and digests against your local build. Only then run the signing command. Use `--did` to select a different signing account.
+
+```sh
+tt release statement acme/tool 1.2.0 > draft.json
+cat draft.json
+tt release sign draft.json > signed.json
+```
+
+Signing writes a **public** `academy.rawkode.tartan.signature` record in the `release` namespace on your personal data server (PDS). The salted digest conceals the content. Your DID and the time of signing are public. If submission to the forge fails after the write, the record remains on your PDS. A signature covers the compact `tartan.release.v1` statement, including the repository ID. The notes and download addresses are outside that statement. A signature identifies the publisher who vouches for the digests. It cannot establish how the artifacts were built.
+
+Moving the draft to a new commit or changing its artifacts clears approvals. Use `clear_signatures` on a draft to start over. The release page shows each signer's DID and their last verified handle when available. Publishing and restoring recheck the signatures against current PDS records and the current list of allowed DIDs. A missing or unavailable proof blocks the operation. Signed releases lock their artifact list.
+
+A positive threshold disables importing releases from tags, including tags present on installation. Pushing a tag also cannot publish an already signed draft. Use **Publish** to let the forge create the annotated tag. Branch and tag access rules still govern Git writes.
+
+## Verify a download
+
+Share the JSON proof alongside the artifacts. After everyone has signed, retrieve the complete proof with `tt release statement acme/tool 1.2.0 > signed.json`. Obtain the expected signers' DIDs from a source you trust independently of that file. Repeat `--signer` to require multiple signatures.
+
+```sh
+tt release verify signed.json --repository acme/tool --version 1.2.0 \
+  --signer "$ALICE_DID" --signer "$BOB_DID" --name tool --file ./tool
+tt release verify signed.json --repository acme/tool --version 1.2.0 \
+  --signer "$ALICE_DID" --name container --image-digest "$MANIFEST_DIGEST"
+```
+
+Supply the digest reported by your container client or use `--file` with the raw manifest bytes. Use `--commit` and `--project` to check those values too. Verification contacts the signers' public identity services and PDSs directly. It needs no forge account or forge connection. Check the reported repository ID, tag and commit before relying on the result. The verifier supports P-256 and secp256k1 identity keys.
 
 ## Withdraw one
 
@@ -67,7 +108,7 @@ Anyone who can read the repository can read its releases, drafts included. Every
 
 ## From an agent or a pipeline
 
-The extension's tools are `list`, `get`, `latest`, `unreleased`, `draft`, `edit`, `write_notes`, `update`, `publish`, `discard`, `withdraw`, `restore`, `attach` and `detach`. `publish` answers before the tag exists: call `get` until the state is `published`, or `draft` with a `problem`. Pass `expected_commit`, the commit you reviewed, so that a draft that has moved is not published.
+The extension's tools are `list`, `get`, `latest`, `unreleased`, `draft`, `edit`, `write_notes`, `update`, `publish`, `discard`, `withdraw`, `restore`, `attach`, `detach`, `statement`, `sign` and `clear_signatures`. `publish` answers before the tag exists: call `get` until the state is `published`, or `draft` with a `problem`. Pass `expected_commit`, the commit you reviewed, so that a draft that has moved is not published.
 
 ## Events
 

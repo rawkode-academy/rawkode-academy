@@ -1,6 +1,6 @@
 [package]
 name = "releases"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "Releases: a version, its notes and its Git tag, for a repository or one project"
@@ -16,6 +16,7 @@ crate-type = ["cdylib", "rlib"]
 semver = "=1.0.28"
 serde = { version = "=1.0.229", features = ["derive"] }
 tartan-ext = { path = "../../sdk/rust/tartan-ext" }
+tartan-release-statement = { path = "../../crates/tartan-release-statement" }
 
 [profile.release]
 opt-level = "s"

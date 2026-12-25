@@ -48,6 +48,8 @@ pub enum Command {
     AllowMain(AllowMainArgs),
     /// Configure Git signing and flush queued signature records.
     Git(GitArgs),
+    /// Inspect, sign and independently verify release statements.
+    Release(crate::release::Args),
     /// Revoke or recheck ATProto Git signatures.
     Signature(SignatureArgs),
     /// Operator commands that reach the forge's actors directly.
@@ -519,10 +521,34 @@ mod tests {
                 "identity",
                 "allow-main",
                 "git",
+                "release",
                 "signature",
                 "admin"
             ]
         );
+    }
+
+    #[test]
+    fn release_verification_requires_trust_and_one_artifact_source() {
+        let verify = |extra: &[&str]| {
+            Cli::command()
+                .try_get_matches_from(
+                    ["tt", "release", "verify", "proof.json", "--name", "tool"]
+                        .into_iter()
+                        .chain(extra.iter().copied()),
+                )
+                .is_ok()
+        };
+        let file = ["--file", "tool"];
+        let digest = ["--image-digest", "sha256:example"];
+        let signer = ["--signer", "did:web:alice.test"];
+        assert!(!verify(&file));
+        assert!(!verify(&signer));
+        assert!(!verify(&[signer, file, digest].concat()));
+        assert!(verify(&[signer, file].concat()));
+        assert!(verify(
+            &[signer, digest, ["--signer", "did:web:bob.test"]].concat()
+        ));
     }
 
     #[test]
