@@ -1,0 +1,17 @@
+schema: spec-driven
+
+context: |
+  Rawkode Studio (https://rawkode.studio) is the browser production studio for Rawkode Academy shows.
+  It is an Astro and Vue app on a Cloudflare Worker with D1, R2, KV and a Queue. RealtimeKit carries
+  the contributor room, and Cloudflare Stream takes the programme over WHIP. Sign-in is Rawkode
+  Academy identity (id.rawkode.academy). docs/ holds the platform notes and runbooks. Main migrates
+  and deploys to production, so a merged change is a released change.
+
+rules:
+  proposal:
+    - Say what a producer or contributor sees change, before how it is built
+  specs:
+    - Describe behaviour that someone can observe, not components or tables
+  tasks:
+    - Include a task to update README.md and docs/ where they describe the changed behaviour
+    - End with a task to run `cuenv task check` and `cuenv task test`
