@@ -91,49 +91,16 @@ index d1ce0ce..98469d2 100644
          }
          pkt::encode_flush(out);
          Ok(())
-diff --git a/crates/walgit-git/tests/ls_refs.rs b/crates/walgit-git/tests/ls_refs.rs
-index a069202..aedf382 100644
---- a/crates/walgit-git/tests/ls_refs.rs
-+++ b/crates/walgit-git/tests/ls_refs.rs
-@@ -367,3 +367,34 @@ async fn ls_refs_prefixes_over_many_refs_are_ranges_and_the_cache_tracks_writes(
-     );
-     assert_eq!(s4.refs.len(), s3.refs.len());
- }
-+
-+/// As git does. Nix reads only the first line of `git ls-remote --symref <url>` to find the
-+/// default branch, and over v0 a client learns HEAD's target from the capabilities alone.
-+#[tokio::test]
-+async fn head_comes_first_with_its_target() {
-+    let (_root, repo, _, b, _) = setup().await;
-+    let args = LsRefsArgs {
-+        symrefs: true,
-+        ..Default::default()
-+    };
-+    let lines = repo.ls_refs(&args).unwrap();
-+    assert_eq!(
-+        lines[0].render(&args).trim_end(),
-+        format!("{b} HEAD symref-target:refs/heads/main")
-+    );
-+    assert_eq!(lines.iter().filter(|line| line.name == "HEAD").count(), 1);
-+
-+    let advertised = |service| {
-+        let mut out = Vec::new();
-+        repo.advertise_refs_v0(service, &mut out, None).unwrap();
-+        String::from_utf8(out).unwrap()
-+    };
-+    let upload = advertised(walgit_git::Service::UploadPack);
-+    let (first, rest) = upload.split_once('\n').unwrap();
-+    assert!(first[4..].starts_with(&format!("{b} HEAD\0")), "{first}");
-+    assert!(first.ends_with(" symref=HEAD:refs/heads/main"), "{first}");
-+    assert!(!rest.contains(" HEAD"), "{rest}");
-+    // A push has no use for HEAD, and git does not advertise it there.
-+    let receive = advertised(walgit_git::Service::ReceivePack);
-+    assert!(!receive.contains("HEAD"), "{receive}");
-+}
 diff --git a/crates/walgit-git/src/midx.rs b/crates/walgit-git/src/midx.rs
-index 4a55580..def0e6a 100644
+index 4a55580..221186f 100644
 --- a/crates/walgit-git/src/midx.rs
 +++ b/crates/walgit-git/src/midx.rs
+@@ -1,4 +1,4 @@
+ //! Verified multi-pack bitmaps for a complete installed pack inventory.
+-use std::io::{Read, Seek, SeekFrom, Write};
++use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+ use std::path::{Path, PathBuf};
+ use std::process::{Command, Stdio};
 @@ -13,8 +13,12 @@ pub struct VerifiedMidx {
 
  fn checked(command: &mut Command, input: Option<&[u8]>) -> Result<(), GitError> {
@@ -148,7 +115,7 @@ index 4a55580..def0e6a 100644
 +        .stdout(stdout)
          .stderr(Stdio::piped())
          .spawn()?;
-@@ -39,4 +43,21 @@ fn checked(command: &mut Command, input: Option<&[u8]>) -> Result<(), GitError>
+@@ -39,4 +43,143 @@ fn checked(command: &mut Command, input: Option<&[u8]>) -> Result<(), GitError>
  }
 
 +/// Git normally selects only a sample of tips for bitmaps. Prefer the
@@ -168,9 +135,131 @@ index 4a55580..def0e6a 100644
 +    Ok(tips)
 +}
 +
++/// Git 2.47 stops before an incomplete sampling window, even for a preferred
++/// commit. Only that specific miss can use the fallback. Keep load failures,
++/// missing objects, bitmap mismatches and unexpected diagnostics fatal.
++fn verify_graph(repo: &LocalRepo, commit: ObjectId) -> Result<(), GitError> {
++    let mut git = Command::new("git");
++    git.env("LC_ALL", "C").arg("-C").arg(repo.path()).args([
++        "rev-list",
++        "--test-bitmap",
++        &format!("{commit}^{{commit}}"),
++    ]);
++    match checked(&mut git, None) {
++        Err(GitError::Subprocess {
++            status: Some(128),
++            stderr,
++            ..
++        }) if unsampled(&stderr, commit) => {
++            let index = gix_pack::multi_index::File::at(
++                repo.path().join("objects/pack/multi-pack-index"),
++                None,
++            )
++            .map_err(ge)?;
++            let bitmap = reachable(&index, repo, commit, &["rev-list", "--use-bitmap-index"])?;
++            let plain = reachable(
++                &index,
++                repo,
++                commit,
++                &["-c", "core.multiPackIndex=false", "rev-list"],
++            )?;
++            if bitmap != plain {
++                return Err(GitError::InvalidInput(
++                    "bitmap reachability mismatch".into(),
++                ));
++            }
++            Ok(())
++        }
++        result => result,
++    }
++}
++
++fn unsampled(stderr: &str, commit: ObjectId) -> bool {
++    let mut lines = stderr.lines();
++    let miss = format!("fatal: commit '{commit}' doesn't have an indexed bitmap");
++    lines
++        .next()
++        .is_some_and(|s| s.starts_with("Bitmap v1 test ("))
++        && lines.next() == Some(miss.as_str())
++        && lines.next().is_none()
++}
++
++/// Stream object names into a set keyed by MIDX position. The two walks can
++/// enumerate in different orders. Each uses just one bit per indexed object.
++fn reachable(
++    index: &gix_pack::multi_index::File,
++    repo: &LocalRepo,
++    commit: ObjectId,
++    args: &[&str],
++) -> Result<Vec<u8>, GitError> {
++    let mut git = Command::new("git");
++    git.arg("-C").arg(repo.path()).args(args).args([
++        "--objects",
++        "--no-object-names",
++        &commit.to_string(),
++    ]);
++    // Keep stderr separate so neither pipe can block the other. Reap the
++    // child even when it reports an object outside the installed inventory.
++    let mut errors = tempfile::tempfile_in(repo.path())?;
++    let mut child = git
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(errors.try_clone()?)
++        .spawn()?;
++    let result = child
++        .stdout
++        .take()
++        .ok_or_else(|| GitError::InvalidInput("missing rev-list output".into()))
++        .and_then(|pipe| reachable_set(index, BufReader::new(pipe), commit));
++    let status = child.wait()?;
++    if !status.success() || errors.metadata()?.len() != 0 {
++        errors.rewind()?;
++        let mut message = Vec::new();
++        errors.take(4096).read_to_end(&mut message)?;
++        return Err(GitError::Subprocess {
++            cmd: format!("{git:?}"),
++            status: status.code(),
++            stderr: String::from_utf8_lossy(&message).into_owned(),
++        });
++    }
++    result
++}
++
++fn reachable_set(
++    index: &gix_pack::multi_index::File,
++    mut reader: impl BufRead,
++    commit: ObjectId,
++) -> Result<Vec<u8>, GitError> {
++    let bytes = (index.num_objects() as usize).div_ceil(8);
++    let mut bits = Vec::new();
++    bits.try_reserve_exact(bytes).map_err(ge)?;
++    bits.resize(bytes, 0u8);
++    let mut name = String::new();
++    let mut found = false;
++    while reader.read_line(&mut name)? != 0 {
++        let oid = ObjectId::from_hex(name.trim_end().as_bytes()).map_err(ge)?;
++        found |= oid == commit;
++        let pos = index
++            .lookup(oid)
++            .ok_or_else(|| GitError::InvalidInput(format!("object outside MIDX: {oid}")))?
++            as usize;
++        let byte = bits
++            .get_mut(pos / 8)
++            .ok_or_else(|| GitError::InvalidInput("invalid MIDX position".into()))?;
++        *byte |= 1 << (pos % 8);
++        name.clear();
++    }
++    if !found {
++        return Err(GitError::InvalidInput(format!(
++            "walk omitted commit {commit}"
++        )));
++    }
++    Ok(bits)
++}
++
  fn file_digest(path: &Path, kind: gix_hash::Kind) -> Result<ObjectId, GitError> {
      let mut file = std::fs::File::open(path)?;
-@@ -175,11 +196,17 @@ impl LocalRepo {
+@@ -175,11 +318,17 @@ impl LocalRepo {
              }
              let input = format!("{}\n", names.join("\n"));
 +            let tips = bitmap_tips(&repo, commit)?;
@@ -194,39 +283,96 @@ index 4a55580..def0e6a 100644
 +                    .arg(tips.path()),
                  Some(input.as_bytes()),
              )?;
+@@ -192,12 +341,5 @@ impl LocalRepo {
+                 None,
+             )?;
+-            checked(
+-                Command::new("git").arg("-C").arg(repo.path()).args([
+-                    "rev-list",
+-                    "--test-bitmap",
+-                    &commit.to_string(),
+-                ]),
+-                None,
+-            )?;
++            verify_graph(&repo, commit)?;
+             checked(
+                 Command::new("git").arg("-C").arg(repo.path()).args([
+@@ -215,2 +357,28 @@ impl LocalRepo {
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_the_exact_unsampled_commit_diagnostic_allows_a_second_walk() {
++        let commit = ObjectId::null(gix_hash::Kind::Sha1);
++        let header = "Bitmap v1 test (106 entries loaded)";
++        let miss = format!("{header}\nfatal: commit '{commit}' doesn't have an indexed bitmap\n");
++        assert!(unsampled(&miss, commit));
++        assert!(!unsampled(&miss, ObjectId::null(gix_hash::Kind::Sha256)));
++        assert!(!unsampled(
++            &format!("warning: corrupt index\n{miss}"),
++            commit
++        ));
++        assert!(!unsampled(
++            &format!("{miss}error: another failure\n"),
++            commit
++        ));
++        assert!(!unsampled(
++            &format!("{header}\nfatal: mismatch in bitmap results\n"),
++            commit
++        ));
++    }
++}
 diff --git a/crates/walgit-git/tests/midx.rs b/crates/walgit-git/tests/midx.rs
-index 67b01b0..3d69a4b 100644
+index 67b01b0..e5d92b5 100644
 --- a/crates/walgit-git/tests/midx.rs
 +++ b/crates/walgit-git/tests/midx.rs
-@@ -76,2 +76,52 @@ async fn verifies_real_multi_pack_bitmap_and_rejects_missing_or_corrupt_bytes()
+@@ -76,2 +76,73 @@ async fn verifies_real_multi_pack_bitmap_and_rejects_missing_or_corrupt_bytes()
      }
  }
 +
 +#[tokio::test]
-+async fn prefers_the_captured_commit_when_the_branch_has_moved() {
-+    // A longer history than Git's dense bitmap window. By the time the
-+    // worker runs, the captured commit need not be the current ref tip.
-+    let source = common::SourceRepo::new();
++async fn verifies_a_captured_commit_even_outside_the_last_bitmap_window() {
++    for (flag, format) in [
++        ("sha1", ObjectFormat::Sha1),
++        ("sha256", ObjectFormat::Sha256),
++    ] {
++        check_moved_tip(flag, format).await;
++    }
++}
++
++async fn check_moved_tip(flag: &str, format: ObjectFormat) {
++    // Git 2.47 stops before an incomplete sampling window, even if it
++    // includes a preferred commit. Unique times force that case on every run.
++    let source = common::SourceRepo::with_object_format(flag);
++    let start: u64 = common::run_git(&source.dir, &["show", "-s", "--format=%ct"])
++        .trim()
++        .parse()
++        .unwrap();
 +    let mut tip = source.head();
 +    let mut captured = String::new();
 +    for n in 0..180 {
-+        tip = common::run_git(
-+            &source.dir,
-+            &["commit-tree", "HEAD^{tree}", "-p", &tip, "-m", "next"],
-+        )
-+        .trim()
-+        .to_owned();
++        let output = std::process::Command::new("git")
++            .current_dir(&source.dir)
++            .env("GIT_COMMITTER_DATE", format!("@{} +0000", start + n + 1))
++            .args(["commit-tree", "HEAD^{tree}", "-p", &tip, "-m", "next"])
++            .output()
++            .unwrap();
++        assert!(output.status.success(), "{output:?}");
++        String::from_utf8(output.stdout)
++            .unwrap()
++            .trim()
++            .clone_into(&mut tip);
 +        if n == 7 {
 +            captured.clone_from(&tip);
 +        }
 +    }
 +    let root = tempfile::tempdir().unwrap();
-+    let repo = LocalRepo::init(
-+        root.path(),
-+        &RepoId::new("test", "moved").unwrap(),
-+        ObjectFormat::Sha1,
-+    )
-+    .unwrap();
++    let repo =
++        LocalRepo::init(root.path(), &RepoId::new("test", "moved").unwrap(), format).unwrap();
 +    let pack = repo
 +        .ingest_pack(
 +            common::cursor(source.pack(&[&tip], &[], false)),
@@ -243,13 +389,20 @@ index 67b01b0..3d69a4b 100644
 +    repo.write_verified_midx(&[pack.checksum], captured.parse().unwrap(), ())
 +        .await
 +        .unwrap();
-+    common::run_git(repo.path(), &["rev-list", "--test-bitmap", &captured]);
-+    common::run_git(repo.path(), &["rev-list", "--test-bitmap", &tip]);
-+    assert!(
-+        repo.write_verified_midx(&[pack.checksum], "0".repeat(40).parse().unwrap(), ())
-+            .await
-+            .is_err()
++    assert_eq!(
++        common::run_git(repo.path(), &["rev-list", "--count", &captured]).trim(),
++        "9"
 +    );
++    common::run_git(repo.path(), &["rev-list", "--test-bitmap", &tip]);
++    common::run_git(repo.path(), &["fsck", "--strict"]);
++    let tree = common::run_git(repo.path(), &["rev-parse", "refs/heads/main^{tree}"]);
++    for invalid in [tree.trim().to_owned(), "0".repeat(captured.len())] {
++        assert!(
++            repo.write_verified_midx(&[pack.checksum], invalid.parse().unwrap(), ())
++                .await
++                .is_err()
++        );
++    }
 +}
 diff --git a/crates/walgit-server/src/pack_lifecycle.rs b/crates/walgit-server/src/pack_lifecycle.rs
 index 31cbe5b..323a0ee 100644
@@ -311,6 +464,45 @@ index 7998424..9c69984 100644
 +        c.restart_keep_disk(i, &disk);
      }
      *TEST_ABORT_AFTER.lock() = None;
+diff --git a/crates/walgit-git/tests/ls_refs.rs b/crates/walgit-git/tests/ls_refs.rs
+index a069202..aedf382 100644
+--- a/crates/walgit-git/tests/ls_refs.rs
++++ b/crates/walgit-git/tests/ls_refs.rs
+@@ -367,3 +367,34 @@ async fn ls_refs_prefixes_over_many_refs_are_ranges_and_the_cache_tracks_writes(
+     );
+     assert_eq!(s4.refs.len(), s3.refs.len());
+ }
++
++/// As git does. Nix reads only the first line of `git ls-remote --symref <url>` to find the
++/// default branch, and over v0 a client learns HEAD's target from the capabilities alone.
++#[tokio::test]
++async fn head_comes_first_with_its_target() {
++    let (_root, repo, _, b, _) = setup().await;
++    let args = LsRefsArgs {
++        symrefs: true,
++        ..Default::default()
++    };
++    let lines = repo.ls_refs(&args).unwrap();
++    assert_eq!(
++        lines[0].render(&args).trim_end(),
++        format!("{b} HEAD symref-target:refs/heads/main")
++    );
++    assert_eq!(lines.iter().filter(|line| line.name == "HEAD").count(), 1);
++
++    let advertised = |service| {
++        let mut out = Vec::new();
++        repo.advertise_refs_v0(service, &mut out, None).unwrap();
++        String::from_utf8(out).unwrap()
++    };
++    let upload = advertised(walgit_git::Service::UploadPack);
++    let (first, rest) = upload.split_once('\n').unwrap();
++    assert!(first[4..].starts_with(&format!("{b} HEAD\0")), "{first}");
++    assert!(first.ends_with(" symref=HEAD:refs/heads/main"), "{first}");
++    assert!(!rest.contains(" HEAD"), "{rest}");
++    // A push has no use for HEAD, and git does not advertise it there.
++    let receive = advertised(walgit_git::Service::ReceivePack);
++    assert!(!receive.contains("HEAD"), "{receive}");
++}
 diff --git a/crates/walgit-store/Cargo.toml b/crates/walgit-store/Cargo.toml
 index fe39646..34ee435 100644
 --- a/crates/walgit-store/Cargo.toml
