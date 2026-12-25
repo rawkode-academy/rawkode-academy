@@ -37,9 +37,9 @@ import (
 //   infrastructure writes BASIN_SQL_TOKEN into, which its plan refreshes.
 // - github-actions, the identity deploys on main log in as, in the
 //   `production` GitHub environment. It reads project secrets only.
-// - sough-release and dern-release, the identities those apps' releases log in
-//   as, from their own repositories on Tartan. Each reads its app's folder and
-//   no other.
+// - sough-release, dern-release and slog-release, the identities those apps'
+//   releases log in as, from their own repositories on Tartan. Each reads its
+//   app's folder and no other.
 //
 // Every other pull request job gets no identity and no secrets. Only main can
 // enter the `infrastructure` environment. Tartan's main takes pull requests
@@ -88,6 +88,8 @@ _projectSecretPaths: {
 	loginCheck: "/projects/login-check"
 	// Dern's Android upload keystore and Play publisher service account (set by hand).
 	dern: "/projects/dern"
+	// Slog's Android upload key, which upload-key.sh makes.
+	slog: "/projects/slog"
 }
 // Every folder the collector's infrastructure writes BASIN_SQL_TOKEN into
 // (youtube-control's verify tasks query Basin too).
@@ -127,6 +129,7 @@ _tartan: {
 	apps: {
 		sough: {title: "Sough", repositoryId: "01mam6v8q8zcw14sj4xg6ewd9k"}
 		dern: {title: "Dern", repositoryId: "01mam6vqbmsrwrbhzed2yszshz"}
+		slog: {title: "Slog", repositoryId: "01maprnx9wcrxx6rd30cc1zzp8"}
 	}
 	// cuenv asks for a token meant for the Infisical API it logs in to.
 	audience: "https://app.infisical.com"
@@ -616,6 +619,27 @@ infrastructure: {
 				environment_slug: _infisical.environment
 				folder_path:      "/projects"
 				name:             "dern"
+			}
+		}
+		slog_folder: infisical_secret_folder.#Resource & {
+			configuration: {
+				project_id:       _infisical.projectId
+				environment_slug: _infisical.environment
+				folder_path:      "/projects"
+				name:             "slog"
+			}
+		}
+		// Made on the computer that applies, and never kept in the state. Bump
+		// value_wo_version only after asking Google to reset the upload key.
+		slog_upload_key: infisical_secret.#Resource & {
+			dependsOn: ["slog_folder"]
+			configuration: {
+				workspace_id:     _infisical.projectId
+				env_slug:         _infisical.environment
+				folder_path:      _projectSecretPaths.slog
+				name:             "ANDROID_UPLOAD_KEY"
+				value_wo:         schema.#WriteOnly & schema.#ExecSecret & {command: "sh", args: ["upload-key.sh"]}
+				value_wo_version: 1
 			}
 		}
 		sough_folder: infisical_secret_folder.#Resource & {
