@@ -119,7 +119,12 @@ projects: extensions: "cuenv-build.tartan.rawkode.academy": build
 extensions: "environments.tartan.rawkode.academy": {
 	version: "0.2.0"
 	settings: environments: {
-		production: hosts: ["api.cloudflare.com"]
+		production: hosts: [
+			"api.cloudflare.com",
+			// The analytics lake: its catalog, and the bucket with its data files.
+			"catalog.cloudflarestorage.com",
+			"0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com",
+		]
 		infrastructure: hosts: _infrastructureHosts
 		"infrastructure-plan": {
 			branches: ["*"]

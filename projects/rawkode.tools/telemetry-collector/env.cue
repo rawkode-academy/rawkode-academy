@@ -4,6 +4,7 @@ import (
 	"list"
 
 	"github.com/cuenv/cuenv/schema"
+	"github.com/rawkode-academy/rawkode-academy/infrastructure/deploys"
 )
 
 schema.#Project
@@ -25,11 +26,16 @@ let _deployInputs = [
 	"wrangler.jsonc",
 ]
 
-_ciInfisicalOidc: true
+// Deployed by Tartan: the secrets come from Infisical, not 1Password. Each task
+// names its own, so no other task holds them.
+_ownEnvironment:     true
+_ownCloudflareToken: true
 
-// Where the observability collector's infrastructure.cue writes the catalog
-// token for this project.
-_basinSecret: _infisicalSecret & {secretPath: "/projects/rawkode-tools/telemetry-collector"}
+// Written by the observability collector's infrastructure.cue.
+_catalogToken: deploys.#Secret & {#folder: "/projects/rawkode-tools/telemetry-collector", #name: "BASIN_CATALOG_TOKEN"}
+
+// Runs a command with the Bun workspace installed.
+_inWorkspace: "../../../infrastructure/deploys/in-workspace.sh"
 
 env: {
 	SERVICE_NAME:          "telemetry-collector"
@@ -38,6 +44,7 @@ env: {
 
 ci: pipelines: {
 	default: {
+		providers: ["tartan"]
 		environment: "production"
 		when: {
 			branch: ["main"]
@@ -47,13 +54,15 @@ ci: pipelines: {
 		tasks: [_t.test, _t.deploy]
 	}
 
-	pullRequest: {
-		when: pullRequest: true
+	// Every branch.
+	check: {
+		providers: ["tartan"]
 		tasks: [_t.test, _t."retention-test", _t."summaries-test", _t."deploy-dry-run"]
 	}
 
 	// Daily summaries of the metrics in basin/listed.py, an hour before retention. Daily, plus manual.
 	summaries: {
+		providers: ["tartan"]
 		environment: "production"
 		when: {
 			scheduled: "23 2 * * *"
@@ -64,6 +73,7 @@ ci: pipelines: {
 
 	// Deletes expired rows, as set by DAYS in basin/retention.py. Daily, plus manual.
 	retention: {
+		providers: ["tartan"]
 		environment: "production"
 		when: {
 			scheduled: "23 3 * * *"
@@ -82,8 +92,10 @@ tasks: {
 
 	test: schema.#Task & {
 		hermetic: false
-		command:  "bun"
-		args: ["run", "test"]
+		command:  "sh"
+		args: [_inWorkspace, "bun", "run", "test"]
+		// test/e2e.mjs sends its events through Star Catcher.
+		env: ALSO_INSTALL: "projects/rawkode.tools/star-catcher"
 		inputs: list.Concat([_deployInputs, [
 			"test/**",
 			"tsconfig.json",
@@ -111,16 +123,19 @@ tasks: {
 
 	deploy: schema.#Task & {
 		hermetic: false
-		command:  "bun"
-		args: ["x", "wrangler", "deploy"]
+		command:  "sh"
+		args: [_inWorkspace, "bun", "x", "wrangler", "deploy"]
 		dependsOn: [_t.test]
 		inputs: _deployInputs
+		env: CLOUDFLARE_API_TOKEN: deploys.#Worker.CLOUDFLARE_API_TOKEN
 	}
 
 	"deploy-dry-run": schema.#Task & {
 		hermetic: false
-		command:  "bun"
-		args: ["x", "wrangler", "deploy", "--dry-run", "--outdir", "/tmp/telemetry-collector-build"]
+		command:  "sh"
+		args: [_inWorkspace, "bun", "x", "wrangler", "deploy", "--dry-run", "--outdir", "/tmp/telemetry-collector-build"]
+		// Both install the workspace, so not at the same time.
+		dependsOn: [_t.test]
 		inputs: _deployInputs
 	}
 
@@ -131,8 +146,7 @@ tasks: {
 		command:  "python3"
 		args: ["basin/retention.py"]
 		inputs: ["basin/retention.py"]
-		labels: ["infisical"]
-		env: BASIN_CATALOG_TOKEN: _basinSecret & {secretName: "BASIN_CATALOG_TOKEN"}
+		env: BASIN_CATALOG_TOKEN: _catalogToken
 	}
 
 	summaries: schema.#Task & {
@@ -140,8 +154,7 @@ tasks: {
 		command:  "python3"
 		args: ["basin/summarise.py"]
 		inputs: ["basin/summarise.py", "basin/listed.py"]
-		labels: ["infisical"]
-		env: BASIN_CATALOG_TOKEN: _basinSecret & {secretName: "BASIN_CATALOG_TOKEN"}
+		env: BASIN_CATALOG_TOKEN: _catalogToken
 	}
 
 	typegen: schema.#Task & {
