@@ -298,6 +298,11 @@ mod tests {
         w.assign(1, &who(Some("a")), true).expect("claim");
         assert!(!w.sync(issue(1, "closed")));
         assert!(w.assign(1, &who(Some("b")), true).is_err());
+        // Rereading a conflict supplies a new version, never a takeover.
+        assert!(w.assign(2, &who(Some("b")), true).is_err());
+        assert!(w.assign(2, &who(Some("a")), true).is_err());
+        assert_eq!(w.version, 2);
+        assert_eq!(w.owner, Some(who(Some("a"))));
         assert!(w.assign(2, &who(Some("b")), false).is_err());
         w.assign(2, &who(None), false).expect("human can release");
         w.assign(3, &who(Some("b")), true).expect("claim again");

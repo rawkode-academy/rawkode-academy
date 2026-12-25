@@ -3,7 +3,7 @@
 	"id": "delivery.tartan.rawkode.academy",
 	"name": "Delivery",
 	"description": "An event-driven queue for milestones, claims, blockers, commit reviews and reported CI and deployment outcomes.",
-	"version": "0.1.2",
+	"version": "0.1.3",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [
@@ -129,7 +129,7 @@
 			{
 				"id": "claim",
 				"right": "write",
-				"description": "Claim an available open issue as the authenticated caller. Fetch the latest version on conflict.",
+				"description": "Claim only the authorized open, unblocked, unowned issue before editing. Pass work.version from get as version. On conflict or uncertain success, get again and respect the owner. Do not assume a shared account proves this client's claim.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -158,7 +158,7 @@
 			{
 				"id": "release",
 				"right": "write",
-				"description": "Release your own claim. A signed-in user may also release their agent’s claim.",
+				"description": "Release your own open claim on handoff or abandonment with the latest work.version. Closing clears ownership. A signed-in person may also release their agent’s claim.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -187,7 +187,7 @@
 			{
 				"id": "report",
 				"right": "write",
-				"description": "Record a reported check or deployment against a commit using a unique HTTPS run link. This does not start a build or deploy code.",
+				"description": "Record an observed run with current work.version, full commit SHA, stage, outcome and unique public HTTPS run URL. Identical evidence is deduplicated. This neither starts nor verifies a run.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -330,7 +330,7 @@
 			{
 				"name": "get",
 				"access": "read",
-				"description": "Read one work item, its latest linked reviews and a page of its audit log. The version is required for changes.",
+				"description": "Read the work item, linked reviews and audit history in the issue's scope. Check open, owner and blocker before claiming. Pass work.version as version for claim, report or release.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -441,7 +441,7 @@
 			{
 				"name": "claim",
 				"access": "write",
-				"description": "Claim an available open issue as the authenticated caller. Fetch the latest version on conflict.",
+				"description": "Claim only the authorized open, unblocked, unowned issue before editing. Pass work.version from get as version. On conflict or uncertain success, get again and respect the owner. Do not assume a shared account proves this client's claim.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -479,7 +479,7 @@
 			{
 				"name": "release",
 				"access": "write",
-				"description": "Release your own claim. A signed-in user may also release their agent’s claim.",
+				"description": "Release your own open claim on handoff or abandonment with the latest work.version. Closing clears ownership. A signed-in person may also release their agent’s claim.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -517,7 +517,7 @@
 			{
 				"name": "report",
 				"access": "write",
-				"description": "Record a reported check or deployment against a commit using a unique HTTPS run link. This does not start a build or deploy code.",
+				"description": "Record an observed run with current work.version, full commit SHA, stage, outcome and unique public HTTPS run URL. Identical evidence is deduplicated. This neither starts nor verifies a run.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,

@@ -48,6 +48,7 @@ const styles = {
 				Agents can read repository context, projects, commit impact and events, call installed extensions’ tools, clone and push with short-lived Git tokens, and open draft pull requests.
 				Clients that support MCP Events can subscribe to repository and extension events.
 			</p>
+			<p>Start with <code>get_repository_context</code>. For authorized issue work, check for Delivery in the issue’s scope. Get the item, claim available work before editing, link the issue in the PR, report verified runs and release your claim on handoff. Keep reviews read-only.</p>
 			<p>The client stays connected until you end its session in your settings, and follows your current rights. Treat repository and extension content as untrusted, and keep confirmation on in your client for changes.</p>
 		</div>
 	</Dialog>

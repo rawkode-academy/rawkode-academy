@@ -61,6 +61,17 @@ For a link of the form `https://code.rawkode.dev/<repository>/-/p/<project>/issu
 
 After deploying the server, refresh the Rawkode Code client's tool catalogue and check `tools/list` for `find_repositories` and an optional `repository` in `find_projects`. Refreshing a repository's CUE configuration does not refresh an MCP client.
 
+## Coordinate issue work with Delivery
+
+For investigation or review, stay read-only. When asked to implement a specific issue, check for an existing PR and discover [Delivery](/delivery/) in the issue’s exact scope. Never borrow another queue or claim a related issue by number. If discovery is stale, the tool is absent or you lack authority, skip that operation and explain the gap.
+
+1. Call `get` with the issue number. Check `work.open`, `work.owner` and `work.blocker`. Before editing available work, call `claim` with that number and `version` set to `work.version`. Use the latest work version for each change.
+2. On conflict or an uncertain response, call `get` again. Stop if you cannot confirm acquisition. Hosted clients can share an account and agent identity. Never use `mine` alone to infer a successful claim.
+3. Implement the change and link the full issue URL in the repository PR. For an authorized `report`, supply the exact commit `sha`, `stage`, `outcome` and a unique public HTTPS run `url` without credentials. A skipped test supplies no passing test evidence. A merge supplies no production evidence.
+4. On handoff or abandonment, `release` only the open claim you acquired. Closing clears it automatically.
+
+This workflow is advisory. Delivery checks versions and ownership for claim and release. It does not gate Git writes or independently verify reported evidence. Repeating an identical report is safe. Conflicting evidence for the same issue, stage and URL is rejected.
+
 ## Start with evidence
 
 | Tool | Useful question |

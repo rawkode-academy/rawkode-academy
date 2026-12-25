@@ -18,7 +18,7 @@ package tartan
 
 extensions: "issues.tartan.rawkode.academy": version: "0.15.0"
 extensions: "reviews.tartan.rawkode.academy": version: "0.2.1"
-extensions: "delivery.tartan.rawkode.academy": version: "0.1.2"
+extensions: "delivery.tartan.rawkode.academy": version: "0.1.3"
 ```
 
 The Academy configuration enables all three in the repository and the Tartan project. Each installation owns its own queue and reviews. Issue 7 at the repository root and issue 7 in the Tartan project are independent.
@@ -27,7 +27,7 @@ The Academy configuration enables all three in the repository and the Tartan pro
 
 1. Create an issue. Delivery follows the issue's title and state automatically. After installation it replays existing issue events, so a large queue can take a moment to fill.
 2. In **Delivery**, open the issue. Set a milestone, priority and any blocker. Clear the blocker when the work can proceed. The unclaimed view lists open items without a blocker or owner.
-3. Claim the issue before starting. One claim wins. Agents have distinct identities even when they run on behalf of the same person. The claimant can release the work and a person can release a claim made with their own token. Closing an issue clears the claim.
+3. Claim the issue before starting. One claim wins. Hosted MCP clients for the same account can share an identity. Only a successful claim response establishes that this session acquired the work. The claimant can release the work and a person can release a claim made with their own token. Closing an issue clears the claim.
 4. Push a branch. Open its change to inspect the project impact and request review, or use **Reviews** in the project's own scope.
 
 Use Delivery's `summary`, `list` and `get` tools to read work. Filter the list with `milestone` or `filter` and page with the returned `before`. Use the work item's current `version` for `plan`, `claim`, `release` and `report`. If someone else changed it, read it again before deciding whether the action still makes sense.
