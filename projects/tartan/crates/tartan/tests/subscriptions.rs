@@ -82,6 +82,23 @@ async fn an_extension_receives_its_scope_and_emits_its_own() {
         .until_installed("acme/api", &["tartan.fixture@0.1.0"])
         .await;
 
+    // First fail before staging and again while persisting the retry. On the
+    // next delivery, fail after the outbox append and stop the actor once its
+    // retry is durable. Both guest writes and the first append must roll back.
+    let (_, installations) = forge.get("/-/api/tree/acme/api/-/extensions").await;
+    let id = installations[0]["installation_id"]
+        .as_str()
+        .expect("fixture id");
+    tartan_forge::faults::arm_sequence(
+        id,
+        &[
+            "stage_branch_updates",
+            "save_inbox_retry",
+            "staged_event",
+            "inbox_retry_saved",
+        ],
+    );
+
     let zero = "0".repeat(40);
     let (a, b) = ("a".repeat(40), "b".repeat(40));
     let batch = json!([
@@ -129,7 +146,15 @@ async fn an_extension_receives_its_scope_and_emits_its_own() {
         "nothing more arrived"
     );
     let seen = seen["seen"].as_array().expect("a list");
+    assert!(
+        tartan_forge::faults::armed().is_empty(),
+        "injection sequence completed"
+    );
     assert_eq!(seen.len(), 2, "{seen:#?}");
+    assert!(
+        seen[0]["seq"].as_u64().expect("first sequence")
+            < seen[1]["seq"].as_u64().expect("second sequence")
+    );
     let repo_source = seen[0]["source"].as_str().expect("a source").to_owned();
     assert!(repo_source.starts_with("repo:"), "{repo_source}");
     assert!(
@@ -156,7 +181,110 @@ async fn an_extension_receives_its_scope_and_emits_its_own() {
 
     a_project_only_reads_from_the_repositorys_extensions(&forge, &fixture).await;
 
+    timers_follow_committed_calls(&forge).await;
     forge.stop().await;
+}
+
+/// Exercise real Rivet deliveries with one missing acknowledgement for each
+/// schedule. A is superseded while its event is untracked. B is delivered
+/// twice because the adapter retries after losing the first acknowledgement.
+async fn timers_follow_committed_calls(forge: &Forge) {
+    let (_, installations) = forge.get("/-/api/tree/acme/other/-/extensions").await;
+    let id = installations[0]["installation_id"]
+        .as_str()
+        .expect("fixture id");
+    let arm = format!("/-/api/tree/acme/other/-/extensions/{FIXTURE}/tools/arm");
+    let seen = seen_tool("other", FIXTURE);
+    let fired = |value: &Value, key: &str| {
+        rows(value)
+            .iter()
+            .filter(|row| row["source"] == "timer" && row["type"] == key)
+            .count()
+    };
+    let wait_for_schedule = async || {
+        forge
+            .until(
+                "scheduler reached",
+                async || json!(tartan_forge::faults::armed()),
+                |armed| armed.as_array().is_some_and(Vec::is_empty),
+            )
+            .await;
+    };
+    tartan_forge::faults::arm_sequence(id, &["timer_schedule", "timer_scheduled"]);
+    forge.ok(&arm, json!({"delay": 4000})).await;
+    wait_for_schedule().await;
+    tartan_forge::faults::arm(id, "timer_scheduled");
+    let start = std::time::Instant::now();
+    forge.ok(&arm, json!({"delay": 6500})).await;
+    wait_for_schedule().await;
+    let got = forge
+        .until(
+            "replacement fires",
+            async || forge.post(&seen, json!({})).await.1,
+            |value| fired(value, "rollup") > 0,
+        )
+        .await;
+    assert!(
+        start.elapsed() >= Duration::from_secs(6),
+        "stale A consumed B: {got}"
+    );
+    assert_eq!(
+        rows(&got)
+            .iter()
+            .filter(|row| row["source"] == "tool")
+            .count(),
+        2
+    );
+    forge
+        .until(
+            "both accepted calls reached the outbox",
+            async || Value::from(forge.received("emitted").await),
+            |v| {
+                v.as_array().is_some_and(|events| {
+                    events
+                        .iter()
+                        .filter(|e| e["data"]["data"]["type"] == "armed")
+                        .count()
+                        == 2
+                })
+            },
+        )
+        .await;
+
+    // The inbox has committed its guest write and cursor, but no worker
+    // has yet scheduled the timer. On restart only the timer is pending.
+    let before = rows(&got)
+        .iter()
+        .filter(|row| row["type"] == "ref.updated")
+        .count();
+    tartan_forge::faults::arm(id, "committed");
+    forge
+        .push_ref(
+            "acme/other",
+            "refs/heads/timer",
+            &"0".repeat(40),
+            &"a9".repeat(20),
+        )
+        .await;
+    wait_for_schedule().await;
+    forge
+        .until(
+            "timer recovered after inbox commit",
+            async || forge.post(&seen, json!({})).await.1,
+            |value| fired(value, "inbox") > 0,
+        )
+        .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let got = forge.ok(&seen, json!({})).await;
+    assert_eq!(fired(&got, "inbox"), 1, "{got}");
+    assert_eq!(fired(&got, "rollup"), 1, "{got}");
+    assert_eq!(
+        rows(&got)
+            .iter()
+            .filter(|row| row["type"] == "ref.updated")
+            .count(),
+        before + 1
+    );
 }
 
 /// The listener's `call` tool on `acme/api` (the fixture's, under another id, with the

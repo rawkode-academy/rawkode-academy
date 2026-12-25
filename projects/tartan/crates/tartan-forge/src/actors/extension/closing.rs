@@ -112,12 +112,15 @@ pub(super) async fn bind(
     ctx: &Ctx<Extension>,
     spec: &InstallationSpec,
     effects: &mut Vec<Effect>,
-) -> Result<Option<Vec<Batch>>> {
+) -> Result<Option<Vec<Batch>>, StageError> {
     let mut lines = Vec::new();
     for effect in std::mem::take(effects) {
         match effect {
             Effect::Emit { kind, data, .. } if kind == "commit.targets" => {
-                lines.extend(serde_json::from_str::<Vec<Line>>(&data)?);
+                lines.extend(
+                    serde_json::from_str::<Vec<Line>>(&data)
+                        .map_err(|error| StageError::Rejected(error.into()))?,
+                );
             }
             other => effects.push(other),
         }
@@ -139,7 +142,8 @@ pub(super) async fn bind(
         })
         .await?
     };
-    let config = serde_json::from_str(&spec.config)?;
+    let config =
+        serde_json::from_str(&spec.config).map_err(|error| StageError::Rejected(error.into()))?;
     let mut batches = Vec::new();
     for (project, targets) in resolve(&config, &owners, lines) {
         let Some(info) = repo
@@ -271,14 +275,16 @@ impl Extension {
         let limits = loaded.package.manifest.limits_for(CallEntry::Event);
         let tx = self.begin_call_tx(ctx, "ext_issue_closing", limits).await?;
         let env = self.environment(spec, loaded, CallEntry::Event, self.tx_sql(ctx, tx.clone()));
-        let staged = async {
+        let staged: Result<_> = async {
             let outcome = loaded.component.on_event(env, event).await?;
             if let Err(error) = outcome.result {
                 bail!("Issues failed to process a closing batch: {error:?}");
             }
             let prepared =
                 self.prepare_effects(spec, &loaded.package.manifest, None, outcome.effects)?;
-            self.stage_effects_in_tx(&tx, spec, prepared).await
+            self.stage_effects_in_tx(&tx, spec, prepared)
+                .await
+                .map_err(Into::into)
         }
         .await;
         let staged = match staged {

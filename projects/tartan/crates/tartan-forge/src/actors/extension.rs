@@ -120,6 +120,7 @@ pub struct Extension {
     fetching: tokio::sync::Mutex<()>,
     // The events it was told of, being fetched and handled.
     inbox: inbox::InboxState,
+    timers: Arc<timers::Recovery>,
 }
 
 // `org_id` holds the parent group's id: a migrated org's id is its group's, so the column keeps
@@ -163,7 +164,9 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS _tartan_timers (
         key TEXT PRIMARY KEY,
         event_id TEXT NOT NULL,
-        at_ms INTEGER NOT NULL
+        at_ms INTEGER NOT NULL,
+        generation TEXT NOT NULL DEFAULT '',
+        pending INTEGER NOT NULL DEFAULT 0
     );
 ";
 
@@ -497,7 +500,9 @@ impl Action for Badges {
     const NAME: &'static str = "badges";
 }
 
-/// A timer the extension set came due. Scheduled by the actor itself.
+mod timers;
+
+/// Legacy key-only schedule retained while old events drain.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Timer {
     /// The timer's key.
@@ -524,6 +529,8 @@ const SETUP: &[Setup] = &[
     ),
     column("_tartan_installation", "registrations", "TEXT"),
     Setup::Schema(SCHEMA),
+    column("_tartan_timers", "generation", "TEXT NOT NULL DEFAULT ''"),
+    column("_tartan_timers", "pending", "INTEGER NOT NULL DEFAULT 0"),
     column("_tartan_cursors", "through", "INTEGER DEFAULT 0"),
     column("_tartan_cursors", "repo_id", "TEXT"),
     column("_tartan_cursors", "attempts", "INTEGER NOT NULL DEFAULT 0"),
@@ -557,6 +564,7 @@ impl Actor for Extension {
         inbox::RunInbox,
         closing::CloseIssues,
         Timer,
+        timers::TimerDue,
         RunBranchUpdates,
         crate::ref_gates::GateRefs,
         crate::run_gates::GateRun,
@@ -613,10 +621,12 @@ impl Actor for Extension {
             updating: tokio::sync::Mutex::new(()),
             fetching: tokio::sync::Mutex::new(()),
             inbox: inbox::InboxState::default(),
+            timers: Arc::default(),
         })
     }
 
     async fn on_start(self: Arc<Self>, ctx: Ctx<Self>) -> Result<()> {
+        self.timers.wake(&ctx, &self.id, true);
         self.outbox.flush_later(&ctx, SubscriberSource::Forge);
         push_open_issues_later(&ctx, &self.id);
         if branch_updates::waiting(&ctx).await? {
@@ -629,18 +639,28 @@ impl Actor for Extension {
     }
 }
 
-/// Validated effects ready to commit in SQL (`emitted`) and schedule after commit (`timers`).
+/// Validated effects to store alongside the guest mutation.
 struct PreparedEffects {
     emitted: Vec<(String, Value)>,
     timers: BTreeMap<String, i64>,
     branch_updates: Vec<RefRequest>,
 }
 
+/// Only explicit policy refusals are attributable to the submitted effects.
+/// A host error leaves the event in the inbox for recovery.
+#[derive(Debug, thiserror::Error)]
+enum StageError {
+    #[error(transparent)]
+    Rejected(anyhow::Error),
+    #[error(transparent)]
+    Host(#[from] anyhow::Error),
+}
+
 /// Post-commit follow-up flags computed while appending events inside the call transaction.
 struct CommitEffectsOutcome {
     has_emitted: bool,
     push_open_issues: bool,
-    timers: BTreeMap<String, i64>,
+    has_timers: bool,
     has_branch_updates: bool,
 }
 
@@ -883,30 +903,36 @@ impl Extension {
         })
     }
 
-    /// Appends prepared events and checks timer capacity inside `tx`, before commit.
+    /// Commit timer intents, branch updates and emitted events with the guest writes.
     async fn stage_effects_in_tx(
         &self,
         tx: &SqliteTransaction,
         spec: &InstallationSpec,
         prepared: PreparedEffects,
-    ) -> Result<CommitEffectsOutcome> {
+    ) -> Result<CommitEffectsOutcome, StageError> {
         if !prepared.timers.is_empty() {
             let existing = tx.execute("SELECT key FROM _tartan_timers", None).await?;
             let existing_keys: BTreeSet<String> = existing
                 .rows
                 .iter()
-                .filter_map(|row| text(row, 0).ok())
-                .collect();
+                .map(|row| text(row, 0))
+                .collect::<Result<_>>()?;
             let new_keys = prepared
                 .timers
                 .keys()
                 .filter(|k| !existing_keys.contains(*k))
                 .count();
             if existing_keys.len().saturating_add(new_keys) > MAX_ACTIVE_TIMERS {
-                bail!("installation exceeded maximum of {MAX_ACTIVE_TIMERS} active timers");
+                return Err(StageError::Rejected(anyhow!(
+                    "installation exceeded maximum of {MAX_ACTIVE_TIMERS} active timers"
+                )));
             }
+            timers::store(tx, &prepared.timers).await?;
         }
 
+        if !prepared.emitted.is_empty() {
+            crate::faults::fail(&self.id, "stage_branch_updates")?;
+        }
         branch_updates::store(tx, &prepared.branch_updates).await?;
         let has_emitted = !prepared.emitted.is_empty();
         let mut push_open_issues = false;
@@ -925,6 +951,7 @@ impl Extension {
             let count_now = !counted || !snapshots.is_empty();
             for (kind, data) in prepared.emitted {
                 append(tx, &source, &kind, data).await?;
+                crate::faults::fail(&self.id, "staged_event")?;
             }
             let changed = if snapshots.is_empty() {
                 false
@@ -940,20 +967,20 @@ impl Extension {
         Ok(CommitEffectsOutcome {
             has_emitted,
             push_open_issues,
-            timers: prepared.timers,
+            has_timers: !prepared.timers.is_empty(),
             has_branch_updates: !prepared.branch_updates.is_empty(),
         })
     }
 
-    /// Schedules timers (replacing any existing timer with the same key cleanly) and kicks
-    /// background outbox / rollup tasks AFTER the DB transaction has committed.
+    /// Wake independent workers after commit. A scheduler outage must not
+    /// turn an accepted guest write into a rejected call.
     async fn finish_committed_effects(
         &self,
         ctx: &Ctx<Self>,
         outcome: CommitEffectsOutcome,
     ) -> Result<()> {
-        for (key, at_ms) in outcome.timers {
-            self.replace_timer(ctx, key, at_ms).await?;
+        if outcome.has_timers {
+            self.timers.wake(ctx, &self.id, false);
         }
         if outcome.has_emitted {
             self.outbox.flush_later(ctx, SubscriberSource::Forge);
@@ -964,44 +991,6 @@ impl Extension {
         if outcome.push_open_issues {
             push_open_issues_later(ctx, &self.id);
         }
-        Ok(())
-    }
-
-    /// Replaces any previously scheduled timer for `key` by cancelling its old Rivet schedule
-    /// event before recording the new one.
-    async fn replace_timer(&self, ctx: &Ctx<Self>, key: String, at_ms: i64) -> Result<()> {
-        let existing = ctx
-            .sql()
-            .query(
-                "SELECT event_id FROM _tartan_timers WHERE key = ?",
-                Some(vec![param_text(key.as_str())]),
-            )
-            .await?;
-        if let Some(row) = existing.rows.first() {
-            let old_event_id = text(row, 0)?;
-            if let Err(error) = ctx.schedule().cancel(&old_event_id).await {
-                tracing::debug!(
-                    installation = %self.id,
-                    %key,
-                    %old_event_id,
-                    %error,
-                    "previous timer event could not be cancelled (may already have fired)"
-                );
-            }
-        }
-        let args = rivetkit::action::encode_positional(&Timer { key: key.clone() })?;
-        let event_id = ctx.schedule().at(at_ms, Timer::NAME, &args).await?;
-        ctx.sql()
-            .execute(
-                "INSERT INTO _tartan_timers (key, event_id, at_ms) VALUES (?, ?, ?)
-                 ON CONFLICT (key) DO UPDATE SET event_id = excluded.event_id, at_ms = excluded.at_ms",
-                Some(vec![
-                    param_text(key.as_str()),
-                    param_text(event_id.as_str()),
-                    param_integer(at_ms),
-                ]),
-            )
-            .await?;
         Ok(())
     }
 
@@ -1243,7 +1232,7 @@ impl Extension {
             Ok(staged) => staged,
             Err(error) => {
                 let _ = tx.rollback().await;
-                return Err(error);
+                return Err(error.into());
             }
         };
         if let Err(error) = tx.commit().await {
@@ -1381,7 +1370,7 @@ impl Extension {
                 Ok(staged) => Some(staged),
                 Err(error) => {
                     let _ = tx.rollback().await;
-                    return Err(error);
+                    return Err(error.into());
                 }
             }
         } else {
@@ -1463,6 +1452,9 @@ impl Handler<Disable> for Extension {
             self.ensure_query_only_clean(&ctx).await?;
             ctx.sql()
                 .execute("UPDATE _tartan_installation SET disabled = 1", None)
+                .await?;
+            ctx.sql()
+                .execute("DELETE FROM _tartan_timers", None)
                 .await?;
             branch_updates::forget_all(&ctx).await?;
             self.forget_deploy_keys(&ctx).await?;
@@ -1953,7 +1945,7 @@ impl Handler<Act> for Extension {
                 Ok(staged) => staged,
                 Err(error) => {
                     let _ = tx.rollback().await;
-                    return Err(error);
+                    return Err(error.into());
                 }
             };
             if let Err(error) = tx.commit().await {
@@ -2019,89 +2011,6 @@ impl Handler<Badges> for Extension {
                 ),
                 failed => failed,
             })
-        })
-        .await
-    }
-}
-
-impl Handler<Timer> for Extension {
-    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Timer) -> Result<()> {
-        let caller = CallerSpan::of(&ctx);
-        trace_actor_rpc(caller, "extension", Timer::NAME, async move {
-            match self.ask_plan(&ctx).await {
-                Ok(true) => {}
-                // Not installed any more. It sets its timers again if it comes back.
-                Ok(false) => return Ok(()),
-                Err(error) => {
-                    tracing::warn!(installation = %self.id, key = %action.key, %error,
-                        "could not ask the repository for the plan; the timer waits");
-                    let later = crate::sql::now_ms() + TIMER_RETRY_MS;
-                    return self.replace_timer(&ctx, action.key, later).await;
-                }
-            }
-            let _call = self.write_calls("on-timer").await;
-            let (spec, loaded) = self.installed(&ctx).await?;
-            let limits = loaded.package.manifest.limits_for(CallEntry::Timer);
-            let tx = self.begin_call_tx(&ctx, "ext_timer", limits).await?;
-            let _ = tx
-                .execute(
-                    "DELETE FROM _tartan_timers WHERE key = ?",
-                    Some(vec![param_text(action.key.as_str())]),
-                )
-                .await;
-            let mut env = self.environment(
-                &spec,
-                &loaded,
-                CallEntry::Timer,
-                self.tx_sql(&ctx, tx.clone()),
-            );
-            env.git = self.git(&ctx, &spec, &loaded, None);
-            env.builds = self.builds(&ctx, &spec, &loaded, Starter::Timer);
-            let outcome = match loaded.component.on_timer(env, &action.key).await {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    let _ = tx.rollback().await;
-                    let _ = ctx
-                        .sql()
-                        .execute(
-                            "DELETE FROM _tartan_timers WHERE key = ?",
-                            Some(vec![param_text(action.key.as_str())]),
-                        )
-                        .await;
-                    return Err(error);
-                }
-            };
-            if let Err(error) = &outcome.result {
-                tracing::warn!(installation = %self.id, key = %action.key, ?error, "on-timer failed");
-                let _ = tx.rollback().await;
-                let _ = ctx
-                    .sql()
-                    .execute(
-                        "DELETE FROM _tartan_timers WHERE key = ?",
-                        Some(vec![param_text(action.key.as_str())]),
-                    )
-                    .await;
-                return Ok(());
-            }
-            let prepared = match self.prepare_effects(&spec, &loaded.package.manifest, None, outcome.effects) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    let _ = tx.rollback().await;
-                    return Err(error);
-                }
-            };
-            let staged = match self.stage_effects_in_tx(&tx, &spec, prepared).await {
-                Ok(staged) => staged,
-                Err(error) => {
-                    let _ = tx.rollback().await;
-                    return Err(error);
-                }
-            };
-            if let Err(error) = tx.commit().await {
-                let _ = tx.rollback().await;
-                return Err(error);
-            }
-            self.finish_committed_effects(&ctx, staged).await
         })
         .await
     }

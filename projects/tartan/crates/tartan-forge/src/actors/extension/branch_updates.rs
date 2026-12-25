@@ -456,7 +456,10 @@ pub(super) fn principal(viewer: &Caller) -> String {
 }
 
 /// Stores the updates a call asked for, in the call's transaction.
-pub(super) async fn store(tx: &SqliteTransaction, updates: &[RefRequest]) -> Result<()> {
+pub(super) async fn store(
+    tx: &SqliteTransaction,
+    updates: &[RefRequest],
+) -> Result<(), StageError> {
     if updates.is_empty() {
         return Ok(());
     }
@@ -467,8 +470,11 @@ pub(super) async fn store(tx: &SqliteTransaction, updates: &[RefRequest]) -> Res
         .rows
         .first()
         .map_or(Ok(0), |row| crate::sql::integer(row, 0))?;
-    if pending.saturating_add(i64::try_from(updates.len())?) > MAX_PENDING {
-        bail!("installation exceeded maximum of {MAX_PENDING} pending branch updates");
+    let requested = i64::try_from(updates.len()).unwrap_or(i64::MAX);
+    if pending.saturating_add(requested) > MAX_PENDING {
+        return Err(StageError::Rejected(anyhow!(
+            "installation exceeded maximum of {MAX_PENDING} pending branch updates"
+        )));
     }
     for update in updates {
         let stored = tx
@@ -477,12 +483,18 @@ pub(super) async fn store(tx: &SqliteTransaction, updates: &[RefRequest]) -> Res
                  ON CONFLICT (job) DO NOTHING",
                 Some(vec![
                     param_text(update.job()),
-                    param_text(serde_json::to_string(update)?),
+                    param_text(
+                        serde_json::to_string(update)
+                            .map_err(|error| StageError::Rejected(error.into()))?,
+                    ),
                 ]),
             )
             .await?;
         if stored.changes != 1 {
-            bail!("branch update {:?} is still pending", update.job());
+            return Err(StageError::Rejected(anyhow!(
+                "branch update {:?} is still pending",
+                update.job()
+            )));
         }
     }
     Ok(())

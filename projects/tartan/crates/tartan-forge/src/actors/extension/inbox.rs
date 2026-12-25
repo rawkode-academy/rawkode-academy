@@ -90,9 +90,53 @@ struct Waiting {
 }
 
 enum EventOutcome {
-    Succeeded(CommitEffectsOutcome),
-    Transient(String),
+    Succeeded {
+        staged: CommitEffectsOutcome,
+        batches: Option<Vec<closing::Batch>>,
+    },
+    Retry(RetryReason),
     DeadLetter(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+enum RetryReason {
+    #[error("unavailable: {0}")]
+    Unavailable(String),
+    #[error("host could not deliver effects: {0}")]
+    Host(#[source] anyhow::Error),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RetryPlan {
+    RetryHost,
+    RetryGuest { since: i64 },
+    DeadLetter(String),
+}
+
+impl RetryReason {
+    /// The one-day limit applies to consecutive guest refusals. Staging
+    /// follows a successful guest call, so it ends that interval.
+    fn plan(&self, previous: Option<i64>, now: i64) -> RetryPlan {
+        match self {
+            Self::Host(_) => RetryPlan::RetryHost,
+            Self::Unavailable(_) => {
+                let since = previous.unwrap_or(now);
+                if now.saturating_sub(since) >= GIVE_UP_MS {
+                    return RetryPlan::DeadLetter(self.to_string());
+                }
+                RetryPlan::RetryGuest { since }
+            }
+        }
+    }
+}
+
+impl From<StageError> for EventOutcome {
+    fn from(error: StageError) -> Self {
+        match error {
+            StageError::Rejected(reason) => Self::DeadLetter(format!("{reason:#}")),
+            StageError::Host(source) => Self::Retry(RetryReason::Host(source)),
+        }
+    }
 }
 
 impl Handler<Notify> for Extension {
@@ -544,7 +588,10 @@ impl Extension {
                     .await
                 {
                     Ok(completed) => Ok(completed),
-                    Err(error) => postpone(ctx, &waiting, &format!("{error:#}")).await,
+                    Err(error) => {
+                        self.postpone(ctx, &waiting, RetryReason::Host(error), BindParam::Null)
+                            .await
+                    }
                 };
             }
         }
@@ -579,35 +626,33 @@ impl Extension {
             self.environment(spec, loaded, CallEntry::Event, self.tx_sql(ctx, tx.clone()));
         env.git = self.git(ctx, spec, loaded, None);
         env.builds = self.builds(ctx, spec, loaded, Starter::Nobody);
-        let mut batches = None;
-        let mut result = loaded.component.on_event(env, &event).await;
-        if closing::reader(spec, envelope)
-            && let Ok(outcome) = &mut result
-            && outcome.result.is_ok()
-        {
-            match closing::bind(ctx, spec, &mut outcome.effects).await {
-                Ok(work) => batches = work,
-                Err(error) => {
-                    outcome.result = Err(ExtensionError::Unavailable(format!("{error:#}")))
-                }
-            }
-        }
-        let outcome = match result {
+        let outcome = match loaded.component.on_event(env, &event).await {
             Ok(CallOutcome {
                 result: Ok(()),
-                effects,
+                mut effects,
                 ..
-            }) => match self.prepare_effects(spec, &loaded.package.manifest, None, effects) {
-                Ok(prepared) => match self.stage_effects_in_tx(&tx, spec, prepared).await {
-                    Ok(staged) => EventOutcome::Succeeded(staged),
-                    Err(error) => EventOutcome::DeadLetter(format!("{error:#}")),
-                },
-                Err(error) => EventOutcome::DeadLetter(format!("{error:#}")),
-            },
+            }) => {
+                // Bind private closing effects before preparing the public outbox.
+                // A failed host lookup must not consume a guest retry budget.
+                let prepared = async {
+                    let batches = if closing::reader(spec, envelope) {
+                        closing::bind(ctx, spec, &mut effects).await?
+                    } else {
+                        None
+                    };
+                    let prepared = self
+                        .prepare_effects(spec, &loaded.package.manifest, None, effects)
+                        .map_err(StageError::Rejected)?;
+                    let staged = self.stage_effects_in_tx(&tx, spec, prepared).await?;
+                    Ok::<_, StageError>(EventOutcome::Succeeded { staged, batches })
+                }
+                .await;
+                prepared.unwrap_or_else(EventOutcome::from)
+            }
             Ok(CallOutcome {
                 result: Err(ExtensionError::Unavailable(message)),
                 ..
-            }) => EventOutcome::Transient(message),
+            }) => EventOutcome::Retry(RetryReason::Unavailable(message)),
             Ok(CallOutcome {
                 result: Err(error), ..
             }) => match failed(error) {
@@ -620,7 +665,7 @@ impl Extension {
             Err(error) => EventOutcome::DeadLetter(format!("{error:#}")),
         };
         match outcome {
-            EventOutcome::Succeeded(staged) => {
+            EventOutcome::Succeeded { staged, batches } => {
                 reach(ctx, &self.id, "handled")?;
                 // Move this push to the dispatch phase in the same transaction as the read.
                 // Keeping its source/seq in the inbox preserves the existing alarm and order.
@@ -643,28 +688,30 @@ impl Extension {
                 self.finish_committed_effects(ctx, staged).await?;
                 Ok(batches.is_none())
             }
-            EventOutcome::Transient(message) => {
-                let _ = tx.rollback().await;
-                let since = waiting.failing_since.unwrap_or_else(now_ms);
-                if now_ms() - since >= GIVE_UP_MS {
-                    if closing::reader(spec, envelope) {
-                        self.closing_failure(
-                            ctx,
-                            spec,
-                            loaded,
-                            envelope,
-                            "Could not read this push after repeated attempts.",
-                        )
-                        .await?;
+            EventOutcome::Retry(reason) => {
+                tx.rollback().await?;
+                let since = match reason.plan(waiting.failing_since, now_ms()) {
+                    RetryPlan::RetryHost => BindParam::Null,
+                    RetryPlan::RetryGuest { since } => param_integer(since),
+                    RetryPlan::DeadLetter(message) => {
+                        if closing::reader(spec, envelope) {
+                            self.closing_failure(
+                                ctx,
+                                spec,
+                                loaded,
+                                envelope,
+                                "Could not read this push after repeated attempts.",
+                            )
+                            .await?;
+                        }
+                        self.set_aside(ctx, envelope, message).await?;
+                        return Ok(true);
                     }
-                    self.set_aside(ctx, envelope, format!("unavailable: {message}"))
-                        .await?;
-                    return Ok(true);
-                }
-                postpone(ctx, waiting, &message).await
+                };
+                self.postpone(ctx, waiting, reason, since).await
             }
             EventOutcome::DeadLetter(reason) => {
-                let _ = tx.rollback().await;
+                tx.rollback().await?;
                 if closing::reader(spec, envelope) {
                     self.closing_failure(
                         ctx,
@@ -679,6 +726,50 @@ impl Extension {
                 Ok(true)
             }
         }
+    }
+
+    /// A failed write leaves the source blocked and its safety alarm armed.
+    async fn postpone(
+        &self,
+        ctx: &Ctx<Self>,
+        waiting: &Waiting,
+        reason: RetryReason,
+        since: BindParam,
+    ) -> Result<bool> {
+        let envelope = &waiting.envelope;
+        let attempts = waiting.attempts.saturating_add(1);
+        let next_at = retry_at(attempts);
+        tracing::warn!(installation = %self.id, source = %envelope.source,
+                    seq = envelope.seq, attempts, next_at, age_ms = now_ms().saturating_sub(envelope.at_ms),
+                    %reason, "deferring an inbox event");
+        let saved: Result<()> = async {
+            crate::faults::fail(&self.id, "save_inbox_retry")?;
+            ctx.sql()
+                .execute(
+                    "UPDATE _tartan_inbox SET attempts = ?, next_at = ?, failing_since = ?
+                             WHERE source = ? AND seq = ?",
+                    Some(vec![
+                        param_integer(i64::from(attempts)),
+                        param_integer(next_at),
+                        since,
+                        param_text(envelope.source.as_str()),
+                        param_integer(i64::try_from(envelope.seq)?),
+                    ]),
+                )
+                .await?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = saved {
+            // No progress has been recorded. Stop this pass so a later event
+            // cannot overtake this one. The safety alarm was armed before fetching.
+            if let Err(wake) = self.wake_at(ctx, next_at).await {
+                tracing::warn!(installation = %self.id, %wake, "retaining inbox safety alarm");
+            }
+            return Err(error.context("saving extension inbox retry"));
+        }
+        reach(ctx, &self.id, "inbox_retry_saved")?;
+        Ok(false)
     }
 
     /// Moves an event from the inbox to the dead letters, so the next one is handled.
@@ -705,28 +796,6 @@ impl Extension {
         })
         .await
     }
-}
-
-async fn postpone(ctx: &Ctx<Extension>, waiting: &Waiting, message: &str) -> Result<bool> {
-    let envelope = &waiting.envelope;
-    let since = waiting.failing_since.unwrap_or_else(now_ms);
-    let attempts = waiting.attempts.saturating_add(1);
-    tracing::warn!(source = %envelope.source,
-                    seq = envelope.seq, attempts, %message, "on-event put an event off");
-    ctx.sql()
-        .execute(
-            "UPDATE _tartan_inbox SET attempts = ?, next_at = ?, failing_since = ?
-                         WHERE source = ? AND seq = ?",
-            Some(vec![
-                param_integer(i64::from(attempts)),
-                param_integer(retry_at(attempts)),
-                param_integer(since),
-                param_text(envelope.source.as_str()),
-                param_integer(i64::try_from(envelope.seq)?),
-            ]),
-        )
-        .await?;
-    Ok(false)
 }
 
 pub(super) const REPLACE: &str =
@@ -810,4 +879,40 @@ async fn ask<A: Actor + Handler<PullEvents>>(
         });
     }
     source.send(pull).await
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+
+    #[test]
+    fn host_failure_never_spends_a_guests_unavailability_budget() {
+        let failure = StageError::from(anyhow!("SQL timeout"));
+        let EventOutcome::Retry(reason) = EventOutcome::from(failure) else {
+            panic!("host errors must keep the durable event");
+        };
+        assert_eq!(reason.plan(None, 42), RetryPlan::RetryHost);
+        assert_eq!(reason.plan(Some(0), GIVE_UP_MS), RetryPlan::RetryHost);
+    }
+
+    #[test]
+    fn consecutive_guest_refusals_keep_their_original_deadline() {
+        let reason = RetryReason::Unavailable("later".to_owned());
+        assert_eq!(reason.plan(None, 42), RetryPlan::RetryGuest { since: 42 });
+        assert_eq!(
+            reason.plan(Some(42), GIVE_UP_MS + 41),
+            RetryPlan::RetryGuest { since: 42 }
+        );
+        assert_eq!(
+            reason.plan(Some(42), GIVE_UP_MS + 42),
+            RetryPlan::DeadLetter("unavailable: later".to_owned())
+        );
+    }
+
+    #[test]
+    fn policy_rejection_still_becomes_a_dead_letter() {
+        let failure = StageError::Rejected(anyhow!("too many timers"));
+        assert!(matches!(EventOutcome::from(failure),
+            EventOutcome::DeadLetter(message) if message == "too many timers"));
+    }
 }

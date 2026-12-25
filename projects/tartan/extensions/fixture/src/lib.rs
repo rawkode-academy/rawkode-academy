@@ -41,6 +41,12 @@ impl Guest for Fixture {
         if data["ref_name"] == "refs/heads/fail" {
             return Err(Error::Internal("refs/heads/fail always fails".to_owned()));
         }
+        if data["ref_name"] == "refs/heads/timer" {
+            effects::set_timer(
+                "inbox",
+                bindings::tartan::ext::host::now_ms().saturating_add(500),
+            );
+        }
         let seq = i64::try_from(event.seq).map_err(|error| Error::Invalid(error.to_string()))?;
         sql::exec(
             "INSERT OR IGNORE INTO seen (source, seq, type) VALUES (?, ?, ?)",
@@ -54,7 +60,11 @@ impl Guest for Fixture {
         effects::emit("seen", None, &payload.to_string())
     }
 
-    fn on_timer(_key: String) -> Result<(), Error> {
+    fn on_timer(key: String) -> Result<(), Error> {
+        sql::exec(
+            "INSERT INTO seen (source, seq, type) SELECT 'timer', COUNT(*) + 1, ? FROM seen WHERE source = 'timer'",
+            &[SqlValue::Text(key)],
+        )?;
         Ok(())
     }
 
@@ -123,6 +133,21 @@ impl Guest for Fixture {
     }
 
     fn call_tool(name: String, args: String, _ctx: SlotContext) -> Result<String, Error> {
+        if name == "arm" {
+            let args: Value =
+                serde_json::from_str(&args).map_err(|error| Error::Invalid(error.to_string()))?;
+            let delay = args["delay"]
+                .as_u64()
+                .ok_or_else(|| Error::Invalid("expected a delay".into()))?;
+            let now = bindings::tartan::ext::host::now_ms();
+            sql::exec(
+                "INSERT INTO seen (source, seq, type) SELECT 'tool', COUNT(*) + 1, 'arm' FROM seen WHERE source = 'tool'",
+                &[],
+            )?;
+            effects::emit("seen", None, &json!({"type": "armed"}).to_string())?;
+            effects::set_timer("rollup", now.saturating_add(delay));
+            return Ok("{}".into());
+        }
         if name == "call" {
             let args: Value =
                 serde_json::from_str(&args).map_err(|error| Error::Invalid(error.to_string()))?;

@@ -102,6 +102,16 @@
 		],
 		"tools": [
 			{
+				"name": "arm",
+				"description": "Set or replace the test timer.",
+				"access": "write",
+				"input": {
+					"type": "object",
+					"required": ["delay"],
+					"properties": { "delay": { "type": "integer" } }
+				}
+			},
+			{
 				"name": "call",
 				"description": "Calls another installation's tool on this repository (tests the calls import).",
 				"access": "participate",
