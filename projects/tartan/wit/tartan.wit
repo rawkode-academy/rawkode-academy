@@ -212,6 +212,8 @@ interface git {
   }
 
   // The commit a full branch or tag ref points to now, or none.
+  // A reviewed public product label, empty for an unknown client, absent for no record.
+  opening-client: func(commit: string, number: u32) -> result<option<string>, error>;
   resolve: func(ref-name: string) -> result<option<string>, error>;
 
   // Whether `ancestor` is `commit` or in its history. Both are full commit ids.

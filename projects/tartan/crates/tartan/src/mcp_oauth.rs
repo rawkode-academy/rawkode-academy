@@ -317,8 +317,64 @@ impl Access {
     }
 }
 
+/// A claim by an MCP implementation. This is never an authorization identity.
+/// Only reviewed product names and numeric releases can leave this boundary.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ReportedClient {
+    pub name: String,
+    pub version: Option<String>,
+}
+
+impl ReportedClient {
+    pub(crate) fn parse(info: &serde_json::Value) -> Option<Self> {
+        let name = info.get("name")?.as_str()?;
+        if !tartan_forge::provenance::product(name) {
+            return None;
+        }
+        let version = info
+            .get("version")
+            .and_then(|v| v.as_str())
+            .filter(|v| tartan_forge::provenance::release(v));
+        Some(Self {
+            name: name.into(),
+            version: version.map(str::to_owned),
+        })
+    }
+}
+
+type Clients = Arc<Mutex<std::collections::VecDeque<(String, ReportedClient)>>>;
+
+impl User {
+    /// The table belongs to one access grant. A new initialize never relabels
+    /// another connection, even when both use the very same bearer.
+    pub(crate) fn initialize_client(&self, info: &serde_json::Value) -> Option<String> {
+        let client = ReportedClient::parse(info)?;
+        let id = random_secret()?;
+        let mut clients = self.clients.lock().ok()?;
+        if clients.len() >= 16 {
+            clients.pop_front();
+        }
+        clients.push_back((sha256_hex(&id), client));
+        Some(id)
+    }
+
+    pub(crate) fn select_client(&mut self, id: Option<&str>) {
+        self.reported = id.filter(|id| id.len() == 43).and_then(|id| {
+            let hash = sha256_hex(id);
+            self.clients
+                .lock()
+                .ok()?
+                .iter()
+                .find(|(key, _)| key == &hash)
+                .map(|(_, v)| v.clone())
+        });
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct User {
+    clients: Clients,
+    pub(crate) reported: Option<ReportedClient>,
     session: String,            // only the SHA-256 of the credential's secret
     credential: CredentialKind, // a browser session for a code, an MCP session afterwards
     pub(crate) restriction: Option<(NodePath, String)>,
@@ -662,6 +718,8 @@ pub(crate) async fn issue_git_credentials(
         "minted Git credentials"
     );
     let mut git_user = user.clone();
+    // Freeze the selected claim at issuance. No connection table on Git grants.
+    git_user.clients = Clients::default();
     git_user.restriction = Some((repo.path.clone(), repo.id.clone()));
     git_user.write = push;
     git_user.until = git_user.until.min(at + ttl);
@@ -696,6 +754,21 @@ async fn bound(
     }
     known_repo(state, &principal, &repo).await?;
     Ok((principal, repo))
+}
+
+/// Called only after admission of this Git push. Never forward a credential.
+pub(crate) fn push_marker(state: &GatewayState, secret: &str) -> Option<String> {
+    if !tartan_forge::provenance::enabled() {
+        return None;
+    }
+    let at = now(state);
+    let user = server(state).ok()?.access(secret, Audience::Git, at).ok()?;
+    let client = user.reported.as_ref();
+    Some(format!(
+        ";mcp={at},{},{}",
+        client.map_or("", |c| c.name.as_str()),
+        client.and_then(|c| c.version.as_deref()).unwrap_or("")
+    ))
 }
 
 /// The principal of an MCP Git token for the repository `repo_id` at `path`, as it is outside
@@ -1077,6 +1150,8 @@ async fn approve(
         let code = random()?;
         let at = now(&state);
         let user = User {
+            clients: Clients::default(),
+            reported: None,
             session: session.clone(),
             credential: CredentialKind::BrowserSession,
             restriction,
@@ -1247,6 +1322,8 @@ async fn token(
                         Err(e) => return Err(e),
                     };
                 let user = User {
+                    clients: Clients::default(),
+                    reported: None,
                     session,
                     credential: CredentialKind::McpSession,
                     restriction: restriction(&state, auth).await?,
@@ -1330,6 +1407,8 @@ async fn token(
                     })
                     .await?;
                 let user = User {
+                    clients: Clients::default(),
+                    reported: None,
                     session: sha256_hex(&created.secret),
                     credential: CredentialKind::McpSession,
                     restriction: user.restriction,
@@ -1423,12 +1502,49 @@ mod tests {
 
     fn sample_user(session: &str) -> User {
         User {
+            clients: Clients::default(),
+            reported: None,
             session: session.to_owned(),
             credential: CredentialKind::McpSession,
             restriction: None,
             write: true,
             until: 100_000,
         }
+    }
+
+    #[test]
+    fn client_claims_need_the_matching_grant_and_connection() {
+        let mut user = sample_user("alice");
+        let one = user
+            .initialize_client(&json!({"name":"codex","version":"1.2.3"}))
+            .expect("Codex connection");
+        let two = user
+            .initialize_client(&json!({"name":"cursor","version":"token:private"}))
+            .expect("Cursor connection");
+        let mut other = sample_user("alice");
+        other.select_client(Some(&one));
+        assert!(other.reported.is_none());
+        user.select_client(Some(&one));
+        let issued = user.clone();
+        user.select_client(Some(&two));
+        let selected = user.reported.as_ref().expect("selected Cursor connection");
+        assert_eq!(selected.name, "cursor");
+        assert!(selected.version.is_none());
+        assert_eq!(
+            issued
+                .reported
+                .as_ref()
+                .expect("frozen Codex claim")
+                .version
+                .as_deref(),
+            Some("1.2.3")
+        );
+        user.select_client(None);
+        assert!(user.reported.is_none());
+        assert!(
+            user.initialize_client(&json!({"name":"token:tartan-mcp"}))
+                .is_none()
+        );
     }
 
     #[test]

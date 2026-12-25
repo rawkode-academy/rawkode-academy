@@ -80,6 +80,10 @@ pub(crate) struct ExtensionToolCall<'a> {
 /// in-process; unit tests can plug in a mock implementation.
 #[async_trait]
 pub(crate) trait McpBackend: Send + Sync {
+    fn initialize_client(&self, _info: &Value) -> Option<String> {
+        None
+    }
+
     fn forge_guidance(&self) -> Option<&str> {
         None
     }
@@ -170,6 +174,10 @@ impl GatewayBackend<'_> {
 
 #[async_trait]
 impl McpBackend for GatewayBackend<'_> {
+    fn initialize_client(&self, info: &Value) -> Option<String> {
+        self.session.user.initialize_client(info)
+    }
+
     fn forge_guidance(&self) -> Option<&str> {
         self.state.access.mcp.as_ref()?.guidance.as_deref()
     }
@@ -212,7 +220,14 @@ impl McpBackend for GatewayBackend<'_> {
     }
 
     async fn open_draft(&self, repo: &NodeInfo, proposal: Proposal) -> Result<Opened, ApiError> {
-        crate::pull_routes::propose(self.state, repo, &self.caller(repo).await?, proposal).await
+        crate::pull_routes::propose(
+            self.state,
+            repo,
+            &self.caller(repo).await?,
+            proposal,
+            self.session.user.reported.as_ref(),
+        )
+        .await
     }
 
     async fn rerun_ci_run(&self, repo: &NodeInfo, run_id: &str) -> Result<Value, ApiError> {
@@ -348,6 +363,14 @@ impl McpBackend for GatewayBackend<'_> {
             &caller,
         )
         .await?;
+        if !call.read_only
+            && call.scope.is_empty()
+            && call.extension == crate::pull_routes::EXTENSION
+            && call.tool == "open"
+        {
+            crate::pull_routes::record_opening(repo, &value, self.session.user.reported.as_ref())
+                .await;
+        }
         Ok(value)
     }
 }
@@ -406,7 +429,7 @@ pub(crate) async fn handle(
             return Ok(unauthorized());
         };
 
-        let session = match mcp_oauth::authenticate_mcp(&state, secret).await {
+        let mut session = match mcp_oauth::authenticate_mcp(&state, secret).await {
             Ok(session) => session,
             Err(ApiError::Unauthorized | ApiError::Forbidden(_) | ApiError::NotFound(_)) => {
                 tartan_telemetry::metrics().record_mcp_request(
@@ -443,6 +466,11 @@ pub(crate) async fn handle(
             return Ok(response);
         }
 
+        if tartan_forge::provenance::enabled() {
+            let mut ids = headers.get_all("mcp-session-id").iter();
+            let id = ids.next().and_then(|v| v.to_str().ok());
+            session.user.select_client(id.filter(|_| ids.next().is_none()));
+        }
         let backend = GatewayBackend {
             state: &state,
             session,
@@ -607,6 +635,16 @@ async fn handle_jsonrpc_bytes(
         outcome = tracing::field::Empty,
         otel.status_code = tracing::field::Empty,
     );
+    let connection = if request.method == "initialize" && tartan_forge::provenance::enabled() {
+        request
+            .params
+            .as_ref()
+            .and_then(|p| p.get("clientInfo"))
+            .and_then(|info| backend.initialize_client(info))
+            .and_then(|id| HeaderValue::from_str(&id).ok())
+    } else {
+        None
+    };
     let rpc_result = dispatch_rpc(backend, caller_token, &request.method, request.params)
         .instrument(rpc_span.clone())
         .await;
@@ -637,7 +675,11 @@ async fn handle_jsonrpc_bytes(
             "error": err.to_value(),
         }),
     };
-    (StatusCode::OK, Json(response_body)).into_response()
+    let mut response = (StatusCode::OK, Json(response_body)).into_response();
+    if let Some(id) = connection {
+        response.headers_mut().insert("mcp-session-id", id);
+    }
+    response
 }
 
 async fn dispatch_rpc(

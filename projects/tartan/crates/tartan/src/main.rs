@@ -25,6 +25,7 @@
 //! | `TARTAN_S3_ACCESS_KEY`, `TARTAN_S3_SECRET_KEY` | its credentials |
 //! | `TARTAN_S3_REGION` | optional, default `us-east-1` |
 //! | `TARTAN_SECRETS_KEY` | optional: 32 bytes, base64, sealing the secrets the forge keeps in the object store, such as deploy keys |
+//! | `TARTAN_AGENT_NOTES` | only `1` enables MCP attribution and Git notes on gateways and actors. Off by default |
 //! | `TARTAN_MCP_GUIDANCE` | optional public operator guidance for every authorized MCP repository context (up to 4096 bytes) |
 //! | `TARTAN_MCP_EVENTS_KEY` | optional: 32 bytes, base64, enabling encrypted MCP webhook subscriptions |
 //! | `TARTAN_SECRETS_MIGRATE_UNSEALED` | optional: `1` re-seals legacy unsealed secrets in place on read when `TARTAN_SECRETS_KEY` is set |

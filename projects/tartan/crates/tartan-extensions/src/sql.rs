@@ -97,6 +97,11 @@ pub trait BuildAccess: Send + Sync {
 /// Reads and moves the installation repository's refs for the `git` import.
 #[async_trait]
 pub trait GitAccess: Send + Sync {
+    /// Client on a specific pull opening, never the author of the commit.
+    async fn opening_client(&self, _commit: &str, _number: u32) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// The commit `ref_name` (a full branch or tag ref) points to now, or `None`.
     async fn resolve(&self, ref_name: &str) -> Result<Option<String>>;
 

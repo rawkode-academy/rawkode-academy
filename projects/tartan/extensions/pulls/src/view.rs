@@ -189,7 +189,7 @@ fn new(ctx: &SlotContext) -> Result<Value, Error> {
     Ok(ui::stack(nodes))
 }
 
-fn moment(entry: Entry) -> ui::Moment {
+fn moment(entry: Entry, opening_recorded: bool) -> ui::Moment {
     let text = |key: &str| entry.detail[key].as_str().unwrap_or_default().to_owned();
     let short = |key: &str| text(key).chars().take(10).collect::<String>();
     let (line, tone) = match entry.action.as_str() {
@@ -252,7 +252,8 @@ fn moment(entry: Entry) -> ui::Moment {
         ),
         other => (other.into(), None),
     };
-    let agent = entry.author.as_ref().is_some_and(|a| a.agent.is_some());
+    let agent = (opening_recorded && entry.action == "opened")
+        || entry.author.as_ref().is_some_and(|a| a.agent.is_some());
     ui::Moment {
         time: entry.at_ms,
         actor: entry
@@ -366,6 +367,11 @@ fn commit(ctx: &SlotContext, sha: &str) -> Value {
 
 fn detail(ctx: &SlotContext, number: u32) -> Result<Value, Error> {
     let pull = store::read(number)?;
+    let opening = if store::agent_notes(ctx) {
+        store::opening_client(number).ok().flatten()
+    } else {
+        None
+    };
     let change = store::may_change(&pull, ctx);
     let edit = change.then(|| ui::action("edit", Some(json!({"number": number})), None));
     let mut main = vec![
@@ -379,7 +385,20 @@ fn detail(ctx: &SlotContext, number: u32) -> Result<Value, Error> {
         ),
         ui::row(vec![
             ui::badge(label(pull.state), tone(pull.state)),
-            person(&pull.author),
+            match opening.as_deref() {
+                Some(client) => {
+                    let label = if client.is_empty() {
+                        "Agent · unknown client".to_owned()
+                    } else {
+                        format!("Agent · opened via {client} (reported)")
+                    };
+                    let mut author = pull.author.clone();
+                    author.agent = None;
+                    ui::row(vec![ui::badge(&label, Tone::Info), person(&author)])
+                }
+                // Preserve legacy display until the backfill is verified.
+                _ => person(&pull.author),
+            },
             ui::mono(&pull.head),
             ui::text("into"),
             ui::mono(&pull.base),
@@ -451,7 +470,10 @@ fn detail(ctx: &SlotContext, number: u32) -> Result<Value, Error> {
         main.push(ui::diff_range(&pull.base_sha, shown));
     }
     main.push(ui::timeline(
-        store::history(number)?.into_iter().map(moment).collect(),
+        store::history(number)?
+            .into_iter()
+            .map(|entry| moment(entry, opening.is_some()))
+            .collect(),
     ));
     let mut facts = vec![];
     if !pull.head_sha.is_empty() {

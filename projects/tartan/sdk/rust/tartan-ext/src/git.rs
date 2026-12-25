@@ -10,6 +10,11 @@ pub use raw::{
 	Strategy, TagRequest, UpdateRequest,
 };
 
+/// Self-reported MCP client for this exact pull opening, if recorded.
+pub fn opening_client(commit: &str, number: u32) -> Result<Option<String>, Error> {
+	raw::opening_client(commit, number)
+}
+
 /// The commit a full ref (`refs/heads/main`, `refs/tags/v1`) points to now, or `None`.
 pub fn resolve(ref_name: &str) -> Result<Option<String>, Error> {
 	raw::resolve(ref_name)

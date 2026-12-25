@@ -2125,6 +2125,9 @@ fn slot_context(spec: &InstallationSpec, viewer: &Caller) -> SlotContext {
 /// The `extra` of a call: where the installation is, and how the caller signed in.
 fn call_extra(spec: &InstallationSpec, viewer: &Caller) -> String {
     let mut extra = json!({"repositoryPath": spec.path, "project": spec.project});
+    if spec.extension_id == "pulls.tartan.rawkode.academy" && crate::provenance::enabled() {
+        extra["agentNotes"] = json!(true);
+    }
     if let Some(signed_in) = viewer.signed_in {
         extra["signedIn"] = json!(signed_in);
     }

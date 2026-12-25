@@ -63,6 +63,7 @@ pub(crate) async fn propose(
     repo: &NodeInfo,
     principal: &Principal,
     proposal: Proposal,
+    client: Option<&crate::mcp_oauth::ReportedClient>,
 ) -> Result<Opened, ApiError> {
     let Json(mut reply) = call_extension(
         state,
@@ -85,7 +86,54 @@ pub(crate) async fn propose(
         principal,
     )
     .await?;
+    record_opening(repo, &reply, client).await;
     opened(reply["pull"].take())
+}
+
+/// Older extensions don't provide a creation flag. A retry may return a
+/// different current tip, so only take evidence from a confirmed new opening.
+pub(crate) async fn record_opening(
+    repo: &NodeInfo,
+    reply: &Value,
+    client: Option<&crate::mcp_oauth::ReportedClient>,
+) {
+    if !tartan_forge::provenance::enabled() {
+        return;
+    }
+    let Some(location) = repo.git_location.as_deref() else {
+        return;
+    };
+    let Some((sha, event)) = opening_event(reply, client) else {
+        return;
+    };
+    let id = event.id;
+    if let Err(error) = tartan_forge::provenance::record_opening(location, sha, &event).await {
+        tracing::warn!(repo=%repo.id, pull=id, %error,"opening provenance needs reconciliation");
+    }
+}
+
+/// Only the response that created the PR can supply opening evidence.
+/// A replay may come from another client after the branch has moved.
+pub(crate) fn opening_event<'a>(
+    reply: &'a Value,
+    client: Option<&crate::mcp_oauth::ReportedClient>,
+) -> Option<(&'a str, tartan_forge::provenance::Observation)> {
+    let pull = &reply["pull"];
+    if reply["created"] != true || !pull["source"].is_null() {
+        return None;
+    }
+    let sha = pull["head_sha"].as_str()?;
+    let id = pull["number"].as_u64()?;
+    let at_ms = pull["created_ms"].as_i64()?;
+    let event = tartan_forge::provenance::Observation {
+        kind: "pull_open".into(),
+        id,
+        at_ms,
+        source: "mcp_oauth".into(),
+        client: client.map(|c| c.name.clone()),
+        version: client.and_then(|c| c.version.clone()),
+    };
+    Some((sha, event))
 }
 
 fn opened(pull: Value) -> Result<Opened, ApiError> {

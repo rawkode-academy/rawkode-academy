@@ -10,7 +10,7 @@ import "list"
 // An installation of Pull requests on a repository.
 #Extension: {
 	id:       "pulls.tartan.rawkode.academy"
-	version:  "0.5.2"
+	version:  "0.6.0"
 	settings: #Settings
 }
 
@@ -41,4 +41,6 @@ import "list"
 	// Whether people who administer the forge may push to a protected branch anyway. An agent
 	// signed in through MCP never holds that right.
 	admins_may_push?: bool
+	// Enable only after verifying the notes writer and reconciling opening records.
+	mcp_openings_in_notes?: bool
 }

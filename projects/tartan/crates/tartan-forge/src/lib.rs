@@ -33,6 +33,7 @@ pub mod oidc_source;
 mod outbox;
 mod plan;
 pub mod proof_cache;
+pub mod provenance;
 mod ref_gates;
 mod remotes;
 mod rollup;

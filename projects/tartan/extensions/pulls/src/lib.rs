@@ -27,7 +27,7 @@ struct Number {
 
 fn mutate(op: &str, args: Value, ctx: &SlotContext) -> Result<Pull, Error> {
     match op {
-        "open" => store::open(decode(args)?, ctx),
+        "open" => store::open(decode(args)?, ctx).map(|(pull, _)| pull),
         "edit" => store::edit(decode(args)?, ctx),
         "merge" => store::merge(decode(args)?, ctx),
         "update" => store::update(decode::<Number>(args)?.number, ctx),
@@ -76,6 +76,10 @@ impl Extension for Pulls {
                     found["checks"] = json!(checks::of(&pull, &store::settings())?);
                 }
                 found
+            }
+            "open" if store::agent_notes(&ctx) => {
+                let (pull, created) = store::open(decode(input)?, &ctx)?;
+                json!({"pull":pull,"created":created})
             }
             op => json!({"pull": mutate(op, input, &ctx)?}),
         };

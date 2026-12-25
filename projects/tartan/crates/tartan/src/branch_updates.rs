@@ -109,6 +109,20 @@ impl GitBranchUpdater {
 
 #[async_trait]
 impl BranchUpdater for GitBranchUpdater {
+    async fn provenance(
+        &self,
+        owner: &str,
+        name: &str,
+        sha: &str,
+        event: Option<&tartan_forge::provenance::Observation>,
+    ) -> Result<tartan_forge::provenance::Note> {
+        ensure!(tartan_forge::provenance::enabled(), "agent notes disabled");
+        let copy = self.copy(owner, name, "tartan-notes")?;
+        let lock = self.lock(&format!("{owner}/{name}"));
+        let _running = lock.lock().await;
+        copy.provenance(sha, event).await
+    }
+
     #[tracing::instrument(name = "branch_update.run", skip_all, fields(owner, name, target = %update.target))]
     async fn run(
         &self,
@@ -316,6 +330,85 @@ impl Copy {
             self.line(&["init", "--quiet", "--bare"]).await?;
         }
         Ok(())
+    }
+
+    async fn provenance(
+        &self,
+        sha: &str,
+        event: Option<&tartan_forge::provenance::Observation>,
+    ) -> Result<tartan_forge::provenance::Note> {
+        use tartan_forge::provenance::{Note, REF};
+        Note::decode(sha, None)?;
+        for _ in 0..4 {
+            let old = self.bring(REF).await?;
+            if old.is_none() {
+                self.line(&["update-ref", "-d", REF]).await?;
+            }
+            let mut note = self.local_note(sha).await?;
+            let Some(event) = event else { return Ok(note) };
+            let Some(data) = note.append(event)? else {
+                return Ok(note);
+            };
+            let written = self
+                .git(
+                    &[
+                        "-c",
+                        "user.name=Tartan",
+                        "-c",
+                        "user.email=forge@invalid",
+                        "notes",
+                        "--ref",
+                        REF,
+                        "add",
+                        "-f",
+                        "-F",
+                        "-",
+                        sha,
+                    ],
+                    Some(&data),
+                )
+                .await?;
+            ensure!(written.code == Some(0), "cannot write provenance");
+            let lease = format!("--force-with-lease={REF}:{}", old.as_deref().unwrap_or(""));
+            let pushed = self
+                .remote(&[
+                    "push",
+                    "--quiet",
+                    &lease,
+                    "--",
+                    &self.url,
+                    &format!("{REF}:{REF}"),
+                ])
+                .await?;
+            if pushed.code == Some(0) {
+                return Ok(note);
+            }
+        }
+        bail!("cannot publish provenance with lease")
+    }
+
+    async fn local_note(&self, sha: &str) -> Result<tartan_forge::provenance::Note> {
+        use tartan_forge::provenance::{Note, REF};
+        let listed = self
+            .git(&["notes", "--ref", REF, "list", sha], None)
+            .await?;
+        if listed.code == Some(1)
+            && String::from_utf8_lossy(&listed.stderr).contains("no note found")
+        {
+            return Note::decode(sha, None);
+        }
+        ensure!(listed.code == Some(0), "cannot resolve provenance");
+        let blob = listed.line();
+        ensure!(
+            self.line(&["cat-file", "-s", &blob])
+                .await?
+                .parse::<usize>()?
+                <= 262144,
+            "oversize note"
+        );
+        let raw = self.git(&["cat-file", "blob", &blob], None).await?;
+        ensure!(raw.code == Some(0), "cannot read provenance");
+        Note::decode(sha, Some(&raw.stdout))
     }
 
     async fn tips(&self, update: &BranchUpdate) -> Result<Tips> {
@@ -982,3 +1075,126 @@ fn squashed(raw: &[u8], tree: &str, parent: &str, at_ms: i64, message: &str) -> 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+    use tartan_forge::provenance::{Observation, REF};
+
+    #[tokio::test]
+    async fn rejected_opening_is_recoverable_only_from_original_evidence() -> Result<()> {
+        use crate::mcp_oauth::ReportedClient;
+        use crate::pull_routes::opening_event;
+        use serde_json::json;
+
+        let root = tempfile::tempdir()?;
+        let repo = root.path().join("host.git");
+        let copy = |name: &str| Copy {
+            dir: root.path().join(name),
+            url: repo.display().to_string(),
+            headers: vec![],
+        };
+        let host = copy("host.git");
+        host.open().await?;
+        let writer = copy("writer.git");
+        let reader = copy("reader.git");
+        let tree = host.write("tree", b"").await?;
+        let commit = |message: &str| {
+            format!(
+                "tree {tree}\nauthor Test <test@invalid> 100 +0000\ncommitter Test <test@invalid> 100 +0000\n\n{message}\n"
+            )
+        };
+        let original = host.write("commit", commit("opening").as_bytes()).await?;
+        let moved = host
+            .write("commit", commit("replacement").as_bytes())
+            .await?;
+        host.line(&["update-ref", "refs/heads/topic", &original])
+            .await?;
+        let client = ReportedClient::parse(&json!({"name":"codex","version":"1.2.3"}));
+        let reply =
+            json!({"created":true,"pull":{"number":7,"head_sha":original,"created_ms":123}});
+        let (sha, event) = opening_event(&reply, client.as_ref()).context("fresh opening")?;
+
+        host.line(&["config", "receive.hideRefs", REF]).await?;
+        assert!(writer.provenance(sha, Some(&event)).await.is_err());
+        // Failed writes in the local copy must not appear in the badge.
+        assert_eq!(writer.provenance(sha, None).await?.opening_client(7), None);
+        host.line(&["update-ref", "refs/heads/topic", &moved])
+            .await?;
+        let mut replay = reply.clone();
+        replay["created"] = json!(false);
+        replay["pull"]["head_sha"] = json!(moved);
+        assert!(opening_event(&replay, None).is_none());
+        replay["created"] = json!(null);
+        assert!(opening_event(&replay, None).is_none());
+
+        host.line(&["config", "--unset", "receive.hideRefs"])
+            .await?;
+        writer.provenance(sha, Some(&event)).await?;
+        let tip = host.line(&["rev-parse", REF]).await?;
+        writer.provenance(sha, Some(&event)).await?;
+        assert_eq!(tip, host.line(&["rev-parse", REF]).await?);
+        let other = Observation {
+            id: 8,
+            client: None,
+            version: None,
+            ..event.clone()
+        };
+        writer.provenance(sha, Some(&other)).await?;
+        let note = reader.provenance(sha, None).await?;
+        assert_eq!(note.opening_client(7).as_deref(), Some("codex"));
+        assert_eq!(note.opening_client(8).as_deref(), Some(""));
+        assert_eq!(note.opening_client(9), None);
+        assert_eq!(
+            reader.provenance(&moved, None).await?.opening_client(7),
+            None
+        );
+        assert_eq!(host.line(&["rev-parse", "refs/heads/topic"]).await?, moved);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_publishers_preserve_observations() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let repo = root.path().join("host.git");
+        let copy = |name: &str| Copy {
+            dir: root.path().join(name),
+            url: repo.display().to_string(),
+            headers: vec![],
+        };
+        let host = copy("host.git");
+        host.open().await?;
+        let one = copy("one.git");
+        let two = copy("two.git");
+        let sha = "a".repeat(40);
+        let event = Observation {
+            kind: "push_tip".into(),
+            id: 1,
+            at_ms: 100,
+            source: "mcp_oauth".into(),
+            client: None,
+            version: None,
+        };
+        let second = Observation {
+            id: 2,
+            ..event.clone()
+        };
+        let (a, b) = tokio::join!(
+            one.provenance(&sha, Some(&event)),
+            two.provenance(&sha, Some(&second))
+        );
+        a?;
+        b?;
+        let tip = host.line(&["rev-parse", REF]).await?;
+        assert_eq!(one.provenance(&sha, Some(&event)).await?.events.len(), 2);
+        assert_eq!(tip, host.line(&["rev-parse", REF]).await?);
+        assert_eq!(two.provenance(&sha, None).await?.events.len(), 2);
+        assert!(
+            two.provenance(&"b".repeat(40), None)
+                .await?
+                .events
+                .is_empty()
+        );
+        Ok(())
+    }
+}

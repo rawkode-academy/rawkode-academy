@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use rivetkit::prelude::*;
 use rivetkit::{Handler, action};
@@ -691,7 +691,8 @@ impl Repo {
     ) -> Result<u32> {
         let location = self.node(&ctx).await?.git_location();
         let mut events = Vec::with_capacity(action.events.len());
-        for event in action.events {
+        let mut observations = Vec::new();
+        for mut event in action.events {
             if event.repo != location {
                 bail!(
                     "ref event for {} sent to repository at {location}",
@@ -703,6 +704,18 @@ impl Repo {
                 continue;
             }
             let seq: u64 = event.walgit.seq.parse()?;
+            if event.ref_name == crate::provenance::REF {
+                // Never trigger CI or recursively annotate a notes update.
+                continue;
+            }
+            let (account, observation) = crate::provenance::split_marker(&event.pusher, seq);
+            event.pusher = account.to_owned();
+            if let Some(observation) = observation
+                && event.ref_name.starts_with("refs/heads/")
+                && event.action != "delete"
+            {
+                observations.push((event.new.clone(), observation));
+            }
             events.push((seq, event));
         }
         // The host's log order; a stable sort keeps the order of updates within one push.
@@ -807,6 +820,15 @@ impl Repo {
                 tracing::warn!(repo = %self.id, error = %format!("{error:#}"),
                     "could not schedule signature checks; the next push or restart does");
             }
+        }
+        // Commit audit and CI first. On redelivery those inserts deduplicate,
+        // while any missing notes can still be retried.
+        for (sha, observation) in observations {
+            let (owner, name) = location.split_once('/').context("invalid Git location")?;
+            services()?
+                .branch_updater
+                .provenance(owner, name, &sha, Some(&observation))
+                .await?;
         }
         Ok(appended)
     }

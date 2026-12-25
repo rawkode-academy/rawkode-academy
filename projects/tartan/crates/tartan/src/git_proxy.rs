@@ -454,9 +454,17 @@ pub(crate) async fn git_smart_http(
             Err(error) => return crate::ApiError::Unavailable(error).into_response(),
         };
         let trusted = !push || pusher.permissions.allow(BUILDS_TRUSTED);
+        let mut forwarded_account = forwarded_pusher(&pusher.account, trusted);
+        if suffix == "git-receive-pack"
+            && let Some(secret) = presented_secret(&parts.headers)
+            && secret.starts_with("tartan_oauth_")
+            && let Some(marker) = crate::mcp_oauth::push_marker(&state, &secret)
+        {
+            forwarded_account.push_str(&marker);
+        }
         let (Ok(authorization), Ok(principal)) = (
             header::HeaderValue::from_str(&format!("Bearer {token}")),
-            header::HeaderValue::from_str(&forwarded_pusher(&pusher.account, trusted)),
+            header::HeaderValue::from_str(&forwarded_account),
         ) else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };

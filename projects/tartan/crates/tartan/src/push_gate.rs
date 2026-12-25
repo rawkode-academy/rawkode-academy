@@ -90,6 +90,12 @@ fn against_permissions(
     })
 }
 
+/// Reserve the namespace and its ancestors (which would block ref creation).
+/// This also applies to owners, even without installed extension gates.
+fn reserved(name: &str) -> bool {
+    matches!(name, "refs/notes" | "refs/notes/tartan") || name.starts_with("refs/notes/tartan/")
+}
+
 /// Why the forge itself refuses `changes`, if it does.
 async fn against_rules(
     state: &GatewayState,
@@ -97,6 +103,9 @@ async fn against_rules(
     pusher: &Principal,
     changes: &[RefChange],
 ) -> anyhow::Result<Option<String>> {
+    if changes.iter().any(|change| reserved(&change.ref_name)) {
+        return Ok(Some("only the forge writes Tartan notes".to_owned()));
+    }
     let handle = || repo_handle(&state.client, &repo.id, repo.pool.clone());
     if !pusher.owner {
         let mirrored = if pusher.permissions.allow(BUILDS_TRUSTED) {
@@ -158,11 +167,8 @@ pub(crate) async fn ask(
     body: Body,
 ) -> Result<Cleared, Box<Response>> {
     let failed = |error: anyhow::Error| Box::new(ApiError::Unavailable(error).into_response());
-    let ruled =
-        !pusher.owner || !pusher.rights.admin || matches!(pusher.kind, PrincipalKind::Token { .. });
     let gets_past_failures = gets_past_failures(pusher);
     let gates = match ref_gates(&state.client, &repo.id).await {
-        Ok(gates) if gates.is_empty() && !ruled => return Ok(body.into()),
         Ok(gates) => gates,
         Err(error) if gets_past_failures => {
             tracing::warn!(repo = %repo.id, error = %format!("{error:#}"), "an administrator's push was not checked by extensions");
@@ -477,6 +483,20 @@ mod tests {
     use super::*;
     use crate::access::Rights;
     use crate::repo_rights::Reach;
+
+    #[test]
+    fn tartan_notes_are_reserved() {
+        for name in [
+            "refs/notes",
+            "refs/notes/tartan",
+            "refs/notes/tartan/agent",
+            "refs/notes/tartan/agent/sub",
+        ] {
+            assert!(reserved(name));
+        }
+        assert!(!reserved("refs/notes/tartan-other"));
+        assert!(!reserved("refs/heads/tartan"));
+    }
 
     fn line(text: &str) -> String {
         format!("{:04x}{text}", text.len() + 4)

@@ -962,6 +962,23 @@ impl HostState {
 }
 
 impl git::Host for HostState {
+    async fn opening_client(
+        &mut self,
+        commit: String,
+        number: u32,
+    ) -> wasmtime::Result<Result<Option<String>, types::Error>> {
+        if !valid_commit(&commit) || number == 0 {
+            return Ok(Err(types::Error::Invalid("invalid opening".into())));
+        }
+        let Some(git) = self.git.clone() else {
+            return Ok(Err(types::Error::Denied("grant".into())));
+        };
+        Ok(git
+            .opening_client(&commit, number)
+            .await
+            .map_err(|_| types::Error::Unavailable("notes unavailable".into())))
+    }
+
     async fn resolve(
         &mut self,
         ref_name: String,

@@ -351,6 +351,17 @@ pub trait LandingRule: Send + Sync {
 /// Moves branches and creates tags on the Git host.
 #[async_trait]
 pub trait BranchUpdater: Send + Sync {
+    /// Append an authenticated observation to an exact object, or read its note.
+    async fn provenance(
+        &self,
+        _owner: &str,
+        _name: &str,
+        _sha: &str,
+        _event: Option<&crate::provenance::Observation>,
+    ) -> Result<crate::provenance::Note> {
+        bail!("Git notes unavailable")
+    }
+
     /// Runs `update` in the Git host location `owner/name`, unless `rule` refuses it. Running it
     /// again after it landed answers [`BranchOutcome::Landed`]. An error means that it may work
     /// later.

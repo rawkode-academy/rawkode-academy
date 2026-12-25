@@ -102,6 +102,33 @@ async fn mcp_connector_stays_connected_until_its_session_ends() {
     assert_eq!(issued["scope"], "repo:read repo:write");
     assert!(live(&base, &access).await);
 
+    // Two connections can share a grant, but their reported clients must not.
+    let initialize = async |name: &str| {
+        let response = browser()
+            .post(format!("{base}/mcp"))
+            .bearer_auth(&access)
+            .json(
+                &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+                "params":{"clientInfo":{"name":name,"version":"1.2.3"}}}),
+            )
+            .send()
+            .await
+            .expect("initialize");
+        assert!(response.status().is_success());
+        response.headers().get("mcp-session-id").cloned()
+    };
+    let one = initialize("codex").await;
+    let two = initialize("cursor").await;
+    if std::env::var("TARTAN_AGENT_NOTES").as_deref() == Ok("1") {
+        assert_ne!(
+            one.expect("first connection"),
+            two.expect("second connection")
+        );
+    } else {
+        assert!(one.is_none() && two.is_none());
+    }
+    assert!(initialize("token:tartan-mcp").await.is_none());
+
     let connector = mcp::connector(&base, &cookie).await;
     assert_eq!(connector["device"], "MCP connector (client.example)");
 

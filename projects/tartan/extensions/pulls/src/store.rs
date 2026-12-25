@@ -25,6 +25,14 @@ pub fn decode<T: DeserializeOwned>(value: Value) -> Result<T, Error> {
     serde_json::from_value(value).map_err(|e| Error::invalid(e.to_string()))
 }
 
+/// Only the host supplies this capability. Older hosts omit it.
+pub fn agent_notes(ctx: &SlotContext) -> bool {
+    ctx.extra
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .is_some_and(|extra| extra["agentNotes"] == true)
+}
+
 pub fn settings() -> Settings {
     let mut settings: Settings = serde_json::from_value(host::config()).unwrap_or_default();
     if settings.strategies.is_empty() {
@@ -54,6 +62,22 @@ pub struct Entry {
     pub author: Option<Author>,
     pub action: String,
     pub detail: Value,
+}
+
+/// History views are capped. Always look up the first opening independently.
+pub fn opening_client(number: u32) -> Result<Option<String>, Error> {
+    let Some(row) = sql::first(
+        "SELECT detail FROM entries WHERE number=? AND action='opened' ORDER BY seq LIMIT 1",
+        &params![number],
+    )?
+    else {
+        return Ok(None);
+    };
+    let detail: Value = parse_json(row.text("detail").unwrap_or("null"))?;
+    match detail["sha"].as_str() {
+        Some(sha) => git::opening_client(sha, number),
+        None => Ok(None),
+    }
 }
 
 pub fn history(number: u32) -> Result<Vec<Entry>, Error> {
@@ -256,7 +280,7 @@ fn check_proposals(author: &Author) -> Result<(), Error> {
     Ok(())
 }
 
-pub fn open(mut input: Open, ctx: &SlotContext) -> Result<Pull, Error> {
+pub fn open(mut input: Open, ctx: &SlotContext) -> Result<(Pull, bool), Error> {
     let author = Author::of(ctx.viewer.as_ref())?;
     let source = input.take_source()?;
     if source.is_none() && !may(ctx, "open") {
@@ -275,11 +299,12 @@ pub fn open(mut input: Open, ctx: &SlotContext) -> Result<Pull, Error> {
     )? {
         let opened = pull(&row)?;
         // Asked again, because the first answer was lost.
-        if opened.author == author
-            && opened.title == input.title.trim()
-            && opened.body == input.body.trim()
-        {
-            return Ok(opened);
+        let same_author = opened.author == author
+            || (agent_notes(ctx)
+                && opened.author.agent.is_none()
+                && opened.author.account == author.account);
+        if same_author && opened.title == input.title.trim() && opened.body == input.body.trim() {
+            return Ok((opened, false));
         }
         return Err(Error::conflict(format!(
             "#{} is already open for these branches",
@@ -297,6 +322,7 @@ pub fn open(mut input: Open, ctx: &SlotContext) -> Result<Pull, Error> {
         },
     };
     let now = host::now_ms();
+    let author = settings().opening_author(author, source.is_none(), agent_notes(ctx));
     let mut pull = input.pull(base, tips, author.clone(), now)?;
     pull.source = source;
     let row = sql::first(
@@ -315,7 +341,7 @@ pub fn open(mut input: Open, ctx: &SlotContext) -> Result<Pull, Error> {
         json!({"sha": pull.head_sha})
     };
     save(&pull, "opened", Some(&author), detail)?;
-    Ok(pull)
+    Ok((pull, true))
 }
 
 pub fn edit(input: Edit, ctx: &SlotContext) -> Result<Pull, Error> {

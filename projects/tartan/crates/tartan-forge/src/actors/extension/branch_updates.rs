@@ -126,6 +126,20 @@ impl RepoGit {
 
 #[async_trait]
 impl GitAccess for RepoGit {
+    async fn opening_client(&self, commit: &str, number: u32) -> Result<Option<String>> {
+        self.readable()?;
+        if !crate::provenance::enabled() {
+            return Ok(None);
+        }
+        let location = git_location(&self.client, &self.repo_id).await?;
+        let (owner, name) = split(&location)?;
+        let note = services()?
+            .branch_updater
+            .provenance(owner, name, commit, None)
+            .await?;
+        Ok(note.opening_client(number))
+    }
+
     async fn resolve(&self, ref_name: &str) -> Result<Option<String>> {
         self.readable()?;
         let location = git_location(&self.client, &self.repo_id).await?;

@@ -95,6 +95,8 @@ pub struct Settings {
     /// What must pass before a pull request lands on a protected branch.
     pub checks: Vec<Required>,
     pub admins_may_push: bool,
+    /// Operator cutover after reconciling notes and confirming host coverage.
+    pub mcp_openings_in_notes: bool,
 }
 
 /// A ref the forge asks about before it moves.
@@ -110,6 +112,17 @@ struct RefUpdate {
 }
 
 impl Settings {
+    pub fn opening_author(&self, mut author: Author, local: bool, notes_enabled: bool) -> Author {
+        if notes_enabled
+            && self.mcp_openings_in_notes
+            && local
+            && author.agent.as_deref() == Some("token:tartan-mcp")
+        {
+            author.agent = None;
+        }
+        author
+    }
+
     pub fn protects(&self, branch: &str) -> bool {
         self.protected.iter().any(|name| name == branch)
     }
@@ -148,6 +161,7 @@ impl Default for Settings {
             protected: Vec::new(),
             checks: Vec::new(),
             admins_may_push: true,
+            mcp_openings_in_notes: false,
         }
     }
 }
@@ -581,6 +595,27 @@ mod tests {
         pull.number = 7;
         pull.state = state;
         pull
+    }
+
+    #[test]
+    fn opening_cutover_keeps_accounts_and_uncovered_attribution() {
+        let actor = Author {
+            account: "alice".into(),
+            agent: Some("token:tartan-mcp".into()),
+        };
+        let mut settings = Settings::default();
+        assert_eq!(settings.opening_author(actor.clone(), true, true), actor);
+        settings.mcp_openings_in_notes = true;
+        assert_eq!(settings.opening_author(actor.clone(), true, false), actor);
+        assert_eq!(settings.opening_author(actor.clone(), false, true), actor);
+        let other = Author {
+            account: "alice".into(),
+            agent: Some("token:other".into()),
+        };
+        assert_eq!(settings.opening_author(other.clone(), true, true), other);
+        let retired = settings.opening_author(actor, true, true);
+        assert_eq!(retired.account, "alice");
+        assert_eq!(retired.agent, None);
     }
 
     #[test]
