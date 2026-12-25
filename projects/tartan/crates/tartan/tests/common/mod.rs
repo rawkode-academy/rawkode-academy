@@ -56,7 +56,8 @@ use tartan_devnet::{Devnet, DevnetConfig, OIDC_CLIENT_SECRET};
 use tartan_extensions::{COMPONENT_FILE, ExtensionPackage, ExtensionRuntime};
 use tartan_forge::ci::RunnerBackend;
 use tartan_forge::{
-    Clock, Extensions, GitHost, Services, identity_handle, install_services, register_actors,
+    Clock, Extensions, GitBrowser, GitHost, GitObjectReader, GitRepoAdmin, GitTreeReader, Services,
+    identity_handle, install_services, register_actors,
 };
 use tartan_identity_api::{AdminCreateToken, TokenRequest, TokenScope};
 use tokio_util::sync::CancellationToken;
@@ -897,27 +898,7 @@ impl FakeGitHost {
 }
 
 #[async_trait]
-impl GitHost for FakeGitHost {
-    async fn commits(
-        &self,
-        owner: &str,
-        name: &str,
-        range: &tartan_forge::CommitRange,
-    ) -> Result<tartan_forge::CommitPage> {
-        let mut page = self
-            .commit_pages
-            .lock()
-            .expect("never poisoned")
-            .get(&(self.key(owner, name), range.until.clone()))
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("missing test commit range"))?;
-        if page.commits.len() > range.limit {
-            page.truncated = true;
-            page.commits.truncate(range.limit);
-        }
-        Ok(page)
-    }
-
+impl GitRepoAdmin for FakeGitHost {
     async fn create_repo(&self, owner: &str, name: &str) -> Result<()> {
         self.created
             .lock()
@@ -937,7 +918,10 @@ impl GitHost for FakeGitHost {
     fn clone_url(&self, owner: &str, name: &str) -> String {
         format!("http://git.test/{owner}/{name}.git")
     }
+}
 
+#[async_trait]
+impl GitTreeReader for FakeGitHost {
     async fn list_dir(
         &self,
         owner: &str,
@@ -987,6 +971,29 @@ impl GitHost for FakeGitHost {
             .and_then(|commit| commit.get(path))
             .map(|contents| contents.clone().into_bytes()))
     }
+}
+
+#[async_trait]
+impl GitObjectReader for FakeGitHost {
+    async fn commits(
+        &self,
+        owner: &str,
+        name: &str,
+        range: &tartan_forge::CommitRange,
+    ) -> Result<tartan_forge::CommitPage> {
+        let mut page = self
+            .commit_pages
+            .lock()
+            .expect("never poisoned")
+            .get(&(self.key(owner, name), range.until.clone()))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing test commit range"))?;
+        if page.commits.len() > range.limit {
+            page.truncated = true;
+            page.commits.truncate(range.limit);
+        }
+        Ok(page)
+    }
 
     async fn read_new_objects(
         &self,
@@ -1005,6 +1012,23 @@ impl GitHost for FakeGitHost {
             .read_new_objects(new, hidden, limit, skip)
     }
 
+    async fn is_ancestor(
+        &self,
+        owner: &str,
+        name: &str,
+        ancestor: &str,
+        head: &str,
+    ) -> Result<bool> {
+        if self.failing.load(Ordering::SeqCst) {
+            anyhow::bail!("git.test: connection refused");
+        }
+        self.objects(&self.key(owner, name))
+            .is_ancestor(ancestor, head)
+    }
+}
+
+#[async_trait]
+impl GitBrowser for FakeGitHost {
     async fn browse(
         &self,
         owner: &str,
@@ -1041,20 +1065,6 @@ impl GitHost for FakeGitHost {
             etag: None,
             body: body.to_string().into_bytes(),
         })
-    }
-
-    async fn is_ancestor(
-        &self,
-        owner: &str,
-        name: &str,
-        ancestor: &str,
-        head: &str,
-    ) -> Result<bool> {
-        if self.failing.load(Ordering::SeqCst) {
-            anyhow::bail!("git.test: connection refused");
-        }
-        self.objects(&self.key(owner, name))
-            .is_ancestor(ancestor, head)
     }
 }
 

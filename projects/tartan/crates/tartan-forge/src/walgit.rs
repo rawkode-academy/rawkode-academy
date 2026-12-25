@@ -1,4 +1,4 @@
-//! [walgit](https://github.com/tobi/walgit) as the [`GitHost`]: it stores repositories in the
+//! [walgit](https://github.com/tobi/walgit) as the [`crate::GitHost`]: it stores repositories in the
 //! object store, serves Git over smart HTTP and posts ref events to Tartan's webhook.
 
 use anyhow::{Context, Result, bail};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use crate::git_objects::{
     Conflicts, GitCache, JjCommit, ObjectNotServed, SearchLimits, SearchResult, Walk,
 };
-use crate::{BrowseReply, GitHost};
+use crate::{BrowseReply, GitBrowser, GitObjectReader, GitRepoAdmin, GitTreeReader};
 
 /// Connect timeout for HTTP calls to walgit.
 const WALGIT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -120,7 +120,7 @@ impl WalgitClient {
 }
 
 #[async_trait]
-impl GitHost for WalgitClient {
+impl GitRepoAdmin for WalgitClient {
     #[tracing::instrument(skip(self), fields(owner, name))]
     async fn create_repo(&self, owner: &str, name: &str) -> Result<()> {
         // walgit's `PUT /{owner}/{repo}/api` creates the repository (201) or finds it (200).
@@ -181,7 +181,10 @@ impl GitHost for WalgitClient {
     fn local_objects(&self, owner: &str, name: &str) -> Option<std::path::PathBuf> {
         self.cache.as_ref()?.object_dir(&format!("{owner}/{name}"))
     }
+}
 
+#[async_trait]
+impl GitTreeReader for WalgitClient {
     #[tracing::instrument(skip(self), fields(owner, name, rev, path))]
     async fn list_dir(
         &self,
@@ -263,6 +266,36 @@ impl GitHost for WalgitClient {
         }
     }
 
+    async fn files(
+        &self,
+        owner: &str,
+        name: &str,
+        rev: &str,
+        wanted: for<'p> fn(&'p str) -> bool,
+        max_files: usize,
+        _max_dirs: usize,
+        max_bytes: usize,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let cache = self.cache()?;
+        let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
+        let (token, rev) = (self.token.clone(), rev.to_owned());
+        tartan_telemetry::spawn_blocking_instrumented(move || {
+            cache.files(
+                &key,
+                &url,
+                token.as_deref(),
+                &rev,
+                wanted,
+                max_files,
+                max_bytes,
+            )
+        })
+        .await?
+    }
+}
+
+#[async_trait]
+impl GitObjectReader for WalgitClient {
     async fn read_new_objects(
         &self,
         owner: &str,
@@ -379,6 +412,35 @@ impl GitHost for WalgitClient {
         .await?
     }
 
+    async fn changed_paths(&self, owner: &str, name: &str, commit: &str) -> Result<Vec<String>> {
+        let cache = self.cache()?;
+        let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
+        let (token, commit) = (self.token.clone(), commit.to_owned());
+        tartan_telemetry::spawn_blocking_instrumented(move || {
+            cache.changed_paths(&key, &url, token.as_deref(), &commit)
+        })
+        .await?
+    }
+
+    async fn compare(
+        &self,
+        owner: &str,
+        name: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<crate::ChangedPaths> {
+        let cache = self.cache()?;
+        let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
+        let (token, base, head) = (self.token.clone(), base.to_owned(), head.to_owned());
+        tartan_telemetry::spawn_blocking_instrumented(move || {
+            cache.compare(&key, &url, token.as_deref(), &base, &head)
+        })
+        .await?
+    }
+}
+
+#[async_trait]
+impl GitBrowser for WalgitClient {
     #[tracing::instrument(skip(self), fields(owner, name, rest))]
     async fn browse(
         &self,
@@ -460,59 +522,6 @@ impl GitHost for WalgitClient {
         let (token, commit) = (self.token.clone(), commit.to_owned());
         tartan_telemetry::spawn_blocking_instrumented(move || {
             cache.conflicts(&key, &url, token.as_deref(), &commit)
-        })
-        .await?
-    }
-
-    async fn files(
-        &self,
-        owner: &str,
-        name: &str,
-        rev: &str,
-        wanted: for<'p> fn(&'p str) -> bool,
-        max_files: usize,
-        _max_dirs: usize,
-        max_bytes: usize,
-    ) -> Result<std::collections::BTreeMap<String, String>> {
-        let cache = self.cache()?;
-        let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
-        let (token, rev) = (self.token.clone(), rev.to_owned());
-        tartan_telemetry::spawn_blocking_instrumented(move || {
-            cache.files(
-                &key,
-                &url,
-                token.as_deref(),
-                &rev,
-                wanted,
-                max_files,
-                max_bytes,
-            )
-        })
-        .await?
-    }
-
-    async fn changed_paths(&self, owner: &str, name: &str, commit: &str) -> Result<Vec<String>> {
-        let cache = self.cache()?;
-        let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
-        let (token, commit) = (self.token.clone(), commit.to_owned());
-        tartan_telemetry::spawn_blocking_instrumented(move || {
-            cache.changed_paths(&key, &url, token.as_deref(), &commit)
-        })
-        .await?
-    }
-
-    async fn compare(
-        &self,
-        owner: &str,
-        name: &str,
-        base: &str,
-        head: &str,
-    ) -> Result<crate::ChangedPaths> {
-        let cache = self.cache()?;
-        let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
-        let (token, base, head) = (self.token.clone(), base.to_owned(), head.to_owned());
-        tartan_telemetry::spawn_blocking_instrumented(move || {
-            cache.compare(&key, &url, token.as_deref(), &base, &head)
         })
         .await?
     }

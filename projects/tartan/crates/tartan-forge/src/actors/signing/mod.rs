@@ -645,7 +645,7 @@ impl Repo {
         let now = now_ms();
         let first = row.first_attempt_at.unwrap_or(now);
         let node = self.node(ctx).await?;
-        let host = services()?.git_host.clone();
+        let host = services()?.git_objects();
         let mut hidden: Vec<String> = row.old.iter().cloned().collect();
         if judges_only_additions(&row) {
             let checked = self.checked_heads(ctx).await?;

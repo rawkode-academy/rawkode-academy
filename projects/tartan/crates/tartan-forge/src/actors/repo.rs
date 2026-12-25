@@ -519,7 +519,7 @@ impl Handler<Init> for Repo {
             }
             let services = services()?;
             services
-                .git_host
+                .git_admin()
                 .create_repo(&action.git_owner, &action.git_name)
                 .await?;
             let clone_url = services.clone_url(&action.path);
@@ -813,24 +813,43 @@ impl Repo {
 }
 
 /// The repository at one commit, read through the Git host.
-pub(crate) struct HostSource {
+pub(crate) struct HostSource<'a> {
+    pub(crate) tree: &'a dyn crate::GitTreeReader,
     pub(crate) owner: String,
     pub(crate) name: String,
     pub(crate) rev: String,
 }
 
+impl HostSource<'_> {
+    /// Discover CUE and its lockfile through the same reader used by embedded files.
+    pub(crate) async fn scan(
+        &self,
+        limits: tartan_config::Limits,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        self.tree
+            .files(
+                &self.owner,
+                &self.name,
+                &self.rev,
+                tartan_config::tree_wants,
+                limits.files,
+                limits.dirs,
+                limits.bytes,
+            )
+            .await
+    }
+}
+
 #[async_trait]
-impl tartan_config::ConfigSource for HostSource {
+impl tartan_config::ConfigSource for HostSource<'_> {
     async fn list(&self, dir: &str) -> Result<Option<Vec<tartan_config::DirEntry>>> {
-        services()?
-            .git_host
+        self.tree
             .list_dir(&self.owner, &self.name, &self.rev, dir)
             .await
     }
 
     async fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
-        services()?
-            .git_host
+        self.tree
             .read_file(&self.owner, &self.name, &self.rev, path)
             .await
     }
@@ -867,7 +886,7 @@ impl Handler<DeleteRepo> for Repo {
                 None => self.node(&ctx).await.ok().map(|node| node.git_location()),
             };
             if let Some((owner, name)) = location.as_deref().and_then(|l| l.split_once('/')) {
-                services()?.git_host.delete_repo(owner, name).await?;
+                services()?.git_admin().delete_repo(owner, name).await?;
             }
             Ok(())
         })
@@ -916,6 +935,7 @@ impl Repo {
             return Ok(false);
         };
         let source = HostSource {
+            tree: services()?.git_tree(),
             owner: node.git_owner.clone(),
             name: node.git_name.clone(),
             rev: text(row, 0)?,
@@ -1137,6 +1157,7 @@ impl Repo {
         .await;
         let node = self.node(ctx).await?;
         let source = HostSource {
+            tree: services()?.git_tree(),
             owner: node.git_owner.clone(),
             name: node.git_name.clone(),
             rev: sha.clone(),
@@ -1175,7 +1196,7 @@ impl Repo {
                 let wanted = config.signing.as_ref().map(|rule| rule.to_json());
                 if wanted.as_deref() != Some(rule.as_str()) {
                     let descends = services()?
-                        .git_host
+                        .git_objects()
                         .is_ancestor(&node.git_owner, &node.git_name, &config_commit, &sha)
                         .await;
                     let refusal = match descends {
@@ -1603,5 +1624,134 @@ impl Handler<ProjectQuery> for Repo {
             projects::get(&ctx, &action.name).await
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tree_source_tests {
+    use super::HostSource;
+    use crate::GitTreeReader;
+    use anyhow::Result;
+    use async_trait::async_trait;
+    use tartan_config::{ConfigSource, DirEntry};
+
+    struct ConfigTree(&'static str);
+
+    #[async_trait]
+    impl GitTreeReader for ConfigTree {
+        async fn list_dir(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            dir: &str,
+        ) -> Result<Option<Vec<DirEntry>>> {
+            assert!(dir.is_empty());
+            Ok(Some(vec![DirEntry {
+                name: "env.cue".into(),
+                is_dir: false,
+            }]))
+        }
+
+        async fn read_file(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            path: &str,
+        ) -> Result<Option<Vec<u8>>> {
+            tokio::task::yield_now().await;
+            let text = match path {
+                "env.cue" => format!(
+                    "@extern(embed)\npackage cuenv\nname: \"{}\"\nconfig: _ @embed(file=settings.txt, type=text)\n",
+                    self.0
+                ),
+                "settings.txt" => self.0.to_string(),
+                _ => return Ok(None),
+            };
+            Ok(Some(text.into_bytes()))
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_scans_and_embeds_share_only_their_own_reader() -> Result<()> {
+        async fn load(tree: &dyn GitTreeReader) -> Result<tartan_config::ConfigFiles> {
+            let source = HostSource {
+                tree,
+                owner: "acme".into(),
+                name: "api".into(),
+                rev: "same".into(),
+            };
+            let limits = tartan_config::TREE_LIMITS;
+            let cue = source.scan(limits).await?;
+            Ok(tartan_config::load_tree(&source, cue, limits).await?)
+        }
+        let (a, b) = tokio::try_join!(load(&ConfigTree("alpha")), load(&ConfigTree("beta")))?;
+        for (files, expected) in [(a, "alpha"), (b, "beta")] {
+            assert!(files.get("env.cue").expect("CUE").contains(expected));
+            assert_eq!(files.get("settings.txt"), Some(expected));
+        }
+        Ok(())
+    }
+
+    struct TreeOnly;
+
+    #[async_trait]
+    impl GitTreeReader for TreeOnly {
+        async fn list_dir(
+            &self,
+            owner: &str,
+            name: &str,
+            rev: &str,
+            path: &str,
+        ) -> Result<Option<Vec<DirEntry>>> {
+            assert_eq!((owner, name, rev, path), ("acme", "api", "rev1", ""));
+            Ok(Some(vec![DirEntry {
+                name: "tartan.cue".into(),
+                is_dir: false,
+            }]))
+        }
+
+        async fn read_file(
+            &self,
+            owner: &str,
+            name: &str,
+            rev: &str,
+            path: &str,
+        ) -> Result<Option<Vec<u8>>> {
+            assert_eq!(
+                (owner, name, rev, path),
+                ("acme", "api", "rev1", "tartan.cue")
+            );
+            Ok(Some(b"package repo".to_vec()))
+        }
+    }
+
+    #[tokio::test]
+    async fn config_source_and_default_walk_only_need_tree_reads() -> Result<()> {
+        let source = HostSource {
+            tree: &TreeOnly,
+            owner: "acme".into(),
+            name: "api".into(),
+            rev: "rev1".into(),
+        };
+        let entries = source.list("").await?.expect("root");
+        assert_eq!(entries[0].name, "tartan.cue");
+        let expected = source.read("tartan.cue").await?.expect("file");
+        let walk = |limit| {
+            source.tree.files(
+                &source.owner,
+                &source.name,
+                &source.rev,
+                |p| p.ends_with(".cue"),
+                1,
+                1,
+                limit,
+            )
+        };
+        let files = walk(expected.len()).await?;
+        assert_eq!(files["tartan.cue"].as_bytes(), expected);
+        assert!(walk(expected.len() - 1).await.is_err());
+        Ok(())
     }
 }

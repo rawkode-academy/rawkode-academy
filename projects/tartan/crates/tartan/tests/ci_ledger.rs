@@ -23,9 +23,10 @@ use tartan_config::deployment::{CiBackendConfig, CiDeploymentConfig, Readers};
 use tartan_forge::ci::{FakeRunnerBackend, FakeScript, FakeTaskResult};
 use tartan_forge::{
     AcquireCiSlot, CiAdmissionsStatus, CiCheckView, CiRunDetail, CiRunSummary, DispatchCiReply,
-    Extensions, GetCiAdmissions, GitHost, IngestRefUpdate, ManualDispatchCi, ReadEvents,
-    ReconcileCi, RecordRefEvents, RefEvent, ReleaseCiSlot, Services, SlotAcquireResult,
-    ci_control_handle, ci_ledger_handle, install_services, register_actors, repo_handle,
+    Extensions, GetCiAdmissions, GitBrowser, GitObjectReader, GitRepoAdmin, GitTreeReader,
+    IngestRefUpdate, ManualDispatchCi, ReadEvents, ReconcileCi, RecordRefEvents, RefEvent,
+    ReleaseCiSlot, Services, SlotAcquireResult, ci_control_handle, ci_ledger_handle,
+    install_services, register_actors, repo_handle,
 };
 use tartan_identity_api::TokenScope;
 
@@ -71,16 +72,22 @@ fn file_at(rev: &str, path: &str) -> Option<String> {
 struct NoopGitHost;
 
 #[async_trait]
-impl GitHost for NoopGitHost {
+impl GitRepoAdmin for NoopGitHost {
     async fn create_repo(&self, _owner: &str, _name: &str) -> Result<()> {
         Ok(())
     }
+
     async fn delete_repo(&self, _owner: &str, _name: &str) -> Result<()> {
         Ok(())
     }
+
     fn clone_url(&self, owner: &str, name: &str) -> String {
         format!("http://git.test/{owner}/{name}.git")
     }
+}
+
+#[async_trait]
+impl GitTreeReader for NoopGitHost {
     async fn list_dir(
         &self,
         _owner: &str,
@@ -100,6 +107,7 @@ impl GitHost for NoopGitHost {
             _ => None,
         })
     }
+
     async fn read_file(
         &self,
         _owner: &str,
@@ -109,6 +117,10 @@ impl GitHost for NoopGitHost {
     ) -> Result<Option<Vec<u8>>> {
         Ok(file_at(rev, path).map(String::into_bytes))
     }
+}
+
+#[async_trait]
+impl GitObjectReader for NoopGitHost {
     async fn read_new_objects(
         &self,
         _owner: &str,
@@ -120,6 +132,7 @@ impl GitHost for NoopGitHost {
     ) -> Result<tartan_forge::Walk> {
         tartan_forge::MemoryObjects::default().read_new_objects(new, hidden, limit, skip)
     }
+
     async fn is_ancestor(
         &self,
         _owner: &str,
@@ -130,6 +143,8 @@ impl GitHost for NoopGitHost {
         tartan_forge::MemoryObjects::default().is_ancestor(ancestor, head)
     }
 }
+
+impl GitBrowser for NoopGitHost {}
 
 struct CiTestEnv {
     base: String,

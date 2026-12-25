@@ -15,7 +15,10 @@ use rivetkit::{EngineSpawnMode, Registry, ServeConfig};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use tartan::{GatewayState, RegistryStore, router};
-use tartan_forge::{Extensions, GitHost, Services, SystemClock, install_services, register_actors};
+use tartan_forge::{
+    Extensions, GitBrowser, GitObjectReader, GitRepoAdmin, GitTreeReader, Services, SystemClock,
+    install_services, register_actors,
+};
 use tokio_util::sync::CancellationToken;
 
 const WEBHOOK_SECRET: &[u8] = b"test-webhook-secret";
@@ -36,7 +39,7 @@ struct FakeGitHost {
 }
 
 #[async_trait]
-impl GitHost for FakeGitHost {
+impl GitRepoAdmin for FakeGitHost {
     async fn create_repo(&self, owner: &str, name: &str) -> Result<()> {
         self.created
             .lock()
@@ -56,7 +59,10 @@ impl GitHost for FakeGitHost {
     fn clone_url(&self, owner: &str, name: &str) -> String {
         format!("http://git.test/{owner}/{name}.git")
     }
+}
 
+#[async_trait]
+impl GitTreeReader for FakeGitHost {
     async fn list_dir(
         &self,
         _owner: &str,
@@ -76,7 +82,10 @@ impl GitHost for FakeGitHost {
     ) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
+}
 
+#[async_trait]
+impl GitObjectReader for FakeGitHost {
     // This host stores no objects, so a signature check gives up at once.
     async fn read_new_objects(
         &self,
@@ -100,6 +109,8 @@ impl GitHost for FakeGitHost {
         tartan_forge::MemoryObjects::default().is_ancestor(ancestor, head)
     }
 }
+
+impl GitBrowser for FakeGitHost {}
 
 struct Forge {
     base: String,

@@ -67,8 +67,18 @@ pub(super) struct CalledBy<'a> {
     pub(super) rights: &'a [String],
 }
 
+/// Stable handles for one installation. The repository location is looked
+/// up per operation because a repository can move while the actor is alive.
+#[derive(Clone)]
+pub(super) struct GitBindings {
+    pub(super) browser: Arc<dyn crate::GitBrowser>,
+    pub(super) objects: Arc<dyn crate::GitObjectReader>,
+    pub(super) remotes: Arc<dyn crate::Remotes>,
+}
+
 /// The installation repository's refs, for one call.
 struct RepoGit {
+    bindings: GitBindings,
     client: rivetkit::client::Client,
     repo_id: String,
     may_read: bool,
@@ -83,6 +93,29 @@ struct RepoGit {
 }
 
 impl RepoGit {
+    fn new(
+        bindings: GitBindings,
+        client: rivetkit::client::Client,
+        spec: &InstallationSpec,
+        manifest: &Manifest,
+        grant: Option<&GitGrant<'_>>,
+    ) -> Self {
+        Self {
+            bindings,
+            client,
+            repo_id: spec.repo_id.clone(),
+            may_read: manifest.permissions.git.contains(&GitPermission::Read),
+            update_refusal: update_refusal(spec, manifest, grant),
+            tag_refusal: tag_refusal(manifest, grant),
+            deploy_key_refusal: deploy_key_refusal(manifest, grant),
+            keys: key_owner(spec),
+            spec: spec.clone(),
+            manifest: manifest.clone(),
+            fetch_refusal: proposal_refusal(spec, manifest, grant, Right::Participate),
+            approve_refusal: proposal_refusal(spec, manifest, grant, Right::Write),
+        }
+    }
+
     fn readable(&self) -> Result<()> {
         if !self.may_read {
             bail!("the manifest does not declare permissions.git read");
@@ -97,15 +130,15 @@ impl GitAccess for RepoGit {
         self.readable()?;
         let location = git_location(&self.client, &self.repo_id).await?;
         let (owner, name) = split(&location)?;
-        services()?.resolve_ref(owner, name, ref_name).await
+        crate::services::resolve_ref(self.bindings.browser.as_ref(), owner, name, ref_name).await
     }
 
     async fn is_ancestor(&self, ancestor: &str, commit: &str) -> Result<bool> {
         self.readable()?;
         let location = git_location(&self.client, &self.repo_id).await?;
         let (owner, name) = split(&location)?;
-        services()?
-            .git_objects()
+        self.bindings
+            .objects
             .is_ancestor(owner, name, ancestor, commit)
             .await
     }
@@ -114,8 +147,9 @@ impl GitAccess for RepoGit {
         self.readable()?;
         let location = git_location(&self.client, &self.repo_id).await?;
         let (owner, name) = split(&location)?;
-        let found = services()?
-            .git_objects()
+        let found = self
+            .bindings
+            .objects
             .commits(
                 owner,
                 name,
@@ -148,8 +182,9 @@ impl GitAccess for RepoGit {
         self.readable()?;
         let location = git_location(&self.client, &self.repo_id).await?;
         let (owner, name) = split(&location)?;
-        let found = services()?
-            .git_objects()
+        let found = self
+            .bindings
+            .objects
             .compare(owner, name, base, commit)
             .await;
         match found {
@@ -175,7 +210,7 @@ impl GitAccess for RepoGit {
     }
 
     async fn deploy_key(&self, name: &str) -> Result<Option<String>> {
-        services()?.remotes.deploy_key(&self.keys, name).await
+        self.bindings.remotes.deploy_key(&self.keys, name).await
     }
 
     fn deploy_key_refusal(&self) -> Option<String> {
@@ -183,7 +218,10 @@ impl GitAccess for RepoGit {
     }
 
     async fn make_deploy_key(&self, name: &str) -> Result<String> {
-        services()?.remotes.make_deploy_key(&self.keys, name).await
+        self.bindings
+            .remotes
+            .make_deploy_key(&self.keys, name)
+            .await
     }
 
     fn fetch_refusal(&self) -> Option<String> {
@@ -494,19 +532,13 @@ impl Extension {
             return None;
         }
         let client = ctx.client().ok()?;
-        Some(Arc::new(RepoGit {
+        Some(Arc::new(RepoGit::new(
+            self.git_bindings.clone(),
             client,
-            repo_id: spec.repo_id.clone(),
-            may_read: manifest.permissions.git.contains(&GitPermission::Read),
-            update_refusal: update_refusal(spec, manifest, grant),
-            tag_refusal: tag_refusal(manifest, grant),
-            deploy_key_refusal: deploy_key_refusal(manifest, grant),
-            keys: key_owner(spec),
-            spec: spec.clone(),
-            manifest: manifest.clone(),
-            fetch_refusal: proposal_refusal(spec, manifest, grant, Right::Participate),
-            approve_refusal: proposal_refusal(spec, manifest, grant, Right::Write),
-        }))
+            spec,
+            manifest,
+            grant,
+        )))
     }
 
     /// Deletes the installation's deploy keys, if its extension may have any.
@@ -870,9 +902,8 @@ mod tests {
         .expect("valid manifest")
     }
 
-    #[test]
-    fn only_a_writer_through_a_repository_installation_moves_branches() {
-        let mut spec = InstallationSpec {
+    fn installation() -> InstallationSpec {
+        InstallationSpec {
             installation_id: "i".into(),
             extension_id: "a".into(),
             version: "1.0.0".into(),
@@ -882,7 +913,65 @@ mod tests {
             repo_id: "r".into(),
             path: "acme/api".into(),
             project: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn local_git_bindings_preserve_read_checks_and_key_ownership() -> Result<()> {
+        struct Branch;
+        #[async_trait]
+        impl crate::GitBrowser for Branch {
+            async fn browse(
+                &self,
+                owner: &str,
+                name: &str,
+                rest: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) -> Result<crate::BrowseReply> {
+                assert_eq!((owner, name, rest), ("acme", "api", "resolve/main"));
+                Ok(crate::BrowseReply {
+                    status: 200,
+                    content_type: None,
+                    cache_control: None,
+                    etag: None,
+                    body: br#"{"kind":"branch","ref":"main","path":"","sha":"abc"}"#.to_vec(),
+                })
+            }
+        }
+        let bindings = GitBindings {
+            browser: Arc::new(Branch),
+            objects: Arc::new(crate::WalgitClient::new("http://127.0.0.1:1", None)),
+            remotes: Arc::new(crate::NoRemotes),
         };
+        let spec = installation();
+        let client = rivetkit::client::Client::new(rivetkit::client::ClientConfig::new(
+            "http://127.0.0.1:1",
+        ));
+        let git = RepoGit::new(bindings, client, &spec, &manifest("[]"), None);
+        let denied = git
+            .resolve("refs/heads/main")
+            .await
+            .expect_err("no read permission");
+        assert!(denied.to_string().contains("permissions.git read"));
+        assert_eq!(git.deploy_key("default").await?, None);
+        let browser = git.bindings.browser.as_ref();
+        assert_eq!(
+            crate::services::resolve_ref(browser, "acme", "api", "refs/heads/main")
+                .await?
+                .as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            crate::services::resolve_ref(browser, "acme", "api", "refs/tags/main").await?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_writer_through_a_repository_installation_moves_branches() {
+        let mut spec = installation();
         let person = Caller::user("acct_1");
         let holding = |rights: &[&str]| Held::of(rights, "a", std::iter::empty());
         let write = holding(&["read", "write"]);

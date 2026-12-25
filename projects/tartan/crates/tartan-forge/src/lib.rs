@@ -134,9 +134,10 @@ pub use crate::remotes::{
 pub use crate::rollup::{PushOpenIssues, ReportOpenIssues};
 pub use crate::run_gates::{GateRun, GatedRun, RunGateReply, RunStart};
 pub use crate::services::{
-    BrowseReply, GitHost, IdentityLimits, Services, git_host_browse, git_host_changed_paths,
-    git_host_conflicts, git_host_forwarding_token, git_host_jj_commits, git_host_local_objects,
-    git_host_search, git_host_url, install_services,
+    BrowseReply, GitBrowser, GitHost, GitObjectReader, GitRepoAdmin, GitTreeReader, IdentityLimits,
+    Services, git_host_browse, git_host_changed_paths, git_host_conflicts,
+    git_host_forwarding_token, git_host_jj_commits, git_host_local_objects, git_host_search,
+    git_host_url, install_services,
 };
 pub use crate::slug::{NodePath, NodePathError, PATH_MAX, Slug, SlugError};
 pub use crate::ui_check::{check_action_result, check_document, check_person_nodes, safe_link};

@@ -32,7 +32,8 @@ use rivetkit::Registry;
 use serde_json::{Value, json};
 use tartan::{GatewayState, RegistryStore, router};
 use tartan_forge::{
-    Extensions, GitHost, Services, WalgitClient, install_services, register_actors,
+    Extensions, GitObjectReader, GitTreeReader, Services, WalgitClient, install_services,
+    register_actors,
 };
 use tartan_identity_api::TokenScope;
 use tokio::process::{Child, Command};

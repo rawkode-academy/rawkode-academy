@@ -100,6 +100,7 @@ const NEVER: i64 = -1;
 
 /// The extension actor.
 pub struct Extension {
+    git_bindings: branch_updates::GitBindings,
     id: String,
     outbox: Arc<Outbox>,
     // The revision of the repository's plan the installation runs with, [`NEVER`] while it has
@@ -591,7 +592,13 @@ impl Actor for Extension {
                     .map_or_else(String::new, |project| project.name),
             );
         }
+        let svc = services()?;
         Ok(Self {
+            git_bindings: branch_updates::GitBindings {
+                browser: svc.git_host.clone(),
+                objects: svc.git_host.clone(),
+                remotes: svc.remotes.clone(),
+            },
             outbox,
             id,
             seen: AtomicI64::new(seen),

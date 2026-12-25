@@ -258,7 +258,9 @@ pub async fn access_difference(
     to: &str,
     applied: &Access,
 ) -> Result<AccessDifference> {
+    let tree = services()?.git_tree();
     let at = |rev: &str| HostSource {
+        tree,
         owner: owner.to_owned(),
         name: name.to_owned(),
         rev: rev.to_owned(),

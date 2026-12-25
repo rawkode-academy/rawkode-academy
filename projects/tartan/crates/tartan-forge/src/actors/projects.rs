@@ -485,15 +485,13 @@ impl Repo {
         plan: &mut Option<Plan>,
     ) -> Result<Reconciled> {
         let limits = tartan_config::TREE_LIMITS;
-        let reading = services()?.git_host.files(
-            &node.git_owner,
-            &node.git_name,
-            sha,
-            tartan_config::tree_wants,
-            limits.files,
-            limits.dirs,
-            limits.bytes,
-        );
+        let source = crate::actors::repo::HostSource {
+            tree: services()?.git_tree(),
+            owner: node.git_owner.clone(),
+            name: node.git_name.clone(),
+            rev: sha.to_owned(),
+        };
+        let reading = source.scan(limits);
         let cue = match step(APPLY, "read_cue", reading).await {
             Ok(cue) => cue,
             Err(error) => {
@@ -501,11 +499,6 @@ impl Repo {
                     "could not read the module's CUE: {error:#}"
                 )));
             }
-        };
-        let source = crate::actors::repo::HostSource {
-            owner: node.git_owner.clone(),
-            name: node.git_name.clone(),
-            rev: sha.to_owned(),
         };
         let files = match step(
             APPLY,

@@ -247,9 +247,36 @@ const DEFAULT_TRUST_TIER: &str = "standard";
 /// `builds.trusted`. What they build is not published.
 pub const UNTRUSTED_TIER: &str = "untrusted";
 
+/// Deployment defaults fixed for the actor lifetime. Missing configuration
+/// is valid, but a missing service installation must fail actor construction.
+#[derive(Debug)]
+struct RunnerDefaults {
+    deadline_secs: u64,
+    image: String,
+    cuenv_pin: String,
+}
+
+impl RunnerDefaults {
+    fn from_config(config: Option<&tartan_config::deployment::CiDeploymentConfig>) -> Self {
+        Self {
+            deadline_secs: config
+                .map_or(tartan_config::deployment::DEFAULT_CI_DEADLINE_SECS, |c| {
+                    c.default_deadline_secs
+                }),
+            image: config
+                .and_then(|c| c.runner_image.clone())
+                .unwrap_or_else(|| format!("disabled@sha256:{}", "0".repeat(64))),
+            cuenv_pin: config
+                .and_then(|c| c.cuenv_pin.clone())
+                .unwrap_or_else(|| "unpinned".into()),
+        }
+    }
+}
+
 /// Per-repository CI ledger actor (keyed by immutable `repo_id`).
 #[derive(Debug)]
 pub struct CiLedger {
+    defaults: RunnerDefaults,
     repo_id: String,
     outbox: Arc<Outbox>,
     driving: tokio::sync::Mutex<()>,
@@ -1062,6 +1089,7 @@ impl Actor for CiLedger {
     crate::actors::note_callers!();
 
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
+        let defaults = RunnerDefaults::from_config(services()?.ci_config.as_ref());
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         event_log::index(ctx.sql(), EVENT_PROJECT).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
@@ -1101,6 +1129,7 @@ impl Actor for CiLedger {
         outbox.set_repo(repo_id.clone());
         outbox.set_event_project(EVENT_PROJECT);
         Ok(Self {
+            defaults,
             repo_id,
             outbox,
             driving: tokio::sync::Mutex::new(()),
@@ -1256,34 +1285,6 @@ impl CiLedger {
             self.retry_reconcile(ctx, "reconcile", error).await;
         }
         result
-    }
-
-    fn default_deadline_secs() -> u64 {
-        services()
-            .ok()
-            .and_then(|s| s.ci_config.as_ref())
-            .map_or(tartan_config::deployment::DEFAULT_CI_DEADLINE_SECS, |c| {
-                c.default_deadline_secs
-            })
-    }
-
-    fn configured_runner_image() -> String {
-        services()
-            .ok()
-            .and_then(|s| s.ci_config.as_ref())
-            .and_then(|c| c.runner_image.clone())
-            .unwrap_or_else(|| {
-                "disabled@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-                    .to_owned()
-            })
-    }
-
-    fn configured_cuenv_pin() -> String {
-        services()
-            .ok()
-            .and_then(|s| s.ci_config.as_ref())
-            .and_then(|c| c.cuenv_pin.clone())
-            .unwrap_or_else(|| "unpinned".to_owned())
     }
 
     async fn has_active_attempts(&self, ctx: &Ctx<Self>) -> Result<bool> {
@@ -1477,8 +1478,8 @@ impl CiLedger {
             schedule_reconcile,
         } = run;
         let unread = self.unread_mark(ctx, &ref_name).await?;
-        let runner_image = Self::configured_runner_image();
-        let cuenv_pin = Self::configured_cuenv_pin();
+        let runner_image = self.defaults.image.clone();
+        let cuenv_pin = self.defaults.cuenv_pin.clone();
         let repo_id = self.repo_id.clone();
         let source = self.source();
 
@@ -1719,9 +1720,9 @@ impl CiLedger {
         );
         let repo_id = self.repo_id.clone();
         let source = self.source();
-        let runner_image = Self::configured_runner_image();
-        let cuenv_pin = Self::configured_cuenv_pin();
-        let deadline_secs = Self::default_deadline_secs();
+        let runner_image = self.defaults.image.clone();
+        let cuenv_pin = self.defaults.cuenv_pin.clone();
+        let deadline_secs = self.defaults.deadline_secs;
 
         let (detail, created_new) =
             crate::sql::run_tx(ctx.sql(), "ingest_push_run", move |tx| async move {
@@ -3811,9 +3812,7 @@ impl Handler<ManualDispatchCi> for CiLedger {
                 Err(error) => return Ok(DispatchCiReply::Invalid(error.to_string())),
             };
 
-            let deadline_secs = action
-                .deadline_secs
-                .unwrap_or_else(Self::default_deadline_secs);
+            let deadline_secs = action.deadline_secs.unwrap_or(self.defaults.deadline_secs);
             if !(tartan_config::deployment::MIN_CI_DEADLINE_SECS
                 ..=tartan_config::deployment::MAX_CI_DEADLINE_SECS)
                 .contains(&deadline_secs)
@@ -3941,7 +3940,7 @@ impl Handler<StartCiRun> for CiLedger {
                         comparison: ComparisonBase::Full(origin.as_str().to_owned()),
                         policy_revision: DEFAULT_POLICY_REVISION.to_owned(),
                         trust_tier: None,
-                        deadline_secs: Self::default_deadline_secs(),
+                        deadline_secs: self.defaults.deadline_secs,
                         requested_by: action.principal,
                         origin: Some(origin),
                         inputs,
@@ -4846,6 +4845,37 @@ fn row_to_attempt_view(row: &[rivetkit::ColumnValue]) -> Result<CiAttemptView> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_wiring_is_distinct_from_an_unconfigured_runner() {
+        assert!(
+            super::services().is_err(),
+            "no services installed in these unit tests"
+        );
+        let absent = super::RunnerDefaults::from_config(None);
+        assert_eq!(
+            absent.deadline_secs,
+            tartan_config::deployment::DEFAULT_CI_DEADLINE_SECS
+        );
+        assert_eq!(absent.cuenv_pin, "unpinned");
+        assert_eq!(absent.image, format!("disabled@sha256:{}", "0".repeat(64)));
+
+        let config = tartan_config::deployment::CiDeploymentConfig {
+            default_deadline_secs: 1234,
+            runner_image: Some("ci:v2".into()),
+            cuenv_pin: Some("v2".into()),
+            ..Default::default()
+        };
+        let set = super::RunnerDefaults::from_config(Some(&config));
+        assert_eq!(
+            (
+                set.deadline_secs,
+                set.image.as_str(),
+                set.cuenv_pin.as_str()
+            ),
+            (1234, "ci:v2", "v2")
+        );
+    }
+
     use std::collections::BTreeMap;
 
     use super::{

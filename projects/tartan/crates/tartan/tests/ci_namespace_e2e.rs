@@ -49,8 +49,9 @@ use tartan_config::deployment::{
     OidcTokenProviderConfig, Readers,
 };
 use tartan_forge::{
-    CiAdmissionsStatus, CiCheckView, CiRunDetail, Clock, Extensions, GitHost, ReadEvents,
-    ReconcileCi, Services, ci_control_handle, ci_ledger_handle, install_services, register_actors,
+    CiAdmissionsStatus, CiCheckView, CiRunDetail, Clock, Extensions, GitBrowser, GitObjectReader,
+    GitRepoAdmin, GitTreeReader, ReadEvents, ReconcileCi, Services, ci_control_handle,
+    ci_ledger_handle, install_services, register_actors,
 };
 use tartan_identity_api::TokenScope;
 use tartan_runner_namespace::{
@@ -72,16 +73,22 @@ const TENANT_ID: &str = "dbjdlqg1sjeoq";
 struct NoopGitHost;
 
 #[async_trait]
-impl GitHost for NoopGitHost {
+impl GitRepoAdmin for NoopGitHost {
     async fn create_repo(&self, _owner: &str, _name: &str) -> Result<()> {
         Ok(())
     }
+
     async fn delete_repo(&self, _owner: &str, _name: &str) -> Result<()> {
         Ok(())
     }
+
     fn clone_url(&self, owner: &str, name: &str) -> String {
         format!("http://git.test/{owner}/{name}.git")
     }
+}
+
+#[async_trait]
+impl GitTreeReader for NoopGitHost {
     async fn list_dir(
         &self,
         _owner: &str,
@@ -91,6 +98,7 @@ impl GitHost for NoopGitHost {
     ) -> Result<Option<Vec<tartan_config::DirEntry>>> {
         Ok(None)
     }
+
     async fn read_file(
         &self,
         _owner: &str,
@@ -100,6 +108,10 @@ impl GitHost for NoopGitHost {
     ) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
+}
+
+#[async_trait]
+impl GitObjectReader for NoopGitHost {
     async fn read_new_objects(
         &self,
         _owner: &str,
@@ -111,6 +123,7 @@ impl GitHost for NoopGitHost {
     ) -> Result<tartan_forge::Walk> {
         tartan_forge::MemoryObjects::default().read_new_objects(new, hidden, limit, skip)
     }
+
     async fn is_ancestor(
         &self,
         _owner: &str,
@@ -121,6 +134,8 @@ impl GitHost for NoopGitHost {
         tartan_forge::MemoryObjects::default().is_ancestor(ancestor, head)
     }
 }
+
+impl GitBrowser for NoopGitHost {}
 
 #[derive(Clone, Debug)]
 enum MockRunBehavior {
