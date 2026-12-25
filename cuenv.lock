@@ -462,6 +462,12 @@ flake = "."
 digest = "sha256:2b74ff1af7f116eb8f4c7fbd05b470328508fdf61b65da707f7d0c61d1a629d9"
 lockfile = "projects/tartan/flake.lock"
 
+[runtimes."tools/academy-service-checks"]
+type = "nix"
+flake = "."
+digest = "sha256:6b721d24de6292eedebc4cc8450837019db57cb10dd3998ab89decedc873094a"
+lockfile = "flake.lock"
+
 [runtimes."tools/knip"]
 type = "nix"
 flake = "."
