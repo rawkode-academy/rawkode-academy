@@ -61,10 +61,14 @@ import (
 
 private: true
 
-extensions: "issues.tartan.rawkode.academy": issues.#Extension & {settings: properties: {
-	status:   types.#Select & {options: ["todo", "done"], default: "todo"}
-	estimate: types.#Number & {min: 0}
+extensions: "issues.tartan.rawkode.academy": issues.#Extension & {settings: {
+	closeFromCommits: {repository: true, projects: ["web"]}
+	properties: {
+		status:   types.#Select & {options: ["todo", "done"], default: "todo"}
+		estimate: types.#Number & {min: 0}
+	}
 }}
+projects: extensions: "issues.tartan.rawkode.academy": issues.#Extension
 "#;
 
 fn free_port() -> u16 {
@@ -254,7 +258,7 @@ async fn agent_reads_private_repository(base: &str, sha: &str) {
     assert_eq!(impact["projectMapCommit"], sha);
     assert_eq!(
         impact["projects"][0]["files"]["paths"],
-        json!(["web/env.cue"])
+        json!(["web/env.cue", "web/tartan.cue"])
     );
     assert_eq!(
         impact["unassigned"]["paths"],
@@ -273,6 +277,10 @@ async fn agent_reads_private_repository(base: &str, sha: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs WALGIT_BIN, rustfs, rclone and a Rivet engine; run scripts/e2e.sh"]
 async fn git_round_trips_through_walgit_and_emits_ref_events() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn")
+        .with_test_writer()
+        .try_init();
     let temp = tempfile::tempdir().expect("temp dir");
     let dir = temp.path();
     let logs = dir.join("logs");
@@ -1031,10 +1039,23 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     std::fs::write(work.join("tartan.cue"), ISSUES_CONFIG).expect("write");
     std::fs::create_dir_all(work.join("web")).expect("web directory");
     std::fs::write(work.join("web/env.cue"), "package cuenv\nname: \"web\"\n").expect("project");
+    std::fs::write(
+        work.join("web/tartan.cue"),
+        r#"package tartan
+extensions: "issues.tartan.rawkode.academy": settings: prefix: "WEB"
+"#,
+    )
+    .expect("project prefix");
     run(
         &work,
         "git",
-        &["add", "cue.mod/module.cue", "tartan.cue", "web/env.cue"],
+        &[
+            "add",
+            "cue.mod/module.cue",
+            "tartan.cue",
+            "web/env.cue",
+            "web/tartan.cue",
+        ],
     )
     .await;
     run(&work, "git", &["commit", "--quiet", "-m", "Install Issues"]).await;
@@ -1204,10 +1225,11 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         .expect("answers");
     assert_eq!(anonymous.status(), 401);
 
+    let issues = "/-/api/tree/acme/platform/api/-/extensions/issues.tartan.rawkode.academy";
     let created = api(
         &http,
         &base,
-        "/-/api/tree/acme/platform/api/-/extensions/issues.tartan.rawkode.academy/tools/create",
+        &format!("{issues}/tools/create"),
         json!({"title": "Installed by Git", "properties": {"estimate": 2}}),
     )
     .await;
@@ -1217,6 +1239,80 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         json!({"status": "todo", "estimate": 2}),
         "{created}"
     );
+
+    // A real push to a nested path. Only the last paragraph counts, even beyond the
+    // usual 8 KiB preview. Only the qualified key can close the project issue.
+    let web_tools = "/-/api/tree/acme/platform/api/-/projects/web/extensions/issues.tartan.rawkode.academy/tools";
+    let web_issue = api(
+        &http,
+        &base,
+        &format!("{web_tools}/create"),
+        json!({"title":"The same number in web"}),
+    )
+    .await;
+    assert_eq!(web_issue["issue"]["key"], "WEB-1");
+    let message = format!(
+        "Fix web\n\nCloses: #1\n\n{}\n\nCloses: acme/platform/api#WEB-1",
+        "x".repeat(16_384)
+    );
+    run(
+        &work,
+        "git",
+        &["commit", "--quiet", "--allow-empty", "-m", &message],
+    )
+    .await;
+    let landed = run(&work, "git", &["rev-parse", "HEAD"]).await;
+    push("main").await;
+    let started = Instant::now();
+    let closed = loop {
+        let issue = api(
+            &http,
+            &base,
+            &format!("{web_tools}/get"),
+            json!({"key":"WEB-1"}),
+        )
+        .await;
+        if issue["issue"]["state"] == "closed" {
+            break issue;
+        }
+        if started.elapsed() >= DEADLINE {
+            let recent = activity("?n=30".to_owned()).await;
+            let updated = recent["events"]
+                .as_array()
+                .expect("events")
+                .iter()
+                .find(|e| e["type"] == "ref.updated" && e["data"]["new"] == landed);
+            let root = api(
+                &http,
+                &base,
+                &format!("{issues}/render/issues"),
+                json!({"route":""}),
+            )
+            .await;
+            panic!(
+                "WEB-1 stayed open: {issue}, update: {updated:?}, Issues: {}",
+                root["root"]["children"][0]
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(closed["comments"].as_array().expect("comments").len(), 1);
+    assert_eq!(closed["comments"][0]["author"]["id"], account);
+    assert!(
+        closed["comments"][0]["body"]
+            .as_str()
+            .expect("body")
+            .contains(&landed)
+    );
+    let unchanged = api(
+        &http,
+        &base,
+        &format!("{issues}/tools/get"),
+        json!({"number":1}),
+    )
+    .await;
+    assert_eq!(unchanged["issue"]["state"], "open");
+    assert_eq!(unchanged["comments"], json!([]));
 
     // Deleting the repository drops its Git storage on walgit and its Issues data, and frees
     // its path for a new, empty repository.

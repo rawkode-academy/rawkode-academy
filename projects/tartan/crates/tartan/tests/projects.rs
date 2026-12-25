@@ -139,9 +139,9 @@ async fn land(forge: &Forge, old: &str, account: &str, message: &str, count: usi
                 .collect(),
         },
     );
-    let mut event = common::ref_event("acme/mono", seq, "refs/heads/main", old, &landed);
-    event["pusher"] = json!(account);
-    assert_eq!(forge.hook(&json!([event])).await, 204);
+    forge
+        .push_ref_as("acme/mono", "refs/heads/main", old, &landed, account)
+        .await;
     landed
 }
 
@@ -554,125 +554,9 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
         .await;
     assert_eq!(restored["issue"]["key"], "WEB-2");
 
-    // Multiple spellings resolve to one eligible issue. A foreign path cannot close WEB-2.
-    let owner = common::account(&forge.base, &forge.identity.devnet, &forge.identity.owner).await;
-    let message = "Squash the fix\n\nCloses: Site#1\nCloses: WEB-1\nCloses: acme/mono#SITE-1\nCloses: other/wiki#WEB-2\nCloses: api#1\nCloses: #2";
-    let old = forge.head("acme/mono").expect("head");
-    let nobody = common::account(
-        &forge.base,
-        &forge.identity.devnet,
-        &common::subject_ref("bob"),
-    )
-    .await;
-    let refused = land(&forge, &old, &nobody, "Closes: WEB-2", 1).await;
-    closing_notice(&forge, "does not have permission").await;
-    let oversized = land(&forge, &refused, &owner, "Closes: WEB-2", 501).await;
-    closing_notice(&forge, "500-commit").await;
-    let second = forge
-        .ok(
-            &tool("", ISSUES_ID, "create"),
-            json!({"title":"Repository second"}),
-        )
-        .await;
-    assert_eq!(second["issue"]["number"], 2);
-    let landed = land(&forge, &oversized, &owner, message, 1).await;
-    forge
-        .until(
-            "repository close",
-            async || {
-                forge
-                    .post(&tool("", ISSUES_ID, "get"), json!({"number":2}))
-                    .await
-                    .1
-            },
-            |got| got["issue"]["state"] == "closed",
-        )
-        .await;
-    let closed = forge
-        .until(
-            "closed by the lander",
-            async || {
-                forge
-                    .post(&tool("site", ISSUES_ID, "get"), json!({"number":1}))
-                    .await
-                    .1
-            },
-            |got| got["issue"]["state"] == "closed",
-        )
-        .await;
-    assert_eq!(closed["comments"].as_array().expect("comments").len(), 1);
-    assert_eq!(closed["comments"][0]["author"]["id"], owner);
-    assert!(
-        closed["comments"][0]["body"]
-            .as_str()
-            .expect("body")
-            .contains(&landed)
-    );
-    for (project, n) in [("api", 1), ("site", 2)] {
-        let untouched = forge
-            .ok(&tool(project, ISSUES_ID, "get"), json!({"number":n}))
-            .await;
-        assert_eq!(untouched["issue"]["state"], "open");
-    }
-
-    // The same spelling belongs to another project in a private repository. Anonymous
-    // readers learn nothing of its URL. A lookup in mono still finds the closed issue.
-    forge
-        .ok("/-/api/tree/acme", json!({"kind":"repo","slug":"wiki"}))
-        .await;
-    let root = format!("{ROOT}\nprivate: true\n");
-    let module = repository_module();
-    forge
-        .push_files(
-            "acme/wiki",
-            &[
-                ("cue.mod/module.cue", &module),
-                ("tartan.cue", &root),
-                ("docs/env.cue", "package cuenv\nname: \"docs\"\n"),
-                ("docs/tartan.cue", &site_config("WEB")),
-            ],
-        )
-        .await;
-    let wiki = "/-/api/tree/acme/wiki/-";
-    let project = format!("{wiki}/projects/docs/extensions");
-    forge
-        .until(
-            "private wiki Issues",
-            async || forge.get(&project).await.1,
-            |list| names(list, "extension_id") == [ISSUES_ID],
-        )
-        .await;
-    forge
-        .ok(
-            &format!("{project}/{ISSUES_ID}/tools/create"),
-            json!({"title":"Private"}),
-        )
-        .await;
-    let path = format!("{wiki}/issue-references?keys=WEB-1");
-    assert_eq!(
-        forge.get(&path).await,
-        (
-            200,
-            json!({"WEB-1":format!("/acme/wiki/-/p/docs/x/{ISSUES_ID}/1")})
-        )
-    );
-    assert_eq!(
-        forge
-            .get(&format!("{REPO}/issue-references?keys=WEB-1"))
-            .await,
-        (
-            200,
-            json!({"WEB-1":format!("/acme/mono/-/p/site/x/{ISSUES_ID}/1")})
-        )
-    );
-    let guest = forge
-        .http
-        .get(format!("{}{path}", forge.base))
-        .send()
-        .await
-        .expect("guest read");
-    assert!(matches!(guest.status().as_u16(), 401 | 403 | 404));
-    assert!(!guest.text().await.expect("body").contains("/p/docs/"));
+    private_project_with_the_same_key(&forge).await;
+    closing_stays_in_the_receiving_repository(&forge).await;
+    imported_numbers_and_concurrent_creates(&forge).await;
 
     // Competing first claims must both fail. The previous project settings still apply.
     let conflicting = site_config("DUP");
@@ -717,4 +601,165 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
     assert_eq!(rechecked["problems"], partial["problems"]);
     // Partial discoveries with problems are not digest-cached so retries always re-evaluate.
     assert_eq!(rechecked["mapCommit"], retry);
+}
+
+async fn private_project_with_the_same_key(forge: &Forge) {
+    // The same spelling belongs to another project in a private repository. Anonymous
+    // readers learn nothing of its URL.
+    forge
+        .ok("/-/api/tree/acme", json!({"kind":"repo","slug":"wiki"}))
+        .await;
+    let root = format!("{ROOT}\nprivate: true\n");
+    let module = repository_module();
+    forge
+        .push_files(
+            "acme/wiki",
+            &[
+                ("cue.mod/module.cue", &module),
+                ("tartan.cue", &root),
+                ("docs/env.cue", "package cuenv\nname: \"docs\"\n"),
+                ("docs/tartan.cue", &site_config("WEB")),
+            ],
+        )
+        .await;
+    let wiki = "/-/api/tree/acme/wiki/-";
+    let project = format!("{wiki}/projects/docs/extensions");
+    forge
+        .until(
+            "private wiki Issues",
+            async || forge.get(&project).await.1,
+            |list| names(list, "extension_id") == [ISSUES_ID],
+        )
+        .await;
+    forge
+        .ok(
+            &format!("{project}/{ISSUES_ID}/tools/create"),
+            json!({"title":"Private"}),
+        )
+        .await;
+    let path = format!("{wiki}/issue-references?keys=WEB-1");
+    assert_eq!(
+        forge.get(&path).await,
+        (
+            200,
+            json!({"WEB-1":format!("/acme/wiki/-/p/docs/x/{ISSUES_ID}/1")})
+        )
+    );
+    let guest = forge
+        .http
+        .get(format!("{}{path}", forge.base))
+        .send()
+        .await
+        .expect("guest read");
+    assert!(matches!(guest.status().as_u16(), 401 | 403 | 404));
+    assert!(!guest.text().await.expect("body").contains("/p/docs/"));
+}
+
+async fn closing_stays_in_the_receiving_repository(forge: &Forge) {
+    // Multiple spellings resolve to one eligible issue. A foreign path cannot close WEB-2.
+    let owner = common::account(&forge.base, &forge.identity.devnet, &forge.identity.owner).await;
+    let message = "Squash the fix\n\nCloses: Site#1\nCloses: WEB-1\nCloses: acme/mono#SITE-1\nCloses: acme/wiki#WEB-1\nCloses: acme/wiki#WEB-2\nCloses: api#1\nCloses: #2";
+    let old = forge.head("acme/mono").expect("head");
+    let nobody = common::account(
+        &forge.base,
+        &forge.identity.devnet,
+        &common::subject_ref("bob"),
+    )
+    .await;
+    let refused = land(forge, &old, &nobody, "Closes: WEB-2", 1).await;
+    closing_notice(forge, "does not have permission").await;
+    let oversized = land(forge, &refused, &owner, "Closes: WEB-2", 501).await;
+    closing_notice(forge, "500-commit").await;
+    let second = forge
+        .ok(
+            &tool("", ISSUES_ID, "create"),
+            json!({"title":"Repository second"}),
+        )
+        .await;
+    assert_eq!(second["issue"]["number"], 2);
+    let landed = land(forge, &oversized, &owner, message, 1).await;
+    forge
+        .until(
+            "repository close",
+            async || {
+                forge
+                    .post(&tool("", ISSUES_ID, "get"), json!({"number":2}))
+                    .await
+                    .1
+            },
+            |got| got["issue"]["state"] == "closed",
+        )
+        .await;
+    let closed = forge
+        .until(
+            "closed by the lander",
+            async || {
+                forge
+                    .post(&tool("site", ISSUES_ID, "get"), json!({"number":1}))
+                    .await
+                    .1
+            },
+            |got| got["issue"]["state"] == "closed",
+        )
+        .await;
+    assert_eq!(closed["comments"].as_array().expect("comments").len(), 1);
+    assert_eq!(closed["comments"][0]["author"]["id"], owner);
+    assert!(
+        closed["comments"][0]["body"]
+            .as_str()
+            .expect("body")
+            .contains(&landed)
+    );
+    for (project, n) in [("api", 1), ("site", 2)] {
+        let untouched = forge
+            .ok(&tool(project, ISSUES_ID, "get"), json!({"number":n}))
+            .await;
+        assert_eq!(untouched["issue"]["state"], "open");
+    }
+
+    // The closed local issue still resolves, while the other WEB-1 remains open.
+    assert_eq!(
+        forge
+            .get(&format!("{REPO}/issue-references?keys=WEB-1"))
+            .await,
+        (
+            200,
+            json!({"WEB-1":format!("/acme/mono/-/p/site/x/{ISSUES_ID}/1")})
+        )
+    );
+    let wiki = format!("/-/api/tree/acme/wiki/-/projects/docs/extensions/{ISSUES_ID}/tools/get");
+    let other = forge.ok(&wiki, json!({"key":"WEB-1"})).await;
+    assert_eq!(other["issue"]["state"], "open", "{other}");
+    assert_eq!(other["comments"], json!([]));
+}
+
+async fn imported_numbers_and_concurrent_creates(forge: &Forge) {
+    let import = tool("site", ISSUES_ID, "import");
+    let batch = json!({"source":"github","issues":[
+        {"number":7,"title":"Existing gap","author":"pat","createdAt":1000},
+        {"number":42,"title":"Already closed","author":"pat","createdAt":2000,"state":"closed"}
+    ]});
+    let first = forge.ok(&import, batch.clone()).await;
+    let retry = forge.ok(&import, batch).await;
+    assert_eq!(first["imported"], json!([7, 42]));
+    assert_eq!(retry["skipped"], json!([7, 42]));
+    let get = tool("site", ISSUES_ID, "get");
+    let imported = forge.ok(&get, json!({"key":"SITE-42"})).await;
+    assert_eq!(imported["issue"]["number"], 42);
+    assert_eq!(imported["issue"]["key"], "WEB-42");
+    assert_eq!(imported["issue"]["state"], "closed");
+
+    let create = tool("site", ISSUES_ID, "create");
+    let (a, b) = tokio::join!(
+        forge.ok(&create, json!({"title":"One request"})),
+        forge.ok(&create, json!({"title":"Another request"}))
+    );
+    let mut numbers = [a, b].map(|result| {
+        let issue = &result["issue"];
+        let n = issue["number"].as_u64().expect("numeric issue number");
+        assert_eq!(issue["key"], format!("WEB-{n}"));
+        n
+    });
+    numbers.sort();
+    assert_eq!(numbers, [43, 44]);
 }

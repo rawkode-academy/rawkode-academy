@@ -2490,6 +2490,14 @@ mod tests {
                 }),
                 json!({
                     "extension": "issues.x",
+                    "name": "get",
+                    "version": "1.0.0",
+                    "pin": "pin3",
+                    "access": "read",
+                    "input": { "type": "object", "oneOf": [{"required":["number"]},{"required":["key"]}] }
+                }),
+                json!({
+                    "extension": "issues.x",
                     "name": "close",
                     "version": "1.0.0",
                     "pin": "pin2",
@@ -2512,6 +2520,9 @@ mod tests {
                 call.read_only,
                 call.arguments,
             ));
+            if call.tool == "get" {
+                return Ok(json!({"issue":{"number":12,"key":"WEB-12"}}));
+            }
             Ok(json!({ "issues": [] }))
         }
     }
@@ -2848,7 +2859,7 @@ mod tests {
         let tools = listed["structuredContent"]["tools"]
             .as_array()
             .expect("tools");
-        assert_eq!(tools.len(), 2);
+        assert_eq!(tools.len(), 3);
         // Pins must never be exposed in list_extension_tools.
         assert!(tools.iter().all(|t| t.get("pin").is_none()));
 
@@ -2899,6 +2910,41 @@ mod tests {
             )
             .await;
             assert_eq!(res["isError"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn project_issue_lookups_forward_the_selector_and_keep_both_identifiers() {
+        let (backend, state) = MockBackend::new(Some(TEST_REPO));
+        for input in [json!({"number":12}), json!({"key":"WEB-12"})] {
+            let result = call_tool(
+                &backend,
+                "call_extension_tool",
+                json!({
+                    "repository": TEST_REPO,
+                    "project": "web",
+                    "extension": "issues.x",
+                    "tool": "get",
+                    "arguments": input
+                }),
+            )
+            .await;
+            assert_eq!(result["isError"], false, "{result}");
+            assert_eq!(
+                result["structuredContent"]["issue"],
+                json!({"number":12,"key":"WEB-12"})
+            );
+            assert_eq!(
+                state.lock().expect("lock").last_tool_call,
+                Some((
+                    "web".into(),
+                    "issues.x".into(),
+                    "get".into(),
+                    "pin3".into(),
+                    true,
+                    input
+                ))
+            );
         }
     }
 

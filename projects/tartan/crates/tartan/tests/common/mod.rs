@@ -1725,15 +1725,32 @@ impl Forge {
     /// Records a push of `ref_name` in `repo` from `old` to `new`, objects already stored, and
     /// makes `new` `main`'s head when `ref_name` is `main`.
     pub async fn push_ref(&self, repo: &str, ref_name: &str, old: &str, new: &str) {
-        let seq = self.seq.fetch_add(1, Ordering::SeqCst);
+        self.push_ref_as(repo, ref_name, old, new, "alice").await;
+    }
+
+    /// Send the authenticated pusher independently of the commit's author.
+    pub async fn push_ref_as(
+        &self,
+        repo: &str,
+        ref_name: &str,
+        old: &str,
+        new: &str,
+        pusher: &str,
+    ) {
+        let seq = self.next_seq();
         if ref_name == "refs/heads/main" {
             self.heads
                 .lock()
                 .expect("never poisoned")
                 .insert(repo.to_owned(), new.to_owned());
         }
-        let event = json!([ref_event(repo, seq, ref_name, old, new)]);
-        assert_eq!(self.hook(&event).await, 204, "the push is recorded");
+        let mut event = ref_event(repo, seq, ref_name, old, new);
+        event["pusher"] = json!(pusher);
+        assert_eq!(
+            self.hook(&json!([event])).await,
+            204,
+            "the push is recorded"
+        );
     }
 
     /// `main`'s head in `repo`, if pushed.

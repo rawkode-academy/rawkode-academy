@@ -117,7 +117,7 @@ Changing `WEB` to `SITE` displays `SITE-1`. Removing `prefix` restores `#1`. In 
 
 ## Installations
 
-A project's installations are separate from the repository's and from other projects': their own actors and databases. A project's Issues numbers its issues from 1, and a project's Kanban hears only its own project's Issues. Every installation, the repository's and the projects', hears the repository's Git events.
+Each installation has its own actor and database. A project’s Issues numbers its issues from 1, and its Kanban hears only its own Issues. Both repository and project installations can subscribe to Git events. A subscription with `repositoryOnly: true` goes just to the repository installation. Issues uses this setting so only one installation reads each push for [closing instructions](/issues/#close-issues-from-commits).
 
 A call carries its place in its context: an installation on a project gets `project: {name, root}` in the context's `extra`, and one on the repository gets none.
 

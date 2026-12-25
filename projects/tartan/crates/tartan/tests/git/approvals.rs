@@ -28,7 +28,7 @@ access: users: {
 "#;
 const RULE: &str = r#"package tartan
 extensions: "reviews.tartan.rawkode.academy": {
-	version: "0.2.0"
+	version: "0.2.1"
 	settings: approvals: [{
 		paths: ["**/openspec/changes/**", "approvals.cue"]
 		except: ["**/openspec/changes/*/tasks.md"]
