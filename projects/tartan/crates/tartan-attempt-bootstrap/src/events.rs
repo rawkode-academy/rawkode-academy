@@ -120,7 +120,8 @@ impl Emitter {
                 continue;
             }
             match serde_json::from_str::<Value>(&line) {
-                Ok(event) if event.is_object() => {
+                // Reserve this category for observations made by the runner.
+                Ok(event) if event.is_object() && event["category"]["type"] != "TartanRunner" => {
                     if self.0.send(event).is_err() {
                         break;
                     }
@@ -161,6 +162,14 @@ impl Emitter {
                 "duration_ms": u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
             }),
         );
+    }
+
+    pub(crate) fn memory(&self, memory: &crate::memory::Memory) {
+        let _ = self.0.send(serde_json::json!({
+            "timestamp": rfc3339_now(),
+            "source": {"target":"tartan::bootstrap"},
+            "category":{"type":"TartanRunner","data":{"event":"Memory","data":memory}},
+        }));
     }
 
     fn task(&self, event: &str, data: Value) {
@@ -449,6 +458,24 @@ mod tests {
             "fatal: unreachable"
         );
         assert_eq!(events[2]["category"]["data"]["data"]["exit_code"], 128);
+    }
+
+    #[test]
+    fn only_the_bootstrap_sends_runner_memory() {
+        let (sender, receiver) = mpsc::channel();
+        let emitter = Emitter(sender);
+        emitter.forward(
+            br#"{"category":{"type":"TartanRunner","data":{"event":"Memory"}}}"#.as_slice(),
+        );
+        emitter.memory(&crate::memory::Memory {
+            minimum_available_kib: Some(2048),
+            oom_kills: Some(2),
+        });
+        drop(emitter);
+        let events: Vec<_> = receiver.into_iter().collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["source"]["target"], "tartan::bootstrap");
+        assert_eq!(events[0]["category"]["data"]["data"]["oom_kills"], 2);
     }
 
     #[test]

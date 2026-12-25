@@ -189,6 +189,17 @@ fn apply_event(attempt: &str, event: &Value) -> Result<(), Error> {
     let kind = category["data"]["event"].as_str().unwrap_or_default();
     let data = &category["data"]["data"];
     match (category["type"].as_str().unwrap_or_default(), kind) {
+        ("TartanRunner", "Memory") if event["source"]["target"] == "tartan::bootstrap" => {
+            let nonnegative = |field: &Value| field.as_i64().filter(|value| *value >= 0);
+            sql::execute(
+                "UPDATE attempt_streams SET minimum_available_kib = ?, oom_kills = ? WHERE attempt_id = ?",
+                &params![
+                    nonnegative(&data["minimum_available_kib"]),
+                    nonnegative(&data["oom_kills"]),
+                    attempt
+                ],
+            )?;
+        }
         ("Ci", "ContextDetected") => {
             sql::execute(
                 "UPDATE attempt_streams SET provider = ?, event_type = ? WHERE attempt_id = ?",
@@ -354,6 +365,10 @@ pub struct Stream {
     pub event_type: Option<String>,
     pub changed_files: Option<i64>,
     pub projects: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum_available_kib: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oom_kills: Option<i64>,
     pub gaps: i64,
     pub finished: bool,
     pub tasks: Vec<Task>,
@@ -405,6 +420,8 @@ pub fn newest(run_id: &str) -> Result<Option<Stream>, Error> {
         event_type: row.text("event_type").map(str::to_owned),
         changed_files: row.int("changed_files"),
         projects: row.int("projects"),
+        minimum_available_kib: row.int("minimum_available_kib"),
+        oom_kills: row.int("oom_kills"),
         gaps: row.int("gaps").unwrap_or_default(),
         finished: row.int("finished").unwrap_or_default() != 0,
         attempt_id,

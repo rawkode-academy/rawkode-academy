@@ -17,6 +17,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub mod events;
+mod memory;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
@@ -507,6 +508,7 @@ pub fn run_attempt(spec: &BootstrapLaunchSpec, opts: &BootstrapOptions) -> Boots
     let _enter = root_span.enter();
 
     let stream = opts.events.clone().map(events::EventStream::open);
+    let monitor = (cfg!(target_os = "linux") && stream.is_some()).then(memory::Monitor::start);
     let mut steps = Steps {
         emitter: stream.as_ref().map(events::EventStream::emitter),
         open: None,
@@ -525,6 +527,9 @@ pub fn run_attempt(spec: &BootstrapLaunchSpec, opts: &BootstrapOptions) -> Boots
     steps.end(true);
     drop(steps);
     if let Some(stream) = stream {
+        if let Some(memory) = monitor.and_then(memory::Monitor::finish) {
+            stream.emitter().memory(&memory);
+        }
         stream.finish();
     }
 

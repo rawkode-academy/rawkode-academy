@@ -417,8 +417,26 @@ fn tasks_nodes(run_id: &str, stream: &stream::Stream, active: bool) -> Vec<Value
     if let Some(count) = stream.projects {
         context.push(("Projects found".to_owned(), ui::text(count.to_string())));
     }
+    if let Some(kib) = stream.minimum_available_kib {
+        context.push((
+            "Lowest available memory on runner".into(),
+            ui::text(format!("{kib} KiB")),
+        ));
+    }
+    if let Some(kills) = stream.oom_kills {
+        context.push((
+            "Out-of-memory kills on runner".into(),
+            ui::text(kills.to_string()),
+        ));
+    }
     if !context.is_empty() {
         nodes.push(ui::kv(context));
+    }
+    if stream.oom_kills.is_some_and(|kills| kills > 0) {
+        nodes.push(ui::alert(
+            Tone::Warning, "The runner ran out of memory",
+            Some(ui::text("Linux killed processes during this attempt. The count covers the whole runner and cannot identify the affected task.")),
+        ));
     }
     if stream.gaps > 0 {
         nodes.push(ui::alert(

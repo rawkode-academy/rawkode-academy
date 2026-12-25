@@ -239,12 +239,6 @@ impl World {
 
     /// Has the first attempt of `run` print `lines` as the output of `task`, in batch `seq`.
     async fn print(&self, run: &CiRunSummary, seq: i64, task: &str, lines: &[String]) {
-        let request = self
-            .runner
-            .create_calls()
-            .into_iter()
-            .find(|request| request.run_id == run.run_id)
-            .expect("the run started");
         let events = lines
             .iter()
             .map(|line| {
@@ -252,6 +246,16 @@ impl World {
                     "name": task, "stream": "stdout", "content": line } } } })
             })
             .collect();
+        self.record(run, seq, events).await;
+    }
+
+    async fn record(&self, run: &CiRunSummary, seq: i64, events: Vec<Value>) {
+        let request = self
+            .runner
+            .create_calls()
+            .into_iter()
+            .find(|request| request.run_id == run.run_id)
+            .expect("the run started");
         let recorded = ci_ledger_handle(&self.forge.client, &self.repo_id, None)
             .expect("ledger")
             .send(RecordRunnerEvents {
@@ -509,6 +513,41 @@ async fn a_pipeline_starts_on_its_schedule_or_when_asked() {
         assert_eq!(section["lines"][limit as usize - 1]["line"], "line 8607");
     }
     assert_eq!(world.printed(&released[0], "build", 2).await.len(), 2);
+
+    // Diagnostics come from the runner, on the same ordered attempt stream.
+    let memory = json!({"source":{"target":"tartan::bootstrap"},
+        "category":{"type":"TartanRunner","data":{"event":"Memory",
+        "data":{"minimum_available_kib":1536, "oom_kills":2}}}});
+    world
+        .record(
+            &released[0],
+            long.chunks(300).count() as i64 + 2,
+            vec![memory],
+        )
+        .await;
+    let id = &released[0].run_id;
+    let stats = world
+        .forge
+        .until(
+            "memory observations",
+            async || world.tool("tasks", json!({"run_id":id})).await.1,
+            |v| v["attempt"]["oom_kills"] == 2,
+        )
+        .await;
+    assert_eq!(stats["attempt"]["minimum_available_kib"], 1536);
+    let (status, page) = world
+        .forge
+        .post(
+            &format!(
+                "/-/api/tree/{}/-/extensions/{EXTENSION}/render/build",
+                world.repo
+            ),
+            json!({"route":id}),
+        )
+        .await;
+    assert_eq!(status, 200, "{page}");
+    assert!(page.to_string().contains("1536 KiB"));
+    assert!(page.to_string().contains("The runner ran out of memory"));
 
     // A later commit without the schedule takes it away.
     let without = PIPELINES.replace("scheduled: \"* * * * *\"", "manual: true");

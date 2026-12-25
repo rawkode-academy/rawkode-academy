@@ -23,7 +23,7 @@ A repository that is one project installs Cuenv Build on the repository. Its **B
 package tartan
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.8.0"
+	version: "0.9.0"
 	settings: {}
 }
 ```
@@ -38,7 +38,7 @@ package tartan
 let build = extensions."cuenv-build.tartan.rawkode.academy"
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.8.0"
+	version: "0.9.0"
 	settings: {}
 }
 
@@ -63,6 +63,10 @@ The extension subscribes to two events:
   - the projects cuenv skipped, and why.
 - **A task** (`<run>/<task>`) shows its command, cache result, duration, exit code, the tasks it waits for (linked) and any error. Below them is its output, with stderr lines marked `!`. The extension keeps up to 5,000 lines per task, split evenly between the start and end. The page shows up to 2,000, with a marker counting the lines left out. Logs written before 0.8.1 may lack their final lines. Once an installation stores more than 128 MiB, it deletes the oldest builds' output. The builds and their tasks stay. No output is lost by this: it is a second copy of the events in the repository's CI ledger, which saves them to the object store before it deletes them (see [What cuenv reports while it runs](/ci/#what-cuenv-reports-while-it-runs)).
 - **A change** lists the builds of that commit.
+
+On Linux a runner samples `MemAvailable` from `/proc/meminfo` at the start, once a second and at the end. The build shows the lowest sampled value and the change in `oom_kill` from `/proc/vmstat`. A positive count warns that Linux killed processes on the runner during the attempt. It cannot tell which task was affected. Short dips between samples can be missed. Unavailable counters, resets and missing final events leave values unknown. The measurements do not affect the verdict.
+
+The `tasks` tool reports the same values as `attempt.minimum_available_kib` and `attempt.oom_kills` when the runner and Cuenv Build 0.9.0 or later supply them.
 
 The pages refresh when a new `ci.run.updated` or `ci.attempt.events` arrives, so a running build's tasks and output update as cuenv reports them.
 
@@ -117,7 +121,7 @@ Set `scheduleIssues` and install [Issues](/issues/) in the same place, on the re
 
 ```cue
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.8.0"
+	version: "0.9.0"
 	settings: scheduleIssues: true
 }
 ```
