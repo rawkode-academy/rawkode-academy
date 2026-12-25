@@ -1,0 +1,143 @@
+# Leaving GitHub Actions
+
+[The inventory](inventory.tsv) keeps one row per original workflow. The baseline is
+Tartan main at `ea2d2ec2f3f63b0d4b411979ad153917fff3bdeb` on 25 December 2026.
+Of 164 files, 149 come from cuenv and 15 are hand-written. All are retained.
+The GitHub mirror receives main and tags. Its pull requests do not drive reviews
+on Tartan.
+
+Run these commands from the repository root after `cuenv sync -A`.
+
+```sh
+bun tools/workflow-inventory/check.ts
+bun test tools/workflow-inventory/
+```
+
+The check compares every file, including new non-YAML files, with the inventory.
+The tests pin the sorted list of original names. Preserve those rows after
+removal. Only change a source fingerprint after reviewing the workflow diff.
+Inspect the full original selectors, per-job permissions and pinned actions
+with `git show ea2d2ec2f3f63b0d4b411979ad153917fff3bdeb:.github/workflows/FILE`
+in a clone that has the baseline commit.
+
+## How to read a row
+
+- `owner` follows CODEOWNERS. @rawkode owns CI and all environment definitions.
+  @icepuma also owns the Studio sources.
+- `project` identifies the workload. `trigger` includes UTC schedules, branches
+  or tags, event types, manual input names and path filter counts. `runner`
+  expands the original runner matrices. `dependencies` summarises job needs,
+  actions, tools and the original cuenv pipeline where applicable.
+- `permissions` is the union across jobs, never a grant for the replacement.
+  `credentials` lists references, environments and OIDC use. A contributor
+  can mention several identity variables and choose just one. Do not issue
+  those grants to branch or fork jobs. The exact identity policy lives in
+  `infrastructure/bootstrap` and the project CUE. `artifacts` lists uploads.
+  `result` covers other outputs, including changes to live services.
+- `target` is the proposed project and pipeline, with a service in parentheses
+  for a shared runner. It does not assert that a pipeline is installed.
+  `PR` includes related or blocking work. A dash means none recorded.
+  `evidence` points to notes below until actual native execution is available.
+
+## What was verified
+
+The forge applied the baseline configuration and discovered 80 projects, with
+12 native pipelines across six projects. The production environment reported
+these last passed default runs. They precede the baseline and none replaces
+one of the 164 remaining files.
+
+| Project | Commit | Run |
+| --- | --- | --- |
+| rawkode-chat | 5bb4e928a4f2a70cb22dbc19bf632de251fb03eb | run_01maprtje7xv8b4h788q9s8k10 |
+| rawkode-tools-star-catcher | 5bb4e928a4f2a70cb22dbc19bf632de251fb03eb | run_01maprtjg0ejwvvatbw08ek7fm |
+| rawkode-tools-telemetry-collector | 78827e017430c0dce318113d98a58dd10f07cf9c | run_01mapx1t3z57vrfmfr2acm9e1g |
+
+At the baseline those three reported `passed_no_work`. Knip ran
+(`run_01mapz04nf67s7a7b02zrxdnqg`). The login check reads a test sentence.
+Telemetry summaries are maintenance. Neither is a deployment.
+
+- `local-235` refers to #235 at `8338adf36d5ce2f526b2a224a5803991b79c64ed`.
+  The draft reports five game builds and local migrations. Its native
+  `tartan/test` check does not run that deployment.
+- `local-236` refers to #236 at `80c4caa488800401bf142c4358bd904c0c4be6dc`,
+  based on #235. The draft reports 29 services, 35 Worker bundles and local
+  migrations. Its first main run would select all 29. Eleven other platform
+  services have separate tasks. Neither draft migrates the pull request checks.
+- `no-parity-234` refers to #234 at `88b02913ed16b53a42d53f71809a8616c0f90a4c`.
+  It deletes a macOS job. Linux binding comparison cannot compile Swift or run
+  a simulator. The separate applications/dern and applications/sough trees
+  differ from the monorepo. Their CI cannot certify this commit.
+- `module-226` refers to #226 at `b12f0f36b93202d9e955aa3d47f24c7c32cad93a`.
+  Its rehearsal identified two missing historical modules, Cuenv Build 0.4.0
+  and Pulls 0.2.0. Recover original bytes or resolve provenance before a real
+  handoff. #188 works on runner pins and observing test selection under #162.
+  Never use test selection to skip a deployment. #167 enables a different
+  repository, cuenv/monorepo.
+- `collection-51812440213` records the [25 December collection failure](https://github.com/rawkode-academy/rawkode-academy/actions/runs/51812440213/job/160180346858).
+  Setup passed but the key was empty and all 20 requests returned HTTP 429.
+  No performance measurement resulted. Verify a protected credential and
+  collect both mobile and desktop samples for all ten pages on the native
+  09:00 UTC schedule. Report acquisition failures separately from regressions.
+- At the baseline, cuenv 0.94.0 with the pinned v0.92.0 schema left every
+  workflow unchanged but added two missing runtime entries to `cuenv.lock`
+  for Google Play and login-check. A clean-sync check needs that drift resolved.
+
+## Rehearsal evidence
+
+These drafts target the baseline. Each local pilot test used `cuenv ci` with
+an explicit Tartan context and a clean checkout at the recorded revision.
+The pilot filesystem came from the verified Linux amd64 image selected by
+`sha256:80855af96ff873122bbcff67696c1a2fbccca09616f5c86e194f1060f4d74020`.
+It was flattened locally with cached CUE schemas. Live HTTP checks used
+the Cloud computer’s proxy and CA. These results cannot certify a fresh
+Namespace VM, a deployed release, an incident transition or a schedule.
+
+- `local-239` refers to #239 at `891d145a48d7690241535e4e536d769968829dd5`.
+  The fixture pipeline exercised 11 CWV tests. A missing PageSpeed key
+  reports collection failure and 0/20, separate from a measured regression.
+  A real approved key and a complete scheduled run are still required.
+- `local-240` refers to #240 at `442bff6cba849a92eea49dbccb2e1dd595a00402`.
+  The local drill restored the baseline with no remote and tree
+  `c6f28508ac59f990f87e6b9342018b60520b3cc3`. It verified both Linux
+  architectures of `sha256:32b10f649715bbeac506a51e276192b3472f291501272217ef5abdc90b90ab7d`
+  and the existing pilot. The two modules in #226 were also missing in the
+  forge registry. A replacement pilot must be built without GitHub Actions,
+  verified at its immutable digest, pulled on a fresh VM and identified in
+  an executed attempt. Exercise disaster recovery on an isolated cluster
+  with the forge unavailable before changing the live runner or Flux source.
+- `local-241` refers to #241 at `baf7f7eb413574d1a69f218478659bf1f6e360d0`.
+  Fixture checks and live updates, sync and analytics passed. The separate
+  reconciliation task reported three persistent discrepancies on 25 December
+  2026 as did the public endpoint. No issue was opened. Exercise controlled
+  failure, repeated failure, recovery and quiet cases before cutover.
+
+The replacement configuration is read from the applied default branch.
+Draft checks for `knip/check` or `tartan/test` do not activate these
+pipelines. Review the mirror’s remaining triggers before integration.
+In particular a new runtime in `cuenv.lock` can cause existing infrastructure
+applies and Tartan publication.
+
+## Conditions for removal
+
+1. Compare the reviewed CUE tasks with every original event, path, input,
+   runner architecture, dependency, approval, permission and result. Check
+   both a matching change and an unrelated one. Retain explicit manual runs
+   and schedules. Change the cuenv provider selection when retiring generated
+   workflows so a fresh sync cannot recreate them.
+2. In Tartan Builds verify the exact project, pipeline, source ref, full commit
+   and attempt. Inspect the report for executed tasks. A green unrelated
+   check, a skipped run or a local build cannot prove parity. Exercise fork
+   isolation, failure and recovery with no production credentials in PR code,
+   caches, logs, state or artifacts.
+3. For a release or deployment, record the isolated rehearsal, owner's
+   approval, live revision, health check and rollback evidence in its PR.
+   For the forge, rebuild from an independent checkout, restore a pinned
+   runner, verify both architectures and modules and recover the GitOps
+   bundle while Tartan is unavailable. Confirm registry egress and a fresh
+   Namespace attempt pulling the replacement pilot by digest on a cold VM.
+   Publication and cached runs cannot establish this.
+4. Keep the row, set the actual target and PR numbers, list successful
+   `run_id@full_sha` pairs separated by commas, clear the blocker to `-`
+   and set removal to `removed`. The audit checks record presence and syntax.
+   Humans verify the referenced evidence and any protected approvals. Re-run
+   sync and the audit in a clean checkout and then recheck canonical main.
