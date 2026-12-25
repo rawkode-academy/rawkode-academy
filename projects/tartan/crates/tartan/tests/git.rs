@@ -618,21 +618,25 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     let (status, blob) = code(format!("blob/{second}/README.md")).await;
     assert_eq!(status, 200, "{blob}");
     assert_eq!(json(&blob)["contents"], "two\n");
+    // Existing links and newly generated cache-busting URLs must both serve the file.
     for (path, mime, data) in &images {
-        let url =
-            format!("{base}/-/api/tree/acme/platform/api/-/code/blob/{second}/{path}?raw&v=2");
-        let response = http
-            .get(url)
-            .bearer_auth(token())
-            .send()
-            .await
-            .expect("raw blob");
-        assert_eq!(response.status(), 200);
-        assert_eq!(response.headers()["content-type"], *mime);
-        assert_eq!(
-            response.bytes().await.expect("file bytes").as_ref(),
-            data.as_slice()
-        );
+        for query in ["raw", "raw&v=2"] {
+            let url =
+                format!("{base}/-/api/tree/acme/platform/api/-/code/blob/{second}/{path}?{query}");
+            let response = http
+                .get(url)
+                .bearer_auth(token())
+                .send()
+                .await
+                .expect("raw blob");
+            assert_eq!(response.status(), 200, "{path}?{query}");
+            assert_eq!(response.headers()["content-type"], *mime, "{path}?{query}");
+            assert_eq!(
+                response.bytes().await.expect("file bytes").as_ref(),
+                data.as_slice(),
+                "{path}?{query}"
+            );
+        }
     }
     let (status, metadata) = code(format!("blob/{second}/icon.png")).await;
     assert_eq!(status, 200);

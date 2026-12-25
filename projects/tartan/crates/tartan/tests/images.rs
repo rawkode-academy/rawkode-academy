@@ -53,9 +53,9 @@ async fn repositories_show_their_configured_images() {
     assert!(child(&group, "acme/web").get("image").is_none(), "{group}");
 
     // A repository's image is its applied configuration's.
-    // It is read raw through the repository's code API, at the configuration's commit.
+    // The versioned URL bypasses cached metadata and pins the image to the applied commit.
     let commit = apply(&forge, &format!("package tartan\nimage: {REPO_IMAGE:?}\n")).await;
-    let url = format!("/-/api/tree/acme/web/-/code/blob/{commit}/{REPO_IMAGE}?raw");
+    let url = format!("/-/api/tree/acme/web/-/code/blob/{commit}/{REPO_IMAGE}?raw&v=2");
     let (status, repo) = forge.get("/-/api/tree/acme/web").await;
     assert_eq!((status, repo["image"].clone()), (200, json!(url)));
     let (_, group) = forge.get("/-/api/tree/acme").await;
