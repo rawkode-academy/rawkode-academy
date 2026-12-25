@@ -37,6 +37,7 @@ openidconnect.workspace = true
 object_store.workspace = true
 oci-client.workspace = true
 oci-spec.workspace = true
+quick-xml.workspace = true
 regex.workspace = true
 rivetkit.workspace = true
 serde.workspace = true

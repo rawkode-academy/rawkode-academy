@@ -805,3 +805,77 @@ index d788cc2..e23627d 100644
 +        assert!(matches!(body, Err(StoreError::Retryable(_))));
 +    }
  }
+diff --git a/crates/walgit-server/src/web/api.rs b/crates/walgit-server/src/web/api.rs
+index 2d26704..0c0ac2c 100644
+--- a/crates/walgit-server/src/web/api.rs
++++ b/crates/walgit-server/src/web/api.rs
+@@ -38,2 +38,4 @@ use crate::{AppState, auth::AuthError, cache::RefIndex, error::ApiError};
+ const MAX_BLOB: usize = 2 * 1024 * 1024;
++// Tartan caps raw file responses at 16 MiB. JSON previews keep the smaller cap.
++const MAX_RAW_BLOB: usize = 16 * 1024 * 1024;
+ const IMMUTABLE: &str = "private, max-age=31536000, immutable";
+@@ -1106,3 +1108,6 @@ async fn blob(
+                     .ok_or_else(|| not_found("blob"))?;
+-                if size as usize > MAX_BLOB {
++                if raw && size > MAX_RAW_BLOB as u64 {
++                    return Err(ApiError::PayloadTooLarge);
++                }
++                if !raw && size as usize > MAX_BLOB {
+                     (size as i64, None)
+@@ -1113,11 +1118,19 @@ async fn blob(
+             } else {
+-                let bytes = git(
+-                    &r.local,
+-                    vec![
+-                        "cat-file".into(),
+-                        "blob".into(),
+-                        format!("{}:{}", res.sha, res.path),
+-                    ],
+-                )
+-                .await?;
++                let object = format!("{}:{}", res.sha, res.path);
++                if raw {
++                    let size = git(
++                        &r.local,
++                        vec!["cat-file".into(), "-s".into(), object.clone()],
++                    )
++                    .await?;
++                    let size: u64 = std::str::from_utf8(&size)
++                        .map_err(internal)?
++                        .trim()
++                        .parse()
++                        .map_err(internal)?;
++                    if size > MAX_RAW_BLOB as u64 {
++                        return Err(ApiError::PayloadTooLarge);
++                    }
++                }
++                let bytes = git(&r.local, vec!["cat-file".into(), "blob".into(), object]).await?;
+                 (bytes.len() as i64, Some(bytes))
+@@ -1128,7 +1141,11 @@ async fn blob(
+                     .is_some_and(|b| !b.contains(&0) && std::str::from_utf8(b).is_ok());
+-            if raw && is_text {
++            if raw {
+                 let etag = etag_for(&res.sha);
+                 return Ok(Rendered {
+-                    body: bytes::Bytes::from(bytes.unwrap_or_default()),
+-                    content_type: "text/plain; charset=utf-8",
++                    body: bytes::Bytes::from(bytes.ok_or(ApiError::PayloadTooLarge)?),
++                    content_type: if is_text {
++                        "text/plain; charset=utf-8"
++                    } else {
++                        "application/octet-stream"
++                    },
+                     cache_control: if immutable { IMMUTABLE } else { SWR },
+diff --git a/web/API.md b/web/API.md
+index 147dee4..36e503b 100644
+--- a/web/API.md
++++ b/web/API.md
+@@ -387,5 +387,5 @@ Directory listing (one round trip for the repo home).
+   choice, the UI just shows "too large"/"binary" with `size`).
+-- `?raw`: when `contents` exists, respond `200 text/plain; charset=utf-8`
+-  with the bytes instead of JSON (the "Raw" link). Binary/too-large still
+-  return the JSON shape.
++- `?raw`: return the exact bytes of text or binary files up to 16 MiB
++  as `text/plain; charset=utf-8` or `application/octet-stream`.
++  Larger files return `413`. JSON previews still use the 2 MiB limit.
+ - Markdown (`.md`, `.markdown`) and README blobs get a Preview/Code toggle

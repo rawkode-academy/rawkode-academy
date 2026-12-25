@@ -56,14 +56,21 @@ pub(crate) fn is_full_sha(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The `q` of a search's query string: empty lists paths only; longer than [`QUERY_MAX`] is
-/// refused.
-fn search_query(query: Option<&str>) -> Result<String, ApiError> {
+fn query_params(
+    query: Option<&str>,
+) -> Result<std::collections::HashMap<String, String>, ApiError> {
     let uri: axum::http::Uri = format!("/?{}", query.unwrap_or_default())
         .parse()
         .map_err(|_| ApiError::BadRequest("the query string is not valid".to_owned()))?;
     let Query(params) = Query::<std::collections::HashMap<String, String>>::try_from_uri(&uri)
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    Ok(params)
+}
+
+/// The `q` of a search's query string: empty lists paths only; longer than [`QUERY_MAX`] is
+/// refused.
+fn search_query(query: Option<&str>) -> Result<String, ApiError> {
+    let params = query_params(query)?;
     let q = params.get("q").cloned().unwrap_or_default();
     if q.chars().count() > QUERY_MAX {
         return Err(ApiError::BadRequest(format!(
@@ -97,25 +104,77 @@ pub(crate) fn encode_path(rest: &str) -> String {
 /// API, so it is served with the repository's own read check.
 pub(crate) fn image_url(repo: &str, image: &tartan_forge::RepoImage) -> String {
     format!(
-        "/-/api/tree/{repo}/-/code/blob/{}/{}?raw",
+        "/-/api/tree/{repo}/-/code/blob/{}/{}?raw&v=2",
         encode_segment(&image.sha),
         encode_path(&image.path)
     )
 }
 
-/// The image type a raw file is served as, by its extension, so a configured image renders in
-/// an `<img>`; any other file keeps the Git host's type.
-fn image_type(rest: &str) -> Option<&'static str> {
+/// Match a configured image's extension and signature. This is a media-type
+/// check, not an image decoder. Leave mismatches in the host's safe raw type.
+fn image_type(rest: &str, data: &[u8]) -> Option<&'static str> {
     let extension = rest.rsplit_once('.')?.1.to_ascii_lowercase();
     Some(match extension.as_str() {
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
+        "svg" if svg_root(data) => "image/svg+xml",
+        "png" if data.starts_with(b"\x89PNG\r\n\x1a\n") => "image/png",
+        "jpg" | "jpeg" if data.starts_with(b"\xff\xd8\xff") => "image/jpeg",
+        "gif" if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") => "image/gif",
+        "webp" if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") => "image/webp",
+        "avif" if avif_brand(data) => "image/avif",
         _ => return None,
     })
+}
+
+// An AVIF may declare avif/avis as the major brand or a compatible
+// brand in the first ftyp box. The minor version is not a brand.
+fn avif_brand(data: &[u8]) -> bool {
+    let Some(header) = data.first_chunk::<4>() else {
+        return false;
+    };
+    let size = u32::from_be_bytes(*header) as usize;
+    let Some(file_type) = data.get(8..size) else {
+        return false;
+    };
+    let (brands, remainder) = file_type.as_chunks::<4>();
+    data.get(4..8) == Some(b"ftyp")
+        && remainder.is_empty()
+        && brands.len() >= 2
+        && brands
+            .iter()
+            .enumerate()
+            .any(|(index, brand)| index != 1 && matches!(brand, b"avif" | b"avis"))
+}
+
+// Read the document element, allowing declarations and comments, never
+// treating an embedded <svg> in a non-SVG document as an image.
+fn svg_root(data: &[u8]) -> bool {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(data);
+    reader.config_mut().trim_text(true);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(tag) | Event::Empty(tag)) => return tag.name().as_ref() == b"svg",
+            Ok(Event::Decl(_) | Event::Comment(_) | Event::DocType(_) | Event::PI(_)) => {}
+            _ => return false,
+        }
+    }
+}
+
+fn raw_image_type(rest: &str, reply: &BrowseReply) -> Result<Option<&'static str>, ApiError> {
+    // An older Git host may still send a JSON descriptor on the raw route.
+    // Never give it a file type or the immutable cache headers of a blob.
+    let media = reply
+        .content_type
+        .as_deref()
+        .unwrap_or_default()
+        .split(';')
+        .next();
+    if !matches!(media, Some("text/plain" | "application/octet-stream")) {
+        return Err(ApiError::Unavailable(anyhow::anyhow!(
+            "Git host did not return raw bytes"
+        )));
+    }
+    Ok(image_type(rest, &reply.body))
 }
 
 /// The repository's location on the Git host, as `(owner, name)`.
@@ -187,12 +246,14 @@ pub(crate) async fn browse_node(
     if reply.status == 200 && matches!(first, "commits" | "commit") {
         return with_jj(&owner, &name, first, reply).await;
     }
-    let raw = query
-        .as_deref()
-        .is_some_and(|q| q.split('&').any(|p| p == "raw"));
-    let image = (reply.status == 200 && first == "blob" && raw)
-        .then(|| image_type(rest))
-        .flatten();
+    let image = if reply.status == 200
+        && first == "blob"
+        && query_params(query.as_deref())?.contains_key("raw")
+    {
+        raw_image_type(rest, &reply)?
+    } else {
+        None
+    };
     let mut response = respond(reply, None);
     if let Some(image) = image {
         // The API's `Content-Security-Policy: sandbox` keeps an SVG opened on its own inert.
@@ -301,7 +362,11 @@ fn respond(reply: BrowseReply, body: Option<Vec<u8>>) -> Response {
     // Errors are plain text; anything else keeps the host's type.
     let content_type = reply
         .content_type
-        .filter(|t| t.starts_with("application/json") || t.starts_with("text/plain"))
+        .filter(|t| {
+            t.starts_with("application/json")
+                || t.starts_with("text/plain")
+                || t == "application/octet-stream"
+        })
         .or_else(|| Some("text/plain; charset=utf-8".to_owned()));
     set(header::CONTENT_TYPE, content_type);
     set(header::CACHE_CONTROL, reply.cache_control);
@@ -321,11 +386,42 @@ mod tests {
         };
         assert_eq!(
             image_url("rawkode-academy", &image),
-            "/-/api/tree/rawkode-academy/-/code/blob/0123abcd/projects/tartan/assets/tartan%20logo.svg?raw"
+            "/-/api/tree/rawkode-academy/-/code/blob/0123abcd/projects/tartan/assets/tartan%20logo.svg?raw&v=2"
         );
-        assert_eq!(image_type("blob/main/a/logo.SVG"), Some("image/svg+xml"));
-        assert_eq!(image_type("blob/main/a/logo.png"), Some("image/png"));
-        assert_eq!(image_type("blob/main/README.md"), None);
+    }
+
+    #[test]
+    fn raw_images_need_a_matching_signature_and_a_raw_response() {
+        for (path, data, expected) in [
+            (
+                "logo.SVG",
+                b"<?xml version=\"1.0\"?>\n<!-- logo --><svg/>".as_slice(),
+                "image/svg+xml",
+            ),
+            ("logo.png", b"\x89PNG\r\n\x1a\n", "image/png"),
+            ("cover.JPEG", b"\xff\xd8\xff\xe0", "image/jpeg"),
+            ("a.gif", b"GIF89a", "image/gif"),
+            ("photo.webp", b"RIFF\x00\x00\x00\x00WEBP", "image/webp"),
+            (
+                "photo.avif",
+                b"\0\0\0\x14ftypmif1\0\0\0\0avif",
+                "image/avif",
+            ),
+        ] {
+            assert_eq!(image_type(path, data), Some(expected));
+            assert_eq!(image_type(path, br#"{"binary":true}"#), None);
+        }
+        assert_eq!(image_type("fake.svg", b"<html><svg/></html>"), None);
+        assert_eq!(image_type("fake.avif", b"\0\0\0\x10ftypmif1avif"), None);
+        assert_eq!(image_type("README.md", b"GIF89a"), None);
+        let descriptor = BrowseReply {
+            status: 200,
+            content_type: Some("application/json; charset=utf-8".into()),
+            cache_control: None,
+            etag: None,
+            body: br#"{"binary":true}"#.to_vec(),
+        };
+        assert!(raw_image_type("logo.png", &descriptor).is_err());
     }
 
     #[test]

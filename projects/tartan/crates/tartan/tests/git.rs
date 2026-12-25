@@ -522,7 +522,49 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     std::fs::create_dir_all(&work).expect("work dir");
     run(&work, "git", &["init", "--quiet", "--initial-branch=main"]).await;
     std::fs::write(work.join("README.md"), "one\n").expect("write");
-    run(&work, "git", &["add", "README.md"]).await;
+    // Two complete 1x1 images, plus genuine JSON in a misleadingly named blob.
+    use base64::Engine as _;
+    let decode = |s: &str| {
+        base64::engine::general_purpose::STANDARD
+            .decode(s)
+            .expect("image")
+    };
+    let images = [
+        (
+            "icon.png",
+            "image/png",
+            decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            ),
+        ),
+        (
+            "logo.webp",
+            "image/webp",
+            decode("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA"),
+        ),
+        (
+            "bad.png",
+            "text/plain; charset=utf-8",
+            br#"{"binary":true}"#.to_vec(),
+        ),
+        ("data.bin", "application/octet-stream", vec![0, 1, 255]),
+    ];
+    for (path, _, data) in &images {
+        std::fs::write(work.join(path), data).expect("write image");
+    }
+    run(
+        &work,
+        "git",
+        &[
+            "add",
+            "README.md",
+            "icon.png",
+            "logo.webp",
+            "bad.png",
+            "data.bin",
+        ],
+    )
+    .await;
     run(&work, "git", &["commit", "--quiet", "-m", "one"]).await;
     let first = run(&work, "git", &["rev-parse", "HEAD"]).await;
     push("main").await;
@@ -576,6 +618,25 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     let (status, blob) = code(format!("blob/{second}/README.md")).await;
     assert_eq!(status, 200, "{blob}");
     assert_eq!(json(&blob)["contents"], "two\n");
+    for (path, mime, data) in &images {
+        let url =
+            format!("{base}/-/api/tree/acme/platform/api/-/code/blob/{second}/{path}?raw&v=2");
+        let response = http
+            .get(url)
+            .bearer_auth(token())
+            .send()
+            .await
+            .expect("raw blob");
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], *mime);
+        assert_eq!(
+            response.bytes().await.expect("file bytes").as_ref(),
+            data.as_slice()
+        );
+    }
+    let (status, metadata) = code(format!("blob/{second}/icon.png")).await;
+    assert_eq!(status, 200);
+    assert_eq!(json(&metadata)["binary"], true);
     let (status, commit) = code(format!("commit/{second}")).await;
     assert_eq!(status, 200, "{commit}");
     let commit = json(&commit);
@@ -603,7 +664,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     let (status, found) = code(format!("search/{second}?q=two")).await;
     assert_eq!(status, 200, "{found}");
     let found = json(&found);
-    assert_eq!(found["files"], 1, "{found}");
+    assert_eq!(found["files"], 1 + images.len(), "{found}");
     assert_eq!(found["matches"][0]["path"], "README.md", "{found}");
     assert_eq!(found["matches"][0]["line"], 1, "{found}");
     let (status, found) = code(format!("search/{second}?q=readme")).await;
@@ -992,6 +1053,13 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         .await
         .expect("read a file");
     assert_eq!(readme.as_deref(), Some(&b"two\n"[..]));
+    for (path, _, data) in &images {
+        let blob = walgit_client
+            .read_file(git_owner, git_name, &second, path)
+            .await
+            .expect("raw bytes");
+        assert_eq!(blob.as_ref(), Some(data));
+    }
     let missing = walgit_client
         .read_file(git_owner, git_name, &second, "tartan.cue")
         .await

@@ -10,6 +10,13 @@ import {
 } from "./api.ts";
 import { createSandboxFetch, SAMPLE_ACCOUNTS, sampleReader, sampleState } from "./sandbox.ts";
 
+test("raw file URLs bypass previously cached metadata", () => {
+	const client = createClient({ baseUrl: "https://example.org" });
+	expect(client.code.rawUrl("a", "b", "0123", "a b/image.png")).toBe(
+		"https://example.org/-/api/tree/a/b/-/code/blob/0123/a%20b/image.png?raw&v=2",
+	);
+});
+
 /** A fetch stub that records requests and answers with the given response. */
 const stub = (status: number, body?: unknown, raw?: string) => {
 	const calls: { url: string; init: RequestInit }[] = [];

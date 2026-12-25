@@ -204,7 +204,7 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
                         p["name"] == "api"
                             && p["image"].as_str().is_some_and(|url| {
                                 url.starts_with("/-/api/tree/acme/mono/-/code/blob/")
-                                    && url.ends_with("/services/api/assets/api.svg?raw")
+                                    && url.ends_with("/services/api/assets/api.svg?raw&v=2")
                             })
                     })
                 })

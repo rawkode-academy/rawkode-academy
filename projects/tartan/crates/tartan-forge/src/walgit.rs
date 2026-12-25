@@ -257,6 +257,16 @@ impl GitTreeReader for WalgitClient {
         match response.status() {
             reqwest::StatusCode::NOT_FOUND => Ok(None),
             status if status.is_success() => {
+                // Pre-upgrade hosts return JSON metadata for binary or large
+                // blobs. Passing that to callers as file contents loses data.
+                if response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.starts_with("application/json"))
+                {
+                    bail!("GET {url}: Git host returned metadata instead of file bytes");
+                }
                 let bytes = read_body_capped(response, MAX_BLOB_BYTES, "blob")
                     .await
                     .with_context(|| format!("GET {url}"))?;

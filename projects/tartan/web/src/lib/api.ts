@@ -426,7 +426,7 @@ export const createClient = (options: ClientOptions) => {
 			request<Blob>("GET", codePath(org, repo, `blob/${encodeURIComponent(sha)}/${encodePath(path)}`), undefined, signal),
 		/** The URL of a file's raw bytes. */
 		rawUrl: (org: string, repo: string, sha: string, path: string) =>
-			`${baseUrl}${codePath(org, repo, `blob/${encodeURIComponent(sha)}/${encodePath(path)}`)}?raw`,
+			`${baseUrl}${codePath(org, repo, `blob/${encodeURIComponent(sha)}/${encodePath(path)}`)}?raw&v=2`,
 		/** A page of history from `ref`, limited to `path` when given. */
 		commits: (
 			org: string,

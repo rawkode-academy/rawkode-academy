@@ -46,7 +46,7 @@ Without bucket notifications, walgit's event bridge wakes on its sweep (`events.
 
 ## Browsing code
 
-The forge serves a repository's files, history and diffs from walgit's read-only browsing API under `/-/api/tree/<repo path>/-/code/`, with the caller's read access: `refs`, `refs/branches` and `refs/tags`, `resolve/<ref>/<path>`, `tree/<sha>/<path>`, `blob/<sha>/<path>` (`?raw` for the bytes), `commits?ref=&path=&skip=&n=` (at most 200 a page) and `commit/<sha>`, whose unified patch the web app renders with Pierre's diff view. Nothing else on the Git host is reachable this way.
+The forge serves a repository's files, history and diffs from walgit's read-only browsing API under `/-/api/tree/<repo path>/-/code/`, with the caller's read access: `refs`, `refs/branches` and `refs/tags`, `resolve/<ref>/<path>`, `tree/<sha>/<path>`, `blob/<sha>/<path>` (`?raw` for the exact bytes up to 16 MiB, with HTTP 413 above that limit), `commits?ref=&path=&skip=&n=` (at most 200 a page) and `commit/<sha>`, whose unified patch the web app renders with Pierre's diff view. Nothing else on the Git host is reachable this way.
 
 Every commit in `commits` and `commit` carries `change_id`: the Jujutsu change id from the commit's `change-id` header, or `null` for a commit Jujutsu did not write.
 
