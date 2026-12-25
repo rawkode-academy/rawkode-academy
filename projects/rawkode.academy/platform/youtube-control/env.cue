@@ -42,6 +42,43 @@ env: {
 let _npm = "npm ci --workspaces=false --no-audit --no-fund >/dev/null && "
 let _sources = ["src/**", "package.json", "package-lock.json", "wrangler.jsonc", "secrets.env", "flake.nix", "flake.lock"]
 
+// The standalone checks have no environment or Infisical label. Keep
+// check and test sequential because each uses npm ci in the same directory.
+ci: pipelines: check: {
+	providers: ["tartan"]
+	when: {
+		branch:      ["main"]
+		pullRequest: true
+		manual:      true
+	}
+	tasks: [_t.standalone]
+}
+
+tasks: standalone: schema.#Task & {
+	description: "Validate the flake and run the project's standalone checks"
+	command:     "bash"
+	args: ["-euo", "pipefail", "-c", """
+		nix flake check --no-build --no-write-lock-file
+		# The read-only offline cache in the runner is for Tartan's docs.
+		# Use the public registry with the project's lockfile and a private cache.
+		export npm_config_offline=false
+		export npm_config_cache="${TMPDIR:-$HOME/.cache}/npm"
+		sh -c "$1"
+		sh -c "$2"
+		python -I -c "import google_auth_oauthlib, py_compile; py_compile.compile('scripts/consent.py', doraise=True)"
+		bash -n scripts/backfill.sh
+		bash -n scripts/verify.sh
+		""", "standalone", _t.check.args[1], _t.test.args[1]]
+	inputs: ["**", schema.#ModuleFiles & {
+		paths: [
+			".github/workflows/youtube-analytics-checks.yml",
+			".github/workflows/youtube-analytics-monitor.yml",
+			"projects/rawkode.academy/env.cue", "projects/rawkode.academy/platform/env.cue",
+			"env.cue", "projects/env.cue", "cue.mod/**", "cuenv.lock", "flakes/node/**",
+		]
+	}]
+}
+
 ci: pipelines: default: {
 	environment: "production"
 	when: {

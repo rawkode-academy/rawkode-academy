@@ -106,17 +106,21 @@ test("plan, report, canary apply, then the rest, then rollback", async () => {
   const canary = await (await call("/apply", { method: "POST", body: { planId: planned.id, limit: 1, videos: ["video-1"] } })).json() as Json;
   assert.deepEqual(canary.videos, ["video-1"]);
   assert.equal(canary.enqueued, 1);
-  await until(() => upstream.updates.length === 1);
+  // The mock observes the PUT before the consumer records its result and
+  // emits the event. Wait for both effects before asserting or rolling back.
+  await until(() => upstream.updates.length === 1 && upstream.lake.length === 1);
   assert.equal(upstream.updates[0].id, ids[1]);
   assert.deepEqual(upstream.updates[0].snippet.tags, ["k8s"]);
   assert.equal(upstream.updates[0].snippet.categoryId, "28");
   assert.match(upstream.updates[0].snippet.description, /^Site description 1\.\n\nGet this video's free resources at https:\/\/rawkode\.academy\/watch\/video-1[^\n]*\n\n🎬 \*Rawkode Live\* · https:\/\/rawkode\.academy\/shows\/rawkode-live\n\n👥 \*Guests\*\nEllie Huxtable · https:\/\/rawkode\.academy\/people\/ellie · https:\/\/x\.com\/ellie_huxtable\n\n🧩 \*Technologies\*\nAtuin · https:\/\/rawkode\.academy\/technology\/atuin\n\n──── Rawkode Academy ────\nNewsletter/);
   assert.equal(upstream.lake.at(-1)?.type, "youtube.sync.write");
+  assert.equal(upstream.lake[0].data.planId, planned.id);
+  assert.equal(upstream.lake[0].data.youtubeId, ids[1]);
   assert.equal(JSON.stringify(upstream.lake).includes("Site description 1"), false, "lake events carry no descriptions");
 
   const rest = await (await call("/apply", { method: "POST", body: { limit: 10 } })).json() as Json;
   assert.equal(rest.enqueued, 3, "the canary is enqueued again too; it is already written, so it is skipped as stale");
-  await until(() => upstream.updates.length === 3);
+  await until(() => upstream.updates.length === 3 && upstream.lake.length === 3);
   const status = await (await call("/status", { auth: null })).json() as Json;
   assert.equal(status.lastWrite.result, "ok");
   assert.ok(status.quotaUsedToday >= 150);
