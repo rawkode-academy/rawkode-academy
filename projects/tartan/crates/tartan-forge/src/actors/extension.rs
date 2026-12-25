@@ -5,8 +5,10 @@ mod attestations;
 mod branch_updates;
 mod builds;
 mod closing;
+mod failure;
 mod gates;
 mod inbox;
+pub use failure::CallErrorKind;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -199,7 +201,11 @@ pub enum CallReply {
     /// The extension refused or failed the call.
     Failed {
         /// `denied`, `not_found`, `invalid`, `conflict`, `unavailable` or `internal`.
-        kind: String,
+        kind: CallErrorKind,
+        /// The installation changed between discovery and invocation. Only
+        /// the host can set this hint. Older senders omit it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stale_pin: bool,
         /// The extension's message.
         message: String,
     },
@@ -1015,13 +1021,13 @@ impl Extension {
         if nested {
             if call_stack.len() >= MAX_CALL_DEPTH {
                 return Ok(refusal(
-                    "denied",
+                    CallErrorKind::Denied,
                     format!("maximum extension call depth ({MAX_CALL_DEPTH}) exceeded"),
                 ));
             }
             if call_stack.contains(&self.id) {
                 return Ok(refusal(
-                    "denied",
+                    CallErrorKind::Denied,
                     format!("cyclic extension call to installation {}", self.id),
                 ));
             }
@@ -1033,7 +1039,7 @@ impl Extension {
                 Ok(current) => current?,
                 Err(_) => {
                     return Ok(refusal(
-                        "unavailable",
+                        CallErrorKind::Unavailable,
                         "target extension is busy".to_owned(),
                     ));
                 }
@@ -1055,7 +1061,7 @@ impl Extension {
                     tokio::time::timeout(NESTED_LOCK_TIMEOUT, self.read_calls("call-tool")).await
                 else {
                     return Ok(refusal(
-                        "unavailable",
+                        CallErrorKind::Unavailable,
                         "target extension is busy".to_owned(),
                     ));
                 };
@@ -1066,7 +1072,7 @@ impl Extension {
                     tokio::time::timeout(NESTED_LOCK_TIMEOUT, self.write_calls("call-tool")).await
                 else {
                     return Ok(refusal(
-                        "unavailable",
+                        CallErrorKind::Unavailable,
                         "target extension is busy".to_owned(),
                     ));
                 };
@@ -1089,7 +1095,8 @@ impl Extension {
             && *pin != format!("{}.{}", spec.installation_id, spec.digest)
         {
             return Ok(CallReply::Failed {
-                kind: "conflict".to_owned(),
+                kind: CallErrorKind::Conflict,
+                stale_pin: true,
                 message: "installation changed; list tools again".to_owned(),
             });
         }
@@ -1100,7 +1107,7 @@ impl Extension {
         let allow = &contract.allow;
         if read_only && declared != Right::Read {
             return Ok(refusal(
-                "denied",
+                CallErrorKind::Denied,
                 format!(
                     "a project's extensions may only read from the repository's: {} {} is \
                      declared access {}",
@@ -1119,12 +1126,12 @@ impl Extension {
                 || action.rights != ["read"]
                 || declared == Right::Read
             {
-                return Ok(refusal("denied", "invalid tool grant".into()));
+                return Ok(refusal(CallErrorKind::Denied, "invalid tool grant".into()));
             }
             local.push(declared.as_str().into());
         }
         if Right::set(&local).is_empty() {
-            return Ok(refusal("denied", "read right required".into()));
+            return Ok(refusal(CallErrorKind::Denied, "read right required".into()));
         }
         let held = Held::new(&local, manifest);
         grant(&mut context, &held);
@@ -1145,7 +1152,8 @@ impl Extension {
                 )
             };
             return Ok(CallReply::Failed {
-                kind: "denied".to_owned(),
+                kind: CallErrorKind::Denied,
+                stale_pin: false,
                 message,
             });
         }
@@ -1351,7 +1359,7 @@ impl Extension {
             };
             if let Err(error) = outcome.result {
                 let _ = tx.rollback().await;
-                let CallReply::Failed { kind, message } = failed(error) else {
+                let CallReply::Failed { kind, message, .. } = failed(error) else {
                     unreachable!("failed() returns Failed");
                 };
                 bail!("{} init failed ({kind}): {message}", spec.extension_id);
@@ -1668,7 +1676,8 @@ fn parse_json_reply(result: Result<String, ExtensionError>) -> CallReply {
         Ok(json) => match serde_json::from_str(&json) {
             Ok(value) => CallReply::Ok(value),
             Err(_) => CallReply::Failed {
-                kind: "internal".to_owned(),
+                kind: CallErrorKind::Internal,
+                stale_pin: false,
                 message: "the extension returned a result that is not JSON".to_owned(),
             },
         },
@@ -1701,14 +1710,16 @@ fn checked_action_result(reply: CallReply, contributes: &Contributes) -> CallRep
 
 fn refused_ui(message: String) -> CallReply {
     CallReply::Failed {
-        kind: "internal".to_owned(),
+        kind: CallErrorKind::Internal,
+        stale_pin: false,
         message: format!("the extension returned invalid tartan-ui: {message}"),
     }
 }
 
-fn refusal(kind: &str, message: String) -> CallReply {
+fn refusal(kind: CallErrorKind, message: String) -> CallReply {
     CallReply::Failed {
-        kind: kind.to_owned(),
+        kind,
+        stale_pin: false,
         message,
     }
 }
@@ -1719,7 +1730,7 @@ fn lacks(held: &Held, needed: Right, allow: &[String], what: &str) -> Option<Cal
         return None;
     }
     Some(refusal(
-        "denied",
+        CallErrorKind::Denied,
         format!("{what} needs the {} right", needed.as_str()),
     ))
 }
@@ -1791,7 +1802,7 @@ impl Handler<Render> for Extension {
             let contributes = &loaded.package.manifest.contributes;
             let Some(target) = contributes.render_target(&action.contribution) else {
                 return Ok(refusal(
-                    "not_found",
+                    CallErrorKind::NotFound,
                     format!(
                         "{} contributes no page or slot {:?}",
                         spec.extension_id, action.contribution
@@ -1840,7 +1851,7 @@ impl Handler<Act> for Extension {
             let contributes = &loaded.package.manifest.contributes;
             let Some(declared) = contributes.action(&action.action) else {
                 return Ok(refusal(
-                    "not_found",
+                    CallErrorKind::NotFound,
                     format!(
                         "{} declares no action {:?}",
                         spec.extension_id, action.action
@@ -1859,14 +1870,14 @@ impl Handler<Act> for Extension {
             if let Some(schema) = &declared.input
                 && let Err(problem) = check_input(schema, &action.payload)
             {
-                return Ok(refusal("invalid", problem));
+                return Ok(refusal(CallErrorKind::Invalid, problem));
             }
             let target = match &action.contribution {
                 Some(id) => match contributes.render_target(id) {
                     Some(target) => Some(target),
                     None => {
                         return Ok(refusal(
-                            "not_found",
+                            CallErrorKind::NotFound,
                             format!("{} contributes no page or slot {id:?}", spec.extension_id),
                         ));
                     }
@@ -2002,7 +2013,10 @@ impl Handler<Badges> for Extension {
                         .collect();
                     CallReply::Ok(Value::Object(kept))
                 }
-                CallReply::Ok(_) => refusal("internal", "badges returns an object".to_owned()),
+                CallReply::Ok(_) => refusal(
+                    CallErrorKind::Internal,
+                    "badges returns an object".to_owned(),
+                ),
                 failed => failed,
             })
         })
@@ -2246,7 +2260,7 @@ fn view_context(
     let Some(target) = target else {
         return Ok(context);
     };
-    let slot = Slot::parse(&target.slot).map_err(|e| refusal("internal", e))?;
+    let slot = Slot::parse(&target.slot).map_err(|e| refusal(CallErrorKind::Internal, e))?;
     context.slot = Some(target.slot.clone());
     context.contribution = Some(target.contribution.clone());
     if slot.provides(ContextField::Route) {
@@ -2254,7 +2268,7 @@ fn view_context(
         let path = view.route.as_deref().unwrap_or_default().trim_matches('/');
         context.route = match_route(pattern, path).ok_or_else(|| {
             refusal(
-                "not_found",
+                CallErrorKind::NotFound,
                 format!(
                     "page {} has no route {path:?} ({pattern:?})",
                     target.contribution
@@ -2268,7 +2282,7 @@ fn view_context(
             .filter(|v| !v.is_empty() && v.len() <= 1024)
             .ok_or_else(|| {
                 refusal(
-                    "invalid",
+                    CallErrorKind::Invalid,
                     format!("slot {} needs the view's {what}", slot.spec.name),
                 )
             })
@@ -2283,7 +2297,7 @@ fn view_context(
             && !tartan_extensions::contributions::glob_matches(pattern, &path)
         {
             return Err(refusal(
-                "not_found",
+                CallErrorKind::NotFound,
                 format!("{} does not render {path:?}", target.contribution),
             ));
         }
@@ -2292,7 +2306,7 @@ fn view_context(
     if slot.provides(ContextField::Entity) {
         let entity = view.entity.clone().ok_or_else(|| {
             refusal(
-                "invalid",
+                CallErrorKind::Invalid,
                 format!("slot {} needs the view's entity", slot.spec.name),
             )
         })?;
@@ -2302,7 +2316,7 @@ fn view_context(
         };
         if kind.is_some_and(|kind| kind != entity.kind) {
             return Err(refusal(
-                "invalid",
+                CallErrorKind::Invalid,
                 format!(
                     "slot {} shows {} entities, not {:?}",
                     target.slot,
@@ -2320,18 +2334,8 @@ fn view_context(
 }
 
 fn failed(error: ExtensionError) -> CallReply {
-    let (kind, message) = match error {
-        ExtensionError::Denied(m) => ("denied", m),
-        ExtensionError::NotFound(m) => ("not_found", m),
-        ExtensionError::Invalid(m) => ("invalid", m),
-        ExtensionError::Conflict(m) => ("conflict", m),
-        ExtensionError::Unavailable(m) => ("unavailable", m),
-        ExtensionError::Internal(m) => ("internal", m),
-    };
-    CallReply::Failed {
-        kind: kind.to_owned(),
-        message,
-    }
+    let (kind, message) = CallErrorKind::from_guest(error);
+    refusal(kind, message)
 }
 
 /// One view of a pinned tool declaration for authorization and execution.
@@ -2565,14 +2569,7 @@ impl ToolCaller for InstallationCaller {
             .await?;
         Ok(match reply {
             CallReply::Ok(value) => Ok(value.to_string()),
-            CallReply::Failed { kind, message } => Err(match kind.as_str() {
-                "denied" => ExtensionError::Denied(message),
-                "not_found" => ExtensionError::NotFound(message),
-                "invalid" => ExtensionError::Invalid(message),
-                "conflict" => ExtensionError::Conflict(message),
-                "unavailable" => ExtensionError::Unavailable(message),
-                _ => ExtensionError::Internal(message),
-            }),
+            CallReply::Failed { kind, message, .. } => Err(kind.into_guest(message)),
         })
     }
 }
@@ -2911,7 +2908,7 @@ mod tests {
 
     fn kind(reply: CallReply) -> String {
         match reply {
-            CallReply::Failed { kind, .. } => kind,
+            CallReply::Failed { kind, .. } => kind.to_string(),
             CallReply::Ok(value) => format!("ok {value}"),
         }
     }

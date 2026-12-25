@@ -2,6 +2,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
+use tartan_forge::CallErrorKind;
 
 /// A failed API request.
 #[derive(Debug, thiserror::Error)]
@@ -31,7 +32,9 @@ pub enum ApiError {
     #[error("{kind}: {message}")]
     Extension {
         /// `denied`, `not_found`, `invalid`, `conflict`, `unavailable` or `internal`.
-        kind: String,
+        kind: CallErrorKind,
+        /// Host hint to refresh the tool catalogue.
+        stale_pin: bool,
         /// The extension's message.
         message: String,
     },
@@ -62,13 +65,13 @@ impl IntoResponse for ApiError {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
-            Self::Extension { kind, .. } => match kind.as_str() {
-                "denied" => StatusCode::FORBIDDEN,
-                "not_found" => StatusCode::NOT_FOUND,
-                "invalid" => StatusCode::BAD_REQUEST,
-                "conflict" => StatusCode::CONFLICT,
-                "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
-                _ => StatusCode::BAD_GATEWAY,
+            Self::Extension { kind, .. } => match kind {
+                CallErrorKind::Denied => StatusCode::FORBIDDEN,
+                CallErrorKind::NotFound => StatusCode::NOT_FOUND,
+                CallErrorKind::Invalid => StatusCode::BAD_REQUEST,
+                CallErrorKind::Conflict => StatusCode::CONFLICT,
+                CallErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                CallErrorKind::Internal => StatusCode::BAD_GATEWAY,
             },
             Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Upstream(_) => StatusCode::BAD_GATEWAY,
@@ -80,7 +83,7 @@ impl IntoResponse for ApiError {
         let body = match &self {
             // Internal failures are logged, not echoed.
             Self::Unavailable(_) => json!({ "error": "temporarily unavailable" }),
-            Self::Extension { kind, message } => {
+            Self::Extension { kind, message, .. } => {
                 json!({ "error": message, "kind": kind })
             }
             other => json!({ "error": other.to_string() }),

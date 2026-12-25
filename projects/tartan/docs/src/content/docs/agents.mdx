@@ -27,12 +27,27 @@ codex mcp add tartan --url https://code.rawkode.academy/mcp
 
 The client opens Tartan in your browser. Sign in, check the account, the requested access and where access goes, and choose **Allow**. For a program on your own computer, such as Codex or Claude Code, the page can't tell which program is asking, so allow it only if you started the sign-in just now. Request `repo:read` to read, clone and call read tools. Add `repo:write` to push, open draft pull requests and call participate or write tools. The connection is an MCP connector session: it follows your current rights, stays connected while the client uses it at least once every 30 days, survives Tartan restarts, and ends when you end it under **Settings → Sessions**. The client holds a refresh token and swaps it for a new 30-minute access token as needed. There is no secret to paste. A program on your computer keeps the refresh token there, so end its session if you lose the computer.
 
+## Find a project issue
+
+With only “Tartan issue 36”, use the read scope and keep the project name and repository together throughout the lookup.
+
+1. Call `find_projects` with `{"query":"Tartan"}`. The exact stable name `tartan` comes before `infrastructure-tartan`, even though both display as Tartan. Look for `rawkode-academy/monorepo`, `projects/tartan` and the Issues extension. If several repositories match, use the returned paths, names and links to disambiguate.
+2. Call `list_extension_tools` with `repository` set to `rawkode-academy/monorepo` and `project` set to `tartan`. Check that `issues.tartan.rawkode.academy` offers `get`.
+3. Call `call_extension_tool` with that same repository, project and extension, `tool` set to `get`, and `arguments` set to `{"number":36}`. Read the title and body. The link is the project's `url` followed by `/issues/36`. If it is missing, report that outcome in this project.
+
+For a link of the form `https://code.rawkode.dev/<repository>/-/p/<project>/issues/<number>`, use those exact parts starting at step 2. A repository issue without `/-/p/<project>` uses the repository scope. Issue numbers are local to a scope.
+
+`find_repositories` lists visible groups and repositories by name or path. Both discovery tools return 25 results per page by default across the forge. Set `limit` from 1 to 100 and pass `nextCursor` back as `cursor` with the same query until it disappears. A repository-restricted grant stays in that repository. Existing clients calling `find_projects` with a repository and no paging arguments still receive the complete scoped list.
+
+After deploying the server, refresh the Rawkode Code client's tool catalogue and check `tools/list` for `find_repositories` and an optional `repository` in `find_projects`. Refreshing a repository's CUE configuration does not refresh an MCP client.
+
 ## Start with evidence
 
 | Tool | Useful question |
 | --- | --- |
 | `get_repository_context` | Which commit is at HEAD? Did Tartan apply its configuration? Which extensions run here? |
-| `find_projects` | Which project owns the website? Search by stable name, display name, group or path and see the open issue count. |
+| `find_repositories` | Which groups and repositories can I read? |
+| `find_projects` | Which project owns the website? Search by stable name, display name, group or path. Include a repository for a scoped search with open issue counts. |
 | `get_commit_impact` | Which projects own paths changed in a full commit SHA relative to its first parent? |
 | `read_events` | What changed since my last successful read? |
 | `list_extension_tools` | Which operations do the installed extensions offer here? |

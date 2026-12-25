@@ -611,7 +611,7 @@ impl Extension {
             Ok(CallOutcome {
                 result: Err(error), ..
             }) => match failed(error) {
-                CallReply::Failed { kind, message } => {
+                CallReply::Failed { kind, message, .. } => {
                     EventOutcome::DeadLetter(format!("{kind}: {message}"))
                 }
                 CallReply::Ok(_) => EventOutcome::DeadLetter("unknown error".to_owned()),

@@ -509,7 +509,15 @@ pub(crate) async fn call_extension(
     };
     match reply {
         CallReply::Ok(value) => Ok(Json(value)),
-        CallReply::Failed { kind, message } => Err(ApiError::Extension { kind, message }),
+        CallReply::Failed {
+            kind,
+            message,
+            stale_pin,
+        } => Err(ApiError::Extension {
+            kind,
+            message,
+            stale_pin,
+        }),
     }
 }
 
@@ -623,7 +631,7 @@ pub(crate) async fn contributions_on_repo(
             .await;
             match reply {
                 Ok(CallReply::Ok(values)) => values,
-                Ok(CallReply::Failed { kind, message }) => {
+                Ok(CallReply::Failed { kind, message, .. }) => {
                     tracing::warn!(extension = %installation.extension_id, %kind, %message,
                         "badges failed");
                     Value::Null

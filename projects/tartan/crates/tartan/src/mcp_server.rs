@@ -10,6 +10,8 @@
 
 pub(crate) mod webhooks;
 
+mod discovery;
+
 use std::net::SocketAddr;
 use std::time::Instant;
 
@@ -109,6 +111,10 @@ pub(crate) trait McpBackend: Send + Sync {
 
     async fn list_projects(&self, repo: &NodeInfo) -> Result<Vec<ProjectInfo>, ApiError>;
 
+    /// Only groups and repositories visible to this caller. Restricted
+    /// sessions resolve their single repository and never call this.
+    async fn visible_nodes(&self) -> Result<Vec<NodeInfo>, ApiError>;
+
     async fn list_installations(
         &self,
         repo: &NodeInfo,
@@ -168,7 +174,9 @@ impl McpBackend for GatewayBackend<'_> {
     }
 
     fn repo_restriction(&self) -> Option<&NodePath> {
-        self.repo_restriction.as_ref()
+        self.repo_restriction
+            .as_ref()
+            .or_else(|| self.session.user.restriction.as_ref().map(|(path, _)| path))
     }
 
     fn now_ms(&self) -> i64 {
@@ -251,6 +259,10 @@ impl McpBackend for GatewayBackend<'_> {
 
     async fn project(&self, repo: &NodeInfo, name: &str) -> Result<ProjectInfo, ApiError> {
         crate::project_routes::project(self.state, repo, name).await
+    }
+
+    async fn visible_nodes(&self) -> Result<Vec<NodeInfo>, ApiError> {
+        discovery::visible_nodes(self).await
     }
 
     async fn list_projects(&self, repo: &NodeInfo) -> Result<Vec<ProjectInfo>, ApiError> {
@@ -501,6 +513,7 @@ fn canonical_mcp_tool(tool: &str) -> &'static str {
         "get_git_credentials" => "get_git_credentials",
         "open_draft_pull_request" => "open_draft_pull_request",
         "get_repository_context" => "get_repository_context",
+        "find_repositories" => "find_repositories",
         "find_projects" => "find_projects",
         "get_commit_impact" => "get_commit_impact",
         "read_events" => "read_events",
@@ -799,7 +812,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_repository_context",
-            "description": "Read HEAD, configuration status and enabled extension installations. Call this first. Check projectsAtHead independently of configurationAtHead, and inspect configuration.projects for pending or partial discovery.",
+            "description": "Read HEAD, configuration status and enabled extension installations. If the repository is unknown, use find_repositories or find_projects first. Check projectsAtHead independently of configurationAtHead, and inspect configuration.projects for pending or partial discovery.",
             "_meta": read_meta,
             "inputSchema": {
                 "type": "object",
@@ -813,16 +826,32 @@ fn tool_definitions() -> Vec<Value> {
             "annotations": read_annotations
         }),
         json!({
+            "name": "find_repositories",
+            "description": "Browse visible groups and repositories by name or path. Pass a returned repository path to find_projects. To continue, pass nextCursor as cursor with the same query.",
+            "_meta": read_meta,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "maxLength": 200 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "cursor": { "type": "string", "maxLength": 4096 }
+                },
+                "additionalProperties": false
+            },
+            "annotations": read_annotations
+        }),
+        json!({
             "name": "find_projects",
-            "description": "Find cuenv projects by stable name, human name, group or root path. Shows each project's root and installed extensions.",
+            "description": "Search visible projects across the forge by stable name, display name, group or root path. Omit repository for a forge-wide search. Exact stable names come first. Pass nextCursor as cursor to continue. For an issue, disambiguate the repository and stable name, then use both as repository and project in list_extension_tools and call_extension_tool with the installed Issues get tool and the issue number. A /-/p/<name>/issues/<number> URL already specifies the scope. Never substitute a different project for a missing issue.",
             "_meta": read_meta,
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repository": repo_schema,
-                    "query": { "type": "string", "maxLength": 200 }
+                    "query": { "type": "string", "maxLength": 200 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "cursor": { "type": "string", "maxLength": 4096 }
                 },
-                "required": ["repository"],
                 "additionalProperties": false
             },
             "annotations": read_annotations
@@ -924,62 +953,76 @@ fn tool_fail(message: &str) -> Value {
     tool_result(json!({ "error": message }), true)
 }
 
-fn map_write_error(err: &ApiError) -> &'static str {
-    match err {
-        ApiError::BadRequest(_) => ERR_INVALID_DRAFT,
-        ApiError::Unauthorized => ERR_UNAUTHENTICATED,
-        ApiError::Forbidden(_) => ERR_FORBIDDEN,
-        ApiError::NotFound(_) => ERR_NOT_FOUND,
-        ApiError::Conflict(_) => ERR_CONFLICT_DRAFT,
-        ApiError::TooManyRequests { .. } => ERR_RATE_LIMITED,
-        ApiError::Unavailable(_) => {
-            tracing::error!(error = %err, "MCP write tool unavailable");
-            ERR_UNAVAILABLE_CONFIG
-        }
-        ApiError::Extension { kind, .. } => match kind.as_str() {
-            "invalid" => ERR_INVALID_DRAFT,
-            "denied" => ERR_FORBIDDEN,
-            "not_found" => ERR_NOT_FOUND,
-            "conflict" => ERR_CONFLICT_DRAFT,
-            "unavailable" => ERR_UNAVAILABLE_CONFIG,
-            _ => {
-                tracing::warn!(error = %err, "MCP write tool extension failure");
-                ERR_UNAVAILABLE_RETRY
-            }
-        },
-        _ => {
-            tracing::warn!(error = %err, "MCP write tool failed");
-            ERR_UNAVAILABLE_RETRY
-        }
-    }
+const ERR_CONFLICT_PIN: &str =
+    "CONFLICT: The installation changed. List extension tools again before retrying.";
+const ERR_CONFLICT_ITEM: &str =
+    "CONFLICT: Refresh the item and check its current version before retrying.";
+const ERR_CONFLICT_REQUEST: &str = "CONFLICT: Refresh the current state before retrying.";
+
+#[derive(Clone, Copy, Debug)]
+enum Operation {
+    Request,
+    Draft,
+    Events,
+    Extension,
 }
 
-fn map_read_error(err: &ApiError) -> &'static str {
-    match err {
-        ApiError::BadRequest(_) => ERR_INVALID_REQUEST,
-        ApiError::Unauthorized => ERR_UNAUTHENTICATED,
-        ApiError::Forbidden(_) => ERR_FORBIDDEN,
-        ApiError::NotFound(_) => ERR_NOT_FOUND,
-        ApiError::Conflict(_) => ERR_CONFLICT_EVENTS,
-        ApiError::TooManyRequests { .. } => ERR_RATE_LIMITED,
-        ApiError::Unavailable(_) => {
-            tracing::error!(error = %err, "MCP read tool unavailable");
-            ERR_UNAVAILABLE_CONFIG
+impl Operation {
+    fn invalid(self) -> &'static str {
+        match self {
+            Self::Draft => ERR_INVALID_DRAFT,
+            _ => ERR_INVALID_REQUEST,
         }
-        ApiError::Extension { kind, .. } => match kind.as_str() {
-            "invalid" => ERR_INVALID_REQUEST,
-            "denied" => ERR_FORBIDDEN,
-            "not_found" => ERR_NOT_FOUND,
-            "conflict" => ERR_CONFLICT_EVENTS,
-            "unavailable" => ERR_UNAVAILABLE_CONFIG,
+    }
+
+    /// Only return fixed public messages. Guest text is untrusted and may
+    /// contain details of a private installation or a host failure.
+    fn message(self, err: &ApiError) -> &'static str {
+        use tartan_forge::CallErrorKind as Kind;
+        match err {
+            ApiError::BadRequest(_)
+            | ApiError::Extension {
+                kind: Kind::Invalid,
+                ..
+            } => self.invalid(),
+            ApiError::Unauthorized => ERR_UNAUTHENTICATED,
+            ApiError::Forbidden(_)
+            | ApiError::Extension {
+                kind: Kind::Denied, ..
+            } => ERR_FORBIDDEN,
+            ApiError::NotFound(_)
+            | ApiError::Extension {
+                kind: Kind::NotFound,
+                ..
+            } => ERR_NOT_FOUND,
+            ApiError::Extension {
+                kind: Kind::Conflict,
+                stale_pin: true,
+                ..
+            } => ERR_CONFLICT_PIN,
+            ApiError::Conflict(_)
+            | ApiError::Extension {
+                kind: Kind::Conflict,
+                ..
+            } => match self {
+                Self::Draft => ERR_CONFLICT_DRAFT,
+                Self::Events => ERR_CONFLICT_EVENTS,
+                Self::Extension => ERR_CONFLICT_ITEM,
+                Self::Request => ERR_CONFLICT_REQUEST,
+            },
+            ApiError::TooManyRequests { .. } => ERR_RATE_LIMITED,
+            ApiError::Unavailable(_) => {
+                tracing::error!(operation = ?self, error = %err, "MCP tool unavailable");
+                ERR_UNAVAILABLE_CONFIG
+            }
+            ApiError::Extension {
+                kind: Kind::Unavailable,
+                ..
+            } => ERR_UNAVAILABLE_CONFIG,
             _ => {
-                tracing::warn!(error = %err, "MCP read tool extension failure");
+                tracing::warn!(operation = ?self, error = %err, "MCP tool failed");
                 ERR_UNAVAILABLE_RETRY
             }
-        },
-        _ => {
-            tracing::warn!(error = %err, "MCP read tool failed");
-            ERR_UNAVAILABLE_RETRY
         }
     }
 }
@@ -1070,7 +1113,8 @@ async fn handle_tool_call(
             call_open_draft_pull_request(backend, caller_token, args).await
         }
         "get_repository_context" => call_get_repository_context(backend, args).await,
-        "find_projects" => call_find_projects(backend, args).await,
+        "find_repositories" => discovery::repositories(backend, args).await,
+        "find_projects" => discovery::projects(backend, args).await,
         "get_commit_impact" => call_get_commit_impact(backend, args).await,
         "read_events" => call_read_events(backend, args).await,
         "list_extension_tools" => call_list_extension_tools(backend, args).await,
@@ -1109,31 +1153,19 @@ fn optional_project(args: &Map<String, Value>) -> Result<Option<String>, ()> {
 async fn resolve_verified_repo(
     backend: &dyn McpBackend,
     repo_str: &str,
-    write_errors: bool,
+    operation: Operation,
 ) -> Result<(NodeInfo, String), Value> {
-    let path = match parse_repo_path(repo_str) {
-        Ok(p) => p,
-        Err(()) => {
-            return Err(tool_fail(if write_errors {
-                ERR_INVALID_DRAFT
-            } else {
-                ERR_INVALID_REQUEST
-            }));
-        }
-    };
+    let path = parse_repo_path(repo_str).map_err(|()| tool_fail(operation.invalid()))?;
     if backend
         .repo_restriction()
         .is_some_and(|allowed| allowed != &path)
     {
         return Err(tool_fail(ERR_FORBIDDEN));
     }
-    let repo = backend.resolve_repo(&path).await.map_err(|err| {
-        tool_fail(if write_errors {
-            map_write_error(&err)
-        } else {
-            map_read_error(&err)
-        })
-    })?;
+    let repo = backend
+        .resolve_repo(&path)
+        .await
+        .map_err(|err| tool_fail(operation.message(&err)))?;
     let expected_clone_url = format!("{}/{repo_str}.git", backend.origin());
     if repo.kind != NodeKind::Repo
         || repo.path != path
@@ -1159,7 +1191,7 @@ async fn resolve_read_repo(backend: &dyn McpBackend, repo_str: &str) -> Result<N
     backend
         .resolve_repo(&path)
         .await
-        .map_err(|err| tool_fail(map_read_error(&err)))
+        .map_err(|err| tool_fail(Operation::Request.message(&err)))
 }
 
 async fn call_get_clone_info(backend: &dyn McpBackend, args: Map<String, Value>) -> Value {
@@ -1169,7 +1201,7 @@ async fn call_get_clone_info(backend: &dyn McpBackend, args: Map<String, Value>)
     let Some(repo_str) = required_string(&args, "repository") else {
         return tool_fail(ERR_INVALID_REQUEST);
     };
-    let (_, clone_url) = match resolve_verified_repo(backend, repo_str, false).await {
+    let (_, clone_url) = match resolve_verified_repo(backend, repo_str, Operation::Request).await {
         Ok(v) => v,
         Err(err) => return err,
     };
@@ -1197,13 +1229,14 @@ async fn call_get_git_credentials(backend: &dyn McpBackend, args: Map<String, Va
         "push" => true,
         _ => return tool_fail(ERR_INVALID_REQUEST),
     };
-    let (repo, clone_url) = match resolve_verified_repo(backend, repo_str, true).await {
+    let (repo, clone_url) = match resolve_verified_repo(backend, repo_str, Operation::Request).await
+    {
         Ok(v) => v,
         Err(err) => return err,
     };
     let grant = match backend.mint_git_credentials(&repo, push).await {
         Ok(grant) => grant,
-        Err(err) => return tool_fail(map_write_error(&err)),
+        Err(err) => return tool_fail(Operation::Request.message(&err)),
     };
     if !mcp_oauth::is_valid_oauth_token(&grant.access_token, "tartan_oauth_git_")
         || !(1..=300).contains(&grant.expires_in)
@@ -1277,7 +1310,7 @@ async fn call_open_draft_pull_request(
         return tool_fail(ERR_INVALID_DRAFT);
     }
 
-    let (repo, _) = match resolve_verified_repo(backend, repo_str, true).await {
+    let (repo, _) = match resolve_verified_repo(backend, repo_str, Operation::Draft).await {
         Ok(v) => v,
         Err(err) => return err,
     };
@@ -1291,7 +1324,7 @@ async fn call_open_draft_pull_request(
         Ok(v) => v,
         // The repository was found, so this is the extension.
         Err(ApiError::NotFound(_)) => return tool_fail(ERR_NO_PULLS),
-        Err(err) => return tool_fail(map_write_error(&err)),
+        Err(err) => return tool_fail(Operation::Draft.message(&err)),
     };
     let number = draft.number;
     if number <= 0
@@ -1340,7 +1373,7 @@ async fn call_rerun_ci_run(backend: &dyn McpBackend, args: Map<String, Value>) -
     let Some(run_id) = required_string(&args, "run_id").filter(|id| is_run_id(id)) else {
         return tool_fail(ERR_INVALID_REQUEST);
     };
-    let (repo, _) = match resolve_verified_repo(backend, repo_str, true).await {
+    let (repo, _) = match resolve_verified_repo(backend, repo_str, Operation::Request).await {
         Ok(v) => v,
         Err(err) => return err,
     };
@@ -1348,7 +1381,7 @@ async fn call_rerun_ci_run(backend: &dyn McpBackend, args: Map<String, Value>) -
         Ok(v) => v,
         Err(ApiError::NotFound(_)) => return tool_fail(ERR_NOT_FOUND),
         Err(ApiError::BadRequest(_)) => return tool_fail(ERR_INVALID_REQUEST),
-        Err(err) => return tool_fail(map_write_error(&err)),
+        Err(err) => return tool_fail(Operation::Request.message(&err)),
     };
     let run = &detail["run"];
     tool_result(
@@ -1388,7 +1421,7 @@ async fn call_refresh_repository(backend: &dyn McpBackend, args: Map<String, Val
         Ok(RefreshOutcome::NoMain) => tool_fail(ERR_NO_MAIN),
         Ok(RefreshOutcome::Moved) => tool_fail(ERR_MAIN_MOVED),
         Ok(RefreshOutcome::Unchecked { .. }) => tool_fail(ERR_UNCHECKED),
-        Err(err) => tool_fail(map_read_error(&err)),
+        Err(err) => tool_fail(Operation::Request.message(&err)),
     }
 }
 
@@ -1410,7 +1443,7 @@ async fn call_get_repository_context(backend: &dyn McpBackend, args: Map<String,
     let project_info = match &project_name {
         Some(name) => match backend.project(&repo, name).await {
             Ok(p) => Some(p),
-            Err(err) => return tool_fail(map_read_error(&err)),
+            Err(err) => return tool_fail(Operation::Request.message(&err)),
         },
         None => None,
     };
@@ -1420,7 +1453,7 @@ async fn call_get_repository_context(backend: &dyn McpBackend, args: Map<String,
         backend.list_installations(&repo, project_info),
     ) {
         Ok(v) => v,
-        Err(err) => return tool_fail(map_read_error(&err)),
+        Err(err) => return tool_fail(Operation::Request.message(&err)),
     };
     let head = refs.get("head").cloned().unwrap_or(Value::Null);
     let head_sha = head.get("sha").and_then(Value::as_str);
@@ -1460,63 +1493,6 @@ async fn call_get_repository_context(backend: &dyn McpBackend, args: Map<String,
     )
 }
 
-async fn call_find_projects(backend: &dyn McpBackend, args: Map<String, Value>) -> Value {
-    if !check_allowed_keys(&args, &["repository", "query"]) {
-        return tool_fail(ERR_INVALID_REQUEST);
-    }
-    let Some(repo_str) = required_string(&args, "repository") else {
-        return tool_fail(ERR_INVALID_REQUEST);
-    };
-    let query = match optional_string(&args, "query") {
-        Ok(Some(q)) if q.chars().count() <= 200 => q,
-        Ok(None) => "",
-        _ => return tool_fail(ERR_INVALID_REQUEST),
-    };
-    let repo = match resolve_read_repo(backend, repo_str).await {
-        Ok(r) => r,
-        Err(err) => return err,
-    };
-    let projects = match backend.list_projects(&repo).await {
-        Ok(p) => p,
-        Err(err) => return tool_fail(map_read_error(&err)),
-    };
-    let needle = query.to_lowercase();
-    let matched: Vec<Value> = projects
-        .into_iter()
-        .filter(|p| {
-            p.name.to_lowercase().contains(&needle)
-                || p.root.to_lowercase().contains(&needle)
-                || p.display_name
-                    .as_deref()
-                    .is_some_and(|d| d.to_lowercase().contains(&needle))
-                || p.group
-                    .as_deref()
-                    .is_some_and(|g| g.to_lowercase().contains(&needle))
-        })
-        .map(|p| {
-            let extensions: Vec<String> = p
-                .installations
-                .into_iter()
-                .map(|i| i.extension_id)
-                .collect();
-            let mut item = Map::new();
-            item.insert("name".into(), json!(p.name));
-            if let Some(display_name) = p.display_name {
-                item.insert("displayName".into(), json!(display_name));
-            }
-            if let Some(group) = p.group {
-                item.insert("group".into(), json!(group));
-            }
-            item.insert("root".into(), json!(p.root));
-            item.insert("sha".into(), json!(p.sha));
-            item.insert("extensions".into(), json!(extensions));
-            item.insert("open_issues".into(), json!(p.open_issues));
-            Value::Object(item)
-        })
-        .collect();
-    tool_result(json!({ "projects": matched }), false)
-}
-
 async fn call_get_commit_impact(backend: &dyn McpBackend, args: Map<String, Value>) -> Value {
     if !check_allowed_keys(&args, &["repository", "sha", "project"]) {
         return tool_fail(ERR_INVALID_REQUEST);
@@ -1541,14 +1517,14 @@ async fn call_get_commit_impact(backend: &dyn McpBackend, args: Map<String, Valu
     if let Some(name) = &project_name
         && let Err(err) = backend.project(&repo, name).await
     {
-        return tool_fail(map_read_error(&err));
+        return tool_fail(Operation::Request.message(&err));
     }
     match backend
         .commit_impact(&repo, sha, project_name.as_deref())
         .await
     {
         Ok(value) => tool_result(value, false),
-        Err(err) => tool_fail(map_read_error(&err)),
+        Err(err) => tool_fail(Operation::Request.message(&err)),
     }
 }
 
@@ -1622,12 +1598,12 @@ async fn call_read_events(backend: &dyn McpBackend, args: Map<String, Value>) ->
     if let Some(name) = &project_name
         && let Err(err) = backend.project(&repo, name).await
     {
-        return tool_fail(map_read_error(&err));
+        return tool_fail(Operation::Request.message(&err));
     }
     let scope = project_name.as_deref().unwrap_or("");
     match backend.read_events(&repo, scope, extension, &query).await {
         Ok(value) => tool_result(value, false),
-        Err(err) => tool_fail(map_read_error(&err)),
+        Err(err) => tool_fail(Operation::Events.message(&err)),
     }
 }
 
@@ -1680,13 +1656,13 @@ async fn call_list_extension_tools(backend: &dyn McpBackend, args: Map<String, V
     let project_info = match &project_name {
         Some(name) => match backend.project(&repo, name).await {
             Ok(p) => Some(p),
-            Err(err) => return tool_fail(map_read_error(&err)),
+            Err(err) => return tool_fail(Operation::Request.message(&err)),
         },
         None => None,
     };
     let raw = match backend.list_tools(&repo, project_info).await {
         Ok(list) => list,
-        Err(err) => return tool_fail(map_read_error(&err)),
+        Err(err) => return tool_fail(Operation::Request.message(&err)),
     };
     let parsed = match parse_catalogue(raw) {
         Ok(c) => c,
@@ -1753,7 +1729,7 @@ async fn call_call_extension_tool(backend: &dyn McpBackend, args: Map<String, Va
     let project_info = match &project_name {
         Some(name) => match backend.project(&repo, name).await {
             Ok(p) => Some(p),
-            Err(err) => return tool_fail(map_read_error(&err)),
+            Err(err) => return tool_fail(Operation::Request.message(&err)),
         },
         None => None,
     };
@@ -1761,7 +1737,7 @@ async fn call_call_extension_tool(backend: &dyn McpBackend, args: Map<String, Va
     // read-only rights even when the grant could write.
     let raw = match backend.list_tools(&repo, project_info).await {
         Ok(list) => list,
-        Err(err) => return tool_fail(map_read_error(&err)),
+        Err(err) => return tool_fail(Operation::Request.message(&err)),
     };
     let parsed = match parse_catalogue(raw) {
         Ok(c) => c,
@@ -1793,7 +1769,7 @@ async fn call_call_extension_tool(backend: &dyn McpBackend, args: Map<String, Va
         .await
     {
         Ok(value) => tool_result(value, false),
-        Err(err) => tool_fail(map_read_error(&err)),
+        Err(err) => tool_fail(Operation::Extension.message(&err)),
     }
 }
 
@@ -2144,6 +2120,7 @@ mod tests {
         event_conflict: bool,
         now_ms: i64,
         refresh: Option<RefreshOutcome>,
+        tool_failure: Option<(tartan_forge::CallErrorKind, bool)>,
         last_tool_call: Option<(String, String, String, String, bool, Value)>,
     }
 
@@ -2308,11 +2285,11 @@ mod tests {
         }
 
         async fn project(&self, _repo: &NodeInfo, name: &str) -> Result<ProjectInfo, ApiError> {
-            if name != "web" {
+            if !matches!(name, "web" | "tartan") {
                 return Err(ApiError::NotFound(format!("project {name}")));
             }
             Ok(ProjectInfo {
-                name: "web".into(),
+                name: name.into(),
                 root: "web".into(),
                 display_name: Some("Website".into()),
                 group: Some("apps".into()),
@@ -2336,7 +2313,37 @@ mod tests {
             })
         }
 
-        async fn list_projects(&self, _repo: &NodeInfo) -> Result<Vec<ProjectInfo>, ApiError> {
+        async fn visible_nodes(&self) -> Result<Vec<NodeInfo>, ApiError> {
+            let mut nodes = Vec::new();
+            for path in [
+                "acme",
+                "acme/tools",
+                "acme/tools/mono",
+                "acme/api",
+                "other/api",
+            ] {
+                let mut node = self.resolve_repo(&path.parse().expect("path")).await?;
+                node.kind = if matches!(path, "acme" | "acme/tools") {
+                    NodeKind::Group
+                } else {
+                    NodeKind::Repo
+                };
+                nodes.push(node);
+            }
+            Ok(nodes)
+        }
+
+        async fn list_projects(&self, repo: &NodeInfo) -> Result<Vec<ProjectInfo>, ApiError> {
+            if repo.path.to_string() == "acme/tools/mono" {
+                let mut project = self.project(repo, "web").await?;
+                project.name = "tartan".into();
+                project.root = "projects/tartan".into();
+                project.display_name = Some("Tartan".into());
+                let mut infra = project.clone();
+                infra.name = "infrastructure-tartan".into();
+                infra.root = "infra/tartan".into();
+                return Ok(vec![infra, project]);
+            }
             Ok(vec![
                 ProjectInfo {
                     name: "web".into(),
@@ -2476,8 +2483,14 @@ mod tests {
         async fn list_tools(
             &self,
             _repo: &NodeInfo,
-            _project: Option<ProjectInfo>,
+            project: Option<ProjectInfo>,
         ) -> Result<Vec<Value>, ApiError> {
+            if project.is_some_and(|p| p.name == "tartan") {
+                return Ok(vec![
+                    json!({"extension":"issues.x","name":"get","access":"read",
+                    "version":"1.0.0","pin":"pin1","input":{"type":"object"}}),
+                ]);
+            }
             Ok(vec![
                 json!({
                     "extension": "issues.x",
@@ -2512,6 +2525,19 @@ mod tests {
             _repo: &NodeInfo,
             call: ExtensionToolCall<'_>,
         ) -> Result<Value, ApiError> {
+            if let Some((kind, stale_pin)) = self.state.lock().expect("lock").tool_failure {
+                return Err(ApiError::Extension {
+                    kind,
+                    stale_pin,
+                    message: "private details including a misleading cursor".into(),
+                });
+            }
+            if call.scope == "tartan" && call.tool == "get" {
+                if call.arguments["number"] != 36 {
+                    return Err(ApiError::NotFound("issue".into()));
+                }
+                return Ok(json!({"number":36,"title":"Support MCP Events","body":"Subscribe"}));
+            }
             self.state.lock().expect("lock").last_tool_call = Some((
                 call.scope.to_owned(),
                 call.extension.to_owned(),
@@ -2539,7 +2565,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_all_eleven_tools_with_correct_hints_and_security_schemes() {
+    async fn lists_the_discovery_and_repository_tools_with_correct_scopes() {
         let (backend, _) = MockBackend::new(Some(TEST_REPO));
         let listed = dispatch_rpc(&backend, &test_token(), "tools/list", None)
             .await
@@ -2563,6 +2589,7 @@ mod tests {
                 ("rerun_ci_run", false),
                 ("refresh_repository", false),
                 ("get_repository_context", true),
+                ("find_repositories", true),
                 ("find_projects", true),
                 ("get_commit_impact", true),
                 ("read_events", true),
@@ -2813,6 +2840,142 @@ mod tests {
                 .contains("FORBIDDEN")
         );
         assert!(!denied.to_string().contains("secret-leak-detail"));
+    }
+
+    #[tokio::test]
+    async fn extension_conflict_advice_is_scoped_and_redacted() {
+        use tartan_forge::CallErrorKind as Kind;
+        let (backend, state) = MockBackend::new(Some(TEST_REPO));
+        for tool in ["list", "close"] {
+            for (kind, stale_pin, expected) in [
+                (Kind::Conflict, false, ERR_CONFLICT_ITEM),
+                (Kind::Conflict, true, ERR_CONFLICT_PIN),
+                (Kind::Internal, false, ERR_UNAVAILABLE_RETRY),
+                (Kind::Invalid, false, ERR_INVALID_REQUEST),
+            ] {
+                state.lock().expect("lock").tool_failure = Some((kind, stale_pin));
+                let result = call_tool(
+                    &backend,
+                    "call_extension_tool",
+                    json!({"repository": TEST_REPO, "extension":"issues.x", "tool":tool, "arguments":{}}),
+                ).await;
+                assert_eq!(result["isError"], true);
+                assert_eq!(result["structuredContent"]["error"], expected);
+                assert!(!result.to_string().contains("private details"));
+            }
+        }
+        let conflict = ApiError::Conflict("private details".into());
+        assert_eq!(Operation::Draft.message(&conflict), ERR_CONFLICT_DRAFT);
+        assert_eq!(Operation::Events.message(&conflict), ERR_CONFLICT_EVENTS);
+        assert_eq!(Operation::Request.message(&conflict), ERR_CONFLICT_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn discovery_prefers_stable_names_and_keeps_the_selected_issue_scope() {
+        let (backend, _) = MockBackend::new(None);
+        let found = call_tool(
+            &backend,
+            "find_projects",
+            json!({"query":"Tartan","limit":1}),
+        )
+        .await;
+        let first = &found["structuredContent"];
+        let item = &first["projects"][0];
+        assert_eq!(item["name"], "tartan", "{found}");
+        assert_eq!(item["repository"], "acme/tools/mono");
+        assert_eq!(item["root"], "projects/tartan");
+        assert_eq!(
+            item["url"],
+            "https://forge.example/acme/tools/mono/-/p/tartan"
+        );
+        assert_eq!(item["extensions"], json!(["issues.x"]));
+        assert!(item.get("open_issues").is_none());
+        let more = call_tool(
+            &backend,
+            "find_projects",
+            json!({"query":"Tartan","cursor":first["nextCursor"],"limit":1}),
+        )
+        .await;
+        assert_eq!(
+            more["structuredContent"]["projects"][0]["name"],
+            "infrastructure-tartan"
+        );
+        assert!(more["structuredContent"].get("nextCursor").is_none());
+        let mut args = json!({"repository":item["repository"],"project":item["name"]});
+        let tools = call_tool(&backend, "list_extension_tools", args.clone()).await;
+        let read = &tools["structuredContent"]["tools"][0];
+        assert_eq!(read["name"], "get", "{tools}");
+        args["extension"] = read["extension"].clone();
+        args["tool"] = read["name"].clone();
+        args["arguments"] = json!({"number":36});
+        let issue = call_tool(&backend, "call_extension_tool", args.clone()).await;
+        assert_eq!(
+            issue["structuredContent"]["title"], "Support MCP Events",
+            "{issue}"
+        );
+        assert_eq!(issue["structuredContent"]["body"], "Subscribe");
+        args["arguments"]["number"] = json!(123456);
+        let missing = call_tool(&backend, "call_extension_tool", args).await;
+        assert_eq!(missing["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn discovery_pages_duplicate_repository_names_and_respects_restrictions() {
+        let (backend, _) = MockBackend::new(None);
+        let first = call_tool(
+            &backend,
+            "find_repositories",
+            json!({"query":"api","limit":1}),
+        )
+        .await;
+        let page = &first["structuredContent"];
+        assert_eq!(page["nodes"][0]["repository"], TEST_REPO);
+        let next = call_tool(
+            &backend,
+            "find_repositories",
+            json!({"query":"api","limit":1,"cursor":page["nextCursor"]}),
+        )
+        .await;
+        assert_eq!(
+            next["structuredContent"]["nodes"][0]["repository"],
+            "other/api"
+        );
+        let groups = call_tool(&backend, "find_repositories", json!({"query":"acme/tools"})).await;
+        assert_eq!(groups["structuredContent"]["nodes"][0]["kind"], "group");
+        for query in [
+            json!({"limit":0}),
+            json!({"limit":101}),
+            json!({"cursor":"?"}),
+            json!({"cursor":0}),
+        ] {
+            assert_eq!(
+                call_tool(&backend, "find_projects", query).await["isError"],
+                true
+            );
+        }
+
+        let (restricted, state) = MockBackend::new(Some(TEST_REPO));
+        let repos = call_tool(&restricted, "find_repositories", json!({})).await;
+        assert_eq!(
+            repos["structuredContent"]["nodes"]
+                .as_array()
+                .expect("nodes")
+                .len(),
+            1
+        );
+        let projects = call_tool(&restricted, "find_projects", json!({"query":"Tartan"})).await;
+        assert_eq!(projects["structuredContent"]["projects"], json!([]));
+        assert!(
+            state
+                .lock()
+                .expect("lock")
+                .calls
+                .iter()
+                .all(|call| call == "resolve:acme/api")
+        );
+        state.lock().expect("lock").force_error = Some(403);
+        let hidden = call_tool(&restricted, "find_repositories", json!({"limit":1})).await;
+        assert_eq!(hidden["structuredContent"], json!({"nodes":[]}));
     }
 
     #[tokio::test]

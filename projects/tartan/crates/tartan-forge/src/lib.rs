@@ -54,7 +54,7 @@ pub use crate::actors::ci::{
     SetCiAdmissions, SlotAcquireResult, StartCiReply, StartCiRun, UNTRUSTED_TIER, WakeFromRepo,
 };
 pub use crate::actors::extension::{
-    Act, Apply, Badges, CallReply, CallTool, Caller, CallerKind, Disable, Extension,
+    Act, Apply, Badges, CallErrorKind, CallReply, CallTool, Caller, CallerKind, Disable, Extension,
     InstallationSpec, Render, RunBranchUpdates, SignedIn, ViewContext, ViewEntity,
 };
 pub use crate::actors::forge::moves::{

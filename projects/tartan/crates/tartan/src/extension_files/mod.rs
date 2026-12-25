@@ -581,10 +581,14 @@ impl Visit<'_> {
             CallReply::Ok(value) => {
                 serde_json::from_value(value).context("what the extension's tool answered")?
             }
-            CallReply::Failed { kind, message } if kind == "invalid" => {
+            CallReply::Failed {
+                kind: tartan_forge::CallErrorKind::Invalid,
+                message,
+                ..
+            } => {
                 return Err(invalid(&message));
             }
-            CallReply::Failed { kind, message } => {
+            CallReply::Failed { kind, message, .. } => {
                 return Err(
                     anyhow::anyhow!("the extension's tool failed: {kind}: {message}").into(),
                 );

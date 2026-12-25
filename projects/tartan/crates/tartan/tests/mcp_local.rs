@@ -7,7 +7,7 @@ mod common;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tartan_config::deployment::Readers;
 use tartan_forge::identity_handle;
@@ -53,7 +53,7 @@ async fn a_program_on_the_persons_computer_signs_in_on_any_port() {
     const LOCAL: &str = "http://127.0.0.1:40575/callback";
     let forge = Forge::start_with_host(
         "mcp-local",
-        Readers::default(),
+        Readers::SignedIn,
         tartan_forge::IdentityLimits::default(),
         None,
         Some(ORIGIN),
@@ -64,7 +64,7 @@ async fn a_program_on_the_persons_computer_signs_in_on_any_port() {
         .expect("identity")
         .send(SignInOidc {
             provider: PROVIDER.to_owned(),
-            subject: "alice".to_owned(),
+            subject: "bob".to_owned(),
             name: None,
             email: None,
             username: None,
@@ -114,7 +114,7 @@ async fn a_program_on_the_persons_computer_signs_in_on_any_port() {
             ("code_challenge", challenge.clone()),
             ("code_challenge_method", method.to_owned()),
             ("state", "xyz".to_owned()),
-            ("scope", "repo:read repo:write".to_owned()),
+            ("scope", "repo:read".to_owned()),
         ]
     };
     let consent = async |redirect: &str, method: &str| {
@@ -215,5 +215,115 @@ async fn a_program_on_the_persons_computer_signs_in_on_any_port() {
         "{sessions}"
     );
 
+    // A fresh client with just the read scope can use the advertised
+    // catalogue to find a stable name inside a nested repository.
+    forge
+        .ok("/-/api/tree", json!({"kind":"group","slug":"acme"}))
+        .await;
+    forge
+        .ok("/-/api/tree/acme", json!({"kind":"group","slug":"tools"}))
+        .await;
+    forge
+        .ok(
+            "/-/api/tree/acme/tools",
+            json!({"kind":"repo","slug":"mono"}),
+        )
+        .await;
+    forge
+        .push_files(
+            "acme/tools/mono",
+            &[
+                ("cue.mod/module.cue", common::PLAIN_MODULE),
+                (
+                    "projects/tartan/env.cue",
+                    "package cuenv\nname: \"tartan\"\ndisplayName: \"Tartan\"\n",
+                ),
+                (
+                    "infra/env.cue",
+                    "package cuenv\nname: \"infrastructure-tartan\"\ndisplayName: \"Tartan\"\n",
+                ),
+            ],
+        )
+        .await;
+    forge
+        .until(
+            "projects discovered",
+            async || forge.get("/-/api/tree/acme/tools/mono/-/projects").await.1,
+            |list| list.as_array().is_some_and(|a| a.len() == 2),
+        )
+        .await;
+
+    // The grant belongs to Bob. Alice, the forge owner, can see a
+    // second repository and the group containing only that repository.
+    forge
+        .ok("/-/api/tree", json!({"kind":"group","slug":"secret"}))
+        .await;
+    forge
+        .ok("/-/api/tree/secret", json!({"kind":"repo","slug":"vault"}))
+        .await;
+    forge
+        .ok("/-/api/tree/secret", json!({"kind":"group","slug":"empty"}))
+        .await;
+    let private = forge
+        .push_config("secret/vault", Some("package tartan\nprivate: true\n"))
+        .await;
+    forge
+        .until(
+            "private repository configured",
+            async || {
+                forge
+                    .get("/-/api/tree/secret/vault/-/config/status")
+                    .await
+                    .1
+            },
+            |status| status["applied"]["commit"] == private,
+        )
+        .await;
+
+    let rpc = async |method: &str, params: Value| {
+        let answer = browser()
+            .post(format!("{base}/mcp"))
+            .bearer_auth(issued["access_token"].as_str().expect("access token"))
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+            .send()
+            .await
+            .expect("MCP");
+        assert!(answer.status().is_success(), "{}", answer.status());
+        answer.json::<Value>().await.expect("JSON")["result"].clone()
+    };
+    let catalogue = rpc("tools/list", json!({})).await;
+    let tools = catalogue["tools"].as_array().expect("tools");
+    for name in ["find_projects", "find_repositories"] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .expect("discovery tool");
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert!(tool["inputSchema"].get("required").is_none());
+    }
+    let listing = rpc(
+        "tools/call",
+        json!({"name":"find_repositories","arguments":{}}),
+    )
+    .await;
+    let nodes = listing["structuredContent"]["nodes"]
+        .as_array()
+        .expect("nodes");
+    assert_eq!(nodes.len(), 3, "{listing}");
+    assert_eq!(nodes[2]["repository"], "acme/tools/mono");
+    assert!(!listing.to_string().contains("secret"));
+    assert!(!listing.to_string().contains("vault"));
+    let found = rpc(
+        "tools/call",
+        json!({"name":"find_projects","arguments":{"query":"Tartan"}}),
+    )
+    .await;
+    let rows = &found["structuredContent"]["projects"];
+    assert_eq!(rows[0]["name"], "tartan", "{found}");
+    assert_eq!(
+        rows[0]["url"],
+        "https://forge.example/acme/tools/mono/-/p/tartan"
+    );
+    assert_eq!(rows[1]["name"], "infrastructure-tartan");
     forge.stop().await;
 }
