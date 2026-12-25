@@ -59,6 +59,7 @@ modules: [
 	"tartan.rawkode.academy/cuenv-build@v0.7.2",
 	"tartan.rawkode.academy/cuenv-build@v0.8.0",
 	"tartan.rawkode.academy/cuenv-build@v0.9.0",
+	"tartan.rawkode.academy/cuenv-build@v0.10.0",
 	"tartan.rawkode.academy/pulls@v0.1.0",
 	"tartan.rawkode.academy/pulls@v0.2.0",
 	"tartan.rawkode.academy/pulls@v0.3.0",
@@ -131,8 +132,8 @@ ci: {
 		"01majcs7b93qrseyq5z4p77ksa", // kubernetes/kubectl-ditto
 	]
 	// projects/tartan/container/ci-pilot/Dockerfile, built and published by the "ci pilot image" job
-	// of .github/workflows/tartan-container.yml whenever its inputs change. Each attempt pulls the
-	// tag afresh, so a new build needs no change here.
+	// of .github/workflows/tartan-container.yml whenever its inputs change. A release puts the image's
+	// digest in place of the tag, so builds change to a new image with the release that builds it.
 	runner_image: "ghcr.io/rawkode-academy/tartan/ci-pilot:latest"
 	cuenv_pin:    "0.94.0"
 	backend: namespace: {

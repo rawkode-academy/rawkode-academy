@@ -65,6 +65,12 @@ pub fn changed_paths(base: &str, commit: &str) -> Result<PathList, Error> {
 	raw::changed_paths(base, commit)
 }
 
+/// The files whose content or mode differs between the two commits themselves, whatever they have in
+/// common. Otherwise like [`changed_paths`].
+pub fn differing_paths(base: &str, commit: &str) -> Result<PathList, Error> {
+	raw::differing_paths(base, commit)
+}
+
 /// The public half of the installation's deploy key `name`, or `None` before one is made.
 pub fn deploy_key(name: &str) -> Result<Option<String>, Error> {
 	raw::deploy_key(name)

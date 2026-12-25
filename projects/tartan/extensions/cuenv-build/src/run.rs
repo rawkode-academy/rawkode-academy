@@ -270,6 +270,8 @@ impl Run {
             "created_at_ms": r.created_at_ms,
             "updated_at_ms": r.updated_at_ms,
             "detail": detail.join(" · "),
+            // It passed without a machine.
+            "skipped": r.state == "passed_no_work" && latest.is_some_and(|a| a.dispatched_at_ms.is_none()),
         })
     }
 

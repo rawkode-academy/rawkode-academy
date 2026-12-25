@@ -130,7 +130,7 @@ The `git` import reads the refs and commits, moves branches and creates tags of 
 }
 ```
 
-- `read` allows `resolve`, the commit a full ref name points at, `is-ancestor`, and `commits`, the commits one commit has and another lacks. `commits` can be limited to a directory and returns at most 500. `changed-paths` lists the files a commit changes against the newest commit it shares with another, up to 10,000, with a renamed file under both names. A gate may ask it about the commits of a push that the repository doesn't have yet: the forge then takes them in and asks the gate again before any branch moves.
+- `read` allows `resolve`, the commit a full ref name points at, `is-ancestor`, and `commits`, the commits one commit has and another lacks. `commits` can be limited to a directory and returns at most 500. `changed-paths` lists the files a commit changes against the newest commit it shares with another, up to 10,000, with a renamed file under both names. `differing-paths` lists the files that differ between the two commits themselves, whatever they have in common. A gate may ask either about the commits of a push that the repository doesn't have yet: the forge then takes them in and asks the gate again before any branch moves.
 - `update` allows `update`, which asks the forge to land one branch on another by `rebase`, `squash` or `fast-forward`. Only a write tool or an action may ask, and only for a person who holds the `write` right or a [permission](#permissions) that lists `update`. An installation on a project may not ask, because a branch belongs to the whole repository.
 - `tag` allows `create-tag`, which asks the forge for a new annotated tag. The same people may ask, and an installation on a project may too. A tag that exists is never moved or deleted.
 - `fetch` allows `fetch`, which asks the forge to copy a branch of another public repository to `refs/pulls/<name>/head`, and `approve`, which lets [CI](/ci/) run for a commit fetched that way. `fetch` needs a person who holds `participate`, `approve` one who holds `builds.run`. An installation on a project may not ask. `update` can then land that ref like a branch.
@@ -217,11 +217,11 @@ The extension names a pipeline but no commit: the forge takes the one that the d
 
 ## Gates
 
-An extension can decide whether refs of its repository may move, and whether a CI run may start in an environment. It lists the gates in its manifest and answers through the `gate` export:
+An extension can decide whether refs of its repository may move, whether a CI run may start in an environment, and which of a push's runs have anything to do. It lists the gates in its manifest and answers through the `gate` export:
 
 ```json
 {
-  "gates": ["ref.update", "ci.start"]
+  "gates": ["ref.update", "ci.start", "ci.select"]
 }
 ```
 
@@ -244,6 +244,26 @@ For `ci.start`, the forge asks before it starts a run whose pipeline names an `e
 | `veto` | The run is cancelled with the message |
 
 A run also waits when a gate fails and when no extension lists this gate. [Environments](/environments/) is built on it.
+
+### Runs with nothing to do
+
+For `ci.select`, the forge asks which of a push's runs have anything to do, once for all of them and before they join the queue. The input holds `runs`. Each has `run_id`, `attempt_id`, `project`, `pipeline`, `ref`, `sha`, the `cuenv_pin`, `runner_image` and `policy_revision` it would get, and its `baseline`: the commit that a machine [tested](/ci/#ledger-invariants-and-fencing), as `sha`, `run_id` and `tested_at_ms`, or null. Only extensions installed on the repository itself are asked.
+
+The verdict is always `allow`. `annotations` says what the extension thinks of each run, and may leave runs out:
+
+```json
+{"runs": {"run_01": {"answer": "nothing_to_do", "message": "Nothing to run: …", "evidence": {}}}}
+```
+
+| `answer` | Does |
+| --- | --- |
+| `nothing_to_do` | The run passes as `passed_no_work` with the message, and starts no machine |
+| `machine` | The run joins the queue |
+| `null` | Leaves the decision to other extensions |
+
+A run passes this way only if at least one extension says `nothing_to_do`, none says `machine` and none fails. All of them together have 10 seconds; then the runs join the queue. An answer counts only for the attempt it was asked about, so one that comes after a newer push changes nothing. The run keeps every answer in `selection`, with up to 4 KiB of `evidence`.
+
+The forge doesn't ask about manual starts, schedules, reruns, tags, runs that aren't trusted, or pipelines that name an environment. [Cuenv Build](/cuenv-build/#runs-with-nothing-to-do) answers this gate.
 
 ## Listing and calling installations
 

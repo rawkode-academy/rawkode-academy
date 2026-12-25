@@ -103,7 +103,7 @@ An installation receives events from the moment it is installed. A pattern with 
 | `ci.run.created` | ci_ledger | a push or manual CI run was recorded for a repository |
 | `ci.attempt.dispatched` | ci_ledger | a CI attempt committed persist-before-create dispatch with its lease |
 | `ci.attempt.completed` | ci_ledger | a CI attempt reached a terminal state (`passed`, `passed_no_work`, `report_invalid`, `failed`, `timed_out`, `cancelled`, `infra_error`) |
-| `ci.run.updated` | ci_ledger | a CI run or one of its attempts changed: the whole run and its attempts newest first, as `GET <repo>/-/ci/runs/<run_id>` answers it (without lease tokens). After a deploy that adds it, each ledger reports its earlier runs once, oldest first |
+| `ci.run.updated` | ci_ledger | a CI run or one of its attempts changed: the whole run and its attempts newest first, as `GET <repo>/-/ci/runs/<run_id>` answers it (without lease tokens). `run.selection` has what extensions said about whether it has [anything to do](/extensions/#runs-with-nothing-to-do). After a deploy that adds it, each ledger reports its earlier runs once, oldest first |
 | `ci.check.updated` | ci_ledger | an advisory CI check changed state under stale-success fencing |
 | `ci.admissions.changed` | ci_control | an owner changed the forge-wide CI stop/drain switch or concurrency cap |
 | `x.<extension>.<type>` | extension | an extension emitted an event |

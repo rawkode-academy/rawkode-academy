@@ -22,6 +22,27 @@ pub struct Decision {
 	annotations: Vec<Annotation>,
 	full_scan: bool,
 	hosts: Option<Vec<String>>,
+	runs: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// What an answer to `ci.select` says about one run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunNeed {
+	/// Whether it needs a machine. `None` leaves that to others.
+	pub answer: Option<Need>,
+	/// Why, shown on the run.
+	pub message: String,
+	/// What the answer is based on, which the run keeps: at most 4 KiB of JSON.
+	pub evidence: serde_json::Value,
+}
+
+/// Whether a run needs a machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+	/// Nothing the run reads has changed since its baseline.
+	NothingToDo,
+	/// It has to run.
+	Machine,
 }
 
 /// The kernel's limits (`GateDecisionSchema`): a longer message or more
@@ -42,6 +63,7 @@ impl Decision {
 			annotations: Vec::new(),
 			full_scan: false,
 			hosts: None,
+			runs: None,
 		}
 	}
 	pub fn allow(message: impl Into<String>) -> Self {
@@ -67,6 +89,24 @@ impl Decision {
 		self.hosts = Some(hosts.into_iter().collect());
 		self
 	}
+	/// For `ci.select`: what it says about each run, by the run's id. A run it leaves out has no
+	/// answer. Such a decision carries no line annotations.
+	pub fn runs(mut self, runs: impl IntoIterator<Item = (String, RunNeed)>) -> Self {
+		let said = runs.into_iter().map(|(run_id, need)| {
+			let answer = need.answer.map(|answer| match answer {
+				Need::NothingToDo => "nothing_to_do",
+				Need::Machine => "machine",
+			});
+			let said = json!({
+				"answer": answer,
+				"message": need.message,
+				"evidence": need.evidence,
+			});
+			(run_id, said)
+		});
+		self.runs = Some(said.collect());
+		self
+	}
 	/// The gate scanned the whole change although its input was truncated.
 	pub fn full_scan(mut self, full: bool) -> Self {
 		self.full_scan = full;
@@ -88,9 +128,10 @@ impl Decision {
 		GateDecision {
 			verdict: self.verdict,
 			message: cut(&self.message, MESSAGE_MAX_CHARS),
-			annotations: match self.hosts {
-				Some(hosts) => json!({ "hosts": hosts }),
-				None => serde_json::Value::Array(annotations),
+			annotations: match (self.hosts, self.runs) {
+				(Some(hosts), _) => json!({ "hosts": hosts }),
+				(None, Some(runs)) => json!({ "runs": runs }),
+				(None, None) => serde_json::Value::Array(annotations),
 			}
 			.to_string(),
 			full_scan: self.full_scan,
@@ -119,6 +160,25 @@ mod tests {
 	fn a_run_takes_its_hosts_along() {
 		let built = Decision::allow("").hosts(["api.example.com".to_owned()]).build();
 		assert_eq!(built.annotations, r#"{"hosts":["api.example.com"]}"#);
+	}
+
+	#[test]
+	fn a_selection_says_what_each_run_needs() {
+		let need = RunNeed {
+			answer: Some(Need::NothingToDo),
+			message: "nothing changed".to_owned(),
+			evidence: json!({ "manifest": "abc" }),
+		};
+		let built = Decision::allow("").runs([("run_1".to_owned(), need)]).build();
+		let parsed: serde_json::Value = serde_json::from_str(&built.annotations).unwrap();
+		assert_eq!(
+			parsed,
+			json!({ "runs": { "run_1": {
+				"answer": "nothing_to_do",
+				"message": "nothing changed",
+				"evidence": { "manifest": "abc" },
+			} } })
+		);
 	}
 
 	#[test]

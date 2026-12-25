@@ -42,7 +42,10 @@ use crate::event_log::{
 };
 use crate::outbox::{Flush, Outbox, SubscriberSource};
 use crate::ref_gates::GatedRepo;
-use crate::run_gates::{GatedRun, RunGateReply, RunStart, ask_run_gates};
+use crate::run_gates::{
+    Baseline, GatedRun, RunGateReply, RunSelect, RunStart, SelectableRun, Selection, ask_run_gates,
+    ask_select_gates,
+};
 use crate::services::services;
 use crate::sql::{
     integer, now_ms, optional_integer, optional_text, param_integer, param_optional_text,
@@ -64,6 +67,11 @@ const RECONCILE_POLL_MS: i64 = 5_000;
 const HELD_POLL_MS: i64 = 30_000;
 /// How long after a failed reconcile the next one is due.
 const RECONCILE_RETRY_MS: i64 = 30_000;
+/// How long extensions may take to say, all together, whether a push's runs have anything to do.
+/// The runs don't join the queue before that, or before the answer.
+const SELECT_MS: i64 = 10_000;
+/// How much longer a run waits, so that the ledger can still store who gave no answer in time.
+const SELECT_STORE_MS: i64 = 1_000;
 /// How long queued attempts wait after the runner backend had no machine for one of them.
 const NO_MACHINE_RETRY_MS: i64 = 30_000;
 /// An attempt fails when there has been no machine at all for this long: then somebody has to look.
@@ -145,6 +153,32 @@ struct PushedRef<'a> {
     old_sha: &'a str,
     new_sha: &'a str,
     host_seq: i64,
+}
+
+/// What came of a push's run.
+#[derive(Default)]
+struct Ingested {
+    /// The run, unless the push was no commit.
+    detail: Option<CiRunDetail>,
+    /// Whether it is new.
+    created: bool,
+    /// The run again, if extensions have to be asked about it before it joins the queue.
+    asked: Option<Asked>,
+}
+
+/// A run that extensions are asked about.
+struct Asked {
+    run: SelectableRun,
+    /// Until when it waits for them.
+    until_ms: i64,
+}
+
+/// Whether extensions may say that a push's run has nothing to do. Not in an environment, where
+/// what is live may differ from what passed, nor for tags and work that CI must not trust.
+fn asks_what_to_do(input: &IngestRefUpdate, trust_tier: &str) -> bool {
+    input.environment.is_none()
+        && input.ref_name.starts_with("refs/heads/")
+        && trust_tier != UNTRUSTED_TIER
 }
 
 /// The project whose `pipeline` may start for `origin`, or why it may not.
@@ -450,6 +484,12 @@ pub struct CiRunSummary {
     /// The values of the inputs its pipeline declares: a person's choice, or the defaults.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
+    /// The run that tested `base_sha`, for a push's run in a pipeline without an environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_run_id: Option<String>,
+    /// What extensions said about whether it has anything to do, if they were asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Selection>,
 }
 
 /// What started a run of a declared pipeline on the default branch, other than a push.
@@ -729,6 +769,9 @@ pub struct IngestRefUpdate {
     /// The values of its inputs, which are the defaults.
     #[serde(default)]
     pub inputs: BTreeMap<String, String>,
+    /// The environment the pipeline names, if it names one.
+    #[serde(default)]
+    pub environment: Option<String>,
 }
 
 impl Action for IngestRefUpdate {
@@ -1112,6 +1155,12 @@ impl Actor for CiLedger {
         add_column(ctx.sql(), "ci_attempts", "refused_since_ms", "INTEGER").await?;
         add_column(ctx.sql(), "ci_runs", "origin", "TEXT").await?;
         add_column(ctx.sql(), "ci_runs", "inputs", "TEXT").await?;
+        // 1 for a run that was compared with a tested commit, or with nothing.
+        add_column(ctx.sql(), "ci_runs", "tests", "INTEGER NOT NULL DEFAULT 0").await?;
+        for column in ["base_run_id", "selection"] {
+            add_column(ctx.sql(), "ci_runs", column, "TEXT").await?;
+        }
+        add_column(ctx.sql(), "ci_attempts", "asked_until_ms", "INTEGER").await?;
         for column in ["environment", "extra_hosts", "requested_by"] {
             add_column(ctx.sql(), "ci_attempts", column, "TEXT").await?;
         }
@@ -1188,6 +1237,8 @@ struct ActiveAttemptRow {
     origin: Option<RunOrigin>,
     /// The values of the run's inputs.
     inputs: BTreeMap<String, String>,
+    /// While extensions are asked whether it has anything to do: until when it waits for them.
+    asked_until_ms: Option<i64>,
 }
 
 impl ActiveAttemptRow {
@@ -1328,7 +1379,7 @@ impl CiLedger {
                         base_sha, no_base_reason, project_name, project_root, pipeline_name,
                         policy_revision, runner_image, cuenv_pin, trust_tier, deadline_secs,
                         state, latest_attempt, created_at_ms, updated_at_ms, requested_by,
-                        origin, inputs
+                        origin, inputs, base_run_id, selection
                  FROM ci_runs WHERE run_id = ?",
                 Some(vec![param_text(run_id)]),
             )
@@ -1411,7 +1462,7 @@ impl CiLedger {
                         r.project_name, r.project_root, r.pipeline_name,
                         r.runner_image, r.cuenv_pin, r.trust_tier, r.deadline_secs,
                         a.failure_reason, a.runner_result, a.events_seq, a.runner_log_read_at_ms,
-                        a.extra_hosts, a.requested_by, r.origin, r.inputs
+                        a.extra_hosts, a.requested_by, r.origin, r.inputs, a.asked_until_ms
                  FROM ci_attempts a
                  JOIN ci_runs r ON r.run_id = a.run_id
                  WHERE a.state = ?
@@ -1454,6 +1505,7 @@ impl CiLedger {
                 requested_by: optional_text(row, 24)?,
                 origin: optional_text(row, 25)?.and_then(|stored| RunOrigin::parse(&stored)),
                 inputs: stored_inputs(optional_text(row, 26)?)?,
+                asked_until_ms: optional_integer(row, 27)?,
             });
         }
         Ok(out)
@@ -1702,16 +1754,83 @@ impl CiLedger {
         Ok(reply)
     }
 
-    async fn ingest_push_run(
-        &self,
-        ctx: &Ctx<Self>,
-        input: IngestRefUpdate,
-    ) -> Result<(Option<CiRunDetail>, bool)> {
+    /// The newest commit of main that counts as tested by the pipeline, and the run that tested it.
+    /// For main itself, one from before this push.
+    async fn tested_commit(
+        tx: &SqliteTransaction,
+        input: &IngestRefUpdate,
+    ) -> Result<Option<(String, Option<Baseline>)>> {
+        let before = if input.ref_name == CONFIG_BRANCH {
+            input.host_seq
+        } else {
+            i64::MAX
+        };
+        // `passed_no_work` ran nothing, so it says nothing about its commit.
+        let found = tx
+            .execute(
+                "SELECT head_sha, run_id, updated_at_ms FROM ci_runs
+                 WHERE ref_name = ? AND project_name = ? AND pipeline_name = ?
+                   AND trigger_kind = 'push' AND host_seq < ? AND state = 'passed' AND tests = 1
+                 ORDER BY host_seq DESC LIMIT 1",
+                Some(vec![
+                    param_text(CONFIG_BRANCH),
+                    param_text(input.project_name.as_str()),
+                    param_text(input.pipeline_name.as_str()),
+                    param_integer(before),
+                ]),
+            )
+            .await?;
+        let Some(row) = found.rows.first() else {
+            return Ok(None);
+        };
+        let sha = text(row, 0)?;
+        let baseline = Baseline {
+            sha: sha.clone(),
+            run_id: text(row, 1)?,
+            tested_at_ms: integer(row, 2)?,
+        };
+        Ok(Some((sha, Some(baseline))))
+    }
+
+    /// What a push is compared with in a pipeline that names an environment. A branch is compared
+    /// with main, main and tags with their last commit that passed. A push to main is compared
+    /// anew once it may start, see [`Self::deployed_base`].
+    async fn earlier_commit(
+        tx: &SqliteTransaction,
+        input: &IngestRefUpdate,
+    ) -> Result<Option<String>> {
+        let found = if is_topic(&input.ref_name) {
+            tx.execute(
+                "SELECT head_sha FROM ci_checks WHERE ref_name = ?
+                 ORDER BY head_seq DESC LIMIT 1",
+                Some(vec![param_text(CONFIG_BRANCH)]),
+            )
+            .await?
+        } else {
+            tx.execute(
+                "SELECT head_sha FROM ci_runs
+                 WHERE ref_name = ? AND project_name = ? AND pipeline_name = ?
+                   AND trigger_kind = 'push' AND host_seq < ?
+                   AND state IN ('passed', 'passed_no_work')
+                 ORDER BY host_seq DESC LIMIT 1",
+                Some(vec![
+                    param_text(input.ref_name.as_str()),
+                    param_text(input.project_name.as_str()),
+                    param_text(input.pipeline_name.as_str()),
+                    param_integer(input.host_seq),
+                ]),
+            )
+            .await?
+        };
+        found.rows.first().map(|row| text(row, 0)).transpose()
+    }
+
+    async fn ingest_push_run(&self, ctx: &Ctx<Self>, input: IngestRefUpdate) -> Result<Ingested> {
         let Some(head_sha) = normalize_sha(&input.new_sha) else {
-            return Ok((None, false));
+            return Ok(Ingested::default());
         };
         if is_zero_sha(&head_sha) {
-            return Ok((None, false));
+            return Ok(Ingested::default());
         }
 
         let dedupe_key = format!(
@@ -1724,7 +1843,7 @@ impl CiLedger {
         let cuenv_pin = self.defaults.cuenv_pin.clone();
         let deadline_secs = self.defaults.deadline_secs;
 
-        let (detail, created_new) =
+        let ingested =
             crate::sql::run_tx(ctx.sql(), "ingest_push_run", move |tx| async move {
                 // Idempotency check via dedupe_key.
                     let existing = tx
@@ -1735,39 +1854,30 @@ impl CiLedger {
                         .await?;
                     if let Some(row) = existing.rows.first() {
                         let existing_id = text(row, 0)?;
-                        return Ok((Self::load_run_detail_tx(&tx, &existing_id).await?, false));
+                        return Ok(Ingested {
+                            detail: Self::load_run_detail_tx(&tx, &existing_id).await?,
+                            ..Ingested::default()
+                        });
                     }
 
                     // A push is never compared with the one before it, whose run may have failed
                     // or been replaced in the queue: "nothing to do" would then hide work that
-                    // never passed. A branch is compared with main, so its checks cover all of
-                    // it; where main has moved on, that also holds main's changes, which can only
-                    // run more. Main and tags are compared with their last commit that passed.
-                    let base = if is_topic(&input.ref_name) {
-                        tx.execute(
-                            "SELECT head_sha FROM ci_checks WHERE ref_name = ?
-                             ORDER BY head_seq DESC LIMIT 1",
-                            Some(vec![param_text(CONFIG_BRANCH)]),
-                        )
-                        .await?
+                    // never passed. Nor with the newest commit of main, which may be broken: only
+                    // with one that a machine tested.
+                    let tests = input.environment.is_none();
+                    let base = if tests {
+                        Self::tested_commit(&tx, &input).await?
                     } else {
-                        tx.execute(
-                            "SELECT head_sha FROM ci_runs
-                             WHERE ref_name = ? AND project_name = ? AND pipeline_name = ?
-                               AND trigger_kind = 'push' AND host_seq < ?
-                               AND state IN ('passed', 'passed_no_work')
-                             ORDER BY host_seq DESC LIMIT 1",
-                            Some(vec![
-                                param_text(input.ref_name.as_str()),
-                                param_text(input.project_name.as_str()),
-                                param_text(input.pipeline_name.as_str()),
-                                param_integer(input.host_seq),
-                            ]),
-                        )
-                        .await?
+                        Self::earlier_commit(&tx, &input)
+                            .await?
+                            .map(|sha| (sha, None))
                     };
-                    let comparison = match base.rows.first() {
-                        Some(row) => ComparisonBase::Commit(text(row, 0)?),
+                    let (base_sha, base_run) = base.unzip();
+                    let base_run = base_run.flatten();
+                    let base_run_id = base_run.as_ref().map(|run| run.run_id.clone());
+                    let comparison = match base_sha {
+                        Some(sha) => ComparisonBase::Commit(sha),
+                        None if tests => ComparisonBase::Full("never_tested".into()),
                         None if is_zero_sha(&input.old_sha) => ComparisonBase::Full("new_ref".into()),
                         None => ComparisonBase::Full("never_passed".into()),
                     };
@@ -1845,7 +1955,11 @@ impl CiLedger {
                         )
                         .await?;
                         Self::append_run_snapshot(&tx, &source, &run_id).await?;
-                        return Ok((Self::load_run_detail_tx(&tx, &run_id).await?, true));
+                        return Ok(Ingested {
+                            detail: Self::load_run_detail_tx(&tx, &run_id).await?,
+                            created: true,
+                            asked: None,
+                        });
                     }
 
                     // Mark older queued runs/attempts for the same check key as superseded, but for
@@ -1897,6 +2011,24 @@ impl CiLedger {
                     let attempt_id =
                         format!("att_{}", ulid::Ulid::new().to_string().to_lowercase());
                     let lease_token = generate_lease_token()?;
+                    let asked = asks_what_to_do(&input, trust_tier).then(|| Asked {
+                        run: SelectableRun {
+                            run: GatedRun {
+                                run_id: run_id.clone(),
+                                attempt_id: attempt_id.clone(),
+                                project: input.project_name.clone(),
+                                pipeline: input.pipeline_name.clone(),
+                                ref_name: input.ref_name.clone(),
+                                sha: head_sha.clone(),
+                            },
+                            baseline: base_run,
+                            cuenv_pin: cuenv_pin.clone(),
+                            runner_image: runner_image.clone(),
+                            policy_revision: DEFAULT_POLICY_REVISION.to_owned(),
+                        },
+                        until_ms: now + SELECT_MS + SELECT_STORE_MS,
+                    });
+                    let asked_until_ms = asked.as_ref().map(|asked| asked.until_ms);
 
                     tx.execute(
                         "INSERT INTO ci_runs (
@@ -1904,8 +2036,8 @@ impl CiLedger {
                             head_sha, base_sha, no_base_reason, project_name, project_root,
                             pipeline_name, policy_revision, runner_image, cuenv_pin,
                             trust_tier, deadline_secs, state, latest_attempt,
-                            created_at_ms, updated_at_ms, requested_by, inputs
-                         ) VALUES (?, ?, ?, 'push', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 1, ?, ?, NULL, ?)",
+                            created_at_ms, updated_at_ms, requested_by, inputs, tests, base_run_id
+                         ) VALUES (?, ?, ?, 'push', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 1, ?, ?, NULL, ?, ?, ?)",
                         Some(vec![
                             param_text(run_id.as_str()),
                             param_text(repo_id.as_str()),
@@ -1926,6 +2058,8 @@ impl CiLedger {
                             param_integer(now),
                             param_integer(now),
                             param_optional_text(inputs_to_store(&input.inputs)),
+                            param_integer(i64::from(tests)),
+                            param_optional_text(base_run_id),
                         ]),
                     )
                     .await?;
@@ -1933,8 +2067,9 @@ impl CiLedger {
                     tx.execute(
                         "INSERT INTO ci_attempts (
                             attempt_id, run_id, repo_id, attempt_number, state,
-                            lease_token, lease_expires_at_ms, created_at_ms, updated_at_ms
-                         ) VALUES (?, ?, ?, 1, 'queued', ?, 0, ?, ?)",
+                            lease_token, lease_expires_at_ms, created_at_ms, updated_at_ms,
+                            asked_until_ms
+                         ) VALUES (?, ?, ?, 1, 'queued', ?, 0, ?, ?, ?)",
                         Some(vec![
                             param_text(attempt_id.as_str()),
                             param_text(run_id.as_str()),
@@ -1942,6 +2077,8 @@ impl CiLedger {
                             param_text(lease_token.as_str()),
                             param_integer(now),
                             param_integer(now),
+                            asked_until_ms
+                                .map_or(rivetkit::BindParam::Null, param_integer),
                         ]),
                     )
                     .await?;
@@ -2019,14 +2156,18 @@ impl CiLedger {
                         Self::append_run_snapshot(&tx, &source, older).await?;
                     }
                 Self::append_run_snapshot(&tx, &source, &run_id).await?;
-                Ok((Self::load_run_detail_tx(&tx, &run_id).await?, true))
+                Ok(Ingested {
+                    detail: Self::load_run_detail_tx(&tx, &run_id).await?,
+                    created: true,
+                    asked,
+                })
             })
             .await?;
 
-        if created_new {
+        if ingested.created {
             self.outbox.flush_later(ctx, SubscriberSource::Forge);
         }
-        Ok((detail, created_new))
+        Ok(ingested)
     }
 
     /// Cancels a run's queued attempt, and marks one that is in flight for its backend to stop.
@@ -2236,7 +2377,7 @@ impl CiLedger {
         }
     }
 
-    async fn reconcile_repo_events(&self, ctx: &Ctx<Self>) -> Result<(u32, u32)> {
+    async fn reconcile_repo_events(self: &Arc<Self>, ctx: &Ctx<Self>) -> Result<(u32, u32)> {
         let Ok(client) = ctx.client() else {
             return Ok((0, 0));
         };
@@ -2367,15 +2508,16 @@ impl CiLedger {
     /// Queues a run of each pipeline that a push triggers, and says how many are new. One that
     /// has a run for this push already gets no other.
     async fn start_pipelines(
-        &self,
+        self: &Arc<Self>,
         ctx: &Ctx<Self>,
         pushed: PushedRef<'_>,
         projects: &[(String, String, Pipelines)],
     ) -> Result<u32> {
         let mut started = 0;
+        let mut asked = Vec::new();
         for (project_name, project_root, pipelines) in projects {
             for pipeline_name in pipelines.on(pushed.ref_name) {
-                let (_, created) = self
+                let ingested = self
                     .ingest_push_run(
                         ctx,
                         IngestRefUpdate {
@@ -2387,22 +2529,136 @@ impl CiLedger {
                             project_root: project_root.clone(),
                             pipeline_name: pipeline_name.clone(),
                             inputs: pipelines.defaults(pipeline_name),
+                            environment: pipelines.environments.get(pipeline_name).cloned(),
                         },
                     )
                     .await?;
-                if created {
-                    started += 1;
-                }
+                started += u32::from(ingested.created);
+                asked.extend(ingested.asked);
             }
         }
+        if !asked.is_empty() {
+            self.ask_what_to_do(ctx, asked);
+        }
         Ok(started)
+    }
+
+    /// Asks extensions, in the background, which of a push's runs have anything to do. A run waits
+    /// for that until its `until_ms` and joins the queue then, also when the forge restarted.
+    fn ask_what_to_do(self: &Arc<Self>, ctx: &Ctx<Self>, asked: Vec<Asked>) {
+        let ledger = Arc::clone(self);
+        let ctx = ctx.clone();
+        ctx.clone().wait_until(async move {
+            // `wait_until` alone lets an idle actor sleep in the middle of it.
+            if let Err(error) = ctx.keep_awake(ledger.settle(&ctx, asked)).await {
+                tracing::warn!(repo_id = %ledger.repo_id, %error,
+                    "could not keep what a push's runs have to do; they join the queue");
+            }
+            ledger.reconcile_soon(&ctx, now_ms()).await;
+        });
+    }
+
+    /// Asks about the runs of one push, and passes those that need no machine.
+    async fn settle(&self, ctx: &Ctx<Self>, asked: Vec<Asked>) -> Result<()> {
+        // The first run waits least.
+        let until = asked.iter().map(|asked| asked.until_ms).min();
+        let left = (until.unwrap_or(0) - SELECT_STORE_MS - now_ms()).max(0);
+        let select = RunSelect {
+            runs: asked.into_iter().map(|asked| asked.run).collect(),
+        };
+        let client = ctx.client()?;
+        let repo = GatedRepo {
+            id: &self.repo_id,
+            pool: self.pool(ctx),
+        };
+        let limit = std::time::Duration::from_millis(u64::try_from(left)?);
+        let mut answers = ask_select_gates(&client, &repo, &select, limit).await;
+        for run in select.runs {
+            let selection = answers.remove(&run.run.run_id).unwrap_or_default();
+            self.keep_selection(ctx, &run, selection).await?;
+        }
+        Ok(())
+    }
+
+    /// Keeps what extensions said about a run with it. Then it passes, if it has nothing to do, or
+    /// joins the queue. Once the run has stopped waiting, or something replaced it, their answer
+    /// changes nothing.
+    async fn keep_selection(
+        &self,
+        ctx: &Ctx<Self>,
+        asked: &SelectableRun,
+        selection: Selection,
+    ) -> Result<()> {
+        let nothing_to_do = selection.nothing_to_do().map(str::to_owned);
+        let (run_id, attempt_id) = (asked.run.run_id.clone(), asked.run.attempt_id.clone());
+        let source = self.source();
+        let stored = (!selection.answers.is_empty())
+            .then(|| serde_json::to_string(&selection))
+            .transpose()?;
+        let passes = nothing_to_do.is_some();
+        let waited = crate::sql::run_tx(ctx.sql(), "keep_selection", move |tx| async move {
+            let now = now_ms();
+            // What passes keeps waiting until its outcome is stored, so it can't start before.
+            let waits = tx
+                .execute(
+                    "UPDATE ci_attempts SET asked_until_ms = CASE WHEN ? THEN asked_until_ms END
+                     WHERE attempt_id = ? AND state = 'queued' AND asked_until_ms > ?",
+                    Some(vec![
+                        param_integer(i64::from(passes)),
+                        param_text(attempt_id.as_str()),
+                        param_integer(now),
+                    ]),
+                )
+                .await?;
+            if waits.changes != 1 {
+                return Ok(false);
+            }
+            if stored.is_some() {
+                tx.execute(
+                    "UPDATE ci_runs SET selection = ?, updated_at_ms = ? WHERE run_id = ?",
+                    Some(vec![
+                        param_optional_text(stored),
+                        param_integer(now),
+                        param_text(run_id.as_str()),
+                    ]),
+                )
+                .await?;
+                Self::append_run_snapshot(&tx, &source, &run_id).await?;
+            }
+            Ok(true)
+        })
+        .await?;
+        if !waited {
+            return Ok(());
+        }
+        self.outbox.flush_later(ctx, SubscriberSource::Forge);
+        let Some(message) = nothing_to_do else {
+            return Ok(());
+        };
+        let queued = self.load_attempts_by_state(ctx, "queued").await?;
+        let attempt = queued
+            .iter()
+            .find(|attempt| attempt.attempt_id == asked.run.attempt_id);
+        if let Some(attempt) = attempt {
+            self.commit_attempt_outcome(
+                ctx,
+                attempt,
+                AttemptOutcome::Unneeded { summary: message },
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Starts what the default branch's newest commit triggers in `projects`, once they have been
     /// read anew. The push itself was read before that, with the projects of the commit before it,
     /// so a pipeline that it adds, or lets run on the default branch, has no run yet.
     async fn start_found_pipelines(
-        &self,
+        self: &Arc<Self>,
         ctx: &Ctx<Self>,
         projects: &[(String, String, Pipelines)],
     ) -> Result<u32> {
@@ -2467,7 +2723,7 @@ impl CiLedger {
             reason,
         } in skipped
         {
-            let (run, _) = self
+            let ingested = self
                 .ingest_push_run(
                     ctx,
                     IngestRefUpdate {
@@ -2479,10 +2735,11 @@ impl CiLedger {
                         project_root: root,
                         pipeline_name: pipeline,
                         inputs: BTreeMap::new(),
+                        environment: None,
                     },
                 )
                 .await?;
-            let Some(run) = run.map(|detail| detail.run) else {
+            let Some(run) = ingested.detail.map(|detail| detail.run) else {
                 continue;
             };
             // Also one that an interrupted attempt at this left queued.
@@ -2848,7 +3105,9 @@ impl CiLedger {
             return Ok(dispatched);
         };
         let control = ci_control_handle(&client)?;
-        let attempts = self.load_attempts_by_state(ctx, "queued").await?;
+        let mut attempts = self.load_attempts_by_state(ctx, "queued").await?;
+        let now = now_ms();
+        attempts.retain(|attempt| attempt.asked_until_ms.is_none_or(|until| until <= now));
         if attempts.is_empty() || self.is_held(ctx).await? {
             return Ok(dispatched);
         }
@@ -3729,7 +3988,7 @@ impl CiLedger {
     }
 
     async fn run_reconcile(
-        &self,
+        self: &Arc<Self>,
         ctx: &Ctx<Self>,
         sync_repo_events: bool,
     ) -> Result<ReconcileSummary> {
@@ -3971,8 +4230,11 @@ impl Handler<IngestRefUpdate> for CiLedger {
     ) -> Result<Option<CiRunDetail>> {
         let caller = CallerSpan::of(&ctx);
         trace_actor_rpc(caller, "ci_ledger", IngestRefUpdate::NAME, async move {
-            let (detail, _) = self.ingest_push_run(&ctx, action).await?;
-            Ok(detail)
+            let ingested = self.ingest_push_run(&ctx, action).await?;
+            if let Some(asked) = ingested.asked {
+                self.ask_what_to_do(&ctx, vec![asked]);
+            }
+            Ok(ingested.detail)
         })
         .await
     }
@@ -4192,7 +4454,7 @@ impl Handler<ListCiRuns> for CiLedger {
                             base_sha, no_base_reason, project_name, project_root, pipeline_name,
                             policy_revision, runner_image, cuenv_pin, trust_tier, deadline_secs,
                             state, latest_attempt, created_at_ms, updated_at_ms, requested_by,
-                            origin, inputs
+                            origin, inputs, base_run_id, selection
                      FROM ci_runs
                      WHERE (? IS NULL OR ref_name = ?)
                        AND (? IS NULL OR project_name = ?)
@@ -4817,6 +5079,10 @@ fn row_to_run_summary(row: &[rivetkit::ColumnValue]) -> Result<CiRunSummary> {
         requested_by: optional_text(row, 21)?,
         origin: optional_text(row, 22)?.and_then(|stored| RunOrigin::parse(&stored)),
         inputs: stored_inputs(optional_text(row, 23)?)?,
+        base_run_id: optional_text(row, 24)?,
+        selection: optional_text(row, 25)?
+            .map(|stored| serde_json::from_str(&stored))
+            .transpose()?,
     })
 }
 

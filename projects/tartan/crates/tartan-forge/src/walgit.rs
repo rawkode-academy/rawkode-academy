@@ -436,14 +436,14 @@ impl GitObjectReader for WalgitClient {
         &self,
         owner: &str,
         name: &str,
-        base: &str,
-        head: &str,
+        (base, head): (&str, &str),
+        against: tartan_extensions::Against,
     ) -> Result<crate::ChangedPaths> {
         let cache = self.cache()?;
         let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
         let (token, base, head) = (self.token.clone(), base.to_owned(), head.to_owned());
         tartan_telemetry::spawn_blocking_instrumented(move || {
-            cache.compare(&key, &url, token.as_deref(), &base, &head)
+            cache.compare(&key, &url, token.as_deref(), (&base, &head), against)
         })
         .await?
     }

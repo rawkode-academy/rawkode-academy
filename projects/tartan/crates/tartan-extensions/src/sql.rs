@@ -94,6 +94,15 @@ pub trait BuildAccess: Send + Sync {
     fn start_refusal(&self, project: &str) -> Option<String>;
 }
 
+/// What a comparison of two commits starts from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Against {
+    /// The newest commit both histories hold.
+    Shared,
+    /// The first commit itself.
+    Base,
+}
+
 /// Reads and moves the installation repository's refs for the `git` import.
 #[async_trait]
 pub trait GitAccess: Send + Sync {
@@ -111,12 +120,13 @@ pub trait GitAccess: Send + Sync {
     /// The commits `query.until` has and `query.since` lacks, newest first.
     async fn commits(&self, query: &crate::GitCommitQuery) -> Result<crate::GitCommitList>;
 
-    /// The paths `commit` changes against the newest commit it shares with `base`, or `None`
-    /// when the repository lacks one of them.
+    /// The paths `commit` changes against `base`, compared the way `against` says, or `None` when
+    /// the repository lacks one of them.
     async fn changed_paths(
         &self,
         base: &str,
         commit: &str,
+        against: Against,
     ) -> Result<Option<crate::GitChangedPaths>>;
 
     /// Why this call may not move a branch, or `None` when it may.

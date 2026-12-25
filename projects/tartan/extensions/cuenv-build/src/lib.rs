@@ -10,13 +10,16 @@ mod form;
 mod pipelines;
 mod run;
 mod stream;
+mod unaffected;
+mod unaffected_view;
 
 use serde::Deserialize;
 use tartan_ext::serde_json::{self, Value, json};
 use tartan_ext::sql::{self, params};
 use tartan_ext::ui::{self, QueryColumn, Tone};
 use tartan_ext::{
-    Error, Event, Extension, Json, SlotContext, context, export, may, parse_json, route_param,
+    Error, Event, Extension, GateDecision, Json, SlotContext, context, export, may, parse_json,
+    route_param,
 };
 
 use run::{Outcome, Run, status};
@@ -73,7 +76,7 @@ fn on_run_updated(event: &Event) -> Result<(), Error> {
             serde_json::to_string(&snapshot).map_err(|e| Error::internal(e.to_string()))?
         ],
     )?;
-    Ok(())
+    unaffected::on_run(&snapshot)
 }
 
 #[derive(Deserialize, Default)]
@@ -301,8 +304,11 @@ fn builds_doc(ctx: &SlotContext, props: &Value) -> Result<Value, Error> {
         Some(("before", "nextBefore")),
     );
     list["empty"] = json!("No builds with this outcome.");
-    let pipelines = ui::row(vec![ui::link("Pipelines", "pipelines")]);
-    Ok(ui::stack(vec![pipelines, bar, list]))
+    let mut links = vec![ui::link("Pipelines", "pipelines")];
+    if !unaffected::named().is_empty() {
+        links.push(ui::link("Runs with nothing to do", unaffected_view::ROUTE));
+    }
+    Ok(ui::stack(vec![ui::row(links), bar, list]))
 }
 
 /// One build: what ran, its attempts as a timeline with why each failed, and what cuenv
@@ -376,6 +382,7 @@ fn build_doc(ctx: &SlotContext, run_id: &str) -> Result<Value, Error> {
     } else {
         nodes.push(ui::timeline(snapshot.moments()));
     }
+    nodes.extend(unaffected_view::of_run(ctx, &snapshot));
     if let Some(stream) = stream::newest(run_id)? {
         nodes.extend(tasks_nodes(run_id, &stream, state.active));
     }
@@ -617,22 +624,33 @@ fn change_doc(ctx: &SlotContext) -> Result<Value, Error> {
         return Ok(ui::text_toned("No builds of this commit.", Tone::Muted));
     }
     let base = context::base_path(ctx, true).map(|b| format!("{b}/x/{}", ID));
-    let rows = builds
-        .iter()
-        .map(|b| {
-            let title = b["title"].as_str().unwrap_or_default();
-            let state = status(b["state"].as_str().unwrap_or_default());
-            let run_id = b["run_id"].as_str().unwrap_or_default();
+    let link = |build: &Value| {
+        let title = build["title"].as_str().unwrap_or_default();
+        let run_id = build["run_id"].as_str().unwrap_or_default();
+        match &base {
+            Some(base) => ui::link(title, format!("{base}/{run_id}")),
+            None => ui::text(title),
+        }
+    };
+    let (skipped, ran): (Vec<&Value>, Vec<&Value>) =
+        builds.iter().partition(|build| build["skipped"] == true);
+    let mut rows: Vec<Value> = ran
+        .into_iter()
+        .map(|build| {
+            let state = status(build["state"].as_str().unwrap_or_default());
             ui::row(vec![
                 ui::badge(state.label, state.tone),
-                match &base {
-                    Some(base) => ui::link(title, format!("{base}/{run_id}")),
-                    None => ui::text(title),
-                },
-                ui::text_toned(b["detail"].as_str().unwrap_or_default(), Tone::Muted),
+                link(build),
+                ui::text_toned(build["detail"].as_str().unwrap_or_default(), Tone::Muted),
             ])
         })
         .collect();
+    // They say the same, so they share a line.
+    if !skipped.is_empty() {
+        let mut line = vec![ui::badge("Nothing to run", Tone::Success)];
+        line.extend(skipped.into_iter().map(link));
+        rows.push(ui::row(line));
+    }
     Ok(ui::stack(rows))
 }
 
@@ -683,7 +701,9 @@ impl Extension for CuenvBuild {
             "ci.attempt.events" if event.source.starts_with(LEDGER) => {
                 // First, because nothing can be written once the database is full.
                 stream::trim()?;
-                stream::apply(&decode(parse_json(&event.data)?)?)
+                let batch = decode(parse_json(&event.data)?)?;
+                stream::apply(&batch)?;
+                unaffected::keep_manifest(&batch)
             }
             "build.started" => pipelines::on_started(&event),
             "projects.indexed" => pipelines::read_schedules(),
@@ -695,6 +715,13 @@ impl Extension for CuenvBuild {
         match key.as_str() {
             pipelines::TIMER => pipelines::on_timer(),
             _ => Ok(()),
+        }
+    }
+
+    fn gate(point: String, input: Json, _ctx: SlotContext) -> Result<GateDecision, Error> {
+        match point.as_str() {
+            unaffected::GATE => unaffected::answer(&input),
+            _ => Err(Error::not_found(format!("gate {point}"))),
         }
     }
 
@@ -744,6 +771,7 @@ impl Extension for CuenvBuild {
             }
             "tasks" => tasks_tool(&input, project.as_deref())?,
             "pipelines" => pipelines::list()?,
+            "unaffected" => json!({ "pipelines": unaffected::watched()? }),
             "start" => {
                 let (project, pipeline) = pipelines::start_for(&ctx, &input)?;
                 json!({ "project": project, "pipeline": pipeline, "started": true })
@@ -780,6 +808,7 @@ impl Extension for CuenvBuild {
                 }
                 _ => pipelines::page(&ctx)?,
             },
+            "unaffected" => unaffected_view::page(&ctx)?,
             other => return Err(Error::not_found(format!("renderer {other}"))),
         };
         Ok(ui::doc_refreshing(

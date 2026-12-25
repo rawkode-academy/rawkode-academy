@@ -11,7 +11,7 @@ package cuenv_build
 // An installation of Cuenv Build on a repository or a project.
 #Extension: {
 	id:       "cuenv-build.tartan.rawkode.academy"
-	version:  "0.9.0"
+	version:  "0.10.0"
 	settings: #Settings
 }
 
@@ -21,4 +21,15 @@ package cuenv_build
 	// Issues beside it keeps one issue per failing pipeline. False unless set. Set it on the
 	// repository or on the project, not on both: each would report the same run.
 	scheduleIssues?: bool
+
+	// The pipelines, by project and name, whose runs may have nothing to do because a push changes
+	// nothing they read. Set it on the repository.
+	//
+	//	"watch"  Every run still gets its machine. A page compares what Cuenv Build would have
+	//	         said with what cuenv then ran.
+	//	"skip"   Such a run passes without a machine. One in ten still gets one, to check, and
+	//	         after one wrong answer all of them do until this setting changes.
+	//
+	// Pipelines that name an environment are never asked about.
+	unaffected?: [project=string]: [pipeline=string]: "watch" | "skip"
 }

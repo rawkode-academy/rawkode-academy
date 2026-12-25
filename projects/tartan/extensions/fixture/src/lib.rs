@@ -5,6 +5,9 @@
 //! - the `seen` tool returns what it has recorded, oldest first.
 //! - the `call` tool calls `{extension, repo, tool, args}` through the host, as its manifest's
 //!   `permissions.calls` allows, and returns `{result}` or the host's error.
+//! - the `ci.select` gate, which only tests list in the manifest, answers for each run as its
+//!   branch is named: `nothing`, `machine`, `watch` (evidence and no answer), `fail` and `slow`
+//!   (`nothing`, but later than the forge waits). It says nothing about any other branch.
 //! - UI with no web change (spec: extension-contributions): the page `home` (route `:tab?`,
 //!   opened by the `repo.tab` contribution `fixture`, badge `seen`), the `entity.panel:issue`
 //!   contribution `issue-panel`, the admin-only `settings.repo` contribution `settings`, and the
@@ -26,7 +29,7 @@ use serde_json::{Value, json};
 
 use crate::bindings::tartan::ext::sql::{self, Value as SqlValue};
 use crate::bindings::tartan::ext::types::Verdict;
-use crate::bindings::tartan::ext::{calls, effects};
+use crate::bindings::tartan::ext::{calls, effects, host};
 
 struct Fixture;
 
@@ -68,11 +71,15 @@ impl Guest for Fixture {
         Ok(())
     }
 
-    fn gate(_point: String, _input: String, _ctx: SlotContext) -> Result<GateDecision, Error> {
+    fn gate(point: String, input: String, _ctx: SlotContext) -> Result<GateDecision, Error> {
+        let annotations = match point.as_str() {
+            "ci.select" => json!({ "runs": select(&input)? }),
+            _ => json!([]),
+        };
         Ok(GateDecision {
             verdict: Verdict::Allow,
             message: String::new(),
-            annotations: "[]".to_owned(),
+            annotations: annotations.to_string(),
             full_scan: false,
         })
     }
@@ -213,4 +220,32 @@ fn context_items(renderer: &str, ctx: &SlotContext, props: &Value) -> Vec<Value>
         item("rights", json!(ctx.rights.join(","))),
         item("props", json!(props.to_string())),
     ]
+}
+
+/// How long the forge waits for `ci.select`, and some more.
+const TOO_LONG_MS: u64 = 12_000;
+
+/// What the fixture says about the runs of a push, by their ids.
+fn select(input: &str) -> Result<Value, Error> {
+    let input: Value =
+        serde_json::from_str(input).map_err(|error| Error::Invalid(error.to_string()))?;
+    let mut said = serde_json::Map::new();
+    for run in input["runs"].as_array().into_iter().flatten() {
+        let branch = run["ref"].as_str().unwrap_or_default();
+        let answer = match branch.trim_start_matches("refs/heads/") {
+            "nothing" => json!("nothing_to_do"),
+            "machine" => json!("machine"),
+            "watch" => Value::Null,
+            "fail" => return Err(Error::Internal("refs/heads/fail always fails".to_owned())),
+            "slow" => {
+                let until = host::now_ms() + TOO_LONG_MS;
+                while host::now_ms() < until {}
+                json!("nothing_to_do")
+            }
+            _ => continue,
+        };
+        let need = json!({ "answer": answer, "message": "the fixture says so", "evidence": run });
+        said.insert(run["run_id"].as_str().unwrap_or_default().to_owned(), need);
+    }
+    Ok(Value::Object(said))
 }

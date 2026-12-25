@@ -4,6 +4,8 @@
 use std::path::Path;
 use std::process::Command;
 
+use tartan_extensions::Against;
+
 use super::*;
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -696,7 +698,13 @@ fn comparisons_start_from_what_both_commits_share() {
     let (_dir, cache) = cache();
     let changed = |base: &str, head: &str| {
         let found = cache
-            .compare("acme/mono", &source.url(), None, base, head)
+            .compare(
+                "acme/mono",
+                &source.url(),
+                None,
+                (base, head),
+                Against::Shared,
+            )
             .expect("a comparison");
         assert!(!found.truncated);
         found.paths
@@ -711,11 +719,138 @@ fn comparisons_start_from_what_both_commits_share() {
         ["others", "proposal", "renamed"],
         "all of an unrelated history"
     );
+    let differing = |base: &str, head: &str| {
+        let found = cache
+            .compare(
+                "acme/mono",
+                &source.url(),
+                None,
+                (base, head),
+                Against::Base,
+            )
+            .expect("a comparison");
+        assert!(!found.truncated);
+        found.paths
+    };
+    assert_eq!(differing(&main, &topic), ["others", "proposal"], "behind");
+    assert_eq!(differing(&topic, &root), ["proposal"], "taken back");
+    assert_eq!(differing(&merged, &renamed), ["renamed", "root"]);
+    assert_eq!(
+        differing(&main, &unrelated),
+        ["proposal", "renamed", "root"]
+    );
     // Over `file://` the remote's reason can be lost, as in
     // `an_object_no_longer_served_is_not_transient`, so only the failure is certain.
     cache
-        .compare("acme/mono", &source.url(), None, &main, &"1".repeat(40))
+        .compare(
+            "acme/mono",
+            &source.url(),
+            None,
+            (&main, &"1".repeat(40)),
+            Against::Shared,
+        )
         .expect_err("not there");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_direct_comparison_lists_modes_links_and_submodules_as_themselves() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let source = Source::new();
+    let work = source.path.join("work");
+    std::fs::create_dir_all(work.join("dir")).expect("mkdir");
+    let run = |args: &[&str]| {
+        git(
+            &source.path,
+            &[
+                &[
+                    "--work-tree",
+                    "work",
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@example.com",
+                ],
+                args,
+            ]
+            .concat(),
+        )
+    };
+    std::fs::write(work.join("dir/target"), "one").expect("write");
+    std::fs::write(work.join("script"), "one").expect("write");
+    symlink("dir", work.join("link")).expect("link");
+    let submodule = |id: &str| format!("160000,{},sub", id.repeat(40));
+    run(&["add", "-A"]);
+    run(&["update-index", "--add", "--cacheinfo", &submodule("1")]);
+    run(&["commit", "-qm", "before"]);
+    let before = run(&["rev-parse", "HEAD"]);
+    let mut mode = std::fs::metadata(work.join("script"))
+        .expect("mode")
+        .permissions();
+    mode.set_mode(0o755);
+    std::fs::set_permissions(work.join("script"), mode).expect("mode");
+    std::fs::remove_file(work.join("link")).expect("unlink");
+    symlink("elsewhere", work.join("link")).expect("link");
+    run(&["add", "script", "link"]);
+    run(&["update-index", "--cacheinfo", &submodule("2")]);
+    run(&["commit", "-qm", "after"]);
+    let after = run(&["rev-parse", "HEAD"]);
+
+    let (_dir, cache) = cache();
+    let found = cache
+        .compare(
+            "acme/mono",
+            &source.url(),
+            None,
+            (&before, &after),
+            Against::Base,
+        )
+        .expect("a comparison");
+    assert_eq!(found.paths, ["link", "script", "sub"]);
+    assert!(!found.truncated);
+}
+
+#[test]
+fn a_direct_comparison_stops_at_ten_thousand_files() {
+    let source = Source::new();
+    let work = source.path.join("work");
+    std::fs::create_dir_all(&work).expect("mkdir");
+    let commit = |name: &str| {
+        for args in [
+            &["--work-tree", "work", "add", "-A"][..],
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-qm",
+                name,
+            ],
+        ] {
+            git(&source.path, args);
+        }
+        git(&source.path, &["rev-parse", "HEAD"])
+    };
+    std::fs::write(work.join("README"), "one").expect("write");
+    let before = commit("before");
+    for n in 0..10_001 {
+        std::fs::write(work.join(format!("{n:05}")), "").expect("write");
+    }
+    let after = commit("after");
+    let (_dir, cache) = cache();
+    let found = cache
+        .compare(
+            "acme/mono",
+            &source.url(),
+            None,
+            (&before, &after),
+            Against::Base,
+        )
+        .expect("a comparison");
+    assert_eq!(found.paths.len(), 10_000);
+    assert!(found.truncated);
 }
 
 #[test]

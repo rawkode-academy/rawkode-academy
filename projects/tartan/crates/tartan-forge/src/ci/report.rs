@@ -97,6 +97,11 @@ pub enum AttemptOutcome {
         /// Human-readable summary.
         summary: String,
     },
+    /// No machine ran: nothing the run reads has changed since the commit it is compared with.
+    Unneeded {
+        /// Human-readable summary.
+        summary: String,
+    },
     /// Exit 0 whose report was missing, oversized, corrupt, unsupported, mismatched, or
     /// contradictory. Fails the check.
     ReportInvalid {
@@ -132,7 +137,7 @@ impl AttemptOutcome {
     pub fn state_str(&self) -> &'static str {
         match self {
             Self::Passed { .. } => "passed",
-            Self::PassedNoWork { .. } => "passed_no_work",
+            Self::PassedNoWork { .. } | Self::Unneeded { .. } => "passed_no_work",
             Self::ReportInvalid { .. } => "report_invalid",
             Self::Failed { .. } => "failed",
             Self::TimedOut { .. } => "timed_out",
@@ -146,6 +151,7 @@ impl AttemptOutcome {
         match self {
             Self::Passed { summary }
             | Self::PassedNoWork { summary }
+            | Self::Unneeded { summary }
             | Self::Failed { summary, .. } => summary,
             Self::ReportInvalid { reason }
             | Self::TimedOut { reason }
@@ -157,7 +163,7 @@ impl AttemptOutcome {
     /// Optional failure reason for non-passing outcomes.
     pub fn failure_reason(&self) -> Option<&str> {
         match self {
-            Self::Passed { .. } | Self::PassedNoWork { .. } => None,
+            Self::Passed { .. } | Self::PassedNoWork { .. } | Self::Unneeded { .. } => None,
             Self::ReportInvalid { reason }
             | Self::TimedOut { reason }
             | Self::Cancelled { reason }

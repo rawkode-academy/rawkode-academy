@@ -156,6 +156,13 @@ pub trait Extension {
 	/// already started there in `in_flight`. An allowed run may reach more
 	/// hosts ([`gate::Decision::hosts`]), `advise` makes it wait and the forge
 	/// ask again, and a veto cancels it. Its message is shown on the run.
+	///
+	/// `ci.select` asks which of a push's runs have anything to do, before they
+	/// join the queue: `input` is `{runs: [{run_id, attempt_id, project,
+	/// pipeline, ref, sha, baseline, cuenv_pin, runner_image,
+	/// policy_revision}]}`, with `baseline` `{sha, run_id, tested_at_ms}` or
+	/// null. Always `allow`, with what it says about each run in
+	/// [`gate::Decision::runs`]. All extensions together have 10 seconds.
 	fn gate(point: String, _input: Json, _ctx: SlotContext) -> Result<GateDecision, Error> {
 		Err(Error::not_found(format!("gate {point}")))
 	}

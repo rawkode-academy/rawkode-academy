@@ -573,6 +573,7 @@ impl Actor for Extension {
         RunBranchUpdates,
         crate::ref_gates::GateRefs,
         crate::run_gates::GateRun,
+        crate::run_gates::GateSelect,
         ReadEvents,
         ReadRecentEvents,
         crate::ReadWebhookEvents,

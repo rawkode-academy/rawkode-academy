@@ -27,8 +27,12 @@ on:
     - projects/tartan/lexicons/**
     - projects/tartan/rust-toolchain.toml
     - projects/tartan/rust-toolchain.toml/**
+    - projects/tartan/rustfmt.toml
+    - projects/tartan/rustfmt.toml/**
     - projects/tartan/scripts/**
     - projects/tartan/sdk/**
+    - projects/tartan/sdk/tartan-ui.schema.json
+    - projects/tartan/sdk/tartan-ui.schema.json/**
     - projects/tartan/web/**
     - projects/tartan/wit/**
   pull_request:
@@ -55,8 +59,12 @@ on:
     - projects/tartan/lexicons/**
     - projects/tartan/rust-toolchain.toml
     - projects/tartan/rust-toolchain.toml/**
+    - projects/tartan/rustfmt.toml
+    - projects/tartan/rustfmt.toml/**
     - projects/tartan/scripts/**
     - projects/tartan/sdk/**
+    - projects/tartan/sdk/tartan-ui.schema.json
+    - projects/tartan/sdk/tartan-ui.schema.json/**
     - projects/tartan/web/**
     - projects/tartan/wit/**
   workflow_dispatch: {}

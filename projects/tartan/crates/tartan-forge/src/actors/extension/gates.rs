@@ -3,7 +3,8 @@
 use super::*;
 use crate::actors::{CallerSpan, trace_actor_rpc};
 use crate::ref_gates::{GateRefs, GateReply};
-use crate::run_gates::{GateRun, RunGateReply};
+use crate::run_gates::{GateRun, GateSelect, RunGateReply, RunNeed};
+use std::collections::BTreeMap;
 use tartan_extensions::{GatePoint, Verdict};
 
 impl Handler<GateRefs> for Extension {
@@ -93,6 +94,74 @@ impl Handler<GateRun> for Extension {
     }
 }
 
+impl Handler<GateSelect> for Extension {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: GateSelect,
+    ) -> Result<BTreeMap<String, RunNeed>> {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "extension", GateSelect::NAME, async move {
+            self.keep_up(&ctx, Some(&action.plan)).await?;
+            let _call = self.calls.read().await;
+            let (spec, loaded) = self.installed(&ctx).await?;
+            let point = GatePoint::CiSelect;
+            if !loaded.package.manifest.gates.contains(&point) {
+                return Ok(BTreeMap::new());
+            }
+            // Nobody asks: the forge does, before the runs join the queue.
+            let context = SlotContext {
+                viewer: None,
+                ..slot_context(&spec, &Caller::user(""))
+            };
+            let mut env =
+                self.environment(&spec, &loaded, CallEntry::Gate, self.read_only_sql(&ctx));
+            env.git = self.git(&ctx, &spec, &loaded, None);
+            let decision = loaded
+                .component
+                .gate(
+                    env,
+                    point.as_str(),
+                    &serde_json::to_string(&action.select)?,
+                    &context,
+                )
+                .await?
+                .result
+                .map_err(|error| anyhow!("the gate failed: {error:?}"))?;
+            if decision.verdict != Verdict::Allow {
+                bail!(
+                    "the gate can't refuse a run: {}",
+                    one_line(&decision.message)
+                );
+            }
+            run_needs(&decision.annotations)
+        })
+        .await
+    }
+}
+
+/// What the `annotations` of an answer to `ci.select` say about each run, by its id:
+/// `{"runs": {"<run>": {"answer", "message", "evidence"}}}`, or an empty list of annotations.
+fn run_needs(annotations: &str) -> Result<BTreeMap<String, RunNeed>> {
+    let mut annotations: Value = serde_json::from_str(annotations)?;
+    let Some(runs) = annotations.get_mut("runs") else {
+        return Ok(BTreeMap::new());
+    };
+    let mut runs: BTreeMap<String, RunNeed> = serde_json::from_value(runs.take())?;
+    for need in runs.values_mut() {
+        if need.evidence.to_string().len() > MAX_EVIDENCE_BYTES {
+            bail!("the evidence for a run may have at most {MAX_EVIDENCE_BYTES} bytes");
+        }
+        if !need.message.is_empty() || need.answer.is_some() {
+            need.message = one_line(&need.message);
+        }
+    }
+    Ok(runs)
+}
+
+/// The most a run keeps of what an extension based its answer on.
+const MAX_EVIDENCE_BYTES: usize = 4096;
+
 /// The hosts in the `annotations` of a decision that lets a run start: `{"hosts": [...]}`, or an
 /// empty list of annotations.
 fn run_hosts(annotations: &str) -> Result<BTreeSet<String>> {
@@ -147,6 +216,24 @@ fn one_line(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_names_runs_and_keeps_its_evidence_short() {
+        use crate::run_gates::Need;
+
+        let answer = |evidence: &str| {
+            json!({"runs": {"run_1": {
+                "answer": "nothing_to_do", "message": "a\nb", "evidence": {"file": evidence},
+            }}})
+            .to_string()
+        };
+        let needs = run_needs(&answer("README.md")).expect("an answer");
+        assert_eq!(needs["run_1"].answer, Some(Need::NothingToDo));
+        assert_eq!(needs["run_1"].message, "a b");
+        assert!(run_needs(&answer(&"x".repeat(5000))).is_err());
+        assert!(run_needs("[]").expect("none").is_empty());
+        assert!(run_needs(r#"{"runs": {"run_1": {"answer": "maybe"}}}"#).is_err());
+    }
 
     #[test]
     fn a_run_may_reach_named_hosts_only() {

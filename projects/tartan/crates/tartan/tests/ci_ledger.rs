@@ -1069,6 +1069,7 @@ async fn test_duplicate_and_out_of_order_ref_events(env: &CiTestEnv) {
             project_root: ".".into(),
             pipeline_name: "ci".into(),
             inputs: Default::default(),
+            environment: None,
         })
         .await
         .expect("ingest newer")
@@ -1086,6 +1087,7 @@ async fn test_duplicate_and_out_of_order_ref_events(env: &CiTestEnv) {
             project_root: ".".into(),
             pipeline_name: "ci".into(),
             inputs: Default::default(),
+            environment: None,
         })
         .await
         .expect("dup")
@@ -1108,6 +1110,7 @@ async fn test_duplicate_and_out_of_order_ref_events(env: &CiTestEnv) {
             project_root: ".".into(),
             pipeline_name: "ci".into(),
             inputs: Default::default(),
+            environment: None,
         })
         .await
         .expect("ingest older")
@@ -1170,7 +1173,7 @@ async fn test_dropped_wake_cursor_reconciliation(env: &CiTestEnv) {
     assert_eq!(matching[0].trigger_kind, "push");
     assert_eq!(matching[0].head_sha, SHA_C);
     assert!(matching[0].base_sha.is_none());
-    assert_eq!(matching[0].no_base_reason.as_deref(), Some("new_ref"));
+    assert_eq!(matching[0].no_base_reason.as_deref(), Some("never_tested"));
     assert_eq!(matching[0].state, "passed");
 }
 
@@ -1187,34 +1190,62 @@ async fn test_branches_are_compared_with_main(env: &CiTestEnv) {
                 project_root: ".".into(),
                 pipeline_name: "ci".into(),
                 inputs: Default::default(),
+                environment: None,
             })
             .await
             .expect("ingest")
             .expect("run")
             .run
     };
-    // Main and tags are compared with their last commit that passed.
+    let settle = async || {
+        for _ in 0..4 {
+            env.reconcile(&env.repo_id, false).await;
+        }
+    };
+    // A branch pushed before main was ever tested has nothing to be compared with.
+    let early = push(299, "refs/heads/before-main", ZERO_SHA, SHA_E).await;
+    assert_eq!(early.no_base_reason.as_deref(), Some("never_tested"));
     let main = push(300, "refs/heads/main", SHA_C, SHA_B).await;
-    assert_eq!(main.no_base_reason.as_deref(), Some("never_passed"));
-    env.fake.push_script(FakeScript::default());
-    env.reconcile(&env.repo_id, false).await;
-    env.reconcile(&env.repo_id, false).await;
-    for seq in [301, 302] {
-        // The first of these is replaced in the queue before it runs, so the second covers it.
-        let main = push(seq, "refs/heads/main", SHA_C, SHA_A).await;
-        assert_eq!(main.base_sha.as_deref(), Some(SHA_B));
-    }
-    let tag = push(303, "refs/tags/v1", ZERO_SHA, SHA_A).await;
-    assert_eq!(tag.no_base_reason.as_deref(), Some("new_ref"));
-    // A branch is compared with main, both when it is new and when it is pushed to again.
-    for (seq, old, new) in [(304, ZERO_SHA, SHA_B), (305, SHA_B, SHA_C)] {
-        let run = push(seq, "refs/heads/against-main", old, new).await;
-        assert_eq!(run.base_sha.as_deref(), Some(SHA_A));
+    assert_eq!(main.no_base_reason.as_deref(), Some("never_tested"));
+    settle().await;
+
+    // Main, tags and branches, new or pushed to again, are all compared with the commit of main
+    // that a machine tested last, and name the run that did.
+    let tested_by = main.run_id;
+    for (seq, ref_name, old, new) in [
+        (301, "refs/heads/main", SHA_B, SHA_C),
+        (302, "refs/tags/v1", ZERO_SHA, SHA_A),
+        (303, "refs/heads/against-main", ZERO_SHA, SHA_A),
+        (304, "refs/heads/against-main", SHA_A, SHA_D),
+    ] {
+        env.fake.push_script(if new == SHA_C {
+            FakeScript::TaskFailure {
+                exit_code: 1,
+                report_bytes: None,
+            }
+        } else {
+            FakeScript::default()
+        });
+        let run = push(seq, ref_name, old, new).await;
+        assert_eq!(run.base_sha.as_deref(), Some(SHA_B), "{ref_name}");
+        assert_eq!(run.base_run_id.as_deref(), Some(tested_by.as_str()));
         assert_eq!(run.no_base_reason, None);
+        settle().await;
     }
-    for _ in 0..4 {
-        env.reconcile(&env.repo_id, false).await;
-    }
+
+    // The commit 301 broke main, so a branch from it is compared with the one before: what broke
+    // main shows on the branch too. The next one that passes takes over.
+    let fixed = push(305, "refs/heads/main", SHA_C, SHA_E).await;
+    assert_eq!(fixed.base_sha.as_deref(), Some(SHA_B));
+    settle().await;
+    // One that found nothing to run tested nothing, so it doesn't.
+    env.fake.push_script(FakeScript::PassedNoWork);
+    push(306, "refs/heads/main", SHA_E, SHA_D).await;
+    settle().await;
+    let run = push(307, "refs/heads/against-main", SHA_D, SHA_A).await;
+    assert_eq!(run.base_sha.as_deref(), Some(SHA_E));
+    assert_eq!(run.base_run_id.as_deref(), Some(fixed.run_id.as_str()));
+    settle().await;
 }
 
 async fn test_outdated_branch_runs_are_cancelled(env: &CiTestEnv) {
@@ -1850,6 +1881,7 @@ async fn test_stop_and_drain_admissions_switch(env: &CiTestEnv) {
             project_root: ".".into(),
             pipeline_name: "ci".into(),
             inputs: Default::default(),
+            environment: None,
         })
         .await
         .expect("ingests")
@@ -1894,6 +1926,7 @@ async fn test_stale_success_fencing_out_of_order_completion(env: &CiTestEnv) {
             project_root: ".".into(),
             pipeline_name: "ci".into(),
             inputs: Default::default(),
+            environment: None,
         })
         .await
         .expect("run_a")
@@ -1913,6 +1946,7 @@ async fn test_stale_success_fencing_out_of_order_completion(env: &CiTestEnv) {
             project_root: ".".into(),
             pipeline_name: "ci".into(),
             inputs: Default::default(),
+            environment: None,
         })
         .await
         .expect("run_b")
@@ -2052,6 +2086,7 @@ async fn test_image_lane_quarantine_and_promotion(env: &CiTestEnv) {
             project_root: ".".into(),
             pipeline_name: "ci".into(),
             inputs: Default::default(),
+            environment: None,
         })
         .await
         .expect("run")
@@ -2232,6 +2267,7 @@ async fn test_jobs_get_a_signed_identity(env: &CiTestEnv) {
             project_root: "projects/web".into(),
             pipeline_name: "ci".into(),
             inputs: Default::default(),
+            environment: None,
         })
         .await
         .expect("run")
@@ -2684,6 +2720,7 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv, actors: &mut comm
             project_root: ".".into(),
             pipeline_name: "ci".into(),
             inputs: Default::default(),
+            environment: None,
         })
         .await
         .expect("push")
@@ -2772,6 +2809,7 @@ async fn test_security_and_failover_hardening(env: &CiTestEnv, actors: &mut comm
             project_root: ".".into(),
             pipeline_name: "ci".into(),
             inputs: Default::default(),
+            environment: None,
         })
         .await
         .expect("promo run")

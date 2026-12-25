@@ -36,7 +36,12 @@ let _env = {
 	CARGO_PROFILE_TEST_DEBUG: "0"
 }
 
-let _rust = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "crates/**", "lexicons/**", "cue/**", "scripts/**", "flake.nix", "flake.lock"]
+// The dev shell, the toolchain and its formatting.
+let _shell = ["flake.nix", "flake.lock", "rust-toolchain.toml", "rustfmt.toml"]
+
+// The inputs of a task are everything it reads. Tartan compares a push with them to see whether the
+// task has anything to do, so a file that is missing here can break a task unnoticed.
+let _rust = list.Concat([_shell, ["Cargo.toml", "Cargo.lock", "crates/**", "lexicons/**", "cue/**", "scripts/**", "sdk/tartan-ui.schema.json", "wit/**", "extensions/*/tartan.json"]])
 
 // Pull request jobs run code anyone with write access can change, so they get a read-only
 // token.
@@ -95,7 +100,7 @@ tasks: {
 			cargo fmt --check
 			cargo clippy --all-targets --locked -- -D warnings
 			cargo clippy --all-targets --locked --features tartan/dev-identity,tt/dev-identity -- -D warnings
-			if git grep -n dev-admin-token -- ':!openspec/' ':!scripts/e2e.sh' ':!env.cue'; then
+			if git grep -n dev-admin-token -- crates lexicons cue scripts ':!scripts/e2e.sh'; then
 			  echo "dev-admin-token is still referenced" >&2
 			  exit 1
 			fi
@@ -111,7 +116,7 @@ tasks: {
 		env:         _env
 		command:     "bash"
 		args:        ["scripts/check-extensions.sh"]
-		inputs:      ["extensions/**", "sdk/**", "wit/**", "scripts/check-extensions.sh", "rust-toolchain.toml"]
+		inputs: list.Concat([_shell, ["extensions/**", "sdk/**", "wit/**", "scripts/check-extensions.sh"]])
 	}
 
 	web: schema.#Task & {
@@ -138,7 +143,8 @@ tasks: {
 			cd ../design-system
 			npm run test:web -- --workers=2
 			"""]
-		inputs: ["design-system/**", "web/**", "extensions/**", "sdk/**", "wit/**", "scripts/**"]
+		// Its tests read every specification in `openspec`.
+		inputs: list.Concat([_shell, ["design-system/**", "web/**", "extensions/**", "sdk/**", "wit/**", "scripts/**", "openspec/**"]])
 	}
 
 	image: schema.#Task & {
@@ -174,7 +180,7 @@ tasks: {
 		description: "The documentation site"
 		command:     "bash"
 		args:        ["-euo", "pipefail", "-c", "cd docs && npm ci --no-audit --no-fund && npm run build && npm run lint:docs"]
-		inputs:      ["docs/**"]
+		inputs:      list.Concat([_shell, ["docs/**"]])
 	}
 
 	integration: schema.#Task & {

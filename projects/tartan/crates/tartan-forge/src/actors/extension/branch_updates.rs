@@ -18,8 +18,8 @@ use crate::remotes::{KeyOwner, PushMode, RemotePush};
 use tartan_config::access::BUILDS_RUN;
 use tartan_config::remotes::{known_hosts_name, valid_url};
 use tartan_extensions::{
-    GitAccess, GitApproval, GitChangedPaths, GitCommit, GitCommitList, GitCommitQuery, GitFetch,
-    GitPermission, GitPush, GitPushMode, GitStrategy, GitTag, GitUpdate, Manifest,
+    Against, GitAccess, GitApproval, GitChangedPaths, GitCommit, GitCommitList, GitCommitQuery,
+    GitFetch, GitPermission, GitPush, GitPushMode, GitStrategy, GitTag, GitUpdate, Manifest,
 };
 
 /// Attempts at one update, or at telling the extension its outcome, before giving up.
@@ -192,14 +192,19 @@ impl GitAccess for RepoGit {
         })
     }
 
-    async fn changed_paths(&self, base: &str, commit: &str) -> Result<Option<GitChangedPaths>> {
+    async fn changed_paths(
+        &self,
+        base: &str,
+        commit: &str,
+        against: Against,
+    ) -> Result<Option<GitChangedPaths>> {
         self.readable()?;
         let location = git_location(&self.client, &self.repo_id).await?;
         let (owner, name) = split(&location)?;
         let found = self
             .bindings
             .objects
-            .compare(owner, name, base, commit)
+            .compare(owner, name, (base, commit), against)
             .await;
         match found {
             Ok(found) => Ok(Some(GitChangedPaths {

@@ -510,7 +510,10 @@ async fn typed_events(forge: &Forge, state: &GatewayState, owner: &Connector, re
             &[
                 ("cue.mod/module.cue", common::PLAIN_MODULE),
                 ("tartan.cue", &config),
-                ("web/env.cue", "package cuenv\nname: \"web\"\n"),
+                (
+                    "web/env.cue",
+                    "package cuenv\nname: \"web\"\nci: providers: [\"tartan\"]\nci: pipelines: test: when: manual: true\n",
+                ),
             ],
         )
         .await;
@@ -550,6 +553,7 @@ async fn typed_events(forge: &Forge, state: &GatewayState, owner: &Connector, re
             project_root: "web".into(),
             pipeline_name: "test".into(),
             inputs: Default::default(),
+            environment: None,
         })
         .await
         .expect("ingest")

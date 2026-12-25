@@ -47,6 +47,11 @@ impl CiLedger {
         let head_sha_for_promo = attempt.head_sha.clone();
         let dispatched_at_ms = attempt.dispatched_at_ms;
         let attempt = attempt.clone();
+        let states = match outcome {
+            // An answer that came too late changes nothing.
+            AttemptOutcome::Unneeded { .. } => "state = 'queued' AND asked_until_ms > ?",
+            _ => "state IN ('queued', 'dispatching', 'running', 'cancelling') AND ? IS NOT NULL",
+        };
         let state_str = outcome.state_str().to_owned();
         let outcome_state = state_str.clone();
         let summary = outcome.summary().to_owned();
@@ -60,12 +65,13 @@ impl CiLedger {
                 let now = now_ms();
                     let updated_attempt = tx
                         .execute(
-                            "UPDATE ci_attempts
-                             SET state = ?, exit_code = ?, report_object_key = ?,
-                                 report_sha256 = ?, summary = ?, failure_reason = ?,
-                                 completed_at_ms = ?, updated_at_ms = ?
-                             WHERE attempt_id = ? AND lease_token = ?
-                               AND state IN ('queued', 'dispatching', 'running', 'cancelling')",
+                            &format!(
+                                "UPDATE ci_attempts
+                                 SET state = ?, exit_code = ?, report_object_key = ?,
+                                     report_sha256 = ?, summary = ?, failure_reason = ?,
+                                     completed_at_ms = ?, updated_at_ms = ?
+                                 WHERE attempt_id = ? AND lease_token = ? AND {states}"
+                            ),
                             Some(vec![
                                 param_text(state_str.as_str()),
                                 exit_code.map_or(rivetkit::BindParam::Null, |c| {
@@ -79,6 +85,7 @@ impl CiLedger {
                                 param_integer(now),
                                 param_text(attempt.attempt_id.as_str()),
                                 param_text(attempt.lease_token.as_str()),
+                                param_integer(now),
                             ]),
                         )
                         .await?;

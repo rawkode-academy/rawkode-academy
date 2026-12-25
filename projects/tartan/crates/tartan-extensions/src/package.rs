@@ -168,6 +168,9 @@ pub enum GatePoint {
     /// Whether a CI run may start in the environment its pipeline names.
     #[serde(rename = "ci.start")]
     CiStart,
+    /// Whether a push's CI runs have anything to do, before they join the queue.
+    #[serde(rename = "ci.select")]
+    CiSelect,
 }
 
 impl GatePoint {
@@ -176,6 +179,7 @@ impl GatePoint {
         match self {
             Self::RefUpdate => "ref.update",
             Self::CiStart => "ci.start",
+            Self::CiSelect => "ci.select",
         }
     }
 }

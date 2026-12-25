@@ -183,16 +183,16 @@ pub trait GitObjectReader: Send + Sync {
         anyhow::bail!("this Git host cannot report changed paths")
     }
 
-    /// The paths `head` changes in `owner/name` against the newest commit it shares with
-    /// `base`. A host without objects refuses.
+    /// The paths that the second of `commits` changes in `owner/name` against the first, compared
+    /// the way `against` says. A host without objects refuses.
     async fn compare(
         &self,
         owner: &str,
         name: &str,
-        base: &str,
-        head: &str,
+        commits: (&str, &str),
+        against: tartan_extensions::Against,
     ) -> Result<crate::ChangedPaths> {
-        let _ = (owner, name, base, head);
+        let _ = (owner, name, commits, against);
         anyhow::bail!("this Git host does not compare commits")
     }
 }

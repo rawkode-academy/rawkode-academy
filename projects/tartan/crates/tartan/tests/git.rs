@@ -3,8 +3,8 @@
 //!
 //! Needs `WALGIT_BIN`, `RIVET_ENGINE_BINARY_PATH`, the first-party modules
 //! (`TARTAN_EXTENSION_MODULES`, `TARTAN_MODULE_SOURCE`, `CUE_REGISTRY`), `TARTAN_PULLS_PACKAGE`,
-//! `TARTAN_REVIEWS_PACKAGE`, `TARTAN_RELEASES_PACKAGE`, `TARTAN_MIRRORS_PACKAGE`, and `rustfs`, `rclone` and `git` on
-//! `PATH`; `scripts/e2e.sh` provides them.
+//! `TARTAN_REVIEWS_PACKAGE`, `TARTAN_RELEASES_PACKAGE`, `TARTAN_MIRRORS_PACKAGE`,
+//! `TARTAN_CUENV_BUILD_PACKAGE`, and `rustfs`, `rclone` and `git` on `PATH`; `scripts/e2e.sh` provides them.
 
 #[path = "git/approvals.rs"]
 mod approvals;
@@ -21,6 +21,8 @@ mod pulls;
 mod releases;
 #[path = "git/sign_in.rs"]
 mod sign_in;
+#[path = "git/unaffected.rs"]
+mod unaffected;
 
 use std::net::TcpListener as StdListener;
 use std::path::{Path, PathBuf};
@@ -390,7 +392,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
             max_concurrent: 2,
             default_deadline_secs: 300,
             allowed_repos: vec!["*".to_owned()],
-            runner_image: Some("ghcr.io/acme/runner:latest".to_owned()),
+            runner_image: Some(format!("ghcr.io/acme/runner@sha256:{}", "0".repeat(64))),
             cuenv_pin: Some("v0.94.0".to_owned()),
             backend: tartan_config::deployment::CiBackendConfig::Disabled,
         }),
@@ -1466,6 +1468,11 @@ extensions: "issues.tartan.rawkode.academy": settings: prefix: "WEB"
         &identity.owner,
         vec![TokenScope::Read, TokenScope::Write],
     )
+    .await;
+    // Before the pull requests, whose modules the contributors need too.
+    unaffected::unaffected(&http, &base, dir, &runner, async |modules| {
+        common::sync(&modules.deployment(), &registry, &client, &extensions).await
+    })
     .await;
     pulls::pulls(&http, &base, dir, &writer, &runner, async |modules| {
         common::sync(&modules.deployment(), &registry, &client, &extensions).await

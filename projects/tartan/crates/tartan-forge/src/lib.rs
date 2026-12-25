@@ -133,7 +133,10 @@ pub use crate::remotes::{
     KeyOwner, NoRemotes, PushMode, PushOutcome, PushReport, RefusedRef, RemotePush, Remotes,
 };
 pub use crate::rollup::{PushOpenIssues, ReportOpenIssues};
-pub use crate::run_gates::{GateRun, GatedRun, RunGateReply, RunStart};
+pub use crate::run_gates::{
+    Baseline, GateRun, GateSelect, GatedRun, Need, RunGateReply, RunNeed, RunSelect, RunStart,
+    SelectAnswer, SelectableRun, Selection,
+};
 pub use crate::services::{
     BrowseReply, GitBrowser, GitHost, GitObjectReader, GitRepoAdmin, GitTreeReader, IdentityLimits,
     Services, git_host_browse, git_host_changed_paths, git_host_conflicts,

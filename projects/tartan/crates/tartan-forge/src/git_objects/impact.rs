@@ -8,6 +8,7 @@ use anyhow::{Result, bail};
 use gix::bstr::BStr;
 use gix::diff::tree::{Recorder, State, Visit, visit};
 use gix::objs::TreeRefIter;
+use tartan_extensions::Against;
 
 use super::{
     GitCache, Instant, MAX_ANCESTOR_WALK, chain, finish_op, parse_oid, repository_lock,
@@ -54,21 +55,21 @@ impl GitCache {
         result
     }
 
-    /// The paths `head` changes against `base`, compared with the newest commit both histories
-    /// hold, so that what `base` gained since doesn't count. Blocking: call it from a blocking
-    /// task.
+    /// The paths `head` changes against `base`, compared the way `against` says. Blocking: call it
+    /// from a blocking task.
     pub fn compare(
         &self,
         key: &str,
         url: &str,
         token: Option<&str>,
-        base: &str,
-        head: &str,
+        (base, head): (&str, &str),
+        against: Against,
     ) -> Result<ChangedPaths> {
         let started = Instant::now();
         let span = tracing::info_span!(
             "git_cache.compare",
             key,
+            against = ?against,
             outcome = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
@@ -81,7 +82,11 @@ impl GitCache {
                 let mut repo = self.open(&path)?;
                 let (base, head) = (parse_oid(base)?, parse_oid(head)?);
                 let fetched = self.ensure(&mut repo, url, token, &[base, head])?;
-                (compare(&repo, base, head)?, fetched)
+                let changed = match against {
+                    Against::Shared => compare(&repo, base, head)?,
+                    Against::Base => compare_directly(&repo, base, head)?,
+                };
+                (changed, fetched)
             };
             if fetched {
                 self.maybe_prune(&path);
@@ -134,6 +139,20 @@ fn compare(
         changed.truncated = true;
     }
     Ok(changed)
+}
+
+/// The files whose content or mode differs between the two commits. A link or a submodule is listed
+/// as itself.
+fn compare_directly(
+    repo: &gix::Repository,
+    base: gix::ObjectId,
+    head: gix::ObjectId,
+) -> Result<ChangedPaths> {
+    let tree = |id| repo.find_commit(id).map_err(chain)?.tree().map_err(chain);
+    let (mut paths, complete) = diff(repo, &tree(base)?, &tree(head)?)?;
+    let truncated = !complete || paths.len() > MAX_PATHS;
+    paths.truncate(MAX_PATHS);
+    Ok(ChangedPaths { paths, truncated })
 }
 
 /// The newest commits that `base` and `head` both have: usually one, none for unrelated

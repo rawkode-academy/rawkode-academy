@@ -144,7 +144,7 @@ jobs:
   pilot:
     # The CI runner image Tartan starts on Namespace (container/ci-pilot/Dockerfile, ci.runner_image
     # in gitops/forge.cue). Rebuilt when its inputs change; published from main as
-    # ghcr.io/rawkode-academy/tartan/ci-pilot:latest, a public package each runner VM pulls afresh.
+    # ghcr.io/rawkode-academy/tartan/ci-pilot:latest, a public package. `gitops` names it by digest.
     name: ci pilot image
     needs: baseline
     runs-on: ubuntu-24.04
@@ -346,7 +346,7 @@ jobs:
   gitops:
     name: publish gitops
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: [publish, modules]
+    needs: [publish, modules, pilot]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -366,6 +366,14 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # Builds get exactly this runner image, and the forge can tell when it changes.
+      - name: Pin the runner image to its digest
+        env:
+          PILOT: ghcr.io/rawkode-academy/tartan/ci-pilot
+        run: |
+          digest="$(docker buildx imagetools inspect "$PILOT:latest" --format '{{json .Manifest}}' | jq -er .digest)"
+          sed -i "s|$PILOT:latest|$PILOT@$digest|" projects/tartan/gitops/forge.cue
+          grep -E 'runner_image: "[^"]+@sha256:[0-9a-f]{64}"' projects/tartan/gitops/forge.cue
       # Tag the image as latest for consumers that follow it.
       - name: Push the gitops artifact
         run: |

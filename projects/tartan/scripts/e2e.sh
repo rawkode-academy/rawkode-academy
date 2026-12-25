@@ -209,6 +209,7 @@ cargo test -p tartan --features dev-identity --test moves_issues -- --include-ig
 cargo test -p tartan --features dev-identity --test projects -- --include-ignored
 cargo test -p tartan --features dev-identity --test environments -- --include-ignored
 cargo test -p tartan --features dev-identity --test schedules -- --include-ignored
+cargo test -p tartan --features dev-identity --test run_selection -- --include-ignored
 cargo test -p tartan --features dev-identity --test delivery -- --include-ignored
 cargo test -p tartan --features dev-identity --test many_projects -- --include-ignored
 cargo test -p tartan --features dev-identity --test nix_cache -- --include-ignored

@@ -320,6 +320,11 @@ interface git {
   // brings: the host then takes them in and asks the gate again, before any branch moves.
   changed-paths: func(base: string, commit: string) -> result<path-list, error>;
 
+  // The files whose content or mode differs between the two commits themselves, whatever they have
+  // in common, sorted; a renamed file is listed under both names, and a link or a submodule as
+  // itself. Otherwise like `changed-paths`.
+  differing-paths: func(base: string, commit: string) -> result<path-list, error>;
+
   // The host keeps an Ed25519 key pair per installation and `name` (lower case letters, digits
   // and `-`) for pushing to other Git hosts, and shows only the public half, as an
   // `authorized_keys` line. None when there is no key of that name.
@@ -463,7 +468,10 @@ world extension {
   // {changes: [{ref, old, new}], via: {kind: "push"} | {kind: "update", extension}}. `ci.start`:
   // whether a CI run may start in the environment its pipeline names, with `input` {environment,
   // run_id, attempt_id, attempt, project, pipeline, ref, sha, requested_by, in_flight}; `advise`
-  // makes it wait, and the annotations of `allow` may be {hosts: [...]}. Read-only.
+  // makes it wait, and the annotations of `allow` may be {hosts: [...]}. `ci.select`: which of a push's
+  // runs have anything to do, before they join the queue, with `input` {runs: [{run_id, attempt_id,
+  // project, pipeline, ref, sha, baseline, cuenv_pin, runner_image, policy_revision}]} and annotations
+  // {runs: {<run_id>: {answer: "nothing_to_do" | "machine" | null, message, evidence}}}. Read-only.
   export gate: func(point: string, input: json, ctx: slot-context) -> result<gate-decision, error>;
   export echo: func(e: event, input: json) -> result<list<string>, error>;
   // Renders a contribution: `renderer` is the `render` name its manifest entry

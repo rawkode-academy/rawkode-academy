@@ -23,7 +23,7 @@ A repository that is one project installs Cuenv Build on the repository. Its **B
 package tartan
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.9.0"
+	version: "0.10.0"
 	settings: {}
 }
 ```
@@ -38,7 +38,7 @@ package tartan
 let build = extensions."cuenv-build.tartan.rawkode.academy"
 
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.9.0"
+	version: "0.10.0"
 	settings: {}
 }
 
@@ -62,7 +62,7 @@ The extension subscribes to two events:
   - a row for each task of the graph in the order cuenv planned it. Each row has the task's state, cache result (hit, miss, or not cached and why), how long it took and what it waits for. A task the pipeline reaches only as a dependency is marked as one;
   - the projects cuenv skipped, and why.
 - **A task** (`<run>/<task>`) shows its command, cache result, duration, exit code, the tasks it waits for (linked) and any error. Below them is its output, with stderr lines marked `!`. The extension keeps up to 5,000 lines per task, split evenly between the start and end. The page shows up to 2,000, with a marker counting the lines left out. Logs written before 0.8.1 may lack their final lines. Once an installation stores more than 128 MiB, it deletes the oldest builds' output. The builds and their tasks stay. No output is lost by this: it is a second copy of the events in the repository's CI ledger, which saves them to the object store before it deletes them (see [What cuenv reports while it runs](/ci/#what-cuenv-reports-while-it-runs)).
-- **A change** lists the builds of that commit.
+- **A change** lists the builds of that commit. Those that passed without a machine share one line.
 
 On Linux a runner samples `MemAvailable` from `/proc/meminfo` at the start, once a second and at the end. The build shows the lowest sampled value and the change in `oom_kill` from `/proc/vmstat`. A positive count warns that Linux killed processes on the runner during the attempt. It cannot tell which task was affected. Short dips between samples can be missed. Unavailable counters, resets and missing final events leave values unknown. The measurements do not affect the verdict.
 
@@ -121,7 +121,7 @@ Set `scheduleIssues` and install [Issues](/issues/) in the same place, on the re
 
 ```cue
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.9.0"
+	version: "0.10.0"
 	settings: scheduleIssues: true
 }
 ```
@@ -132,9 +132,40 @@ Set it in one place only: a repository and its project both see the project's ru
 
 Cuenv Build itself only emits `x.cuenv-build.tartan.rawkode.academy.schedule.failed` and `.passed`, with `project`, `pipeline`, `outcome`, `at_ms` and `run_id`, which is null when no run started. The outcome is the run's state, or `not_started`. Nothing that a run printed is in them, because more people read issues than builds. If Tartan is down, no schedule runs and no issue says so.
 
+## Runs with nothing to do
+
+A push that changes nothing a pipeline reads needs no machine to say so. Name the pipelines, by project and name, in the setting `unaffected` of the repository's installation:
+
+```cue
+extensions: "cuenv-build.tartan.rawkode.academy": {
+	version: "0.10.0"
+	settings: unaffected: tartan: test: "watch"
+}
+```
+
+| Value | Does |
+| --- | --- |
+| `watch` | Every run gets its machine. Cuenv Build records what it would have said, and compares that with what cuenv ran |
+| `skip` | A run with nothing to do passes without a machine. One in ten still gets one, to check the answer. After one wrong answer they all do, until the setting changes |
+
+A pipeline that the setting doesn't name is left alone. If you take one out, Cuenv Build deletes what it knows about it.
+
+When a machine tests a commit of `main`, cuenv reports what the pipeline reads: the inputs of its tasks and of all tasks they need, the CUE files, the directories it looked for CUE in, and the Nix files. Cuenv Build keeps that for seven days, and compares each push with the commit that the forge [compares it with](/ci/#ledger-invariants-and-fencing). A run has nothing to do if none of those files differs and no `.cue` file differs in those directories. It needs a machine when anything is in doubt:
+
+- the tested commit is older than seven days, or cuenv didn't report what it reads;
+- cuenv, the build image or the build policy has changed, or the image is named by a tag and not by its digest;
+- a task has no declared inputs;
+- more than 10,000 files differ.
+
+The answer is only as good as the declared inputs, as is cuenv's own. A file that a task reads and doesn't declare is missed by both.
+
+The page **Runs with nothing to do**, linked from **Builds**, counts since the setting last changed: how many runs had nothing to do, how many of those cuenv confirmed or proved wrong, how many Cuenv Build missed, how long the answers took, and the machine time. Below are the last answers with their reasons, wrong ones first. A run's own page says why it needed a machine or not, and names the tested commit.
+
+Pipelines that name an [environment](/environments/), schedules, manual starts, reruns and tags are never skipped.
+
 ## Tools
 
-Members' agents can use five tools through [MCP](/agents/). `start` needs the `builds.run` permission, the others `builds.read`:
+Members' agents can use six tools through [MCP](/agents/). `start` needs the `builds.run` permission, the others `builds.read`:
 
 | Tool | Input | Output |
 | --- | --- | --- |
@@ -142,6 +173,7 @@ Members' agents can use five tools through [MCP](/agents/). `start` needs the `b
 | `get` | `run_id` | `build`: the run with its inputs, and its attempts, newest first |
 | `tasks` | `run_id`, optional `task` and `lines` (1 to 2000, default 200) | `attempt`: the newest attempt's task graph, each task's state, cache result, time, exit code and error; `output`: up to `lines` lines from the start and end of the named task’s output, or of every failed task (the runner's own steps, such as `tartan:runner-log`, included). An odd limit gives the extra line to the end, so a limit of one returns the final line. Each output includes the total `omitted` and known `gaps`, where `after` counts returned lines before a gap and `lines` counts skipped lines. |
 | `pipelines` | none | `pipelines`: each one's schedules, next time, environment, whether people may start it and with which inputs, and its last start |
+| `unaffected` | none | `pipelines`: for each one that the setting names, its `numbers` and its `recent` answers, wrong ones first |
 | `start` | `pipeline`, `project` unless it is installed on one, and `inputs`, an object of names and texts | `project`, `pipeline` and `started`; `pipelines` then shows the run, or why there is none |
 
 Rerunning or cancelling a run still uses the [CI HTTP API](/ci/#http-api).

@@ -61,7 +61,7 @@ pub use crate::runtime::{
     CallEntry, CallEnvironment, CallLimits, CallOutcome, ExtensionComponent, ExtensionRuntime,
 };
 pub use crate::sql::{
-    BuildAccess, GitAccess, SqlBackend, SqlRows, SqlValue, ToolCaller, check_statement,
+    Against, BuildAccess, GitAccess, SqlBackend, SqlRows, SqlValue, ToolCaller, check_statement,
     validate_migration_script,
 };
 pub use crate::statements::StatementVerifier;

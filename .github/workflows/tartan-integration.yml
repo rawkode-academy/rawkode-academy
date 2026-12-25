@@ -26,8 +26,12 @@ on:
     - projects/tartan/lexicons/**
     - projects/tartan/rust-toolchain.toml
     - projects/tartan/rust-toolchain.toml/**
+    - projects/tartan/rustfmt.toml
+    - projects/tartan/rustfmt.toml/**
     - projects/tartan/scripts/**
     - projects/tartan/sdk/**
+    - projects/tartan/sdk/tartan-ui.schema.json
+    - projects/tartan/sdk/tartan-ui.schema.json/**
     - projects/tartan/wit/**
   pull_request:
     branches:
@@ -52,8 +56,12 @@ on:
     - projects/tartan/lexicons/**
     - projects/tartan/rust-toolchain.toml
     - projects/tartan/rust-toolchain.toml/**
+    - projects/tartan/rustfmt.toml
+    - projects/tartan/rustfmt.toml/**
     - projects/tartan/scripts/**
     - projects/tartan/sdk/**
+    - projects/tartan/sdk/tartan-ui.schema.json
+    - projects/tartan/sdk/tartan-ui.schema.json/**
     - projects/tartan/wit/**
   workflow_dispatch: {}
 concurrency:

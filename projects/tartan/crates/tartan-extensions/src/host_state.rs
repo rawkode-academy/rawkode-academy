@@ -5,7 +5,9 @@ use std::sync::Arc;
 use wasmtime::StoreLimits;
 
 use crate::bindings::{builds, calls, effects, git, host, kv, sql, statements, types};
-use crate::{BuildAccess, GitAccess, SqlBackend, SqlRows, SqlValue, ToolCaller, check_statement};
+use crate::{
+    Against, BuildAccess, GitAccess, SqlBackend, SqlRows, SqlValue, ToolCaller, check_statement,
+};
 
 /// Whether a call may change the installation's data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -961,6 +963,36 @@ impl HostState {
     }
 }
 
+impl HostState {
+    async fn compared_paths(
+        &mut self,
+        base: &str,
+        commit: &str,
+        against: Against,
+    ) -> wasmtime::Result<Result<git::PathList, types::Error>> {
+        for sha in [base, commit] {
+            if !valid_commit(sha) {
+                return Ok(Err(types::Error::Invalid(format!(
+                    "{sha:?} is not a full commit id"
+                ))));
+            }
+        }
+        let Some(git) = self.git.clone() else {
+            return Ok(Err(types::Error::Denied("grant".to_owned())));
+        };
+        Ok(match git.changed_paths(base, commit, against).await {
+            Ok(Some(paths)) => Ok(paths),
+            Ok(None) => {
+                self.missing_commits = true;
+                Err(types::Error::NotFound(
+                    "the repository lacks one of these commits".to_owned(),
+                ))
+            }
+            Err(error) => Err(types::Error::Unavailable(format!("{error:#}"))),
+        })
+    }
+}
+
 impl git::Host for HostState {
     async fn opening_client(
         &mut self,
@@ -1122,26 +1154,15 @@ impl git::Host for HostState {
         base: String,
         commit: String,
     ) -> wasmtime::Result<Result<git::PathList, types::Error>> {
-        for sha in [&base, &commit] {
-            if !valid_commit(sha) {
-                return Ok(Err(types::Error::Invalid(format!(
-                    "{sha:?} is not a full commit id"
-                ))));
-            }
-        }
-        let Some(git) = self.git.clone() else {
-            return Ok(Err(types::Error::Denied("grant".to_owned())));
-        };
-        Ok(match git.changed_paths(&base, &commit).await {
-            Ok(Some(paths)) => Ok(paths),
-            Ok(None) => {
-                self.missing_commits = true;
-                Err(types::Error::NotFound(
-                    "the repository lacks one of these commits".to_owned(),
-                ))
-            }
-            Err(error) => Err(types::Error::Unavailable(format!("{error:#}"))),
-        })
+        self.compared_paths(&base, &commit, Against::Shared).await
+    }
+
+    async fn differing_paths(
+        &mut self,
+        base: String,
+        commit: String,
+    ) -> wasmtime::Result<Result<git::PathList, types::Error>> {
+        self.compared_paths(&base, &commit, Against::Base).await
     }
 
     async fn deploy_key(
@@ -1231,7 +1252,7 @@ mod tests {
         effects::Host as _, git, git::Host as _, host, host::Host as _, kv::Host as _,
         sql::Host as _, types,
     };
-    use crate::{GitAccess, SqlBackend, SqlRows, SqlValue};
+    use crate::{Against, GitAccess, SqlBackend, SqlRows, SqlValue};
 
     /// An in-memory database whose read-only statements run with `query_only`, as the actor's do.
     struct Memory {
@@ -1356,7 +1377,12 @@ mod tests {
             })
         }
 
-        async fn changed_paths(&self, base: &str, commit: &str) -> Result<Option<git::PathList>> {
+        async fn changed_paths(
+            &self,
+            base: &str,
+            commit: &str,
+            _against: Against,
+        ) -> Result<Option<git::PathList>> {
             Ok((base != commit).then(|| git::PathList {
                 paths: vec!["README.md".to_owned()],
                 truncated: false,
