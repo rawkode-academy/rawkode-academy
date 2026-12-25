@@ -16,8 +16,8 @@
 //! the packages registered from them are the only ones configurations may install, from its
 //! end: a module dropped from the list stays in the store, but neither resolves nor installs.
 //!
-//! No blob of more than [`MODULE_MAX_BYTES`] is copied, and no module whose files hold more
-//! than that, uncompressed, is registered.
+//! Sync rejects blobs larger than 64 MiB. Registration applies the same limit to the
+//! combined uncompressed size of a module's files.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;

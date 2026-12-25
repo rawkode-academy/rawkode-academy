@@ -1,5 +1,6 @@
-//! Shared [`RunnerBackend`] trait, [`DisabledRunnerBackend`], and (in tests / `test-utils`)
-//! deterministic fault-injecting [`FakeRunnerBackend`].
+//! Shared [`RunnerBackend`] trait and [`DisabledRunnerBackend`] implementation.
+//! Tests and builds with `test-utils` also provide `FakeRunnerBackend` for deterministic
+//! fault injection.
 
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(test, feature = "test-utils"))]

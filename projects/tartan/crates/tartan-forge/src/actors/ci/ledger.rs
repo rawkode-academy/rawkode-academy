@@ -909,8 +909,8 @@ impl Action for RecordRunnerResult {
     const NAME: &'static str = "recordRunnerResult";
 }
 
-/// The most bytes of one batch of runner events: the batch becomes one `ci.attempt.events`
-/// event, and an event must fit a log read ([`crate::event_log`] reads at most 48 KiB).
+/// Maximum size in bytes of a batch of runner events. Each batch becomes one
+/// `ci.attempt.events` event, which must fit in a single 48 KiB log read.
 pub const MAX_RUNNER_EVENTS_BATCH_BYTES: usize = 32 * 1024;
 
 /// The most bytes of runner events one attempt may publish. Past it, only events that are not

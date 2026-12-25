@@ -30,7 +30,7 @@ pub struct ConflictTerm {
     pub oid: String,
     /// Its Git file mode, such as `100644`.
     pub mode: String,
-    /// Its text, when it is UTF-8 and at most [`CONFLICT_TEXT_BYTES`] long.
+    /// The text of a UTF-8 blob up to 256 KiB, or `None` for any other object.
     pub text: Option<String>,
 }
 
@@ -54,7 +54,7 @@ pub struct Conflicts {
     pub sides: usize,
     /// The conflicted paths, sorted.
     pub paths: Vec<ConflictPath>,
-    /// Whether [`CONFLICT_PATHS`] cut the list short.
+    /// Whether the 200-path limit cut the list short.
     pub truncated: bool,
 }
 

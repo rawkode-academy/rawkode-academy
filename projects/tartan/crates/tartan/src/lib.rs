@@ -4,12 +4,12 @@
 //!   and calling a repository's extensions, and the caller's own account), behind
 //!   [`access::authenticate`].
 //! - `/-/api/tree/<repo path>/-/code/…`: the repository's files, history and diffs, read
-//!   from the Git host's browsing API ([`code_routes`]).
+//!   from the Git host's browsing API.
 //! - `/-/auth/…`: ATProto OAuth sign-in ([`auth`]), and `tt`'s client metadata and CLI
 //!   hand-off ([`cli_auth`]).
 //! - `/-/hooks/git-host`: ref events from the Git host, signed with the shared webhook secret.
 //! - `<path>.git/…`, and Git's requests at `<path>/…`: Git smart HTTP for the repository at
-//!   `<path>`, forwarded to its location on the Git host ([`git_proxy`]).
+//!   `<path>`, forwarded to its location on the Git host.
 //! - `/v2/…`: the forge's read-only CUE registry ([`registry`]), filled at startup by
 //!   [`sync::sync_modules`] from the modules the deployment configuration lists.
 //!

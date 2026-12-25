@@ -321,7 +321,7 @@ pub trait GitHost: Send + Sync {
     }
 
     /// The paths of `commit` in `owner/name` containing `query`, and the lines of its text
-    /// files that do, within the default [`SearchLimits`]. An empty query lists every path.
+    /// files that do, within the default [`crate::SearchLimits`]. An empty query lists every path.
     async fn search(
         &self,
         owner: &str,

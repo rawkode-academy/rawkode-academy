@@ -5,11 +5,16 @@
 //! fetching `/.well-known/did.json` from its host over TLS ([`crate::document`]). Either way the
 //! bytes fetched are kept as evidence for the proof bundle.
 //!
-//! It also implements jacquard's [`IdentityResolver`], [`HttpClient`], [`OAuthResolver`] and
-//! [`DpopExt`] traits, so jacquard-oauth's PAR, token, refresh and revocation calls run over the
-//! fetch-safe client and see only verified identities: `resolve_did_doc` answers with a
-//! document built from the verified facts, and `resolve_handle` answers only for a handle
+//! [`VerifyingResolver`] implements Jacquard's [`IdentityResolver`], [`HttpClient`],
+//! [`OAuthResolver`] and [`DpopExt`] traits. Jacquard's PAR, token, refresh and revocation
+//! calls use the fetch-safe client and see only verified identities. `resolve_did_doc` builds
+//! a document from the verified facts. `resolve_handle` returns a result only for a handle
 //! verified in both directions.
+//!
+//! [`IdentityResolver`]: https://docs.rs/jacquard-identity/0.12.2/jacquard_identity/resolver/trait.IdentityResolver.html
+//! [`HttpClient`]: https://docs.rs/jacquard-common/0.12.2/jacquard_common/http_client/trait.HttpClient.html
+//! [`OAuthResolver`]: https://docs.rs/jacquard-oauth/0.12.2/jacquard_oauth/resolver/trait.OAuthResolver.html
+//! [`DpopExt`]: https://docs.rs/jacquard-oauth/0.12.2/jacquard_oauth/dpop/trait.DpopExt.html
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -1,6 +1,6 @@
 //! Jetstream as a trigger only (design D10).
 //!
-//! Each gateway process runs one [`Jetstream`] task against v1 `/subscribe`. It connects with
+//! Each gateway process runs one Jetstream task against v1 `/subscribe`. It connects with
 //! `wantedCollections=academy.rawkode.tartan.signature&requireHello=true` and then sends the
 //! whole filter as an `options_update`: the collection together with every DID the forge
 //! watches, never DIDs in the URL. Jetstream replaces a connection's whole filter on each
@@ -127,7 +127,7 @@ pub struct JetstreamStats {
     pub refreshes: AtomicU64,
     /// Connections that fell back to an empty `wantedDids`.
     pub fallbacks: AtomicU64,
-    /// Most recent `options_update` messages sent, in order (bounded to [`MAX_RECORDED_FILTERS`]).
+    /// Up to 256 of the most recent `options_update` messages, in the order sent.
     pub filters: Mutex<VecDeque<SentFilter>>,
 }
 

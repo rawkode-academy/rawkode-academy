@@ -251,8 +251,8 @@ impl Action for RefreshMain {
 /// actor itself is destroyed last, with [`Destroy`](crate::actors::Destroy).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DeleteRepo {
-    /// The Git host's `owner/name`, from the parent's row: a repository whose [`Init`] never
-    /// finished has no node to read it from.
+    /// The Git host's `owner/name` from the parent record. If initialization never
+    /// finished, there is no repository node to read it from.
     pub git_location: Option<String>,
 }
 

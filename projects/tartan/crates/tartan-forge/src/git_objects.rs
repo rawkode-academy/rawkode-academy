@@ -1209,7 +1209,9 @@ impl MemoryObjects {
             .unwrap_or_default()
     }
 
-    /// Lists and reads `hidden..new`, as [`GitCache::read_new_objects`] does.
+    /// Lists the objects introduced by `hidden..new` and fills [`Walk::raw`] for the
+    /// objects for which `skip` returns `false`. The disk cache splits these steps
+    /// between [`GitCache::list_new_objects`] and [`GitCache::read_objects`].
     pub fn read_new_objects(
         &self,
         new: &str,
@@ -1365,7 +1367,7 @@ pub struct SearchMatch {
     pub path: String,
     /// The line number, from 1.
     pub line: usize,
-    /// The line, cut at [`LINE_CHARS`] characters.
+    /// The first 300 characters of the matching line.
     pub text: String,
 }
 

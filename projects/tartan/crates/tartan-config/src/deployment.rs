@@ -37,12 +37,12 @@
 //! `mirrors: known_hosts` lists SSH host keys, as `known_hosts` lines, that extensions such as
 //! Mirrors may push to besides the public forges', which the forge knows.
 //!
-//! The package is evaluated natively, with no registry: it is the operator's file, not a
-//! repository's, and imports nothing but CUE's standard library. CUE's evaluator in the forge
-//! evaluates only inside a module, so a file or a directory without `cue.mod/module.cue` is
-//! evaluated in an otherwise empty module made for it (see [`OUTSIDE_MODULE`]); unlike a
-//! repository's configuration, the deployment's is never resolved through a registry, so that
-//! module changes nothing `cue export` of the file gives. A configuration that does not evaluate,
+//! The forge evaluates the operator's deployment package locally, without a registry.
+//! It can import only CUE's standard library. If the file or directory has no
+//! `cue.mod/module.cue`, the evaluator supplies a temporary empty module. This leaves
+//! the result of `cue export` unchanged.
+//!
+//! A configuration that does not evaluate,
 //! has a key other than `modules`, `sources`, `auth`, `owners`, `readers`, `participants`,
 //! `mirrors`, `secrets`, `telemetry`, `refused_crawlers` and `ci`, lists a module that
 //! is not fully qualified or names no source for it, lists no owner, or lists an invalid or

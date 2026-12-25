@@ -8,9 +8,8 @@
 //!   `GET /v2/<name>/tags/list`. The only writer is the forge's module sync ([`crate::sync`]),
 //!   so every other method answers 405. Modules are public to anyone who can reach the gateway:
 //!   they hold schemas and extension packages, never repository data.
-//! - **Images** under a repository's path (`acme/api`, `acme/api/worker`), which people with
-//!   push rights on the repository push to and its readers pull from
-//!   ([`crate::registry_images`]).
+//! - **Images** under a repository's path (`acme/api`, `acme/api/worker`). Repository
+//!   readers can pull images. Publishing an image requires push rights on the repository.
 //!
 //! `GET /v2/` with no credential answers 401 with a Basic challenge, so Docker and other
 //! clients send the credential they were given at login (a Tartan access token as the

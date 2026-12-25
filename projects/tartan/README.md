@@ -181,3 +181,11 @@ The extension SDK (`sdk/`) and the first-party extensions (`extensions/`) are MI
 
 [Google's Rust style guide](https://google.github.io/styleguide/rustguide.html), `cargo fmt` with `rustfmt.toml`, and
 `cargo clippy --all-targets -- -D warnings`.
+
+When changing public Rust APIs, check the generated documentation from `projects/tartan`.
+Run both commands to catch broken links in either feature set.
+
+```sh
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --features tartan/dev-identity,tt/dev-identity
+```

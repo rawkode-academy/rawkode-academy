@@ -10,8 +10,8 @@
 //!
 //! The cloud stores, [`aws::AwsSecretsManager`], [`gcp::GcpSecretManager`] and
 //! [`infisical::Infisical`], keep them in AWS Secrets Manager, Google Cloud Secret Manager or
-//! Infisical, signing in with OIDC workload identity rather than a stored credential. The
-//! deployment's `forge.cue` chooses one with its `secrets` block ([`from_config`]).
+//! Infisical. They sign in with OIDC workload identity. [`cloud_store`] selects a provider
+//! from the `secrets` block in the deployment's `forge.cue`.
 
 use std::fmt;
 use std::sync::Arc;
