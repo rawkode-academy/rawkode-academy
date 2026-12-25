@@ -1406,6 +1406,28 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn open_issue_transfer_matches_the_import_schema() {
+        let manifest: Value =
+            serde_json::from_str(include_str!("../../../extensions/issues/tartan.json"))
+                .expect("issues manifest");
+        let import = manifest["contributes"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .find(|tool| tool["name"] == "import")
+            .expect("import declaration");
+        // Shape produced by Issues export_json for an open issue, after
+        // move_item removes number and adds movedFrom.
+        let input = json!({"source": "tartan", "issues": [{
+            "movedFrom": "#1", "state": "open", "title": "Issue 1",
+            "body": "body", "author": {"kind": "user", "id": "usr_dev"},
+            "createdAt": 1700000000000_i64, "updatedAt": 1762128000000_i64,
+            "closedAt": null, "properties": {}, "comments": []
+        }]});
+        check_input(&import["input"], &input).expect("open issue transfer");
+    }
+
     fn good() -> Value {
         json!({
             "pages": [{"id": "board", "route": "boards/:board?", "title": "Boards", "render": "board"}],

@@ -185,7 +185,11 @@ pub trait Extension {
 		Err(Error::not_found(format!("action {action}")))
 	}
 
-	/// A contributed tool (`contributes.tools`); `args` matched its schema.
+	/// A contributed tool (`contributes.tools`). When `input` is declared the host
+	/// checks type, enum, const, required, properties, additionalProperties,
+	/// items, min/max counts and lengths, pattern, minimum and maximum.
+	/// Other JSON Schema keywords (including `oneOf`) and domain rules remain
+	/// the guest's responsibility. Legacy tools can omit `input`.
 	fn call_tool(name: String, _args: Json, _ctx: SlotContext) -> Result<Json, Error> {
 		Err(Error::not_found(format!("tool {name}")))
 	}

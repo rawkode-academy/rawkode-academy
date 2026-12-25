@@ -408,6 +408,10 @@ async fn a_project_only_reads_from_the_repositorys_extensions(
     {
         if tool["name"] == "seen" {
             tool["access"] = json!("read");
+            tool["input"] = json!({
+                "type":"object", "additionalProperties":false,
+                "properties":{"limit":{"type":"integer","minimum":1,"maximum":2}}
+            });
         }
     }
     let mut caller = fixture.manifest.raw.clone();
@@ -447,6 +451,21 @@ async fn a_project_only_reads_from_the_repositorys_extensions(
         )
         .await;
     assert!(reply["body"]["result"]["seen"].is_array(), "{reply}");
+
+    // The outer tool accepts any object. A read-only nested installation
+    // enforces its own schema even though the fixture ignores its arguments.
+    for invalid in [json!({"extra":1}), json!({"limit":3})] {
+        let (status, refusal) = forge
+            .post(
+                &path,
+                json!({
+                    "extension":SHARED, "repo":repo, "tool":"seen", "args":invalid
+                }),
+            )
+            .await;
+        assert_eq!(status, 400, "{refusal}");
+        assert_eq!(refusal["kind"], "invalid");
+    }
 
     // The owner may use this tool, but not from a project.
     let (status, refusal) = call("call").await;

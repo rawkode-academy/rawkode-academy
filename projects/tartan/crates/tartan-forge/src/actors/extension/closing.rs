@@ -187,10 +187,10 @@ async fn authorised(
         .await?
         .access;
     let mut references: Vec<_> = services()?.owners.iter().map(|o| o.canonical()).collect();
-    let (right, allow) = declared_tool_access(manifest, "close");
+    let contract = ToolContract::resolve(manifest.contributes.tool("close"));
     for person in access.people.into_values() {
         let names: Vec<_> = person.permissions.names().collect();
-        if Held::new(&names, manifest).allows(right, &allow) {
+        if Held::new(&names, manifest).allows(contract.right, &contract.allow) {
             references.push(person.identity);
         }
     }

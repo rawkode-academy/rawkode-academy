@@ -1038,17 +1038,8 @@ impl Extension {
         let _write_guard;
         let _read_guard;
         if nested {
-            // Take write lock lazily or bound lock wait to prevent AB-BA cross-call deadlock.
-            // Determine access after acquiring a read lock first? Wait: if it's a write tool we
-            // need a write lock; taking write lock directly with bounded timeout is simplest
-            // and race-free if write, or read lock if read-only. Since we cannot inspect the
-            // manifest without a lock, acquire write lock with timeout for nested calls?
-            // Wait: if A (read) -> B (read), B taking read lock allows concurrency too!
-            // Acquiring read lock first to inspect declared access, then upgrading only when
-            // needed? Upgrading drops the lock between check and run. For write tools, taking
-            // write lock with timeout avoids lock upgrade races; for read-only callers
-            // (`reads_only(&action.rights) && !action.granted`), we ALREADY
-            // know the call MUST be read-only (or denied) before even reading the manifest!
+            // Bound nested waits to avoid a cross-installation deadlock. Only callers
+            // constrained to reads can share a lock before we know the target manifest.
             let definitely_read_only = read_only || (!action.granted && reads_only(&action.rights));
             if definitely_read_only {
                 let Ok(guard) =
@@ -1095,7 +1086,9 @@ impl Extension {
         }
         let mut context = slot_context(&spec, &action.viewer);
         let manifest = &loaded.package.manifest;
-        let (declared, allow) = declared_tool_access(manifest, &action.tool);
+        let contract = ToolContract::resolve(manifest.contributes.tool(&action.tool));
+        let declared = contract.right;
+        let allow = &contract.allow;
         if read_only && declared != Right::Read {
             return Ok(refusal(
                 "denied",
@@ -1126,8 +1119,8 @@ impl Extension {
         }
         let held = Held::new(&local, manifest);
         grant(&mut context, &held);
-        if !held.allows(declared, &allow) {
-            let takes = takes(manifest, &allow);
+        if !held.allows(declared, allow) {
+            let takes = takes(manifest, allow);
             let message = if reads_only(&local) {
                 format!(
                     "read-only: {} {} changes data; it takes {takes}",
@@ -1148,11 +1141,13 @@ impl Extension {
             });
         }
 
-        let declared_read_only = manifest
-            .contributes
-            .tool(&action.tool)
-            .is_some_and(Contributes::tool_reads_only);
-        if declared_read_only || reads_only(&local) {
+        // Both outer and nested calls pass through this point, under the same
+        // installation lock as the pin and access checks. Do not start a guest
+        // or open its write transaction until its arguments have been checked.
+        if let Err(problem) = contract.validate(&action.args) {
+            return Ok(failed(ExtensionError::Invalid(problem)));
+        }
+        if contract.read_only || reads_only(&local) {
             let mut env =
                 self.environment(&spec, &loaded, CallEntry::Tool, self.read_only_sql(&ctx));
             env.caller = self.caller(
@@ -2327,13 +2322,28 @@ fn failed(error: ExtensionError) -> CallReply {
     }
 }
 
-/// The access `manifest` declares for `tool` (`contributes.tools`): `read`, `participate` or
-/// `write`, which a tool it does not declare, or one with no or an unknown `access`, has. With it,
-/// the permissions that each do as well.
-fn declared_tool_access(manifest: &Manifest, tool: &str) -> (Right, Vec<String>) {
-    match manifest.contributes.tool(tool) {
-        Some(tool) => (Right::tool_access(tool), Contributes::tool_allow(tool)),
-        None => (Right::Write, Vec::new()),
+/// One view of a pinned tool declaration for authorization and execution.
+/// Legacy tools without a declaration keep the write-only fallback.
+struct ToolContract<'a> {
+    right: Right,
+    allow: Vec<String>,
+    read_only: bool,
+    input: Option<&'a Value>,
+}
+
+impl<'a> ToolContract<'a> {
+    fn resolve(tool: Option<&'a Value>) -> Self {
+        Self {
+            right: tool.map_or(Right::Write, Right::tool_access),
+            allow: tool.map(Contributes::tool_allow).unwrap_or_default(),
+            read_only: tool.is_some_and(Contributes::tool_reads_only),
+            input: tool.and_then(|entry| entry.get("input")),
+        }
+    }
+
+    fn validate(&self, args: &Value) -> Result<(), String> {
+        self.input
+            .map_or(Ok(()), |schema| check_input(schema, args))
     }
 }
 
@@ -2762,6 +2772,40 @@ mod tests {
     use tartan_extensions::Contributes;
 
     use super::*;
+
+    #[test]
+    fn pinned_tool_contract_checks_arguments_with_the_action_validator() {
+        for access in ["read", "write"] {
+            let entry = json!({
+                "access":access, "input":{
+                    "type":"object", "additionalProperties":false, "required":["limit"],
+                    "properties":{"limit":{"type":"integer","minimum":1,"maximum":2}}
+                }
+            });
+            let contract = ToolContract::resolve(Some(&entry));
+            assert_eq!(contract.read_only, access == "read");
+            assert!(contract.validate(&json!({"limit":2})).is_ok());
+            for invalid in [
+                json!([]),
+                json!({}),
+                json!({"limit":0}),
+                json!({"limit":3}),
+                json!({"limit":"1"}),
+                json!({"limit":1, "extra":true}),
+            ] {
+                assert!(contract.validate(&invalid).is_err(), "{invalid}");
+            }
+        }
+        let legacy = json!({"access":"read"});
+        assert!(
+            ToolContract::resolve(Some(&legacy))
+                .validate(&json!([]))
+                .is_ok()
+        );
+        let undeclared = ToolContract::resolve(None);
+        assert_eq!(undeclared.right, Right::Write);
+        assert!(undeclared.validate(&Value::Null).is_ok());
+    }
 
     fn spec() -> InstallationSpec {
         InstallationSpec {

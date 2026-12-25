@@ -265,6 +265,12 @@ pub(crate) async fn move_item(
             source_contract.display_name
         )));
     };
+    // Pinned Issues versions can export a null timestamp that their own
+    // import manifest only accepts when omitted.
+    if extension_id == LEGACY_ISSUES_EXTENSION && fields.get("closedAt").is_some_and(Value::is_null)
+    {
+        fields.remove("closedAt");
+    }
     fields.remove("number");
     fields.insert("movedFrom".to_owned(), json!(format!("{scope}#{number}")));
     let imported = tool(

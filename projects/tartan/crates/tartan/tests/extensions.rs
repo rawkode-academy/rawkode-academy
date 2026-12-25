@@ -587,6 +587,20 @@ async fn configuration_installs_and_configures(forge: &Forge) {
     let tools = format!("/-/api/tree/acme/api/-/extensions/{FIXTURE}/tools");
     let seen = forge.ok(&format!("{tools}/seen"), json!({})).await;
     assert!(seen["seen"].is_array(), "{seen}");
+    // The SDK promises every tool that its input matched the manifest.
+    // The fixture's "seen" ignores args and declares an object.
+    let (status, reply) = forge.post(&format!("{tools}/seen"), json!([])).await;
+    assert_eq!(status, 400, "expected invalid input, got {reply}");
+    assert_eq!(reply["kind"], "invalid");
+    let (status, reply) = forge
+        .post(&format!("{tools}/call"), json!({"extension":FIXTURE}))
+        .await;
+    assert_eq!(status, 400, "{reply}");
+    assert!(
+        reply["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("tool is required"))
+    );
     let (status, _) = forge.post(&format!("{tools}/nope"), json!({})).await;
     assert_eq!(status, 404);
     let (status, _) = forge

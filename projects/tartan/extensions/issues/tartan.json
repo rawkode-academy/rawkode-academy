@@ -1477,7 +1477,10 @@
 										"description": "Unix time in milliseconds"
 									},
 									"closedAt": {
-										"type": "integer",
+										"type": [
+											"integer",
+											"null"
+										],
 										"minimum": 0,
 										"description": "Unix time in milliseconds"
 									},
