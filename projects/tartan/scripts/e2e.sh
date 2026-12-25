@@ -5,7 +5,7 @@
 #
 #   scripts/e2e.sh [part...]
 #
-# With no part it runs them all, in order. CI runs them as separate jobs, side by side:
+# With no part it runs checks, tests and suites in order. CI can run them separately.
 #
 #   checks   the documentation site, formatting and lints (with and without dev-identity) and
 #            the extensions' own checks and tests
@@ -13,10 +13,13 @@
 #   suites   the suites that need the extension packages, the module registries, walgit and
 #            RustFS (each run with --include-ignored)
 #
-# `suites` needs REGISTRY_BIN, a CNCF distribution `registry` binary: the source registry test
-# modules and the first-party modules are published to (`cue mod publish`) and the forge under
-# test syncs them from. CUE_BIN names the cue command (default: cue on PATH). WALGIT_BIN names a
-# walgit binary for the git tests, which also need rustfs, rclone and git on PATH; building the
+# The Tartan PR check runs `routes`, a subset of tests and suites that covers the repository
+# image and project endpoints. It builds only Issues and Kanban and needs no Git server.
+#
+# `routes` and `suites` publish modules to a local CNCF distribution registry and sync them
+# into the test forge. REGISTRY_BIN and CUE_BIN default to registry and cue on PATH.
+# Both need the wasm32-unknown-unknown target. Only `suites` needs WALGIT_BIN and
+# rustfs, rclone, git and nix on PATH. Building the
 # extensions needs jq and wasm-tools (or WASM_TOOLS).
 set -euo pipefail
 
@@ -25,8 +28,8 @@ parts=("$@")
 [[ ${#parts[@]} -gt 0 ]] || parts=(checks tests suites)
 for part in "${parts[@]}"; do
 	case "$part" in
-		checks | tests | suites) ;;
-		*) echo "unknown part: $part (expected checks, tests or suites)" >&2; exit 2 ;;
+		checks | tests | routes | suites) ;;
+		*) echo "unknown part: $part (expected checks, tests, routes or suites)" >&2; exit 2 ;;
 	esac
 done
 runs() { [[ " ${parts[*]} " == *" $1 "* ]]; }
@@ -58,29 +61,36 @@ if runs checks; then
 	fi
 fi
 
-runs tests || runs suites || exit 0
+runs tests || runs routes || runs suites || exit 0
 
 RIVET_ENGINE_BINARY_PATH="$("$root/scripts/rivet-engine.sh")"
 export RIVET_ENGINE_BINARY_PATH
-# The tests run the real `tt`, built with the same feature (tests that drive it read TT_BIN).
-cargo build --quiet -p tt --features dev-identity
-TT_BIN="${CARGO_TARGET_DIR:-$root/target}/debug/tt"
-export TT_BIN
+if runs tests || runs suites; then
+	# Only the full runs drive the CLI.
+	cargo build --quiet -p tt --features dev-identity
+	TT_BIN="${CARGO_TARGET_DIR:-$root/target}/debug/tt"
+	export TT_BIN
+fi
 
 if runs tests; then
 	cargo test "${features[@]}"
+elif runs routes; then
+	cargo test --locked --workspace "${features[@]}" --test images
 fi
 
-runs suites || exit 0
+runs routes || runs suites || exit 0
 
-: "${REGISTRY_BIN:?set REGISTRY_BIN to a CNCF distribution registry binary}"
-: "${WALGIT_BIN:?set WALGIT_BIN to a walgit binary for the git tests}"
-for tool in jq rustfs rclone git nix; do
-	command -v "$tool" >/dev/null || { echo "$tool is not on PATH" >&2; exit 1; }
-done
+REGISTRY_BIN="${REGISTRY_BIN:-registry}"
 CUE_BIN="${CUE_BIN:-cue}"
 export CUE_BIN
-command -v "$CUE_BIN" >/dev/null || { echo "CUE_BIN ($CUE_BIN) is not a cue command" >&2; exit 1; }
+tools=("$REGISTRY_BIN" "$CUE_BIN" jq)
+if runs suites; then
+	: "${WALGIT_BIN:?set WALGIT_BIN to a walgit binary for the git tests}"
+	tools+=(rustfs rclone git nix)
+fi
+for tool in "${tools[@]}"; do
+	command -v "$tool" >/dev/null || { echo "$tool is not on PATH" >&2; exit 1; }
+done
 
 # The registries: a fresh source registry, and the address the forge under test serves its own
 # registry on. The CUE evaluator in each test process reads CUE_REGISTRY when it starts, so the
@@ -131,6 +141,29 @@ TARTAN_ISSUES_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/is
 export TARTAN_ISSUES_PACKAGE
 TARTAN_KANBAN_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/kanban" "$root/.dev/packages/kanban")"
 export TARTAN_KANBAN_PACKAGE
+
+# The first-party modules, published to the source registry as a deployment's would be:
+# tartan.rawkode.academy/types, then Issues and Kanban with their packages inside. Tests that configure
+# repositories with them list them in their forge's deployment (TARTAN_EXTENSION_MODULES).
+publish_module() {
+	local dir="$1" version="$2" path
+	path="$(sed -n 's/^module: *"\([^"@]*\).*/\1/p' "$dir/cue.mod/module.cue")"
+	(cd "$dir" && CUE_REGISTRY="$TARTAN_MODULE_SOURCE+insecure" "$CUE_BIN" mod publish "$version" >/dev/null) || return 1
+	echo "$path@$version"
+}
+extension_modules=("$(publish_module "$root/cue/types" v0.2.1)")
+for dir in "$TARTAN_ISSUES_PACKAGE" "$TARTAN_KANBAN_PACKAGE"; do
+	extension_modules+=("$(publish_module "$dir" "v$(jq -r .version "$dir/tartan.json")")")
+done
+export TARTAN_EXTENSION_MODULES="${extension_modules[*]}"
+
+# Projects normally runs in the full suites below. A focused check still needs the real
+# modules and must opt into the ignored test, otherwise cargo reports success for zero tests.
+if ! runs suites; then
+	cargo test --locked --workspace "${features[@]}" --test projects -- --include-ignored
+	exit 0
+fi
+
 TARTAN_OPENSPEC_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/openspec" "$root/.dev/packages/openspec")"
 export TARTAN_OPENSPEC_PACKAGE
 TARTAN_ADR_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/adr" "$root/.dev/packages/adr")"
@@ -154,20 +187,6 @@ export TARTAN_CUENV_BUILD_PACKAGE
 TARTAN_FIXTURE_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/fixture" "$root/.dev/packages/fixture")"
 export TARTAN_FIXTURE_PACKAGE
 
-# The first-party modules, published to the source registry as a deployment's would be:
-# tartan.rawkode.academy/types, then Issues and Kanban with their packages inside. Tests that configure
-# repositories with them list them in their forge's deployment (TARTAN_EXTENSION_MODULES).
-publish_module() {
-	local dir="$1" version="$2" path
-	path="$(sed -n 's/^module: *"\([^"@]*\).*/\1/p' "$dir/cue.mod/module.cue")"
-	(cd "$dir" && CUE_REGISTRY="$TARTAN_MODULE_SOURCE+insecure" "$CUE_BIN" mod publish "$version" >/dev/null)
-	echo "$path@$version"
-}
-extension_modules=("$(publish_module "$root/cue/types" v0.2.1)")
-for dir in "$TARTAN_ISSUES_PACKAGE" "$TARTAN_KANBAN_PACKAGE"; do
-	extension_modules+=("$(publish_module "$dir" "v$(jq -r .version "$dir/tartan.json")")")
-done
-export TARTAN_EXTENSION_MODULES="${extension_modules[*]}"
 # The last v0.1.0 of the types module, kept as a fixture beside v0.2.1 so configurations written
 # for it stay testable; it is not in TARTAN_EXTENSION_MODULES, whose modules a test repository
 # depends on all at once.

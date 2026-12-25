@@ -85,10 +85,10 @@ ci: pipelines: {
 tasks: [string]: hermetic: false
 
 tasks: {
-	// The workspace's own tests run in `integration`, built with dev-identity; here only the unit
-	// tests run, without it, as the release build is.
+	// Run unit tests with the release feature set. Two HTTP suites also exercise the
+	// dev-identity gateway before landing. The full integration and e2e jobs stay separate.
 	rust: schema.#Task & {
-		description: "Formatting, lints (with and without dev-identity) and unit tests for the workspace"
+		description: "Formatting, lints, unit tests and repository and project HTTP checks"
 		env:         _env
 		command:     "bash"
 		args: ["-euo", "pipefail", "-c", """
@@ -100,8 +100,10 @@ tasks: {
 			  exit 1
 			fi
 			\(_engine)cargo test --locked --lib --bins || { \(_engineLogs); exit 1; }
+			rustup target add wasm32-unknown-unknown
+			scripts/e2e.sh routes || { \(_engineLogs); exit 1; }
 			"""]
-		inputs: _rust
+		inputs: list.Concat([_rust, ["extensions/issues/**", "extensions/kanban/**", "sdk/**", "wit/**"]])
 	}
 
 	extensions: schema.#Task & {
