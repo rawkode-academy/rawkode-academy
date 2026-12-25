@@ -1,5 +1,6 @@
 [package]
 name = "tartan-attempt-bootstrap"
+default-run = "tartan-attempt-bootstrap"
 description = "Tamper-resistant ephemeral CI attempt bootstrapper for Tartan runner instances."
 version.workspace = true
 edition.workspace = true
@@ -9,6 +10,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+chrono.workspace = true
 clap.workspace = true
 reqwest.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }

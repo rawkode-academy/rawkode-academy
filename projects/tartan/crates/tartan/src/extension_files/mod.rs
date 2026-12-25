@@ -6,9 +6,17 @@
 //! shown to the extension's tool once, when it is stored, together with what the gateway measured
 //! of the object it is about, and is signed here if the tool asks for that.
 //!
-//! Nothing here can be replaced: an object is named by its digest, and the first document stored
-//! at an address stays.
+//! Objects are named by digest and the first document stored at an address stays.
+//!
+//! An extension can also declare a separate task cache with
+//! [`CacheRoutes`](tartan_extensions::files::CacheRoutes). Only authorized push jobs may
+//! write to it. An [object](tartan_extensions::files::CacheEntry::Object) must match its
+//! content digest. A [record](tartan_extensions::files::CacheEntry::Record) can be
+//! replaced because its key identifies the task inputs. Both share one capacity. Each
+//! writer evicts the oldest entries first. Concurrent uploads can briefly exceed the
+//! configured limits.
 
+mod cache;
 mod intake;
 mod kms;
 mod signing;
@@ -82,6 +90,8 @@ struct Claim {
     files: Files,
     /// The branches whose builds may store files.
     branches: Vec<String>,
+    /// Retained bytes, if a volatile cache was explicitly configured.
+    cache_limit: Option<u64>,
 }
 
 /// Why a request was not answered: a status and one line of text, which clients print.
@@ -237,6 +247,7 @@ impl ExtensionFiles {
                 continue;
             };
             let mut branches = Vec::new();
+            let mut cache_limit = None;
             if files.builds.is_some() {
                 let query = PlanQuery {
                     installation_id: installation.installation_id.clone(),
@@ -246,15 +257,19 @@ impl ExtensionFiles {
                     .await
                     .context("an extension's settings")?;
                 if let Some(entry) = planned {
-                    branches = files.build_branches(
-                        &serde_json::from_str(&entry.spec.config).context("settings")?,
-                    );
+                    let settings = serde_json::from_str(&entry.spec.config).context("settings")?;
+                    branches = files.build_branches(&settings);
+                    cache_limit = files
+                        .cache
+                        .as_ref()
+                        .and_then(|cache| cache.limit(&settings));
                 }
             }
             claims.push(Claim {
                 installation,
                 files,
                 branches,
+                cache_limit,
             });
         }
         let seen = Seen {
@@ -378,9 +393,12 @@ impl Visit<'_> {
         match (request.method(), address) {
             (_, None) => Err(Failure::not_found()),
             (&Method::GET | &Method::HEAD, Some(address)) => self.read(address, head).await,
+            (&Method::PUT, Some(Address::Cache(entry))) => self.put_cache(entry, request).await,
             (&Method::PUT, Some(Address::Object(route, digest))) => {
                 self.writer(request.headers()).await?;
-                self.put_object(route, digest, request).await
+                let _turn = self.files.uploads.acquire().await.context("a turn")?;
+                self.put_object(route, digest, request).await?;
+                Ok(StatusCode::CREATED.into_response())
             }
             (&Method::PUT, Some(Address::Document(route, name))) => {
                 let writer = self.writer(request.headers()).await?;
@@ -442,6 +460,11 @@ impl Visit<'_> {
 
     async fn read(&self, address: Address<'_>, head: bool) -> Result<Response, Failure> {
         match address {
+            Address::Cache(_) => {
+                // HTTP cache clients reject cross-origin redirects, including signed links.
+                let path = self.location("cache", self.path);
+                self.stored(&path, cache::BINARY, (head, false)).await
+            }
             Address::Fixed(file) => Ok(text(StatusCode::OK, &file.content_type, file.body.clone())),
             Address::Key => {
                 let key = self
@@ -514,11 +537,10 @@ impl Visit<'_> {
         route: &ObjectRoute,
         digest: [u8; 32],
         request: Request,
-    ) -> Result<Response, Failure> {
+    ) -> Result<(), Failure> {
         if length(request.headers()).is_some_and(|length| length > route.max_bytes) {
             return Err(intake::too_large(route.max_bytes));
         }
-        let _turn = self.files.uploads.acquire().await.context("a turn")?;
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).map_err(|error| anyhow::anyhow!("randomness: {error}"))?;
         let target = Target {
@@ -526,11 +548,23 @@ impl Visit<'_> {
             route,
             digest,
             upload: self.location("uploads", &hex::encode(id)),
-            path: self.location("objects", self.path),
-            facts: self.location("facts", self.path),
+            path: self.location(
+                if self.claim.files.cache.is_some() {
+                    "cache"
+                } else {
+                    "objects"
+                },
+                self.path,
+            ),
+            facts: self
+                .claim
+                .files
+                .cache
+                .is_none()
+                .then(|| self.location("facts", self.path)),
         };
         intake::take(&target, request.into_body()).await?;
-        Ok(StatusCode::CREATED.into_response())
+        Ok(())
     }
 
     async fn put_document(

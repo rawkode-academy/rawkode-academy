@@ -180,7 +180,12 @@ pub fn link(text: impl Into<String>, href: impl Into<String>) -> Node {
 
 /// A link shown as a button (`primary` for the view's main action), with an
 /// optional icon of the web's set (`plus`, `issue-opened`).
-pub fn link_button(text: impl Into<String>, href: impl Into<String>, icon: Option<&str>, primary: bool) -> Node {
+pub fn link_button(
+	text: impl Into<String>,
+	href: impl Into<String>,
+	icon: Option<&str>,
+	primary: bool,
+) -> Node {
 	node(
 		"link",
 		vec![
@@ -217,7 +222,10 @@ pub fn nav(label: &str, items: &[NavItem]) -> Node {
 			])
 		})
 		.collect();
-	node("nav", vec![("label", json!(label)), ("items", Value::Array(items))])
+	node(
+		"nav",
+		vec![("label", json!(label)), ("items", Value::Array(items))],
+	)
 }
 
 /// A person, by forge account id (`acct_…`) or by DID (`did:plc:…` or
@@ -360,7 +368,11 @@ pub fn select(name: &str, label: Option<&str>, options: &[(&str, &str)], value: 
 pub fn checkbox(name: &str, label: Option<&str>, value: bool) -> Node {
 	node(
 		"checkbox",
-		vec![("name", json!(name)), ("label", json!(label)), ("value", json!(value))],
+		vec![
+			("name", json!(name)),
+			("label", json!(label)),
+			("value", json!(value)),
+		],
 	)
 }
 
@@ -399,28 +411,35 @@ pub fn markdown_library(title: &str, collections: &[Collection<'_>]) -> Node {
 }
 
 /// A [`markdown_library`] with an [`Outline`] view beside its collections.
-pub fn markdown_library_with_outline(title: &str, collections: &[Collection<'_>], outline: Option<&Outline<'_>>) -> Node {
-	let groups = collections.iter().map(|c| {
-		let mut group = json!({
-			"label": c.label, "path": c.path, "index": c.index, "newestFirst": c.newest_first
-		});
-		if let Some(name) = c.exclude {
-			group["exclude"] = json!(name);
-		}
-		if let Some((path, index)) = c.nested {
-			group["nested"] = json!({ "path": path, "index": index });
-		}
-		if c.branches {
-			group["branches"] = json!(true);
-		}
-		if let Some((tool, entity)) = c.proposals {
-			group["proposals"] = json!({ "tool": tool, "entity": entity });
-		}
-		if let Some(file) = c.progress {
-			group["progress"] = json!(file);
-		}
-		group
-	}).collect();
+pub fn markdown_library_with_outline(
+	title: &str,
+	collections: &[Collection<'_>],
+	outline: Option<&Outline<'_>>,
+) -> Node {
+	let groups = collections
+		.iter()
+		.map(|c| {
+			let mut group = json!({
+				"label": c.label, "path": c.path, "index": c.index, "newestFirst": c.newest_first
+			});
+			if let Some(name) = c.exclude {
+				group["exclude"] = json!(name);
+			}
+			if let Some((path, index)) = c.nested {
+				group["nested"] = json!({ "path": path, "index": index });
+			}
+			if c.branches {
+				group["branches"] = json!(true);
+			}
+			if let Some((tool, entity)) = c.proposals {
+				group["proposals"] = json!({ "tool": tool, "entity": entity });
+			}
+			if let Some(file) = c.progress {
+				group["progress"] = json!(file);
+			}
+			group
+		})
+		.collect();
 	let mut fields = vec![("title", json!(title)), ("collections", Value::Array(groups))];
 	if let Some(o) = outline {
 		fields.push((
@@ -579,9 +598,20 @@ pub fn board(
 				("title", json!(c.title)),
 				("ref", json!(c.reference)),
 				("href", json!(c.href)),
-				("entity", c.entity.map_or(Value::Null, |(kind, id)| json!({ "kind": kind, "id": id }))),
+				(
+					"entity",
+					c.entity
+						.map_or(Value::Null, |(kind, id)| json!({ "kind": kind, "id": id })),
+				),
 				("payload", c.payload.unwrap_or(Value::Null)),
-				("badges", if badges.is_empty() { Value::Null } else { Value::Array(badges) }),
+				(
+					"badges",
+					if badges.is_empty() {
+						Value::Null
+					} else {
+						Value::Array(badges)
+					},
+				),
 				("properties", c.properties.unwrap_or(Value::Null)),
 			])
 		})
@@ -590,10 +620,24 @@ pub fn board(
 		"board",
 		vec![
 			("columns", Value::Array(columns)),
-			("lanes", if lanes.is_empty() { Value::Null } else { Value::Array(lanes) }),
+			(
+				"lanes",
+				if lanes.is_empty() {
+					Value::Null
+				} else {
+					Value::Array(lanes)
+				},
+			),
 			("cards", Value::Array(cards)),
 			("onMove", on_move.unwrap_or(Value::Null)),
-			("defs", if defs.is_empty() { Value::Null } else { Value::Array(defs) }),
+			(
+				"defs",
+				if defs.is_empty() {
+					Value::Null
+				} else {
+					Value::Array(defs)
+				},
+			),
 		],
 	)
 }
@@ -644,7 +688,10 @@ pub fn heading_editable(
 			("level", json!(level.clamp(2, 4))),
 			("subtitle", json!(subtitle)),
 			("name", if editable { json!(name) } else { Value::Null }),
-			("maxLength", if editable { json!(max_length) } else { Value::Null }),
+			(
+				"maxLength",
+				if editable { json!(max_length) } else { Value::Null },
+			),
 			("onSave", on_save.unwrap_or(Value::Null)),
 		],
 	)
@@ -695,7 +742,14 @@ pub fn split(main: Vec<Node>, aside: Vec<Node>) -> Node {
 		"split",
 		vec![
 			("main", Value::Array(main)),
-			("aside", if aside.is_empty() { Value::Null } else { Value::Array(aside) }),
+			(
+				"aside",
+				if aside.is_empty() {
+					Value::Null
+				} else {
+					Value::Array(aside)
+				},
+			),
 		],
 	)
 }
@@ -737,8 +791,22 @@ pub fn compose(
 		vec![
 			("title", title.json()),
 			("body", body.map_or(Value::Null, |b| b.json())),
-			("defs", if defs.is_empty() { Value::Null } else { Value::Array(defs) }),
-			("values", if values.as_object().is_some_and(|v| !v.is_empty()) { values } else { Value::Null }),
+			(
+				"defs",
+				if defs.is_empty() {
+					Value::Null
+				} else {
+					Value::Array(defs)
+				},
+			),
+			(
+				"values",
+				if values.as_object().is_some_and(|v| !v.is_empty()) {
+					values
+				} else {
+					Value::Null
+				},
+			),
 			("submit", json!({ "text": submit_text, "action": action })),
 			("more", json!(more)),
 		],
@@ -757,7 +825,14 @@ pub fn diff(git_ref: &str, path: Option<&str>, annotations: &[(&str, u32, &str)]
 		vec![
 			("ref", json!(git_ref)),
 			("path", json!(path)),
-			("annotations", if annotations.is_empty() { Value::Null } else { Value::Array(annotations) }),
+			(
+				"annotations",
+				if annotations.is_empty() {
+					Value::Null
+				} else {
+					Value::Array(annotations)
+				},
+			),
 		],
 	)
 }
@@ -800,7 +875,11 @@ pub struct QueryColumn<'a> {
 
 fn map_of(pairs: impl Iterator<Item = (String, Value)>) -> Value {
 	let map: Map<String, Value> = pairs.collect();
-	if map.is_empty() { Value::Null } else { Value::Object(map) }
+	if map.is_empty() {
+		Value::Null
+	} else {
+		Value::Object(map)
+	}
 }
 
 /// Rows from one of the extension's read tools, which the web calls itself:
@@ -824,8 +903,14 @@ pub fn query(
 				("kind", json!(c.kind)),
 				("place", json!(c.place)),
 				("prefix", json!(c.prefix)),
-				("tones", map_of(c.tones.iter().map(|(v, t)| ((*v).to_owned(), json!(t.as_str()))))),
-				("icons", map_of(c.icons.iter().map(|(v, i)| ((*v).to_owned(), json!(i))))),
+				(
+					"tones",
+					map_of(c.tones.iter().map(|(v, t)| ((*v).to_owned(), json!(t.as_str())))),
+				),
+				(
+					"icons",
+					map_of(c.icons.iter().map(|(v, i)| ((*v).to_owned(), json!(i)))),
+				),
 				("defs", json!(c.defs)),
 				("limit", json!(c.limit)),
 			])
@@ -839,7 +924,13 @@ pub fn query(
 			("items", json!(items)),
 			("columns", Value::Array(columns)),
 			("rowHref", json!(row_href)),
-			("paginate", paginate.map_or(Value::Null, |(param, next)| json!({ "param": param, "next": next }))),
+			(
+				"paginate",
+				paginate.map_or(
+					Value::Null,
+					|(param, next)| json!({ "param": param, "next": next }),
+				),
+			),
 		],
 	)
 }
@@ -948,7 +1039,14 @@ pub fn filter_bar_with(filters: &[Filter], refresh: bool, end: Vec<Node>) -> Nod
 				("name", json!(f.name)),
 				("label", json!(f.label)),
 				("kind", json!(f.kind)),
-				("options", if options.is_empty() { Value::Null } else { Value::Array(options) }),
+				(
+					"options",
+					if options.is_empty() {
+						Value::Null
+					} else {
+						Value::Array(options)
+					},
+				),
 				("value", f.value.clone().unwrap_or(Value::Null)),
 				("placeholder", json!(f.placeholder)),
 				("variant", json!(f.variant)),
@@ -960,7 +1058,14 @@ pub fn filter_bar_with(filters: &[Filter], refresh: bool, end: Vec<Node>) -> Nod
 		vec![
 			("filters", Value::Array(filters)),
 			("refresh", if refresh { json!(true) } else { Value::Null }),
-			("end", if end.is_empty() { Value::Null } else { Value::Array(end) }),
+			(
+				"end",
+				if end.is_empty() {
+					Value::Null
+				} else {
+					Value::Array(end)
+				},
+			),
 		],
 	)
 }
@@ -1148,7 +1253,10 @@ mod tests {
 
 	fn assert_valid(schema: &Value, instance: &Value) {
 		let validator = jsonschema::validator_for(schema).expect("the schema compiles");
-		let errors: Vec<String> = validator.iter_errors(instance).map(|e| format!("{e} at {}", e.instance_path)).collect();
+		let errors: Vec<String> = validator
+			.iter_errors(instance)
+			.map(|e| format!("{e} at {}", e.instance_path))
+			.collect();
 		assert!(errors.is_empty(), "{instance}\n{errors:#?}");
 	}
 
@@ -1167,50 +1275,126 @@ mod tests {
 				nav(
 					"Boards",
 					&[
-						NavItem { text: "Triage", href: "triage".into(), icon: Some("project"), note: None, current: true },
-						NavItem { text: "Gateway", href: "gateway".into(), icon: Some("project"), note: Some("crates/gateway"), current: false },
+						NavItem {
+							text: "Triage",
+							href: "triage".into(),
+							icon: Some("project"),
+							note: None,
+							current: true,
+						},
+						NavItem {
+							text: "Gateway",
+							href: "gateway".into(),
+							icon: Some("project"),
+							note: Some("crates/gateway"),
+							current: false,
+						},
 					],
 				),
 				link_button("New issue", "new", Some("plus"), true),
 				grid(vec![stat("Open", 3.0), stat("Closed", 1.0)], 2),
-				card(vec![text("plain"), text_toned("warn", Tone::Warning), mono("x = 1"), label("L")]),
-				section("S", vec![divider(), empty("Nothing", Some("why")), markdown("**md**"), code("fn x()", Some("rust"))]),
+				card(vec![
+					text("plain"),
+					text_toned("warn", Tone::Warning),
+					mono("x = 1"),
+					label("L"),
+				]),
+				section(
+					"S",
+					vec![
+						divider(),
+						empty("Nothing", Some("why")),
+						markdown("**md**"),
+						code("fn x()", Some("rust")),
+					],
+				),
 				link("Issue 3", "issues/3"),
 				link("Home", "/acme/web"),
 				link("Docs", "https://example.com/docs"),
 				decision_log(&DecisionLog {
 					title: "Decisions",
 					paths: &["docs/adr".into(), "adr".into()],
-					statuses: &[DecisionStatus { value: "accepted", label: "Accepted", tone: Tone::Success }],
+					statuses: &[DecisionStatus {
+						value: "accepted",
+						label: "Accepted",
+						tone: Tone::Success,
+					}],
 					require_owner: true,
 					selected: Some("7"),
 				}),
 				person("acct_01jdzx3v6q8k9m2n4p5r7s8t9w"),
 				person("did:plc:ewvi7nxzyoun6zhxrhs64oiz"),
-				kv(vec![("State".into(), json!("open")), ("Who".into(), person("did:web:rawkode.dev"))]),
+				kv(vec![
+					("State".into(), json!("open")),
+					("Who".into(), person("did:web:rawkode.dev")),
+				]),
 				alert(Tone::Danger, "Careful", Some(text("body"))),
-				table(&["A", "B"], vec![vec![json!("a"), json!(1)], vec![json!(null), text("t")]]),
+				table(
+					&["A", "B"],
+					vec![vec![json!("a"), json!(1)], vec![json!(null), text("t")]],
+				),
 				list(vec![text("one")]),
 				button("Go", action("go", None, Some("Sure?")), Some(Tone::Success)),
 				form(
 					vec![
 						input("title", Some("Title"), true),
 						textarea("body", None, false),
-						select("state", Some("State"), &[("open", "Open"), ("closed", "Closed")], Some("open")),
+						select(
+							"state",
+							Some("State"),
+							&[("open", "Open"), ("closed", "Closed")],
+							Some("open"),
+						),
 						checkbox("notify", Some("Notify"), true),
 					],
 					"Create",
 					action("create", None, None),
 				),
-				markdown_library("Docs", &[Collection { label: "Guides", path: "docs", index: "intro.md", ..Default::default() }]),
+				markdown_library(
+					"Docs",
+					&[Collection {
+						label: "Guides",
+						path: "docs",
+						index: "intro.md",
+						..Default::default()
+					}],
+				),
 				markdown_library_with_outline(
 					"Specs",
-					&[Collection { label: "Changes", path: "changes", index: "proposal.md", branches: true, proposals: Some(("proposals", "pull")), progress: Some("tasks.md"), ..Default::default() }],
-					Some(&Outline { label: "Decisions", file: "design.md", section: "Decisions", from: &["changes"] }),
+					&[Collection {
+						label: "Changes",
+						path: "changes",
+						index: "proposal.md",
+						branches: true,
+						proposals: Some(("proposals", "pull")),
+						progress: Some("tasks.md"),
+						..Default::default()
+					}],
+					Some(&Outline {
+						label: "Decisions",
+						file: "design.md",
+						section: "Decisions",
+						from: &["changes"],
+					}),
 				),
 				board(
-					&[Column { id: "todo", title: "To do", tone: None }, Column { id: "done", title: "Done", tone: Some(Tone::Success) }],
-					&[Lane { id: "alice", title: "Alice", header: Some(person("did:plc:ewvi7nxzyoun6zhxrhs64oiz")) }],
+					&[
+						Column {
+							id: "todo",
+							title: "To do",
+							tone: None,
+						},
+						Column {
+							id: "done",
+							title: "Done",
+							tone: Some(Tone::Success),
+						},
+					],
+					&[Lane {
+						id: "alice",
+						title: "Alice",
+						header: Some(person("did:plc:ewvi7nxzyoun6zhxrhs64oiz")),
+					}],
 					vec![Card {
 						id: "1".into(),
 						column: "todo",
@@ -1221,18 +1405,29 @@ mod tests {
 						href: Some("issues/1".into()),
 						entity: Some(("issue", "1".into())),
 						payload: Some(json!({ "number": 1 })),
-						badges: vec![CardBadge { text: "closed".into(), tone: Tone::Muted, icon: Some("issue-closed".into()) }],
+						badges: vec![CardBadge {
+							text: "closed".into(),
+							tone: Tone::Muted,
+							icon: Some("issue-closed".into()),
+						}],
 						properties: Some(json!({ "status": "todo" })),
 					}],
 					Some(move_card),
-					vec![json!({ "name": "status", "kind": "select", "options": ["todo", "done"], "colors": { "todo": "moss" } })],
+					vec![
+						json!({ "name": "status", "kind": "select", "options": ["todo", "done"], "colors": { "todo": "moss" } }),
+					],
 				),
 				property_editor(
 					vec![json!({ "name": "status", "kind": "select", "options": ["todo", "done"] })],
 					json!({ "status": "todo" }),
 					Some(action("update", Some(json!({ "number": 1 })), None)),
 				),
-				markdown_editor("body", "Hello", Some("Body"), Some(action("update", Some(json!({ "number": 1 })), None))),
+				markdown_editor(
+					"body",
+					"Hello",
+					Some("Body"),
+					Some(action("update", Some(json!({ "number": 1 })), None)),
+				),
 				diff("main", Some("src/lib.rs"), &[("src/lib.rs", 3, "here")]),
 				diff_range("main", "topic"),
 				access_changes("main", "topic"),
@@ -1241,13 +1436,23 @@ mod tests {
 					id: "1".into(),
 					sha: "h1",
 					since: Some("h0"),
-					notes: vec![json!({ "kind": "answer", "question": "Which?", "body": "This", "sha": "h0", "at": 1 })],
+					notes: vec![
+						json!({ "kind": "answer", "question": "Which?", "body": "This", "sha": "h0", "at": 1 }),
+					],
 					payload: json!({ "pull": 1, "sha": "h1" }),
 					approve: None,
 					send_back: Some("no"),
 				}),
 				or_projects(
-					markdown_library("Docs", &[Collection { label: "Guides", path: "docs", index: "intro.md", ..Default::default() }]),
+					markdown_library(
+						"Docs",
+						&[Collection {
+							label: "Guides",
+							path: "docs",
+							index: "intro.md",
+							..Default::default()
+						}],
+					),
 					"docs",
 				),
 				query(
@@ -1255,8 +1460,17 @@ mod tests {
 					json!({ "state": "open" }),
 					"issues",
 					&[
-						QueryColumn { key: "number", title: "#", kind: Some("number"), ..Default::default() },
-						QueryColumn { key: "title", title: "Title", ..Default::default() },
+						QueryColumn {
+							key: "number",
+							title: "#",
+							kind: Some("number"),
+							..Default::default()
+						},
+						QueryColumn {
+							key: "title",
+							title: "Title",
+							..Default::default()
+						},
 					],
 					Some("issues/{number}"),
 					Some(("before", "nextBefore")),
@@ -1274,18 +1488,57 @@ mod tests {
 							icons: &[("open", "issue-opened"), ("closed", "issue-closed")],
 							..Default::default()
 						},
-						QueryColumn { key: "title", title: "Title", ..Default::default() },
-						QueryColumn { key: "number", title: "Number", kind: Some("id"), ..Default::default() },
-						QueryColumn { key: "updatedAt", title: "Updated", kind: Some("date"), ..Default::default() },
-						QueryColumn { key: "author", title: "Author", kind: Some("person"), prefix: Some("by"), ..Default::default() },
-						QueryColumn { key: "project", title: "Project", kind: Some("badge"), place: Some("meta"), ..Default::default() },
-						QueryColumn { key: "properties", title: "Properties", kind: Some("chips"), defs: Some("properties"), limit: Some(6), ..Default::default() },
+						QueryColumn {
+							key: "title",
+							title: "Title",
+							..Default::default()
+						},
+						QueryColumn {
+							key: "number",
+							title: "Number",
+							kind: Some("id"),
+							..Default::default()
+						},
+						QueryColumn {
+							key: "updatedAt",
+							title: "Updated",
+							kind: Some("date"),
+							..Default::default()
+						},
+						QueryColumn {
+							key: "author",
+							title: "Author",
+							kind: Some("person"),
+							prefix: Some("by"),
+							..Default::default()
+						},
+						QueryColumn {
+							key: "project",
+							title: "Project",
+							kind: Some("badge"),
+							place: Some("meta"),
+							..Default::default()
+						},
+						QueryColumn {
+							key: "properties",
+							title: "Properties",
+							kind: Some("chips"),
+							defs: Some("properties"),
+							limit: Some(6),
+							..Default::default()
+						},
 					],
 					Some("issues/{number}"),
 					None,
 				),
 				timeline(vec![
-					Moment { time: 1, actor: Some("acct_01jdzx3v6q8k9m2n4p5r7s8t9w".into()), text: "opened".into(), tone: Some(Tone::Muted), ..Default::default() },
+					Moment {
+						time: 1,
+						actor: Some("acct_01jdzx3v6q8k9m2n4p5r7s8t9w".into()),
+						text: "opened".into(),
+						tone: Some(Tone::Muted),
+						..Default::default()
+					},
 					Moment {
 						time: 2,
 						actor: Some("did:plc:ewvi7nxzyoun6zhxrhs64oiz".into()),
@@ -1297,25 +1550,52 @@ mod tests {
 					},
 				]),
 				split(
-					vec![heading_editable("Crash on push", 2, Some("#1"), "title", Some(200), Some(action("update", Some(json!({ "number": 1 })), None)))],
+					vec![heading_editable(
+						"Crash on push",
+						2,
+						Some("#1"),
+						"title",
+						Some(200),
+						Some(action("update", Some(json!({ "number": 1 })), None)),
+					)],
 					vec![property_sidebar(
 						vec![json!({ "name": "status", "kind": "select", "options": ["todo", "done"] })],
 						json!({ "status": "todo" }),
 						Some(action("update", Some(json!({ "number": 1 })), None)),
 					)],
 				),
-				markdown_composer("body", Some("Leave a comment"), "Comment", action("comment", Some(json!({ "number": 1 })), None)),
+				markdown_composer(
+					"body",
+					Some("Leave a comment"),
+					"Comment",
+					action("comment", Some(json!({ "number": 1 })), None),
+				),
 				in_dialog(link_button("New issue", "new", Some("plus"), true), Some("c")),
 				compose(
-					ComposeField { name: "title", placeholder: Some("Issue title"), max_length: Some(200) },
-					Some(ComposeField { name: "body", placeholder: Some("Add a description…"), max_length: Some(20000) }),
+					ComposeField {
+						name: "title",
+						placeholder: Some("Issue title"),
+						max_length: Some(200),
+					},
+					Some(ComposeField {
+						name: "body",
+						placeholder: Some("Add a description…"),
+						max_length: Some(20000),
+					}),
 					vec![json!({ "name": "status", "kind": "select", "options": ["todo", "done"] })],
 					json!({ "status": "todo" }),
 					"Create issue",
 					action("create", None, None),
 					Some("Create more"),
 				),
-				filter_bar(&[Filter { name: "state", label: Some("State"), kind: "select", options: &[("open", "Open")], value: Some(json!("open")), ..Default::default() }]),
+				filter_bar(&[Filter {
+					name: "state",
+					label: Some("State"),
+					kind: "select",
+					options: &[("open", "Open")],
+					value: Some(json!("open")),
+					..Default::default()
+				}]),
 				filter_bar_with(
 					&[
 						Filter {
@@ -1327,8 +1607,20 @@ mod tests {
 							variant: Some("segmented"),
 							..Default::default()
 						},
-						Filter { name: "q", kind: "text", placeholder: Some("Search titles or #number"), ..Default::default() },
-						Filter { name: "project", kind: "select", options: &[("web", "web")], placeholder: Some("All projects"), variant: Some("dropdown"), ..Default::default() },
+						Filter {
+							name: "q",
+							kind: "text",
+							placeholder: Some("Search titles or #number"),
+							..Default::default()
+						},
+						Filter {
+							name: "project",
+							kind: "select",
+							options: &[("web", "web")],
+							placeholder: Some("All projects"),
+							variant: Some("dropdown"),
+							..Default::default()
+						},
 					],
 					true,
 					vec![link_button("New issue", "new", Some("plus"), true)],
@@ -1349,7 +1641,10 @@ mod tests {
 		let schema = schema();
 		for node in schema["$defs"]["node"]["oneOf"].as_array().expect("nodes") {
 			let name = node["$ref"].as_str().expect("ref").trim_start_matches("#/$defs/");
-			assert!(used.contains(&format!("\"t\":\"{name}\"")), "no builder emits {name}");
+			assert!(
+				used.contains(&format!("\"t\":\"{name}\"")),
+				"no builder emits {name}"
+			);
 		}
 	}
 
@@ -1364,7 +1659,10 @@ mod tests {
 			result::navigate("/acme/web/-/issues/3"),
 			result::navigate("3"),
 			result::invalidate(&["board"]),
-			result::and(result::toast(Tone::Info, "ok"), result::invalidate(&["board", "issue-board"])),
+			result::and(
+				result::toast(Tone::Info, "ok"),
+				result::invalidate(&["board", "issue-board"]),
+			),
 		] {
 			assert_valid(&schema, &result);
 		}
@@ -1382,7 +1680,16 @@ mod tests {
 			json!({ "v": 2, "root": { "t": "html", "html": "<b>" } }),
 			json!({ "v": 1, "root": text("x") }),
 			doc(json!({ "t": "badge", "text": "x", "tone": "red" })),
-			doc(nav("Boards", &[NavItem { text: "x", href: "javascript:alert(1)".into(), icon: None, note: None, current: false }])),
+			doc(nav(
+				"Boards",
+				&[NavItem {
+					text: "x",
+					href: "javascript:alert(1)".into(),
+					icon: None,
+					note: None,
+					current: false,
+				}],
+			)),
 			doc(link_button("x", "data:text/html,x", Some("plus"), true)),
 			doc(json!({ "t": "link", "text": "x", "href": "x", "icon": "Not An Icon" })),
 			doc(json!({ "t": "query", "tool": "list", "items": "issues",

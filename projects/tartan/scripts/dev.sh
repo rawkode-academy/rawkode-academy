@@ -132,7 +132,9 @@ publish() {
 
 modules=()
 modules+=("$(publish "$root/cue/types" v0.2.1)")
-for extension in issues kanban openspec adr reviews delivery cuenv-build pulls releases mirrors nix-cache environments; do
+# shellcheck source=scripts/first-party.sh
+source "$root/scripts/first-party.sh"
+for extension in "${tartan_extensions[@]}"; do
 	dir="$("$root/scripts/build-extension.sh" "$root/extensions/$extension" "$state/modules/$extension")"
 	modules+=("$(publish "$dir" "v$(jq -r .version "$dir/tartan.json")")")
 done

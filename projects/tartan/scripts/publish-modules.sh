@@ -55,7 +55,9 @@ publish() {
 }
 
 publish "$root/cue/types" "$types_version"
-for extension in issues kanban openspec adr reviews delivery cuenv-build pulls releases mirrors nix-cache environments; do
+# shellcheck source=scripts/first-party.sh
+source "$root/scripts/first-party.sh"
+for extension in "${tartan_extensions[@]}"; do
 	"$root/scripts/build-extension.sh" "$root/extensions/$extension" "$work/$extension" >/dev/null
 	publish "$work/$extension" "v$(jq -r .version "$work/$extension/tartan.json")"
 done

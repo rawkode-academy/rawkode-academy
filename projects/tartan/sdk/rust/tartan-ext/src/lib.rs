@@ -242,7 +242,7 @@ macro_rules! export {
 	($ty:ident) => {
 		#[allow(unsafe_code)]
 		const _: () = {
-			$crate::bindings::__export_tartan_extension!($ty with_types_in $crate::bindings);
+	$crate::bindings::__export_tartan_extension!($ty with_types_in $crate::bindings);
 		};
 	};
 }

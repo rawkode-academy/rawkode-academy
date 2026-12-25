@@ -1,0 +1,23 @@
+{
+	"schema": 1,
+	"id": "task-cache.tartan.rawkode.academy",
+	"name": "Task cache",
+	"description": "Share cacheable cuenv task results between jobs and developers using the Bazel HTTP protocol.",
+	"version": "0.1.0",
+	"api": "tartan:ext@0.2.0",
+	"runtime": "wasm",
+	"storage": { "scope": "repo", "migrations": [] },
+	"files": {
+		"prefix": "task-cache",
+		"builds": "push.branches",
+		"cache": { "objects": "cas", "records": "ac", "capacity": "max_bytes" }
+	},
+	"contributes": {
+		"pages": [
+			{ "id": "cache", "route": "", "title": "Task cache", "render": "cache" }
+		],
+		"slots": [
+			{ "slot": "repo.tab", "id": "cache-tab", "page": "cache", "icon": "code", "right": "read" }
+		]
+	}
+}

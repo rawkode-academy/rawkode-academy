@@ -52,7 +52,8 @@ pub(super) struct Target<'a> {
     /// Where a large one is while it arrives.
     pub(super) upload: Path,
     pub(super) path: Path,
-    pub(super) facts: Path,
+    /// Permanent documents use these measurements. Volatile objects do not need a sidecar.
+    pub(super) facts: Option<Path>,
 }
 
 /// Counts and hashes bytes.
@@ -175,12 +176,14 @@ async fn write(target: &Target<'_>, sink: &mut Sink, chunk: &Bytes) -> Result<()
 
 async fn store(target: &Target<'_>, sink: Sink, facts: &Facts) -> Result<(), Failure> {
     // The facts come first: an object that can be read always has them.
-    let json = serde_json::to_vec(facts).context("an object's facts")?;
-    let stored = target
-        .store
-        .put(&target.facts, PutPayload::from(json))
-        .await;
-    stored.context("store an object's facts")?;
+    if let Some(path) = &target.facts {
+        let json = serde_json::to_vec(facts).context("an object's facts")?;
+        target
+            .store
+            .put(path, PutPayload::from(json))
+            .await
+            .context("store an object's facts")?;
+    }
     match sink {
         Sink::Buffer(buffer) => {
             let stored = target
@@ -296,7 +299,7 @@ mod tests {
             digest,
             upload: Path::from("upload"),
             path: Path::from("object"),
-            facts: Path::from("facts"),
+            facts: Some(Path::from("facts")),
         };
         let chunks: Vec<std::io::Result<Bytes>> = sent
             .chunks(300_000)

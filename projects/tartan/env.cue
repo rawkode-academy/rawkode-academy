@@ -107,15 +107,11 @@ tasks: {
 	}
 
 	extensions: schema.#Task & {
-		description: "Formatting, lints and tests for each first-party extension"
+		description: "Formatting, lints and tests for the Rust extension SDK and first-party guests"
 		env:         _env
 		command:     "bash"
-		args: ["-euo", "pipefail", "-c", """
-			for extension in issues kanban openspec adr reviews delivery cuenv-build pulls releases mirrors nix-cache environments fixture; do
-			  (cd "extensions/$extension" && cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked)
-			done
-			"""]
-		inputs: ["extensions/**", "sdk/**", "wit/**", "rust-toolchain.toml"]
+		args:        ["scripts/check-extensions.sh"]
+		inputs:      ["extensions/**", "sdk/**", "wit/**", "scripts/check-extensions.sh", "rust-toolchain.toml"]
 	}
 
 	web: schema.#Task & {

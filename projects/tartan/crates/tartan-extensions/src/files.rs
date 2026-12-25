@@ -20,6 +20,9 @@
 //! }
 //! ```
 
+mod cache;
+pub use cache::{CacheEntry, CacheRoutes, MAX_CACHE_BYTES};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use regex::Regex;
@@ -45,6 +48,9 @@ const RESERVED: [&str; 6] = ["api", "auth", "ci", "design", "health", "hooks"];
 pub struct Files {
     /// The word its addresses start with: `/-/<prefix>/<repository>/…`.
     pub prefix: String,
+    /// Volatile, job-written data with a shared capacity. Exclusive of permanent routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheRoutes>,
     /// The address of the installation's public key, for an extension whose documents are signed.
     #[serde(default)]
     pub key: Option<String>,
@@ -128,6 +134,8 @@ pub enum Unpack {
 /// What an address is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Address<'a> {
+    /// One volatile cache object or record.
+    Cache(CacheEntry),
     /// The installation's public key.
     Key,
     /// A fixed text.
@@ -141,6 +149,9 @@ pub enum Address<'a> {
 impl Files {
     /// What `path`, below the repository's address, is.
     pub fn find<'a>(&'a self, path: &'a str) -> Option<Address<'a>> {
+        if let Some(cache) = &self.cache {
+            return cache.find(path);
+        }
         if self.key.as_deref() == Some(path) {
             return Some(Address::Key);
         }
@@ -174,6 +185,19 @@ impl Files {
                 "files.prefix {:?} is not a free name (lower case letters, digits and -)",
                 self.prefix
             ));
+        }
+        if let Some(cache) = &self.cache {
+            cache.check()?;
+            if self.builds.is_none()
+                || self.key.is_some()
+                || self.fallback.is_some()
+                || !self.fixed.is_empty()
+                || !self.objects.is_empty()
+                || !self.documents.is_empty()
+                || !self.allow.is_empty()
+            {
+                return Err("files.cache requires files.builds and no permanent file routes, fallback or human writers".into());
+            }
         }
         if let Some(url) = &self.fallback {
             let host = url.strip_prefix("https://").unwrap_or_default();

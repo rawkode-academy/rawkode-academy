@@ -20,8 +20,8 @@
 
 use std::rc::Rc;
 
-use crate::bindings::tartan::ext::sql as raw;
 use crate::Error;
+use crate::bindings::tartan::ext::sql as raw;
 
 pub use raw::{Rows, Value};
 

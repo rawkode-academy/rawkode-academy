@@ -1,0 +1,105 @@
+---
+title: Task cache
+description: Share cuenv results between trusted builds and readers of a repository with an optional Bazel HTTP cache.
+sidebar:
+  order: 9.48
+---
+
+Task cache stores cuenv action results and their files in a repository's own bucket
+prefix. It uses the Bazel HTTP protocol. The [Nix cache](/nix-cache/) stores Nix
+packages separately.
+
+## Check whether it will help
+
+Run `projects/tartan/scripts/cache-eligibility.sh` from the monorepo with CUE, Git
+and jq available. It evaluates tracked `env.cue` packages without executing tasks.
+On `855f0b9a7`, 72 of 89 packages defined 350 tasks. All 350 used `cache.mode`
+`never`. Of those, 348 ran on the host and two used directory isolation.
+**No task in this snapshot can populate a shared cache.**
+
+The report counts static candidates. With cuenv 0.94.0 a publisher must also
+complete successfully under verified strict confinement, without network access
+or project secrets. An `auto` sandbox that falls back to directory isolation
+cannot publish. Measure hits on a small, reproducible task before expanding
+the rollout. A runner provider's own cache may suffice when all consumers use
+that provider. Tartan's endpoint is useful when laptops or other runners need
+the same results and repository access rules.
+
+## Install the extension
+
+The operator publishes `tartan.rawkode.academy/task-cache@v0.1.0` and lists it in
+the forge's `modules`. Install on the repository in `tartan.cue`. Choose only
+protected branches whose outputs every reader can trust. This example allows
+pushes to `main` to fill a 1 GiB cache.
+
+```cue
+extensions: "task-cache.tartan.rawkode.academy": {
+    version: "0.1.0"
+    settings: {
+        max_bytes: 1073741824
+        push: branches: ["main"]
+    }
+}
+```
+
+Omit `push.branches` to disable publishing. An upload needs a signed identity
+for a push to a listed branch of this repository. A user token, tag, manual
+run or pull request cannot upload. The existing [job identity rules](/ci/#signing-in-from-a-job)
+still apply. In particular an untrusted job receives no credential to read a
+private cache. Everyone who can read the repository can read all cache contents.
+Keep confidential inputs, outputs and logs out of cached tasks.
+
+## Configure cuenv
+
+For a laptop, use an access token with repository read access in the environment.
+In the project's `env.cue` set the endpoint to the repository path, without a
+trailing slash. The bearer token itself stays outside CUE.
+
+```cue
+cache: remote: {
+    protocol: "http"
+    endpoint: "https://code.example.com/-/task-cache/acme/web"
+    auth: bearerTokenEnv: "TARTAN_CACHE_TOKEN"
+    upload: false
+}
+```
+
+For a trusted CI producer use the same endpoint with the runner's credential
+helper. This is the producer's complete remote configuration.
+
+```cue
+cache: remote: {
+    protocol: "http"
+    endpoint: "https://code.example.com/-/task-cache/acme/web"
+    auth: credentialHelper: "/usr/local/bin/tartan-cache-credential"
+    upload: true
+}
+```
+
+The helper sends the job's identity secret only to its forge's identity URL,
+with redirects disabled. It returns a short-lived bearer and expiration to
+cuenv. A runner image built before this helper was added must be updated before
+enabling it. Run `cuenv cache status --output json` to check connectivity.
+A connected cache can still have zero hits.
+
+Choose an individual task with complete, declared inputs and outputs. Configure
+`cache: mode: "read-write"` and `hermetic: {sandbox: "strict", network: false}`
+on that task. Check the first run for a successful upload and the second on a
+clean worker for a hit. A strict task fails if the runner cannot confine it.
+Do not enable it for tasks that depend on a network service.
+
+## Storage and eviction
+
+The extension maps `cas/<sha256>` to hash-checked objects and `ac/<sha256>` to
+opaque action results. Both use 64 lowercase hexadecimal digits. Reads and HEAD
+requests stay on the forge because cuenv follows only same-origin redirects.
+A missing or evicted entry returns 404.
+
+The retained capacity is shared by both directories and capped at 32 GiB
+and 4,096 entries per installation. A blob can be up to 256 MiB and an action
+result up to 1 MiB. Neither can exceed the configured capacity. The gateway
+lists the installation's cache after a write and removes the oldest writes
+first. Concurrent uploads may briefly exceed the target. The next write
+also reconciles interrupted cleanup and a reduced limit. This is a cache,
+so a client must tolerate eviction of any entry and rebuild missing outputs.
+Monitor bucket request counts and hit rate before relying on it at higher volume.

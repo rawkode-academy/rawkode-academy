@@ -49,10 +49,8 @@ if runs checks; then
 	cargo clippy --all-targets -- -D warnings
 	cargo clippy --all-targets "${features[@]}" -- -D warnings
 
-	# The extensions' own checks and tests.
-	for extension in issues kanban openspec adr reviews delivery cuenv-build pulls releases mirrors nix-cache environments; do
-		(cd "$root/extensions/$extension" && cargo fmt --check && cargo clippy --quiet --all-targets -- -D warnings && cargo test --quiet)
-	done
+	# The SDK and all first-party extensions, including the fixture.
+	"$root/scripts/check-extensions.sh"
 
 	# The admin token is gone: nothing outside the change's own design history mentions it.
 	if git grep -n dev-admin-token -- ':!openspec/' ':!scripts/e2e.sh' ':!env.cue'; then
@@ -180,6 +178,8 @@ TARTAN_MIRRORS_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/m
 export TARTAN_MIRRORS_PACKAGE
 TARTAN_NIX_CACHE_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/nix-cache" "$root/.dev/packages/nix-cache")"
 export TARTAN_NIX_CACHE_PACKAGE
+TARTAN_TASK_CACHE_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/task-cache" "$root/.dev/packages/task-cache")"
+export TARTAN_TASK_CACHE_PACKAGE
 TARTAN_ENVIRONMENTS_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/environments" "$root/.dev/packages/environments")"
 export TARTAN_ENVIRONMENTS_PACKAGE
 TARTAN_CUENV_BUILD_PACKAGE="$("$root/scripts/build-extension.sh" "$root/extensions/cuenv-build" "$root/.dev/packages/cuenv-build")"
@@ -212,6 +212,7 @@ cargo test -p tartan --features dev-identity --test schedules -- --include-ignor
 cargo test -p tartan --features dev-identity --test delivery -- --include-ignored
 cargo test -p tartan --features dev-identity --test many_projects -- --include-ignored
 cargo test -p tartan --features dev-identity --test nix_cache -- --include-ignored
+cargo test -p tartan --features dev-identity --test task_cache -- --include-ignored
 
 # The full stack: RustFS, walgit, the git CLI and, for signing, `tt` against tartan-devnet.
 cargo test -p tartan --features dev-identity --test git -- --include-ignored

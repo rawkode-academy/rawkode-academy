@@ -35,7 +35,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 	CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo \
 		cargo build --release --locked -p tartan-attempt-bootstrap \
 	&& install -D -o root -g root -m 0755 \
-		target/release/tartan-attempt-bootstrap /out/tartan-attempt-bootstrap
+		target/release/tartan-attempt-bootstrap /out/tartan-attempt-bootstrap \
+	&& install -D -o root -g root -m 0755 \
+		target/release/tartan-cache-credential /out/tartan-cache-credential
 
 # ---- Stage 2: Download and SHA-256-verify pinned cuenv binary ----------------------------------
 FROM --platform=linux/amd64 docker.io/library/debian:${DEBIAN_RELEASE}-slim AS cuenv-fetch
@@ -156,6 +158,7 @@ RUN apt-get update \
 
 # Pinned binaries owned by root:root (0755); unprivileged runner UID 1000 cannot modify them.
 COPY --from=bootstrap-builder --chown=root:root --chmod=0755 /out/tartan-attempt-bootstrap /usr/local/bin/tartan-attempt-bootstrap
+COPY --from=bootstrap-builder --chown=root:root --chmod=0755 /out/tartan-cache-credential /usr/local/bin/tartan-cache-credential
 COPY --from=cuenv-fetch --chown=root:root --chmod=0755 /out/cuenv /usr/local/bin/cuenv
 
 # Rootless, daemonless BuildKit: an image task runs `buildctl-daemonless.sh build ...` as UID 1000,
