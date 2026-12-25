@@ -1,5 +1,5 @@
 diff --git a/crates/walgit-git/src/lib.rs b/crates/walgit-git/src/lib.rs
-index d1ce0ce..98469d2 100644
+index d1ce0ce..68e2d1e 100644
 --- a/crates/walgit-git/src/lib.rs
 +++ b/crates/walgit-git/src/lib.rs
 @@ -1887,18 +1887,8 @@ impl LocalRepo {
@@ -41,7 +41,7 @@ index d1ce0ce..98469d2 100644
          Ok(lines)
      }
  
-@@ -1942,7 +1943,15 @@ impl LocalRepo {
+@@ -1942,7 +1943,16 @@ impl LocalRepo {
                  walgit_config::refs::selectors_match(selectors, &r.name, &snap.head_target)
              });
          }
@@ -53,12 +53,13 @@ index d1ce0ce..98469d2 100644
 +            .map(|r| r.oid.clone());
 +        let mut caps = capabilities_for(service, self.inner.format);
 +        if head.is_some() {
-+            caps.push_str(&format!(" symref=HEAD:{}", snap.head_target));
++            caps.push_str(" symref=HEAD:");
++            caps.push_str(&snap.head_target);
 +        }
          let caps_line = format!("\0{caps}\n");
  
          if snap.refs.is_empty() {
-@@ -1952,8 +1961,11 @@ impl LocalRepo {
+@@ -1952,8 +1962,11 @@ impl LocalRepo {
              let line = format!("{zero} capabilities^{{}}{caps_line}");
              pkt::encode_data(out, line.as_bytes());
          } else {
@@ -71,7 +72,7 @@ index d1ce0ce..98469d2 100644
              for r in &snap.refs {
                  let mut line = format!("{} {}", r.oid, r.name);
                  if first {
-@@ -1970,19 +1982,6 @@ impl LocalRepo {
+@@ -1970,19 +1983,6 @@ impl LocalRepo {
                      pkt::encode_data(out, peeled.as_bytes());
                  }
              }
@@ -465,10 +466,10 @@ index 7998424..9c69984 100644
      }
      *TEST_ABORT_AFTER.lock() = None;
 diff --git a/crates/walgit-git/tests/ls_refs.rs b/crates/walgit-git/tests/ls_refs.rs
-index a069202..aedf382 100644
+index a069202..c07c738 100644
 --- a/crates/walgit-git/tests/ls_refs.rs
 +++ b/crates/walgit-git/tests/ls_refs.rs
-@@ -367,3 +367,34 @@ async fn ls_refs_prefixes_over_many_refs_are_ranges_and_the_cache_tracks_writes(
+@@ -367,3 +367,58 @@ async fn ls_refs_prefixes_over_many_refs_are_ranges_and_the_cache_tracks_writes(
      );
      assert_eq!(s4.refs.len(), s3.refs.len());
  }
@@ -489,19 +490,43 @@ index a069202..aedf382 100644
 +    );
 +    assert_eq!(lines.iter().filter(|line| line.name == "HEAD").count(), 1);
 +
-+    let advertised = |service| {
++    let advertised = async |service| {
++        use walgit_git::pkt::{PktLine, read_pkt_line};
++
 +        let mut out = Vec::new();
 +        repo.advertise_refs_v0(service, &mut out, None).unwrap();
-+        String::from_utf8(out).unwrap()
++        let mut input = out.as_slice();
++        let mut records = Vec::new();
++        loop {
++            match read_pkt_line(&mut input).await.unwrap() {
++                Some(PktLine::Data(data)) => {
++                    let text = std::str::from_utf8(&data).unwrap();
++                    records.push(text.strip_suffix('\n').expect("terminated ref").to_owned());
++                }
++                Some(PktLine::Flush) => break,
++                other => panic!("expected a ref or flush, got {other:?}"),
++            }
++        }
++        assert!(input.is_empty(), "unexpected bytes after flush");
++        records
 +    };
-+    let upload = advertised(walgit_git::Service::UploadPack);
-+    let (first, rest) = upload.split_once('\n').unwrap();
-+    assert!(first[4..].starts_with(&format!("{b} HEAD\0")), "{first}");
-+    assert!(first.ends_with(" symref=HEAD:refs/heads/main"), "{first}");
-+    assert!(!rest.contains(" HEAD"), "{rest}");
++    let upload = advertised(walgit_git::Service::UploadPack).await;
++    let (first, rest) = upload.split_first().expect("upload advertisement");
++    let (head, caps) = first.split_once('\0').expect("capabilities on first ref");
++    assert_eq!(head, format!("{b} HEAD"));
++    assert!(
++        caps.split_ascii_whitespace()
++            .any(|cap| cap == "symref=HEAD:refs/heads/main"),
++        "{caps}"
++    );
++    assert!(rest.iter().all(|line| !line.contains(" HEAD")), "{rest:?}");
 +    // A push has no use for HEAD, and git does not advertise it there.
-+    let receive = advertised(walgit_git::Service::ReceivePack);
-+    assert!(!receive.contains("HEAD"), "{receive}");
++    let receive = advertised(walgit_git::Service::ReceivePack).await;
++    assert!(!receive.is_empty());
++    assert!(
++        receive.iter().all(|line| !line.contains("HEAD")),
++        "{receive:?}"
++    );
 +}
 diff --git a/crates/walgit-store/Cargo.toml b/crates/walgit-store/Cargo.toml
 index fe39646..34ee435 100644
