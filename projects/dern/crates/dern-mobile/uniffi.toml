@@ -1,9 +1,0 @@
-[bindings.kotlin]
-package_name = "academy.rawkode.dern.core"
-# Use the cleaner that works on every Android version the app supports.
-android = true
-
-[bindings.swift]
-module_name = "dern_mobile"
-ffi_module_name = "dern_mobileFFI"
-

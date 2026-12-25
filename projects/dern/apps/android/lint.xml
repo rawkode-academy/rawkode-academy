@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<!-- Lint settings every module of this build inherits. If Lint cannot load
-     Dern's custom checks (:lint-rules built against a newer Lint than AGP
-     runs), it says so as ObsoleteLintCustomCheck; that must fail the build,
-     not silently skip the security guards. -->
-<lint>
-    <issue id="ObsoleteLintCustomCheck" severity="error" />
-</lint>

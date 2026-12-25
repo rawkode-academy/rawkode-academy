@@ -65,3 +65,22 @@ test("distinguishes a schedule list from an event object", () => {
 	expect(() => describe(replaceEvent("schedule: {}"))).toThrow("Expected a list");
 	expect(() => describe(replaceEvent("push: []"))).toThrow("Unexpected list");
 });
+
+test("a workflow whose project moved needs a run in its new repository", () => {
+	const run = "run_example@" + "a".repeat(40);
+	const moved = { ...original, removal: "moved", PR: "123", blocker: "-", target: "example/test" };
+	expect(audit([{ ...moved, evidence: "applications/example:" + run }], new Map())).toEqual([]);
+	expect(audit([{ ...moved, evidence: run }], new Map())).toHaveLength(1);
+	expect(audit([{ ...moved, evidence: "applications/example" }], new Map())).toHaveLength(1);
+	expect(audit([{ ...moved, removal: "removed", evidence: "applications/example:" + run }], new Map())).toHaveLength(1);
+});
+
+test("an accepted loss needs a note in the README and no target", () => {
+	const lost = { ...original, removal: "loss-accepted", PR: "123", blocker: "-", target: "-", evidence: "loss-example" };
+	const readme = "## Accepted losses\n\n- `loss-example` covers example.yml.\n";
+	expect(audit([lost], new Map(), readme)).toEqual([]);
+	expect(audit([lost], new Map())).toHaveLength(1);
+	expect(audit([{ ...lost, target: "example/test" }], new Map(), readme)).toHaveLength(1);
+	expect(audit([{ ...lost, PR: "-" }], new Map(), readme)).toHaveLength(1);
+	expect(audit([lost], new Map([[filename, source]]), readme)).toHaveLength(1);
+});

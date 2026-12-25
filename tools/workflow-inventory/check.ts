@@ -101,7 +101,22 @@ export function parse(tsv: string): Row[] {
 	});
 }
 
-export function audit(rows: Row[], files: Map<string, string>) {
+const run = "run_[a-z0-9]+@[a-f0-9]{40}";
+const list = (item: string) => new RegExp(`^${item}(,${item})*$`);
+
+// How a workflow may leave. Each needs its pull request, and a reader still
+// has to open the runs and the note: this only checks that they are recorded.
+const removals: Record<string, (row: Row, readme: string) => boolean> = {
+	// Replaced here: native runs of this repository.
+	removed: row => row.target !== "-" && list(run).test(row.evidence),
+	// Its project left: runs in the repository that has it now.
+	moved: row => row.target !== "-" && list(`[a-z0-9-]+/[a-z0-9-]+:${run}`).test(row.evidence),
+	// Nothing replaces it, and the owner said so in a note in the README.
+	"loss-accepted": (row, readme) => row.target === "-" && /^loss-[a-z0-9-]+$/.test(row.evidence)
+		&& readme.includes("\n- `" + row.evidence + "` "),
+};
+
+export function audit(rows: Row[], files: Map<string, string>, readme = "") {
 	const errors: string[] = [];
 	const names = new Set(rows.map(row => row.workflow));
 	for (const file of files.keys()) {
@@ -110,10 +125,7 @@ export function audit(rows: Row[], files: Map<string, string>) {
 	for (const row of rows) {
 		const source = files.get(row.workflow);
 		if (source === undefined) {
-			// This checks that the record exists. Reviewers still have to read
-			// the exact run, its executed tasks, approvals and rollout evidence.
-			if (row.removal !== "removed" || row.blocker !== "-" || row.target === "-"
-				|| !/^\d+(,\d+)*$/.test(row.PR) || !/^run_[a-z0-9]+@[a-f0-9]{40}(,run_[a-z0-9]+@[a-f0-9]{40})*$/.test(row.evidence))
+			if (row.blocker !== "-" || !/^\d+(,\d+)*$/.test(row.PR) || !removals[row.removal]?.(row, readme))
 				errors.push(row.workflow + " needs reviewed removal evidence");
 			continue;
 		}
@@ -129,7 +141,7 @@ if (import.meta.main) {
 	const rows = parse(readFileSync(join(import.meta.dir, "inventory.tsv"), "utf8"));
 	const names = existsSync(workflowDir) ? readdirSync(workflowDir) : [];
 	const files = new Map(names.map(name => [name, readFileSync(join(workflowDir, name), "utf8")]));
-	const errors = audit(rows, files);
+	const errors = audit(rows, files, readFileSync(join(import.meta.dir, "README.md"), "utf8"));
 	console.log(`${rows.length} inventoried, ${files.size} files remaining, ${errors.length} discrepancies`);
 	for (const error of errors) console.error(error);
 	if (errors.length) process.exitCode = 1;

@@ -29,10 +29,6 @@ updates:
       - "/presentations/cloud-native-2.0"
       - "/presentations/cloud-native-2.0/demo/set_url"
       - "/presentations/lets-meet-cdktf-python"
-      # Dern is outside the Bun workspace and locks with npm, so its bumps must
-      # update package-lock.json.
-      - "/projects/dern/apps/desktop"
-      - "/projects/dern/apps/extension"
       # Tartan is outside the Bun workspace too, and #2023 bumped its
       # package.json without the lockfile, which broke the container build.
       - "/projects/tartan/docs"

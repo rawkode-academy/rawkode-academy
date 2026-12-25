@@ -1,3 +1,0 @@
-# Google's Rust codebases (Android, Chromium, Fuchsia) use rustfmt's defaults.
-edition = "2024"
-max_width = 100

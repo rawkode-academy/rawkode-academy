@@ -2,7 +2,8 @@
 
 [The inventory](inventory.tsv) keeps one row per original workflow. The baseline is
 Tartan main at `ea2d2ec2f3f63b0d4b411979ad153917fff3bdeb` on 25 December 2026.
-Of 164 files, 149 come from cuenv and 15 are hand-written. All are retained.
+Of 164 files, 149 come from cuenv and 15 are hand-written. Dern and Sough
+have left with 17 of them, and the other 147 are retained.
 The GitHub mirror receives main and tags. Its pull requests do not drive reviews
 on Tartan.
 
@@ -63,15 +64,6 @@ Telemetry summaries are maintenance. Neither is a deployment.
   based on #235. The draft reports 29 services, 35 Worker bundles and local
   migrations. Its first main run would select all 29. Eleven other platform
   services have separate tasks. Neither draft migrates the pull request checks.
-- `no-parity-234` refers to #234 at `88b02913ed16b53a42d53f71809a8616c0f90a4c`.
-  It deletes a macOS job. Linux binding comparison cannot compile Swift or run
-  a simulator. The separate applications/dern and applications/sough trees
-  differ from the monorepo. Their CI cannot certify this commit.
-  See the [Darwin rehearsal](dern.md#ios-build-and-simulator) for the
-  pending workspace checks, proposed image and required evidence.
-- `play-contract` records the [Dern release constraints](dern.md#play-release)
-  in the checked-in scripts and the offline uploader tests. No Play edit,
-  signing operation or release has been authorized for the migration.
 - `module-226` refers to #226 at `b12f0f36b93202d9e955aa3d47f24c7c32cad93a`.
   Its rehearsal identified two missing historical modules, Cuenv Build 0.4.0
   and Pulls 0.2.0. Recover original bytes or resolve provenance before a real
@@ -146,3 +138,37 @@ applies and Tartan publication.
    and set removal to `removed`. The audit checks record presence and syntax.
    Humans verify the referenced evidence and any protected approvals. Re-run
    sync and the audit in a clean checkout and then recheck canonical main.
+
+Two other ways out exist, for a project that leaves this repository:
+
+- `moved` lists runs as `group/repository:run_id@full_sha`, from the
+  repository the project lives in now. They say that the check works there.
+  They certify no commit of this repository, which no longer has the project.
+- `loss-accepted` has no target. Its evidence names a note below, with what
+  is no longer tested or built, who accepted that, and when.
+
+## Projects that moved
+
+[Dern](https://code.rawkode.dev/applications/dern) and
+[Sough](https://code.rawkode.dev/applications/sough) have their own
+repositories since 24 December 2026, with their history. Two things differ
+from the workflows here. Google Play releases start by hand in Builds, on
+main only and always to internal testing: a push no longer releases, and
+there is no choice of track or status. Sough's Android check no longer keeps
+the debug APK and test results.
+
+## Accepted losses
+
+David Flanagan (@rawkode) chose "Remove both" on 25 December 2026, asked
+whether to remove both folders with these three named as lost.
+
+- `loss-dern-cli-release` covers dern-release.yml. Nothing builds the `dern`
+  command for release twice to compare the results, or publishes it with
+  checksums, an SBOM and signed provenance. No `dern-v*` tag was found, so it
+  seems never to have published. A first release needs a new job.
+- `loss-dern-ios` covers dern-ios.yml. No machine compiles or tests the Swift
+  app. Linux still checks that the generated bindings match. He had chosen
+  "Move without iPhone checks" on 24 December.
+- `loss-dern-emulators` covers dern-androiddevices.yml. The daily run on
+  emulators has no schedule. The pipeline `android-devices` in the new
+  repository starts by hand and had not passed on Tartan by then.

@@ -1,7 +1,0 @@
-<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<!-- An older Flutter build: "showWebsiteIcons" = true was saved with every appearance change, without consent. -->
-<map>
-    <string name="themePreset">nord</string>
-    <string name="themeMode">system</string>
-    <boolean name="showWebsiteIcons" value="true" />
-</map>

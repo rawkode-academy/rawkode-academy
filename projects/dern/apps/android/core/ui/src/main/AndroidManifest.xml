@@ -1,5 +1,0 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- The Dern* dialog, sheet and menu windows hide other apps' overlays
-         (setHideOverlayWindows, API 31+), which needs this normal permission. -->
-    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
-</manifest>
