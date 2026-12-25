@@ -1098,7 +1098,7 @@ impl Extension {
             return Ok(refusal(
                 CallErrorKind::Denied,
                 format!(
-                    "a read-only extension call requires read access: {} {} is declared access {}",
+                    "the calling extension may only read: {} {} is declared access {}",
                     spec.extension_id,
                     action.tool,
                     declared.as_str()

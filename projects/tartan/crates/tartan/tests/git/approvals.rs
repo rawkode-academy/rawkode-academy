@@ -18,7 +18,7 @@ const REPO: &str = "/-/api/tree/acme/specs/-";
 /// Carol lands everything, and Bob approves without landing.
 const CONFIG: &str = r#"package tartan
 extensions: "pulls.tartan.rawkode.academy": {
-	version: "0.5.2"
+	version: "0.6.0"
 	settings: protected: ["main"]
 }
 access: users: {
