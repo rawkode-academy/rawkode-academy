@@ -541,26 +541,133 @@ index fe39646..34ee435 100644
  tempfile.workspace = true
  sha1 = { workspace = true }
 diff --git a/crates/walgit-server/src/web/api.rs b/crates/walgit-server/src/web/api.rs
-index 2d26704..0c0ac2c 100644
+index 2d26704..ccec823 100644
 --- a/crates/walgit-server/src/web/api.rs
 +++ b/crates/walgit-server/src/web/api.rs
-@@ -38,2 +38,4 @@ use crate::{AppState, auth::AuthError, cache::RefIndex, error::ApiError};
- const MAX_BLOB: usize = 2 * 1024 * 1024;
+@@ -35,7 +35,9 @@ use crate::sse::Rendered;
+ use crate::web::objects::{CommitMeta, Remote};
+ use crate::{AppState, auth::AuthError, cache::RefIndex, error::ApiError};
+
+-const MAX_BLOB: usize = 2 * 1024 * 1024;
++const MAX_BLOB: u64 = 2 * 1024 * 1024;
 +// Tartan caps raw file responses at 16 MiB. JSON previews keep the smaller cap.
-+const MAX_RAW_BLOB: usize = 16 * 1024 * 1024;
++const MAX_RAW_BLOB: u64 = 16 * 1024 * 1024;
  const IMMUTABLE: &str = "private, max-age=31536000, immutable";
-@@ -1106,3 +1108,6 @@ async fn blob(
+ const SWR: &str = "private, max-age=0, stale-while-revalidate=60";
+ const DEFAULT_PAGE: usize = 100;
+@@ -138,7 +140,7 @@ struct Blob {
+     sha: String,
+     path: String,
+     name: String,
+-    size: i64,
++    size: u64,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     contents: Option<String>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+@@ -1058,6 +1060,65 @@ fn blob_key(repo: &str, sha: &str, path: &str) -> String {
+     format!("{repo}\0blob\0{sha}\0{path}")
+ }
+
++#[derive(Clone, Copy)]
++enum BlobRequest {
++    Preview,
++    Raw,
++}
++
++impl BlobRequest {
++    /// Never poll the store read or start cat-file for a body above the
++    /// selected limit. Oversized previews still return their metadata.
++    async fn read(
++        self,
++        size: u64,
++        body: impl Future<Output = Result<Vec<u8>, ApiError>>,
++    ) -> Result<Option<Vec<u8>>, ApiError> {
++        match self {
++            Self::Preview if size > MAX_BLOB => return Ok(None),
++            Self::Raw if size > MAX_RAW_BLOB => return Err(ApiError::PayloadTooLarge),
++            _ => {}
++        }
++        let bytes = body.await?;
++        if bytes.len() as u64 != size {
++            return Err(internal("blob length differs from its header"));
++        }
++        Ok(Some(bytes))
++    }
++}
++
++/// Ask for one literal entry. Read by the returned object ID so the size
++/// and content always refer to the same object, even if a branch moves.
++async fn local_blob_header(
++    local: &walgit_git::LocalRepo,
++    res: &Resolved,
++) -> Result<(gix_hash::ObjectId, u64), ApiError> {
++    let header = git(
++        local,
++        vec![
++            "--literal-pathspecs".into(),
++            "ls-tree".into(),
++            "--format=%(objecttype) %(objectsize) %(objectname)".into(),
++            res.sha.clone(),
++            "--".into(),
++            res.path.clone(),
++        ],
++    )
++    .await?;
++    let mut fields = std::str::from_utf8(&header)
++        .map_err(internal)?
++        .split_ascii_whitespace();
++    let (Some("blob"), Some(size), Some(oid), None) =
++        (fields.next(), fields.next(), fields.next(), fields.next())
++    else {
++        return Err(not_found("blob"));
++    };
++    Ok((
++        gix_hash::ObjectId::from_hex(oid.as_bytes()).map_err(internal)?,
++        size.parse().map_err(internal)?,
++    ))
++}
++
+ async fn blob(
+     State(st): State<Arc<AppState>>,
+     headers: HeaderMap,
+@@ -1090,7 +1151,12 @@ async fn blob(
+                 return Err(not_found("blob path"));
+             }
+             let name = res.path.rsplit('/').next().unwrap_or(&res.path).to_string();
+-            let (size, bytes): (i64, Option<Vec<u8>>) = if let Some(remote) = r.remote() {
++            let request = if raw {
++                BlobRequest::Raw
++            } else {
++                BlobRequest::Preview
++            };
++            let (size, bytes) = if let Some(remote) = r.remote() {
+                 let sha = gix_hash::ObjectId::from_hex(res.sha.as_bytes())
+                     .map_err(|_| not_found("revision"))?;
+                 remote
+@@ -1100,42 +1166,41 @@ async fn blob(
+                 if !mode.is_blob_or_symlink() {
+                     return Err(not_found(format!("'{}' is not a file", res.path)));
+                 }
+-                let (_, size) = remote
++                let (kind, size) = remote
+                     .kind_and_size(&target)
+                     .await?
                      .ok_or_else(|| not_found("blob"))?;
 -                if size as usize > MAX_BLOB {
-+                if raw && size > MAX_RAW_BLOB as u64 {
-+                    return Err(ApiError::PayloadTooLarge);
-+                }
-+                if !raw && size as usize > MAX_BLOB {
-                     (size as i64, None)
-@@ -1113,11 +1118,19 @@ async fn blob(
+-                    (size as i64, None)
+-                } else {
+-                    let o = remote.get(&target).await?;
+-                    (size as i64, Some(o.data.to_vec()))
++                if kind != gix_object::Kind::Blob {
++                    return Err(not_found("blob"));
+                 }
++                let body = async { Ok(remote.get(&target).await?.data.to_vec()) };
++                (size, request.read(size, body).await?)
              } else {
 -                let bytes = git(
--                    &r.local,
++                let (oid, size) = local_blob_header(&r.local, &res).await?;
++                let body = git(
+                     &r.local,
 -                    vec![
 -                        "cat-file".into(),
 -                        "blob".into(),
@@ -568,25 +675,15 @@ index 2d26704..0c0ac2c 100644
 -                    ],
 -                )
 -                .await?;
-+                let object = format!("{}:{}", res.sha, res.path);
-+                if raw {
-+                    let size = git(
-+                        &r.local,
-+                        vec!["cat-file".into(), "-s".into(), object.clone()],
-+                    )
-+                    .await?;
-+                    let size: u64 = std::str::from_utf8(&size)
-+                        .map_err(internal)?
-+                        .trim()
-+                        .parse()
-+                        .map_err(internal)?;
-+                    if size > MAX_RAW_BLOB as u64 {
-+                        return Err(ApiError::PayloadTooLarge);
-+                    }
-+                }
-+                let bytes = git(&r.local, vec!["cat-file".into(), "blob".into(), object]).await?;
-                 (bytes.len() as i64, Some(bytes))
-@@ -1128,7 +1141,11 @@ async fn blob(
+-                (bytes.len() as i64, Some(bytes))
++                    vec!["cat-file".into(), "blob".into(), oid.to_string()],
++                );
++                (size, request.read(size, body).await?)
+             };
+-            let is_text = size <= MAX_BLOB as i64
++            let is_text = size <= MAX_BLOB
+                 && bytes
+                     .as_ref()
                      .is_some_and(|b| !b.contains(&0) && std::str::from_utf8(b).is_ok());
 -            if raw && is_text {
 +            if raw {
@@ -601,11 +698,120 @@ index 2d26704..0c0ac2c 100644
 +                        "application/octet-stream"
 +                    },
                      cache_control: if immutable { IMMUTABLE } else { SWR },
+                     etag: (!immutable).then_some(etag),
+                 });
+             }
+-            let b = if size > MAX_BLOB as i64 {
++            let b = if size > MAX_BLOB {
+                 Blob {
+                     ref_name: res.ref_name.clone(),
+                     sha: res.sha.clone(),
+@@ -1425,6 +1490,25 @@ fn normalize_rename(s: &str) -> String {
+
+ #[cfg(test)]
+ mod tests {
++    #[tokio::test]
++    async fn oversized_blobs_never_poll_the_body_reader() {
++        use super::{ApiError, BlobRequest, MAX_BLOB, MAX_RAW_BLOB};
++
++        let unexpected = || async { Err(ApiError::Internal("unexpected body read".into())) };
++        assert!(matches!(
++            BlobRequest::Preview.read(MAX_BLOB + 1, unexpected()).await,
++            Ok(None)
++        ));
++        assert!(matches!(
++            BlobRequest::Raw.read(MAX_RAW_BLOB + 1, unexpected()).await,
++            Err(ApiError::PayloadTooLarge)
++        ));
++        assert!(matches!(
++            BlobRequest::Raw.read(2, async { Ok(vec![1]) }).await,
++            Err(ApiError::Internal(_))
++        ));
++    }
++
+     #[test]
+     fn rename_paths() {
+         assert_eq!(
+diff --git a/crates/walgit-server/tests/web_api.rs b/crates/walgit-server/tests/web_api.rs
+index f90cec1..0721602 100644
+--- a/crates/walgit-server/tests/web_api.rs
++++ b/crates/walgit-server/tests/web_api.rs
+@@ -388,6 +388,68 @@ async fn api_md_conformance() -> TestResult {
+     Ok(())
+ }
+
++/// The local and range-backed stores implement one preview and raw contract.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn blob_read_limits_match_for_local_and_remote_packs() -> TestResult {
++    const PREVIEW: usize = 2 * 1024 * 1024;
++    const RAW: usize = 16 * 1024 * 1024;
++    let local = Server::start().await?;
++    local.put_repo("o", "r").await?;
++    let dir = tempfile::tempdir()?;
++    let path = dir.path();
++    git_in(path, &["init", "-q", "-b", "main"])?;
++    git_in(path, &["config", "user.email", "t@t"])?;
++    git_in(path, &["config", "user.name", "Tester"])?;
++    std::fs::create_dir(path.join("assets"))?;
++    std::fs::write(path.join("assets/[icon].bin"), [0, 0xff, 1])?;
++    std::fs::write(path.join("assets/i.bin"), "other")?;
++    std::fs::write(path.join("preview.txt"), vec![b'a'; PREVIEW])?;
++    std::fs::write(path.join("limit.bin"), vec![0; RAW])?;
++    std::fs::write(path.join("over.bin"), vec![0; RAW + 1])?;
++    git_in(path, &["add", "."])?;
++    git_in(path, &["commit", "-q", "-m", "limits"])?;
++    git_in(path, &["push", "-q", &local.repo_url("o", "r"), "main"])?;
++    let remote = local
++        .start_sibling_with(|cfg| {
++            cfg.cache.max_bytes = bytesize::ByteSize::b(1);
++        })
++        .await?;
++    let client = reqwest::Client::new();
++    for server in [&local, &remote] {
++        let base = format!("{}/o/r/api/blob/main", server.base_url);
++        let preview = json(server, "/o/r/api/blob/main/preview.txt").await?;
++        assert_eq!(preview["contents"].as_str().map(str::len), Some(PREVIEW));
++        let over = json(server, "/o/r/api/blob/main/over.bin").await?;
++        assert_eq!(over["size"], RAW + 1);
++        assert_eq!(over["too_large"], true);
++        assert!(over.get("contents").is_none());
++        let response = client.get(format!("{base}/over.bin?raw")).send().await?;
++        assert_eq!(response.status(), 413);
++        let response = client.get(format!("{base}/limit.bin?raw")).send().await?;
++        assert_eq!(response.status(), 200);
++        let data = response.bytes().await?;
++        assert_eq!(data.len(), RAW);
++        assert!(data.iter().all(|b| *b == 0));
++        let response = client
++            .get(format!("{base}/assets/%5Bicon%5D.bin?raw"))
++            .send()
++            .await?;
++        assert_eq!(response.status(), 200);
++        assert_eq!(response.bytes().await?.as_ref(), &[0, 0xff, 1]);
++        for suffix in ["assets", "assets?raw", "missing?raw"] {
++            assert_eq!(
++                client
++                    .get(format!("{base}/{suffix}"))
++                    .send()
++                    .await?
++                    .status(),
++                404
++            );
++        }
++    }
++    Ok(())
++}
++
+ #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+ async fn empty_repo_refs() -> TestResult {
+     let server = Server::start().await?;
 diff --git a/web/API.md b/web/API.md
-index 147dee4..36e503b 100644
+index 147dee4..b7c1828 100644
 --- a/web/API.md
 +++ b/web/API.md
-@@ -387,5 +387,5 @@ Directory listing (one round trip for the repo home).
+@@ -385,9 +385,11 @@ Directory listing (one round trip for the repo home).
+ - Exactly one of: `contents` (UTF-8 text, no NUL bytes), `binary: true`,
+   or `too_large: true` (walgit's limit is 2 MiB; the limit is the server's
    choice, the UI just shows "too large"/"binary" with `size`).
 -- `?raw`: when `contents` exists, respond `200 text/plain; charset=utf-8`
 -  with the bytes instead of JSON (the "Raw" link). Binary/too-large still
@@ -613,7 +819,11 @@ index 147dee4..36e503b 100644
 +- `?raw`: return the exact bytes of text or binary files up to 16 MiB
 +  as `text/plain; charset=utf-8` or `application/octet-stream`.
 +  Larger files return `413`. JSON previews still use the 2 MiB limit.
++  Local and remote reads check the object header before requesting file bytes.
++  An oversized preview returns the size and `too_large` without a body read.
  - Markdown (`.md`, `.markdown`) and README blobs get a Preview/Code toggle
+   client-side; no server involvement.
+ - `404` if unknown ref or path. Cache: as tree (`{ref}` sha → immutable;
 diff --git a/crates/walgit-store/src/s3.rs b/crates/walgit-store/src/s3.rs
 index d788cc2..e23627d 100644
 --- a/crates/walgit-store/src/s3.rs
