@@ -67,6 +67,11 @@ Telemetry summaries are maintenance. Neither is a deployment.
   It deletes a macOS job. Linux binding comparison cannot compile Swift or run
   a simulator. The separate applications/dern and applications/sough trees
   differ from the monorepo. Their CI cannot certify this commit.
+  See the [Darwin rehearsal](dern.md#ios-build-and-simulator) for the
+  pending workspace checks, proposed image and required evidence.
+- `play-contract` records the [Dern release constraints](dern.md#play-release)
+  in the checked-in scripts and the offline uploader tests. No Play edit,
+  signing operation or release has been authorized for the migration.
 - `module-226` refers to #226 at `b12f0f36b93202d9e955aa3d47f24c7c32cad93a`.
   Its rehearsal identified two missing historical modules, Cuenv Build 0.4.0
   and Pulls 0.2.0. Recover original bytes or resolve provenance before a real
