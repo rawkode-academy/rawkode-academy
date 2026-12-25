@@ -24,8 +24,32 @@ use crate::issue::{
 pub const IMPORTED_KIND: &str = "imported";
 /// The most issues one call imports.
 pub const IMPORT_BATCH_MAX: usize = 50;
-/// The most comments one imported issue keeps.
+/// External import policy. Moves must preserve every comment or fail.
 pub const IMPORT_COMMENTS_MAX: usize = 500;
+/// One issue.created plus one comment.created per row, within the host's
+/// 256-effect transaction. The host rejects the entire call on overflow.
+pub const MOVE_COMMENTS_MAX: usize = 255;
+/// Leave room in the 1 MiB actor request and reply for JSON escaping,
+/// the tool envelope, provenance and the caller's identity.
+const MOVE_BYTES_MAX: usize = 384 * 1024;
+
+pub fn check_move(item: &Value) -> Result<(), Error> {
+	if item["comments"]
+		.as_array()
+		.is_some_and(|items| items.len() > MOVE_COMMENTS_MAX)
+	{
+		return Err(Error::invalid(format!(
+			"cannot move an issue with more than {MOVE_COMMENTS_MAX} comments in one transaction"
+		)));
+	}
+	if item.to_string().len() > MOVE_BYTES_MAX {
+		return Err(Error::invalid(
+			"cannot move an issue larger than 384 KiB including its comments",
+		));
+	}
+	Ok(())
+}
+
 /// The longest source name, such as `github`.
 const SOURCE_MAX: usize = 40;
 /// The longest login.
@@ -175,6 +199,13 @@ fn fitting_properties(given: &Value, defs: &[PropertyDef]) -> (Map<String, Value
 }
 
 fn comment(source: &str, value: &Value) -> Result<Option<ImportedComment>, Error> {
+	if source == TARTAN_SOURCE {
+		return Ok(Some(ImportedComment {
+			author: author(source, &value["author"])?,
+			body: crate::issue::comment_body(value)?,
+			created_at: time(&value["createdAt"], "a comment's createdAt")?,
+		}));
+	}
 	let body = value["body"].as_str().unwrap_or_default().trim_end();
 	if body.trim().is_empty() {
 		return Ok(None);
@@ -188,6 +219,9 @@ fn comment(source: &str, value: &Value) -> Result<Option<ImportedComment>, Error
 
 fn issue(source: &str, value: &Value, defs: &[PropertyDef]) -> Result<ImportedIssue, Error> {
 	let tartan = source == TARTAN_SOURCE;
+	if tartan {
+		check_move(value)?;
+	}
 	let number = match &value["number"] {
 		Value::Null if tartan => None,
 		given => Some(
@@ -226,12 +260,18 @@ fn issue(source: &str, value: &Value, defs: &[PropertyDef]) -> Result<ImportedIs
 	};
 	let comments = match &value["comments"] {
 		Value::Null => Vec::new(),
-		Value::Array(items) => items
-			.iter()
-			.take(IMPORT_COMMENTS_MAX)
-			.map(|c| comment(source, c))
-			.filter_map(Result::transpose)
-			.collect::<Result<_, _>>()?,
+		Value::Array(items) => {
+			let items = if tartan {
+				&items[..]
+			} else {
+				&items[..items.len().min(IMPORT_COMMENTS_MAX)]
+			};
+			items
+				.iter()
+				.map(|c| comment(source, c))
+				.filter_map(Result::transpose)
+				.collect::<Result<_, _>>()?
+		}
 		_ => return Err(Error::invalid("comments is a list")),
 	};
 	let (properties, dropped) = fitting_properties(&value["properties"], defs);
@@ -441,5 +481,42 @@ mod tests {
 			on_behalf_of: None,
 		};
 		assert_eq!(imported_name(&person), None);
+	}
+
+	#[test]
+	fn moves_are_lossless_or_refused_before_writing() {
+		let author = json!({"kind": "agent", "id": "bot", "onBehalfOf": "user"});
+		let args = |count: usize, body: &str| {
+			let comments: Vec<_> = (1..=count)
+				.map(|n| {
+					json!({
+						"author": author, "createdAt": n, "body": format!("{n}{body}")
+					})
+				})
+				.collect();
+			json!({"source": "tartan", "issues": [{
+				"title": "Long thread", "author": author, "createdAt": 0,
+				"movedFrom": "#7", "comments": comments
+			}]})
+		};
+		let accepted = import_args(&args(255, "!"), &[]).unwrap();
+		assert_eq!(accepted[0].comments.len(), 255);
+		for (i, comment) in accepted[0].comments.iter().enumerate() {
+			assert_eq!(comment.created_at, (i + 1) as u64);
+			assert_eq!(comment.author.on_behalf_of.as_deref(), Some("user"));
+			assert_eq!(comment.body, format!("{}!", i + 1));
+		}
+		for count in [256, 500, 501] {
+			let payload = args(count, "");
+			assert!(check_move(&payload["issues"][0]).is_err());
+			assert!(import_args(&payload, &[]).is_err());
+		}
+		// Each row fits on its own. The complete transfer exceeds an actor message.
+		let huge = args(100, &"x".repeat(12_000));
+		assert!(check_move(&huge["issues"][0]).is_err());
+		assert!(import_args(&huge, &[]).is_err());
+		let mut malformed = args(1, "");
+		malformed["issues"][0]["comments"][0]["body"] = json!(" ");
+		assert!(import_args(&malformed, &[]).is_err());
 	}
 }

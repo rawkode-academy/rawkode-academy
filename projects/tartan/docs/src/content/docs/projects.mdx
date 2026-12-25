@@ -152,7 +152,11 @@ curl -X POST https://forge.example.com/-/api/tree/acme/mono/-/issues/1544/move \
 
 `to` is the project's name, or `""` for the repository. From a project, the route is `…/-/projects/<name>/issues/<number>/move`.
 
-The forge moves it with Issues' own tools, as the caller: it exports the issue, imports it into the target as the target's next number with its title, body, state, author and comments, then closes the original with a comment linking to the new issue, and Issues records `issue.moved`. A property the target does not define is left behind, and the comment names it. If the import fails, the original is unchanged; moving it again after a later failure finds the issue imported before. The target must install Issues, or the move answers 404.
+The source reserves one destination and saves a copy of the issue and its comments. The target assigns its next free number and keeps the title, body, state, author, comments and properties it supports. The source then closes the original, adds a link that names any properties left behind and records one `issue.moved` event.
+
+If a request is interrupted, **retry the same destination**. The original stays open if it was open, and the pending reservation blocks edits, new comments and moves elsewhere until the transfer finishes. The retry finds the imported issue by its transfer ID. After completion the same request returns the original destination and dropped properties with `changed: false`. A different destination returns HTTP 409.
+
+Both installations must support move reservations. Upgrade older Issues packages before moving. A missing installation returns HTTP 404. A transfer with more than 255 comments or an encoded snapshot above 384 KiB is refused before the source reserves a destination.
 
 ## Importing issues
 

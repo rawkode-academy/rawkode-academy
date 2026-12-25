@@ -9,10 +9,9 @@
 //! `/-/issues/<number>/move` route, it defaults to `issues.tartan.rawkode.academy` for
 //! backwards compatibility.
 //!
-//! The kernel moves the item using the extension's own tools, as the caller: `export` from the
-//! source, `import` into the target with `source: "tartan"` and a `movedFrom` marker, then
-//! `moved` on the source to record a link to the destination. A failed import leaves the source
-//! unchanged, and a retry after a later failure finds the already-imported item via its marker.
+//! Issues reserves a single destination at the source before importing.
+//! Each retry uses the same transfer id and immutable snapshot or returns the
+//! completed receipt. Other extensions may keep the original three tools.
 
 use std::sync::Arc;
 
@@ -49,6 +48,30 @@ struct TransferContract {
     display_name: String,
     export_key: &'static str,
     import_key: &'static str,
+    reserves: bool,
+}
+
+/// Decide which contract both installations can honor before calling either
+/// guest. A partial upgrade must never silently drop a reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferProtocol {
+    Export,
+    Reserved,
+}
+
+impl TransferContract {
+    fn protocol_to(&self, target: &Self, extension_id: &str) -> Result<TransferProtocol, ApiError> {
+        match (self.reserves, target.reserves) {
+            (true, true) => Ok(TransferProtocol::Reserved),
+            (false, false) if extension_id != LEGACY_ISSUES_EXTENSION => {
+                Ok(TransferProtocol::Export)
+            }
+            _ => Err(ApiError::Conflict(
+                "both installations must support move reservations, upgrade them before moving"
+                    .into(),
+            )),
+        }
+    }
 }
 
 /// Validates that `extension_id` is a safe single URL path segment.
@@ -118,8 +141,14 @@ fn validate_transfer_capabilities(
         .unwrap_or(extension_id)
         .to_owned();
 
+    let reserves = tools.iter().any(|t| t["name"] == "reserve-move")
+        && import_tool.is_some_and(|t| t["input"]["properties"]["transferId"].is_object())
+        && tools
+            .iter()
+            .any(|t| t["name"] == "moved" && t["input"]["properties"]["receipt"].is_object());
     Ok(TransferContract {
         display_name,
+        reserves,
         export_key: if export_uses_item { "item" } else { "issue" },
         import_key: if import_uses_items { "items" } else { "issues" },
     })
@@ -176,7 +205,7 @@ async fn require_transferable(
     repo: &NodeInfo,
     scope: &str,
     extension_id: &str,
-) -> Result<TransferContract, ApiError> {
+) -> Result<(InstallationInfo, TransferContract), ApiError> {
     let installation = repo_handle(&state.client, &repo.id, repo.pool.clone())?
         .send(InstallationQuery {
             project: scope.to_owned(),
@@ -191,29 +220,38 @@ async fn require_transferable(
             ))
         })?;
     let manifest = installation_manifest(state, &installation).await?;
-    validate_transfer_capabilities(extension_id, &manifest)
+    let contract = validate_transfer_capabilities(extension_id, &manifest)?;
+    Ok((installation, contract))
 }
 
 async fn tool(
     state: &GatewayState,
     repo: &NodeInfo,
-    scope: &str,
-    extension_id: &str,
+    installation: &InstallationInfo,
     name: &str,
     args: Value,
     principal: &Principal,
 ) -> Result<Value, ApiError> {
+    // A package replacement between phases must not switch protocols.
+    let mut operation = crate::extension_routes::Operation::tool(name);
+    operation.pin = Some(crate::extension_routes::pin_of(installation));
     crate::extension_routes::call_extension(
         state,
         repo,
-        scope,
-        extension_id,
-        crate::extension_routes::Operation::tool(name),
+        &installation.project,
+        &installation.extension_id,
+        operation,
         args,
         principal,
     )
     .await
     .map(|Json(value)| value)
+}
+
+#[derive(Deserialize)]
+struct Receipt {
+    number: u32,
+    dropped: Vec<String>,
 }
 
 /// Moves item `number` of `extension_id` from `scope` of `repo` to target scope `to`.
@@ -240,19 +278,76 @@ pub(crate) async fn move_item(
     if !to.is_empty() {
         crate::project_routes::project(state, repo, to).await?;
     }
-    let source_contract = require_transferable(state, repo, scope, extension_id).await?;
-    let target_contract = require_transferable(state, repo, to, extension_id).await?;
-
-    let exported = tool(
-        state,
-        repo,
-        scope,
-        extension_id,
-        "export",
-        json!({ "number": number }),
-        principal,
-    )
-    .await?;
+    let (source, source_contract) = require_transferable(state, repo, scope, extension_id).await?;
+    let (target_installation, target_contract) =
+        require_transferable(state, repo, to, extension_id).await?;
+    let protocol = source_contract.protocol_to(&target_contract, extension_id)?;
+    let response = |target: u64, key: &str, dropped: &[String], changed: bool| {
+        let mut destination = json!({ "project": to, "number": target,
+            "path": item_path(&repo.path.to_string(), to, extension_id, target) });
+        if extension_id == LEGACY_ISSUES_EXTENSION {
+            destination["key"] = json!(key);
+        }
+        Json(json!({
+            "extension": extension_id,
+            "from": { "project": scope, "number": number },
+            "to": destination,
+            "dropped": dropped,
+            "changed": changed,
+        }))
+    };
+    let exported = if protocol == TransferProtocol::Reserved {
+        tool(state, repo, &source, "reserve-move", json!({
+            "number": number, "destination": place(to), "targetId": target_installation.installation_id
+        }), principal).await?
+    } else {
+        tool(
+            state,
+            repo,
+            &source,
+            "export",
+            json!({ "number": number }),
+            principal,
+        )
+        .await?
+    };
+    let transfer = if protocol == TransferProtocol::Reserved {
+        if let Some(saved) = exported.get("receipt") {
+            let receipt: Receipt = serde_json::from_value(saved.clone())
+                .map_err(|e| ApiError::Unavailable(anyhow::anyhow!("invalid move receipt: {e}")))?;
+            // A receipt fixes the number, not its presentation. Read the
+            // target through its pinned installation after a prefix change.
+            let mut key = format!("#{}", receipt.number);
+            if extension_id == LEGACY_ISSUES_EXTENSION && !to.is_empty() {
+                let current = tool(
+                    state,
+                    repo,
+                    &target_installation,
+                    "get",
+                    json!({"number": receipt.number}),
+                    principal,
+                )
+                .await?;
+                if let Some(label) = current["issue"]["key"].as_str() {
+                    key = label.to_owned();
+                }
+            }
+            return Ok(response(
+                u64::from(receipt.number),
+                &key,
+                &receipt.dropped,
+                false,
+            ));
+        }
+        Some(
+            exported["transferId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| ApiError::Unavailable(anyhow::anyhow!("missing transfer id")))?,
+        )
+    } else {
+        None
+    };
     let mut item = exported
         .get(source_contract.export_key)
         .or_else(|| exported.get("issue"))
@@ -273,13 +368,16 @@ pub(crate) async fn move_item(
     }
     fields.remove("number");
     fields.insert("movedFrom".to_owned(), json!(format!("{scope}#{number}")));
+    let mut request = json!({ "source": "tartan", target_contract.import_key: [item] });
+    if let Some(id) = transfer {
+        request["transferId"] = json!(id);
+    }
     let imported = tool(
         state,
         repo,
-        to,
-        extension_id,
+        &target_installation,
         "import",
-        json!({ "source": "tartan", target_contract.import_key: [item] }),
+        request,
         principal,
     )
     .await?;
@@ -325,27 +423,22 @@ pub(crate) async fn move_item(
             }
         ));
     }
-    let marked = tool(
-        state,
-        repo,
-        scope,
-        extension_id,
-        "moved",
-        json!({ "number": number, "to": target, "note": note }),
-        principal,
-    )
-    .await?;
-    let mut destination = json!({ "project": to, "number": new_number, "path": link });
-    if extension_id == LEGACY_ISSUES_EXTENSION {
-        destination["key"] = json!(key);
+    let mut mark = json!({ "number": number, "to": target, "note": note });
+    if let Some(id) = transfer {
+        // A prefix can change even between two successful retries. Use
+        // the stable number for source-side idempotency and the key in the note.
+        if extension_id == LEGACY_ISSUES_EXTENSION {
+            mark["to"] = json!(format!("{} #{new_number}", place(to)));
+        }
+        mark["receipt"] = json!({ "number": new_number, "transferId": id, "dropped": dropped });
     }
-    Ok(Json(json!({
-        "extension": extension_id,
-        "from": { "project": scope, "number": number },
-        "to": destination,
-        "dropped": dropped,
-        "changed": marked["changed"],
-    })))
+    let marked = tool(state, repo, &source, "moved", mark, principal).await?;
+    Ok(response(
+        new_number,
+        &key,
+        &dropped,
+        marked["changed"].as_bool().unwrap_or(false),
+    ))
 }
 
 /// Backwards-compatible handler for `POST …/-/issues/<number>/move`: defaults to
@@ -442,6 +535,40 @@ mod tests {
         let err = validate_transfer_capabilities("kanban.example", &incomplete)
             .expect_err("missing moved tool must be rejected");
         assert!(matches!(err, ApiError::BadRequest(msg) if msg.contains("moved")));
+    }
+
+    #[test]
+    fn moves_wait_for_the_other_installation_to_upgrade() {
+        let basic = json!({"contributes":{"tools":[
+            {"name":"export"}, {"name":"import"}, {"name":"moved"}
+        ]}});
+        let old = validate_transfer_capabilities(LEGACY_ISSUES_EXTENSION, &basic).expect("old");
+        let updated = json!({"contributes":{"tools":[
+            {"name":"export"}, {"name":"reserve-move"},
+            {"name":"import", "input":{"properties":{"transferId":{"type":"string"}}}},
+            {"name":"moved", "input":{"properties":{"receipt":{"type":"object"}}}}
+        ]}});
+        let new = validate_transfer_capabilities(LEGACY_ISSUES_EXTENSION, &updated).expect("new");
+        for (source, target) in [(&old, &old), (&old, &new), (&new, &old)] {
+            assert!(matches!(
+                source.protocol_to(target, LEGACY_ISSUES_EXTENSION),
+                Err(ApiError::Conflict(_))
+            ));
+        }
+        assert_eq!(
+            new.protocol_to(&new, LEGACY_ISSUES_EXTENSION)
+                .expect("both upgraded"),
+            TransferProtocol::Reserved
+        );
+        assert_eq!(
+            old.protocol_to(&old, "other.example")
+                .expect("ordinary transfer"),
+            TransferProtocol::Export
+        );
+        assert!(matches!(
+            new.protocol_to(&old, "other.example"),
+            Err(ApiError::Conflict(_))
+        ));
     }
 
     #[test]

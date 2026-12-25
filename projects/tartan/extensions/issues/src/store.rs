@@ -183,6 +183,7 @@ pub fn counts(project: Option<&str>) -> Result<(i64, i64), Error> {
 /// no such issue. A change that alters nothing writes nothing. The caller holds
 /// the extension's write lock, so reading the version first is safe.
 pub fn apply(number: u32, change: &Change) -> Result<Option<(Issue, bool)>, Error> {
+	crate::moves::editable(number)?;
 	let Some(current) = get(number)? else {
 		return Ok(None);
 	};
@@ -253,13 +254,14 @@ fn comment_row(row: &Row) -> Option<Comment> {
 			id: row.text("author_id")?.to_string(),
 			on_behalf_of: row.text("on_behalf_of").map(str::to_string),
 		},
-		created_at: time(row, "created_at").unwrap_or(0),
+		created_at: time(row, "created_at")?,
 	})
 }
 
 /// Adds a comment to issue `number`, which the caller has found, and emits
 /// `x.issues.tartan.rawkode.academy.comment.created` without its body.
 pub fn comment(number: u32, body: &str, author: &Author) -> Result<Comment, Error> {
+	crate::moves::editable(number)?;
 	let at = host::now_ms();
 	sql::execute(
 		"INSERT INTO comments (number, body, author_kind, author_id, on_behalf_of, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -305,7 +307,9 @@ pub fn comments(number: u32, limit: u32) -> Result<Vec<Comment>, Error> {
 		"SELECT id, number, body, author_kind, author_id, on_behalf_of, created_at FROM comments WHERE number = ? ORDER BY id LIMIT ?",
 		&params![number, limit],
 	)?;
-	Ok(rows.iter().filter_map(comment_row).collect())
+	rows.iter()
+		.map(|row| comment_row(row).ok_or_else(|| Error::internal("invalid stored comment")))
+		.collect()
 }
 
 /// What importing one issue did.
@@ -424,10 +428,13 @@ pub fn mark_moved(
 	let Some(current) = get(number)? else {
 		return Ok(None);
 	};
-	let already = sql::first("SELECT moved_to FROM issues WHERE number = ?", &params![number])?
-		.is_some_and(|r| r.text("moved_to").is_some());
-	if already {
-		return Ok(Some((current, false)));
+	if let Some(row) = sql::first("SELECT moved_to FROM issues WHERE number = ?", &params![number])? {
+		if let Some(existing) = row.text("moved_to") {
+			if existing != to {
+				return Err(Error::conflict("issue was moved to another destination"));
+			}
+			return Ok(Some((current, false)));
+		}
 	}
 	comment(number, note, author)?;
 	sql::execute(
@@ -451,7 +458,7 @@ pub fn mark_moved(
 	Ok(Some((closed, true)))
 }
 
-/// Every comment of issue `number`, oldest first, up to the most an import keeps.
-pub fn all_comments(number: u32) -> Result<Vec<Comment>, Error> {
-	comments(number, crate::import::IMPORT_COMMENTS_MAX as u32)
+/// Fetch one row past the transfer limit so the export can reject incomplete threads.
+pub fn move_comments(number: u32) -> Result<Vec<Comment>, Error> {
+	comments(number, crate::import::MOVE_COMMENTS_MAX as u32 + 1)
 }

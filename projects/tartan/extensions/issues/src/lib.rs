@@ -6,8 +6,8 @@
 //!
 //! - tools (`issues_<name>` over MCP): `list`, `get`, `properties`, `create`,
 //!   `update`, `close`, `reopen`, `comment`, `import` (issues from another forge, with
-//!   their own numbers and authors, or moved from another Issues installation), `export` and
-//!   `moved` (the two ends of the kernel's move between a repository and its projects), also
+//!   their own numbers and authors, or moved from another Issues installation), `export`, `reserve-move` and
+//!   `moved` (the kernel coordinates moves between a repository and its projects), also
 //!   exported to other extensions as
 //!   `issues.tartan.rawkode.academy/issues@1`;
 //! - typed properties from the repository's configuration
@@ -37,6 +37,7 @@
 mod closing;
 pub mod import;
 pub mod issue;
+mod moves;
 pub mod schedules;
 pub mod store;
 
@@ -136,6 +137,8 @@ pub fn tool(name: &str, args: &Value, actor: Option<&Actor>, access: Access) -> 
 			let comment = store::comment(found.number, &body, &issue::author_of(actor)?)?;
 			Ok(json!({ "comment": issue::comment_json(&comment) }))
 		}
+		"reserve-move" => moves::reserve(&scoped(args)?, args),
+		"import" if args.get("transferId").is_some() => moves::accept(args, &defs, &keys),
 		"import" => {
 			let mut imported = Vec::new();
 			let mut skipped = Vec::new();
@@ -161,13 +164,18 @@ pub fn tool(name: &str, args: &Value, actor: Option<&Actor>, access: Access) -> 
 		}
 		"export" => {
 			let found = scoped(args)?;
-			let comments = store::all_comments(found.number)?;
-			Ok(json!({ "issue": issue::export_json(&found, &comments) }))
+			let comments = store::move_comments(found.number)?;
+			let item = issue::export_json(&found, &comments);
+			import::check_move(&item)?;
+			Ok(json!({ "issue": item }))
 		}
 		"moved" => {
 			let number = issue::number_arg(args)?;
 			let to = issue::text_arg(args, "to", 300)?;
 			let note = issue::comment_body(&json!({ "body": args["note"] }))?;
+			if let Some(receipt) = args.get("receipt") {
+				moves::complete(number, &to, receipt)?;
+			}
 			let (moved, changed) = store::mark_moved(number, &to, &note, &issue::author_of(actor)?)?
 				.ok_or_else(|| not_found(number))?;
 			Ok(json!({ "issue": issue::issue_json(&moved, false, &defs, &keys), "changed": changed }))

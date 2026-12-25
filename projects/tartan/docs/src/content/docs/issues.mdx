@@ -17,7 +17,7 @@ module: "example.com/acme-api"
 language: version: "v0.14.1"
 deps: {
 	"tartan.rawkode.academy/types@v0": v:  "v0.2.1"
-	"tartan.rawkode.academy/issues@v0": v: "v0.14.0"
+	"tartan.rawkode.academy/issues@v0": v: "v0.15.0"
 }
 ```
 
@@ -124,6 +124,7 @@ Every issue's `author` is whoever called `create`: a signed-in person is `{"kind
 | `comment` | add a comment |
 | `import` | issues from another forge (`source: "github"`), keeping their numbers and authors; or, with `source: "tartan"`, an issue moved from another Issues installation, which takes the next free number |
 | `export` | one issue with every comment, in the form `import` takes with `source: "tartan"` |
+| `reserve-move` | save a versioned snapshot for one destination or retrieve the original move receipt |
 | `moved` | comment, close and record `issue.moved` for an issue the forge moved elsewhere |
 
 An issue is `{number, key, title, project, state, author, createdAt, updatedAt, closedAt, properties, version}`, with `body` from `get`, `create` and the issue view. `properties` holds the stored values with the configured defaults filled in.
@@ -136,7 +137,18 @@ The forge's participants (`participants` in [the deployment configuration](/depl
 
 ## Moving issues
 
-The forge moves an issue between the repository's Issues and its projects' with `export`, `import` and `moved`: **Move to…** on the issue page, or `POST …/-/issues/<number>/move`. See [Projects](/projects/#moving-issues).
+Issues 0.15.0 introduces move reservations. Publish the new module before
+updating the forge's module list. If you use Kanban, publish 0.4.8 too. It
+depends on the new Issues schema. Keep previous versions listed for repositories
+that still use them. A published tag cannot be replaced.
+
+Once the forge has synced the modules, upgrade both the source and destination
+in their CUE configurations. Update any explicit version pins, including
+project overrides. Installation runs migration 0009 in each Issues database
+and preserves issues, comments and the record of earlier commit closures. The gateway refuses a move before
+writing anything if either installation lacks reservation support.
+
+Use **Move to…** on the issue page or `POST …/-/issues/<number>/move`. The gateway coordinates `reserve-move`, `import` and `moved`. Retry interrupted moves with the same destination. See [Projects](/projects/#moving-issues) for transfer limits and upgrade requirements.
 
 ## Failing schedules
 

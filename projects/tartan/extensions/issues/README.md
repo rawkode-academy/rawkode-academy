@@ -7,6 +7,10 @@ defines.
 
 ## The module
 
+Version `0.15.0` adds migration `0009_move_receipts.sql`, `reserve-move` and
+the transfer receipt fields. Install it on both sides of a move. Keep the
+previous release available for installations that have not yet upgraded.
+
 Issues is one CUE module, `tartan.rawkode.academy/issues`: its settings schema (`cue/`) and its package
 (`tartan.json`, `component.wasm`, `migrations/`). `#Extension` fixes the id and the version, and types the settings
 with [`tartan.rawkode.academy/types`](../../cue/types):
@@ -88,3 +92,11 @@ scripts/build-extension.sh extensions/issues <out-dir>
 ```
 
 License: MIT.
+
+## Moving an issue
+
+An internal move transfers the entire discussion in one transaction at the destination.
+The 256-effect budget allows one issue and 255 comment events. The encoded snapshot must fit
+in 384 KiB to leave room for escaping and metadata in the actor messages. The source checks
+both limits before export and the target checks again before import. Larger issues stay
+at the source. External imports retain their separate parsing and clipping policy.

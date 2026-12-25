@@ -202,6 +202,76 @@ async fn issues_creates_lists_and_renders() {
     assert!(unknown.result.is_err());
 }
 
+/// An existing installation has the first eight migrations recorded. Use that
+/// schema to seed a historical thread before loading the new component.
+#[tokio::test]
+#[ignore = "needs TARTAN_ISSUES_PACKAGE; run scripts/e2e.sh"]
+async fn reservations_preserve_a_thread_from_issues_0_14() {
+    let package = package();
+    let sql = MemorySql::new();
+    let (previous, added) = package.migrations.split_at(8);
+    assert_eq!(previous[7].0, "migrations/0008_commit_closures.sql");
+    assert_eq!(added[0].0, "migrations/0009_move_receipts.sql");
+    apply_migrations(sql.as_ref(), previous)
+        .await
+        .expect("0.14 schema");
+    sql.0.lock().expect("database").execute_batch(
+        "INSERT INTO issues(number, title, author_kind, author_id, created_at, updated_at, version)
+             VALUES (7, 'Before upgrade', 'user', 'alice', 1, 3, 8);
+         INSERT INTO comments(number, body, author_kind, author_id, created_at)
+             VALUES (7, 'first', 'user', 'alice', 2), (7, 'second', 'user', 'bob', 3);
+         INSERT INTO commit_closures(sha, number, landed_by)
+             VALUES ('0123456789abcdef0123456789abcdef01234567', 7, 'bob');",
+    ).expect("existing thread");
+
+    let runtime = ExtensionRuntime::new().expect("runtime");
+    let component = runtime.compile(&package.component).expect("compile");
+    let mut replies = Vec::new();
+    for _ in 0..2 {
+        // Reinstalling after the first reservation must keep the same transfer.
+        apply_migrations(sql.as_ref(), &package.migrations)
+            .await
+            .expect("upgrade");
+        let reply = component
+            .call_tool(
+                env(&sql, CallLimits::default()),
+                "reserve-move",
+                r#"{"number":7,"destination":"project web","targetId":"web-installation"}"#,
+                &context(),
+            )
+            .await
+            .expect("call");
+        replies
+            .push(serde_json::from_str::<Value>(&reply.result.expect("reserved")).expect("json"));
+    }
+    // The old commit must stay spent after a move upgrade and reinstall.
+    let pusher: String = sql
+        .0
+        .lock()
+        .expect("database")
+        .query_row(
+            "SELECT landed_by FROM commit_closures WHERE number = 7 AND sha = ?1",
+            ["0123456789abcdef0123456789abcdef01234567"],
+            |row| row.get(0),
+        )
+        .expect("record of earlier closure");
+    assert_eq!(pusher, "bob");
+    assert_eq!(replies[0], replies[1]);
+    let transfer = &replies[0];
+    assert!(
+        transfer["transferId"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_eq!(transfer["version"], 8);
+    let item = &transfer["issue"];
+    assert_eq!(item["title"], "Before upgrade");
+    let comments = item["comments"].as_array().expect("comments");
+    assert_eq!(comments.len(), 2);
+    assert_eq!(comments[0]["body"], "first");
+    assert_eq!(comments[1]["body"], "second");
+}
+
 #[tokio::test]
 #[ignore = "needs TARTAN_ISSUES_PACKAGE; run scripts/e2e.sh"]
 async fn a_call_out_of_fuel_fails_without_effects() {

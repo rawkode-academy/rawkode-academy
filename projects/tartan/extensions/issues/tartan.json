@@ -3,7 +3,7 @@
 	"id": "issues.tartan.rawkode.academy",
 	"name": "Issues",
 	"description": "Per-repository issues and comments with typed properties (tartan.rawkode.academy/types), optionally filed against a project; every write emits the issue as x.issues.tartan.rawkode.academy.issue.created or .updated, so other extensions can build on them",
-	"version": "0.14.0",
+	"version": "0.15.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"storage": {
@@ -16,7 +16,8 @@
 			"migrations/0005_comments.sql",
 			"migrations/0006_moves.sql",
 			"migrations/0007_schedules.sql",
-			"migrations/0008_commit_closures.sql"
+			"migrations/0008_commit_closures.sql",
+			"migrations/0009_move_receipts.sql"
 		]
 	},
 	"subscribe": [
@@ -1556,6 +1557,11 @@
 									}
 								}
 							}
+						},
+						"transferId": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 64
 						}
 					}
 				},
@@ -1604,7 +1610,7 @@
 			},
 			{
 				"name": "export",
-				"description": "One issue by its number in the form import takes with the source tartan: title, body, state, author, times, properties and every comment (up to 500), for moving it to another Issues installation.",
+				"description": "One issue by its number in the form import takes with the source tartan: title, body, state, author, times, properties and every comment. Moving requires at most 255 comments and a snapshot of at most 384 KiB. Larger transfers are refused in full.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -1757,6 +1763,72 @@
 				}
 			},
 			{
+				"name": "reserve-move",
+				"description": "Reserve one destination and a frozen issue snapshot before import. Repeat with the same destination to resume or get the completed receipt.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"number",
+						"destination",
+						"targetId"
+					],
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 2147483647
+						},
+						"destination": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 280
+						},
+						"targetId": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512
+						}
+					}
+				},
+				"access": "write",
+				"allow": [
+					"manage"
+				],
+				"output": {
+					"type": "object",
+					"properties": {
+						"transferId": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 64
+						},
+						"version": {
+							"type": "integer"
+						},
+						"issue": {
+							"type": "object"
+						},
+						"receipt": {
+							"type": "object",
+							"properties": {
+								"number": {
+									"type": "integer",
+									"minimum": 1,
+									"maximum": 2147483647
+								},
+								"dropped": {
+									"type": "array",
+									"items": {
+										"type": "string"
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			{
 				"name": "moved",
 				"description": "Mark an issue moved to another Issues installation of the repository: comment note as the caller, close it and emit issue.moved. An issue already marked moved is left as it is (changed false).",
 				"input": {
@@ -1784,6 +1856,33 @@
 							"minLength": 1,
 							"maxLength": 20000,
 							"description": "The comment left on it, in Markdown"
+						},
+						"receipt": {
+							"type": "object",
+							"additionalProperties": false,
+							"required": [
+								"transferId",
+								"number",
+								"dropped"
+							],
+							"properties": {
+								"transferId": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 64
+								},
+								"number": {
+									"type": "integer",
+									"minimum": 1,
+									"maximum": 2147483647
+								},
+								"dropped": {
+									"type": "array",
+									"items": {
+										"type": "string"
+									}
+								}
+							}
 						}
 					}
 				},

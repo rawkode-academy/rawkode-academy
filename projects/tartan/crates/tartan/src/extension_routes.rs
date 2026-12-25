@@ -112,7 +112,7 @@ fn held(rights: &[String], installation: &InstallationInfo, manifest: &Value) ->
     Held::of(rights, &installation.extension_id, declared)
 }
 
-fn pin_of(installation: &InstallationInfo) -> String {
+pub(crate) fn pin_of(installation: &InstallationInfo) -> String {
     format!("{}.{}", installation.installation_id, installation.digest)
 }
 

@@ -417,7 +417,7 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
         )
         .await;
     let number = filed["issue"]["number"].as_u64().expect("a number");
-    forge
+    let comment = forge
         .ok(
             &tool("", ISSUES_ID, "comment"),
             json!({"number": number, "body": "Still happening."}),
@@ -492,6 +492,63 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
     assert_eq!(again["to"]["number"], 2, "{again}");
     assert_eq!(again["to"]["key"], "SITE-2");
     assert_eq!(again["changed"], false, "{again}");
+    let replayed = forge
+        .ok(&tool("site", ISSUES_ID, "get"), json!({"number": 2}))
+        .await;
+    assert_eq!(replayed["comments"], there["comments"]);
+    assert_eq!(replayed["comments"].as_array().expect("comments").len(), 1);
+    for field in ["body", "author", "createdAt"] {
+        assert_eq!(replayed["comments"][0][field], comment["comment"][field]);
+    }
+
+    let (status, conflict) = forge
+        .post(&format!("{REPO}/issues/{number}/move"), json!({"to":"api"}))
+        .await;
+    assert_eq!(status, 409, "{conflict}");
+    let (status, copy) = forge
+        .post(&tool("api", ISSUES_ID, "get"), json!({"number":2}))
+        .await;
+    assert_eq!(status, 404, "{copy}");
+
+    // Each comment fits individually. Reject the whole move at export once the
+    // encoded thread no longer fits, before the destination allocates a number.
+    let large = forge
+        .ok(
+            &tool("", ISSUES_ID, "create"),
+            json!({"title":"Long discussion"}),
+        )
+        .await;
+    let large_number = large["issue"]["number"].as_u64().expect("number");
+    for i in 0..21 {
+        forge
+            .ok(
+                &tool("", ISSUES_ID, "comment"),
+                json!({
+                    "number": large_number, "body": format!("{i} {}", "x".repeat(19_000))
+                }),
+            )
+            .await;
+    }
+    let (status, _) = forge
+        .post(
+            &format!("{REPO}/issues/{large_number}/move"),
+            json!({"to":"site"}),
+        )
+        .await;
+    assert_eq!(status, 400);
+    let unchanged = forge
+        .ok(&tool("", ISSUES_ID, "get"), json!({"number": large_number}))
+        .await;
+    assert_eq!(unchanged["issue"]["state"], "open");
+    assert_eq!(
+        unchanged["comments"].as_array().expect("comments").len(),
+        21
+    );
+    let (status, _) = forge
+        .post(&tool("site", ISSUES_ID, "get"), json!({"number": 3}))
+        .await;
+    assert_eq!(status, 404);
+
     // Nowhere to move to, or no such issue, answers 404 and changes nothing.
     let (status, _) = forge
         .post(
@@ -601,6 +658,194 @@ async fn projects_get_their_own_installations_and_issues_move_between_them() {
     assert_eq!(rechecked["problems"], partial["problems"]);
     // Partial discoveries with problems are not digest-cached so retries always re-evaluate.
     assert_eq!(rechecked["mapCommit"], retry);
+    check_resumable_move(&forge).await;
+    check_competing_destinations(&forge).await;
+    check_rename_during_move(&forge).await;
+}
+
+/// Lose the response after import. A retry must return the original number
+/// and dropped properties without copying a later edit or appending two notes.
+async fn check_resumable_move(forge: &Forge) {
+    let (_, installations) = forge.get(&scoped("", "extensions")).await;
+    let id = installations[0]["installation_id"]
+        .as_str()
+        .expect("repository installation");
+    let created = forge
+        .ok(
+            &tool("site", ISSUES_ID, "create"),
+            json!({"title":"Resume this move"}),
+        )
+        .await;
+    let number = created["issue"]["number"].as_u64().expect("source number");
+    forge
+        .ok(
+            &tool("site", ISSUES_ID, "update"),
+            json!({"number":number, "properties":{"status":"done"}}),
+        )
+        .await;
+    let reserve = tool("site", ISSUES_ID, "reserve-move");
+    let args = json!({"number":number, "destination":"the repository","targetId":id});
+    let reservation = forge.ok(&reserve, args.clone()).await;
+    assert_eq!(reservation["issue"]["movedFrom"], format!("site#{number}"));
+    assert_eq!(forge.ok(&reserve, args).await, reservation);
+    let imported = forge.ok(&tool("", ISSUES_ID, "import"),json!({
+        "source":"tartan", "transferId":reservation["transferId"], "issues":[reservation["issue"]]
+    })).await;
+    let target = imported["imported"][0].as_u64().expect("allocated number");
+    assert_eq!(
+        imported["dropped"][target.to_string()],
+        json!(["status"]),
+        "{imported}"
+    );
+    for (name, input) in [
+        (
+            "update",
+            json!({"number":number, "title":"changed after import"}),
+        ),
+        ("comment", json!({"number":number, "body":"a late comment"})),
+        (
+            "moved",
+            json!({"number":number, "to":"project api #2", "note":"wrong destination"}),
+        ),
+    ] {
+        let (status, body) = forge.post(&tool("site", ISSUES_ID, name), input).await;
+        assert_eq!(status, 409, "{name}: {body}");
+    }
+    let path = scoped("site", &format!("issues/{number}/move"));
+    let (status, body) = forge.post(&path, json!({"to":"api"})).await;
+    assert_eq!(status, 409, "{body}");
+    let resumed = forge.ok(&path, json!({"to":""})).await;
+    assert_eq!(resumed["changed"], true, "{resumed}");
+    assert_eq!(resumed["to"]["number"], target);
+    assert_eq!(resumed["dropped"], json!(["status"]));
+    let replay = forge.ok(&path, json!({"to":""})).await;
+    assert_eq!(replay["changed"], false);
+    assert_eq!(replay["to"], resumed["to"]);
+    assert_eq!(replay["dropped"], resumed["dropped"]);
+    let original = forge
+        .ok(&tool("site", ISSUES_ID, "get"), json!({"number":number}))
+        .await;
+    assert_eq!(original["comments"].as_array().expect("comments").len(), 1);
+    let (_, events) = forge
+        .get(&scoped(
+            "site",
+            &format!("extensions/{ISSUES_ID}/events?n=100"),
+        ))
+        .await;
+    assert_eq!(
+        events["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .filter(|e| e["type"]
+                .as_str()
+                .is_some_and(|t| t.ends_with("issue.moved")))
+            .count(),
+        1
+    );
+}
+
+async fn check_competing_destinations(forge: &Forge) {
+    let created = forge
+        .ok(
+            &tool("", ISSUES_ID, "create"),
+            json!({"title":"One destination"}),
+        )
+        .await;
+    let number = created["issue"]["number"].as_u64().expect("number");
+    let path = format!("{REPO}/issues/{number}/move");
+    let (site, api) = tokio::join!(
+        forge.post(&path, json!({"to":"site"})),
+        forge.post(&path, json!({"to":"api"}))
+    );
+    let loser = match (site.0, api.0) {
+        (200, 409) => "api",
+        (409, 200) => "site",
+        _ => panic!("expected one accepted move and one conflict: {site:?} {api:?}"),
+    };
+    let list = forge
+        .ok(&tool(loser, ISSUES_ID, "list"), json!({"state":"all"}))
+        .await;
+    assert!(
+        list["issues"]
+            .as_array()
+            .expect("issues")
+            .iter()
+            .all(|i| i["title"] != "One destination"),
+        "a losing request imported a copy: {list}"
+    );
+}
+
+/// A prefix can change after import commits but before the source sees a receipt.
+async fn check_rename_during_move(forge: &Forge) {
+    let created = forge
+        .ok(
+            &tool("", ISSUES_ID, "create"),
+            json!({"title":"Rename in transit"}),
+        )
+        .await;
+    let number = created["issue"]["number"].as_u64().expect("source number");
+    let (_, site) = forge.get(&scoped("site", "extensions")).await;
+    let id = site[0]["installation_id"]
+        .as_str()
+        .expect("site installation");
+    let reservation = forge
+        .ok(
+            &tool("", ISSUES_ID, "reserve-move"),
+            json!({"number":number, "destination":"project site", "targetId":id}),
+        )
+        .await;
+    let imported = forge.ok(
+        &tool("site", ISSUES_ID, "import"),
+        json!({"source":"tartan", "transferId":reservation["transferId"], "issues":[reservation["issue"]]}),
+    ).await;
+    let target = imported["imported"][0].as_u64().expect("target number");
+    assert_eq!(imported["key"], format!("WEB-{target}"));
+
+    let config = site_config("SITE");
+    let files = files(true);
+    let updated: Vec<_> = files
+        .iter()
+        .map(|(p, c)| {
+            (
+                *p,
+                if *p == "site/tartan.cue" {
+                    config.as_str()
+                } else {
+                    c.as_str()
+                },
+            )
+        })
+        .collect();
+    forge.push_files("acme/mono", &updated).await;
+    let get = tool("site", ISSUES_ID, "get");
+    let key = format!("SITE-{target}");
+    forge
+        .until(
+            "new prefix on the imported issue",
+            async || forge.post(&get, json!({"number":target})).await.1,
+            |v| v["issue"]["key"] == key,
+        )
+        .await;
+
+    let path = format!("{REPO}/issues/{number}/move");
+    for changed in [true, false] {
+        let result = forge.ok(&path, json!({"to":"site"})).await;
+        assert_eq!(result["changed"], changed, "{result}");
+        assert_eq!(result["to"]["number"], target);
+        assert_eq!(result["to"]["key"], key);
+    }
+    let source = forge
+        .ok(&tool("", ISSUES_ID, "get"), json!({"number":number}))
+        .await;
+    let comments = source["comments"].as_array().expect("comments");
+    assert_eq!(comments.len(), 1, "{source}");
+    assert!(
+        comments[0]["body"]
+            .as_str()
+            .is_some_and(|body| body.contains(&format!("project site {key}"))),
+        "{source}"
+    );
 }
 
 async fn private_project_with_the_same_key(forge: &Forge) {
@@ -658,7 +903,6 @@ async fn private_project_with_the_same_key(forge: &Forge) {
 async fn closing_stays_in_the_receiving_repository(forge: &Forge) {
     // Multiple spellings resolve to one eligible issue. A foreign path cannot close WEB-2.
     let owner = common::account(&forge.base, &forge.identity.devnet, &forge.identity.owner).await;
-    let message = "Squash the fix\n\nCloses: Site#1\nCloses: WEB-1\nCloses: acme/mono#SITE-1\nCloses: acme/wiki#WEB-1\nCloses: acme/wiki#WEB-2\nCloses: api#1\nCloses: #2";
     let old = forge.head("acme/mono").expect("head");
     let nobody = common::account(
         &forge.base,
@@ -670,20 +914,25 @@ async fn closing_stays_in_the_receiving_repository(forge: &Forge) {
     closing_notice(forge, "does not have permission").await;
     let oversized = land(forge, &refused, &owner, "Closes: WEB-2", 501).await;
     closing_notice(forge, "500-commit").await;
-    let second = forge
+    let repo_issue = forge
         .ok(
             &tool("", ISSUES_ID, "create"),
-            json!({"title":"Repository second"}),
+            json!({"title":"Close from a landed commit"}),
         )
         .await;
-    assert_eq!(second["issue"]["number"], 2);
-    let landed = land(forge, &oversized, &owner, message, 1).await;
+    let number = repo_issue["issue"]["number"]
+        .as_u64()
+        .expect("allocated issue");
+    let message = format!(
+        "Squash the fix\n\nCloses: Site#1\nCloses: WEB-1\nCloses: acme/mono#SITE-1\nCloses: acme/wiki#WEB-1\nCloses: acme/wiki#WEB-2\nCloses: api#1\nCloses: #{number}"
+    );
+    let landed = land(forge, &oversized, &owner, &message, 1).await;
     forge
         .until(
             "repository close",
             async || {
                 forge
-                    .post(&tool("", ISSUES_ID, "get"), json!({"number":2}))
+                    .post(&tool("", ISSUES_ID, "get"), json!({"number":number}))
                     .await
                     .1
             },
