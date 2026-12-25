@@ -251,19 +251,12 @@ pub async fn load_tree(
 /// environment directly.
 pub async fn load_tree_with_cache(
     source: &dyn ConfigSource,
-    mut cue: BTreeMap<String, String>,
+    cue: BTreeMap<String, String>,
     limits: Limits,
     cache: Arc<dyn ProviderSchemaCache>,
 ) -> Result<ConfigFiles, ConfigError> {
-    if cue.contains_key("cuenv.lock") {
-        cue = tartan_telemetry::spawn_blocking_instrumented(move || {
-            cache.sync(&mut cue)?;
-            Ok::<_, anyhow::Error>(cue)
-        })
-        .await
-        .map_err(|error| ConfigError::Evaluator(error.to_string()))?
-        .map_err(|error| ConfigError::Evaluator(error.to_string()))?;
-    }
+    // Count everything supplied by Git, including committed files under
+    // cue.mod/gen and embeds, before adding anything from the image.
     if cue.len() > limits.files {
         return Err(too_large(format!("{} files", limits.files)));
     }
@@ -279,8 +272,28 @@ pub async fn load_tree_with_cache(
         bytes,
     };
     loader.read_embedded().await?;
+    let mut files = loader.files;
+    if files.contains_key("cuenv.lock") {
+        files = tartan_telemetry::spawn_blocking_instrumented(move || {
+            let original = files.len();
+            cache.sync(&mut files)?;
+            // Apply the same ceiling to injected caches. The directory
+            // implementation additionally checks before reading each file.
+            let added = files.len().saturating_sub(original);
+            let bytes = files
+                .values()
+                .map(String::len)
+                .sum::<usize>()
+                .saturating_sub(loader.bytes);
+            crate::providers::check_budget(added, bytes as u64)?;
+            Ok::<_, anyhow::Error>(files)
+        })
+        .await
+        .map_err(|error| ConfigError::Evaluator(error.to_string()))?
+        .map_err(|error| ConfigError::Evaluator(error.to_string()))?;
+    }
     Ok(ConfigFiles {
-        files: loader.files.into(),
+        files: files.into(),
     })
 }
 
@@ -878,6 +891,78 @@ url: "https://example.com//not-a-comment"
         assert_eq!(hex_part.len(), 64);
         assert!(hex_part.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_eq!(count_part, "1");
+    }
+
+    struct Generated(usize);
+
+    impl ProviderSchemaCache for Generated {
+        fn sync(&self, files: &mut BTreeMap<String, String>) -> anyhow::Result<()> {
+            for n in 0..self.0 {
+                files
+                    .entry(format!("cue.mod/gen/example/{n}.cue"))
+                    .or_insert_with(|| "package provider".into());
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_budgets_git_and_generated_files_separately() {
+        let repo = Memory::new(&[("extra.json", "{}")]);
+        let cue = BTreeMap::from([
+            ("cuenv.lock".to_string(), String::new()),
+            (
+                "main.cue".to_string(),
+                "package x\na: _ @embed(file=extra.json)\n".to_string(),
+            ),
+            ("cue.mod/gen/example/0.cue".to_string(), "committed".into()),
+        ]);
+        let limits = Limits {
+            files: 4,
+            bytes: 64,
+            ..TREE_LIMITS
+        };
+        let cache = Arc::new(Generated(TREE_LIMITS.files + 2));
+        let tree = load_tree_with_cache(&repo, cue.clone(), limits, cache.clone())
+            .await
+            .expect("separate budgets");
+        assert_eq!(tree.iter().count(), TREE_LIMITS.files + 5);
+        assert!(tree.contains("extra.json"));
+        assert_eq!(tree.files["cue.mod/gen/example/0.cue"], "committed");
+        for reduced in [
+            Limits { files: 3, ..limits },
+            Limits {
+                bytes: 10,
+                ..limits
+            },
+        ] {
+            assert!(
+                load_tree_with_cache(&repo, cue.clone(), reduced, cache.clone())
+                    .await
+                    .is_err()
+            );
+        }
+        let error = load_tree_with_cache(
+            &repo,
+            cue,
+            limits,
+            Arc::new(Generated(crate::providers::MAX_FILES + 2)),
+        )
+        .await
+        .expect_err("provider cap");
+        assert!(error.to_string().contains("provider schemas"));
+    }
+
+    #[tokio::test]
+    async fn committed_generated_paths_still_count_as_repository_files() {
+        let cue = (0..=TREE_LIMITS.files)
+            .map(|n| (format!("cue.mod/gen/untrusted/{n}.cue"), String::new()))
+            .collect();
+        let error =
+            load_tree_with_cache(&Memory::new(&[]), cue, TREE_LIMITS, Arc::new(Generated(0)))
+                .await
+                .expect_err("repository limit");
+        assert!(error.to_string().contains("4000 files"));
     }
 
     #[tokio::test]

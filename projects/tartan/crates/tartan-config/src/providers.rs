@@ -5,6 +5,22 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+/// Only the matching provider output bundled in the forge image uses this allowance.
+pub(crate) const MAX_FILES: usize = 16_000;
+const MAX_BYTES: u64 = 64 << 20;
+
+pub(crate) fn check_budget(files: usize, bytes: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        files <= MAX_FILES,
+        "generated provider schemas exceed {MAX_FILES} files"
+    );
+    anyhow::ensure!(
+        bytes <= MAX_BYTES,
+        "generated provider schemas exceed {MAX_BYTES} bytes"
+    );
+    Ok(())
+}
+
 #[derive(Default, Deserialize)]
 struct Lock {
     #[serde(default)]
@@ -22,6 +38,8 @@ pub(crate) fn sync(files: &mut BTreeMap<String, String>, cache: &Path) -> anyhow
         return Ok(());
     }
     let trusted: Lock = toml::from_str(&std::fs::read_to_string(cache.join("cuenv.lock"))?)?;
+    let mut count = 0;
+    let mut bytes = 0_u64;
     for (source, pin) in trusted.infrastructure_providers {
         if requested.infrastructure_providers.get(&source) != Some(&pin) {
             continue;
@@ -36,6 +54,9 @@ pub(crate) fn sync(files: &mut BTreeMap<String, String>, cache: &Path) -> anyhow
                 if kind.is_dir() {
                     dirs.push(path);
                 } else if kind.is_file() && path.ends_with(".cue") && !files.contains_key(&path) {
+                    count += 1;
+                    bytes = bytes.saturating_add(entry.metadata()?.len());
+                    check_budget(count, bytes)?;
                     files.insert(path, std::fs::read_to_string(entry.path())?);
                 }
             }
@@ -47,6 +68,13 @@ pub(crate) fn sync(files: &mut BTreeMap<String, String>, cache: &Path) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_budget_has_independent_file_and_byte_limits() {
+        assert!(check_budget(MAX_FILES, MAX_BYTES).is_ok());
+        assert!(check_budget(MAX_FILES + 1, 0).is_err());
+        assert!(check_budget(0, MAX_BYTES + 1).is_err());
+    }
 
     #[test]
     fn only_matching_pins_supply_missing_files() -> anyhow::Result<()> {
