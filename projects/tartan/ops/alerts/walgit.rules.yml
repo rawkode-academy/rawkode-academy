@@ -1,0 +1,21 @@
+# Scrape the Tartan gateway on port 9464, path /git-host/metrics, job walgit.
+groups:
+  - name: tartan-walgit
+    interval: 30s
+    rules:
+      - alert: TartanGitMaintenanceFailed
+        # The counter is created on the first failure. Include a new
+        # non-zero series even if Prometheus never sampled its initial zero.
+        expr: |
+          max by (instance, host, kind) (
+            (increase(walgit_maintain_units_total{job="walgit",outcome="failed"}[10m]) > 0)
+            or
+            ((walgit_maintain_units_total{job="walgit",outcome="failed"} > 0)
+              unless walgit_maintain_units_total{job="walgit",outcome="failed"} offset 10m)
+          )
+        labels:
+          severity: warning
+          service: tartan
+        annotations:
+          summary: 'Git maintenance failed on {{ $labels.host }} ({{ $labels.kind }})'
+          description: 'Inspect maintenance logs on {{ $labels.instance }} for the repository and operation. Check free disk space and scratch permissions before retrying. Keep the original packs.'

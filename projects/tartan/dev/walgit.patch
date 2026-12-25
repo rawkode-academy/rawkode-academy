@@ -130,6 +130,187 @@ index a069202..aedf382 100644
 +    let receive = advertised(walgit_git::Service::ReceivePack);
 +    assert!(!receive.contains("HEAD"), "{receive}");
 +}
+diff --git a/crates/walgit-git/src/midx.rs b/crates/walgit-git/src/midx.rs
+index 4a55580..def0e6a 100644
+--- a/crates/walgit-git/src/midx.rs
++++ b/crates/walgit-git/src/midx.rs
+@@ -13,8 +13,12 @@ pub struct VerifiedMidx {
+
+ fn checked(command: &mut Command, input: Option<&[u8]>) -> Result<(), GitError> {
++    checked_to(command, input, Stdio::null())
++}
++
++fn checked_to(command: &mut Command, input: Option<&[u8]>, stdout: Stdio) -> Result<(), GitError> {
+     let description = format!("{command:?}");
+     let mut child = command
+         .stdin(Stdio::piped())
+-        .stdout(Stdio::null())
++        .stdout(stdout)
+         .stderr(Stdio::piped())
+         .spawn()?;
+@@ -39,4 +43,21 @@ fn checked(command: &mut Command, input: Option<&[u8]>) -> Result<(), GitError>
+ }
+
++/// Git normally selects only a sample of tips for bitmaps. Prefer the
++/// captured verification commit, even if its branch has since moved. Keep
++/// the remaining refs in the selection and stream them directly to disk.
++fn bitmap_tips(repo: &LocalRepo, commit: ObjectId) -> Result<tempfile::NamedTempFile, GitError> {
++    let mut tips = tempfile::NamedTempFile::new_in(repo.path())?;
++    writeln!(tips, "+{commit}")?;
++    checked_to(
++        Command::new("git")
++            .arg("-C")
++            .arg(repo.path())
++            .args(["for-each-ref", "--format=%(objectname)"]),
++        None,
++        tips.as_file().try_clone()?.into(),
++    )?;
++    Ok(tips)
++}
++
+ fn file_digest(path: &Path, kind: gix_hash::Kind) -> Result<ObjectId, GitError> {
+     let mut file = std::fs::File::open(path)?;
+@@ -175,11 +196,17 @@ impl LocalRepo {
+             }
+             let input = format!("{}\n", names.join("\n"));
++            let tips = bitmap_tips(&repo, commit)?;
+             checked(
+-                Command::new("git").arg("-C").arg(repo.path()).args([
+-                    "multi-pack-index",
+-                    "write",
+-                    "--bitmap",
+-                    "--stdin-packs",
+-                ]),
++                Command::new("git")
++                    .arg("-C")
++                    .arg(repo.path())
++                    .args([
++                        "multi-pack-index",
++                        "write",
++                        "--bitmap",
++                        "--stdin-packs",
++                        "--refs-snapshot",
++                    ])
++                    .arg(tips.path()),
+                 Some(input.as_bytes()),
+             )?;
+diff --git a/crates/walgit-git/tests/midx.rs b/crates/walgit-git/tests/midx.rs
+index 67b01b0..3d69a4b 100644
+--- a/crates/walgit-git/tests/midx.rs
++++ b/crates/walgit-git/tests/midx.rs
+@@ -76,2 +76,52 @@ async fn verifies_real_multi_pack_bitmap_and_rejects_missing_or_corrupt_bytes()
+     }
+ }
++
++#[tokio::test]
++async fn prefers_the_captured_commit_when_the_branch_has_moved() {
++    // A longer history than Git's dense bitmap window. By the time the
++    // worker runs, the captured commit need not be the current ref tip.
++    let source = common::SourceRepo::new();
++    let mut tip = source.head();
++    let mut captured = String::new();
++    for n in 0..180 {
++        tip = common::run_git(
++            &source.dir,
++            &["commit-tree", "HEAD^{tree}", "-p", &tip, "-m", "next"],
++        )
++        .trim()
++        .to_owned();
++        if n == 7 {
++            captured.clone_from(&tip);
++        }
++    }
++    let root = tempfile::tempdir().unwrap();
++    let repo = LocalRepo::init(
++        root.path(),
++        &RepoId::new("test", "moved").unwrap(),
++        ObjectFormat::Sha1,
++    )
++    .unwrap();
++    let pack = repo
++        .ingest_pack(
++            common::cursor(source.pack(&[&tip], &[], false)),
++            IngestOptions {
++                fsck: true,
++                thin: false,
++                max_bytes: None,
++            },
++        )
++        .await
++        .unwrap()
++        .unwrap();
++    common::run_git(repo.path(), &["update-ref", "refs/heads/main", &tip]);
++    repo.write_verified_midx(&[pack.checksum], captured.parse().unwrap(), ())
++        .await
++        .unwrap();
++    common::run_git(repo.path(), &["rev-list", "--test-bitmap", &captured]);
++    common::run_git(repo.path(), &["rev-list", "--test-bitmap", &tip]);
++    assert!(
++        repo.write_verified_midx(&[pack.checksum], "0".repeat(40).parse().unwrap(), ())
++            .await
++            .is_err()
++    );
++}
+diff --git a/crates/walgit-server/src/pack_lifecycle.rs b/crates/walgit-server/src/pack_lifecycle.rs
+index 31cbe5b..323a0ee 100644
+--- a/crates/walgit-server/src/pack_lifecycle.rs
++++ b/crates/walgit-server/src/pack_lifecycle.rs
+@@ -197,4 +197,5 @@ pub enum Phase {
+     Prepared,
+     Step,
++    Graph,
+     Sealed,
+ }
+@@ -654,7 +655,11 @@ pub async fn run(
+             .pack_path(&oid)
+             .with_extension("commit-graph");
+-        tokio::fs::copy(&generated, source.with_extension("commit-graph")).await?;
++        // Both paths are inside the same isolated scratch attempt. Git
++        // leaves graph layers read-only. A resumed cut can already have a
++        // sidecar here, so replace its directory entry without truncating it.
++        tokio::fs::rename(&generated, source.with_extension("commit-graph"))
++            .await
++            .context("install scratch commit graph for publication")?;
+         pack.has_commit_graph = true;
+-        tokio::fs::remove_file(generated).await?;
+         let info = finished
+             .input
+@@ -665,4 +670,5 @@ pub async fn run(
+             tokio::fs::remove_dir_all(info).await?;
+         }
++        abort_after(handle, Phase::Graph)?;
+     }
+     let mut classes = Vec::new();
+diff --git a/crates/walgit-server/tests/sim.rs b/crates/walgit-server/tests/sim.rs
+index 7998424..9c69984 100644
+--- a/crates/walgit-server/tests/sim.rs
++++ b/crates/walgit-server/tests/sim.rs
+@@ -2017,7 +2017,9 @@ async fn base_rebuild_resumes_after_a_kill_between_any_two_phases() -> Result<()
+     use walgit_server::pack_lifecycle::{Phase, TEST_ABORT_AFTER};
+     let mut c = Cluster::new(33, 1).await?;
+-    let i = c.add_instance("ssd", &|cfg| {
++    let disk = |cfg: &mut walgit_config::Config| {
+         cfg.cache.mode = walgit_config::CacheMode::Disk;
+-    });
++        cfg.git.commit_graph = true;
++    };
++    let i = c.add_instance("ssd", &disk);
+     let mut p = Pusher::new(0);
+     for _ in 0..4 {
+@@ -2042,5 +2044,5 @@ async fn base_rebuild_resumes_after_a_kill_between_any_two_phases() -> Result<()
+     }
+     let repo_key = c.id.to_string();
+-    for phase in [Phase::Prepared, Phase::Step] {
++    for phase in [Phase::Prepared, Phase::Step, Phase::Graph] {
+         *TEST_ABORT_AFTER.lock() = Some((repo_key.clone(), phase));
+         let (out, log) = rebuild_attempt(&c, i).await;
+@@ -2062,5 +2064,5 @@ async fn base_rebuild_resumes_after_a_kill_between_any_two_phases() -> Result<()
+             "inputs changed before final seal"
+         );
+-        c.restart_keep_disk(i, &|cfg| cfg.cache.mode = walgit_config::CacheMode::Disk);
++        c.restart_keep_disk(i, &disk);
+     }
+     *TEST_ABORT_AFTER.lock() = None;
 diff --git a/crates/walgit-store/Cargo.toml b/crates/walgit-store/Cargo.toml
 index fe39646..34ee435 100644
 --- a/crates/walgit-store/Cargo.toml

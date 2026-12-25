@@ -1,0 +1,32 @@
+rule_files:
+  - walgit.rules.yml
+evaluation_interval: 30s
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'walgit_maintain_units_total{job="walgit",outcome="failed",kind="compact",instance="forge-a:9464",host="a"}'
+        values: '_ _ 1+0x12 2+0x11 0+0x10'
+      - series: 'walgit_maintain_units_total{job="walgit",outcome="ok",kind="compact",instance="forge-a:9464",host="a"}'
+        values: '0+1x38'
+      - series: 'walgit_maintain_units_total{job="another-forge",outcome="failed",kind="repair",instance="forge-b:9464",host="b"}'
+        values: '0+1x38'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: TartanGitMaintenanceFailed
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: TartanGitMaintenanceFailed
+        exp_alerts: &compact
+          - exp_labels: {severity: warning, service: tartan, instance: 'forge-a:9464', host: a, kind: compact}
+            exp_annotations:
+              summary: 'Git maintenance failed on a (compact)'
+              description: 'Inspect maintenance logs on forge-a:9464 for the repository and operation. Check free disk space and scratch permissions before retrying. Keep the original packs.'
+      - eval_time: 14m
+        alertname: TartanGitMaintenanceFailed
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: TartanGitMaintenanceFailed
+        exp_alerts: *compact
+      - eval_time: 28m
+        alertname: TartanGitMaintenanceFailed
+        exp_alerts: []
