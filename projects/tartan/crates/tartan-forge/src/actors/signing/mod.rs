@@ -398,15 +398,15 @@ impl Repo {
         let _lock = self.verify_schedule_lock.lock().await;
         let stored = ctx
             .sql()
-            .query(
-                "SELECT event_id, at FROM verify_schedule WHERE id = 1",
-                None,
-            )
+            .query("SELECT event_id FROM verify_schedule WHERE id = 1", None)
             .await?;
+        // Rivet keeps the wall-clock deadline it received even if the forge
+        // clock has advanced since then. Compare deadlines on the same clock.
+        let run_at = real_time_ms(services()?.clock.as_ref(), at);
         if let Some(row) = stored.rows.first() {
-            let (event_id, pending_at) = (text(row, 0)?, integer(row, 1)?);
-            if ctx.schedule().get(&event_id).await?.is_some() {
-                if pending_at <= at {
+            let event_id = text(row, 0)?;
+            if let Some(event) = ctx.schedule().get(&event_id).await? {
+                if event.run_at <= run_at {
                     return Ok(());
                 }
                 ctx.schedule().cancel(&event_id).await?;
@@ -415,9 +415,8 @@ impl Repo {
                 .execute("DELETE FROM verify_schedule WHERE id = 1", None)
                 .await?;
         }
-        let real = real_time_ms(services()?.clock.as_ref(), at);
         let args = rivetkit::action::encode_positional(&Verify {})?;
-        let event_id = ctx.schedule().at(real, Verify::NAME, &args).await?;
+        let event_id = ctx.schedule().at(run_at, Verify::NAME, &args).await?;
         ctx.sql()
             .execute(
                 "INSERT INTO verify_schedule (id, event_id, at) VALUES (1, ?, ?)

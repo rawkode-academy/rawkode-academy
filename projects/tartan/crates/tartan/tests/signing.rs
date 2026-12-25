@@ -780,8 +780,32 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
         )
         .await;
     let x = world.sign("alice.test", &alice, &[&w.sha], "X", true).await;
+
+    // W has a real backoff timer. Advancing the forge clock alone does not
+    // fire that timer. X must be verified without manually running the worker.
+    let repo = world.repo().await;
+    let old_wake = world
+        .forge
+        .until(
+            "W's retry is scheduled",
+            async || {
+                let events = repo.send(VerifySchedules {}).await.expect("schedules");
+                assert!(events.len() <= 1, "duplicate verify schedules: {events:?}");
+                events
+                    .into_iter()
+                    .next()
+                    .map_or(Value::Null, |(id, _)| Value::String(id))
+            },
+            Value::is_string,
+        )
+        .await;
+    world.forge.clock.advance(Duration::from_secs(10 * 60));
     world.push("refs/heads/w", Some(&w.sha), &x.sha).await;
-    assert_eq!(world.judged(&x.sha).await["status"], "verified");
+    let pending = repo.send(VerifySchedules {}).await.expect("schedules");
+    assert!(
+        pending.iter().all(|(id, _)| old_wake != id.as_str()),
+        "the new head is waiting for W's future retry: {pending:?}"
+    );
     let reported = world
         .forge
         .until(
@@ -797,6 +821,8 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
         )
         .await;
     assert_eq!(reported["oid"], x.sha.as_str(), "{reported}");
+    assert_eq!(reported["status"], "verified", "{reported}");
+    assert_eq!(world.signature(&x.sha).await.1["status"], "verified");
     world.publish("alice.test", &w).await;
     world.forge.clock.advance(Duration::from_secs(10 * 60));
     world.verify().await;
