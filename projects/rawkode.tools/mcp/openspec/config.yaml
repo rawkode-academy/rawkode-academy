@@ -1,0 +1,13 @@
+schema: spec-driven
+
+context: |
+  rawkode-tools-mcp is a Cloudflare Worker (src/) that serves MCP over Streamable HTTP at
+  https://mcp.rawkode.tools/mcp. Tools come in modules (src/tools/), one OAuth scope each, and a
+  module is for operators or for guests. Sign-in is Rawkode Academy identity (id.rawkode.academy).
+  Modules that need another Worker take a service binding to its RPC entrypoint. The README is
+  the documentation. Secrets live in Infisical and are deployed from CI on main.
+
+rules:
+  tasks:
+    - Include a task to update README.md for any new module, scope or Worker
+    - End with a task to run the project's tests, `cuenv task check` and `cuenv task test`
