@@ -17,7 +17,7 @@ RUN set -eu; \
 
 FROM litestream/litestream:0.5.21 AS litestream
 
-FROM ubuntu:26.04
+FROM ubuntu:26.04 AS image
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl jq sqlite3 tini \
     && rm -rf /var/lib/apt/lists/* \
@@ -31,3 +31,24 @@ ENV XDG_DATA_HOME=/opt/plakar XDG_CONFIG_HOME=/work/config XDG_CACHE_HOME=/work/
 USER 10001
 WORKDIR /work
 ENTRYPOINT ["tini", "--", "backups"]
+
+# `docker build --target test .` backs up and restores with the image, against an S3 server beside it.
+# As in the cluster, nothing but /work is writable.
+FROM image AS test-base
+COPY --from=versity/versitygw:v1.12.0 /usr/local/bin/versitygw /usr/local/bin/
+COPY test.sh check-notes.sh /
+USER 0
+RUN chmod -R a-w /opt/plakar && chmod 755 /tmp /var/tmp && chmod 777 /work
+USER 10001
+
+FROM test-base AS test-tartan
+RUN bash /test.sh tartan
+
+FROM test-base AS test-others
+RUN bash /test.sh others
+
+FROM scratch AS test
+COPY --from=test-tartan /test.sh /tartan
+COPY --from=test-others /test.sh /others
+
+FROM image

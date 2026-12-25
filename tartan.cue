@@ -125,6 +125,8 @@ extensions: "environments.tartan.rawkode.academy": {
 			"catalog.cloudflarestorage.com",
 			"0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com",
 		]
+		// For building images, which gets no secrets: Go modules and Ubuntu packages.
+		images: hosts: ["proxy.golang.org", "sum.golang.org", "archive.ubuntu.com", "security.ubuntu.com"]
 		infrastructure: hosts: _infrastructureHosts
 		"infrastructure-plan": {
 			branches: ["*"]

@@ -23,6 +23,8 @@ let _infraActions = [
 ]
 
 schema.#Project & {
+	let _t = tasks
+
 	name:        "rawkode-cloud"
 	displayName: "Rawkode Cloud"
 	group:       "Sites"
@@ -47,7 +49,30 @@ schema.#Project & {
 		}
 	}
 
+	// By hand, on main, in Tartan's Builds tab. A run that passes puts the image at
+	// code.rawkode.dev/rawkode-academy/monorepo/cloud-backups, tagged with the commit, and its log
+	// ends with the digest for the jobs. Nothing deploys it.
+	ci: pipelines: "backups-image": {
+		providers:   ["tartan"]
+		environment: "images"
+		when: manual: true
+		tasks: [_t."backups-image"]
+	}
+
 	tasks: {
+		"backups-image": schema.#Task & {
+			description: "Test and push the image of the backup jobs (Tartan CI only)"
+			hermetic:    false
+			// The runner's login for the registry. cuenv clears a task's environment.
+			env: {
+				DOCKER_CONFIG: cuenvPassthrough:          true
+				TARTAN_CI_IMAGE_PREFIX: cuenvPassthrough: true
+				TARTAN_CI_REVISION: cuenvPassthrough:     true
+			}
+			command: "bash"
+			args:    ["backups/publish.sh"]
+			inputs:  ["backups/**"]
+		}
 		cilium: schema.#Task & {
 			description: "Render the Cilium manifest that Talos applies at bootstrap"
 			hermetic:    false
