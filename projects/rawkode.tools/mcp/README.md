@@ -44,6 +44,19 @@ CI on `main` (`rawkode-tools-mcp-default`) runs the tests and `wrangler deploy -
 
 Connect with `https://mcp.rawkode.tools/mcp` as a custom connector in Claude or ChatGPT.
 
+## Tartan checks
+
+In Tartan Builds, select `rawkode-tools-mcp / check` and verify the
+`standalone` task on the pull request head. This task checks the Nix flake
+and runs the npm checks and tests in sequence with this project's lockfile.
+The live guest preview and the production deployment use separate workflows.
+To reproduce the full check from the repository root, run
+
+```sh
+cuenv sync -A
+cuenv ci --path projects/rawkode.tools/mcp --pipeline check --all
+```
+
 ## Verify locally
 
 ```sh

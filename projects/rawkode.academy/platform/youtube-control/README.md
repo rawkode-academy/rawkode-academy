@@ -43,6 +43,19 @@ When the alert says the grant was revoked, repeat step 2.
 
 To run today's sync (and the initial backfill, if it hasn't started) now and see what reached the lake, run the `rawkode-academy-platform-youtube-control-verify` workflow from Actions.
 
+## Tartan checks
+
+In Tartan Builds, select `rawkode-academy-platform-youtube-control / check` and verify the
+`standalone` task on the pull request head. This task checks the Nix flake
+and runs the npm checks and tests in sequence with this project's lockfile.
+It compiles the OAuth helper, imports the Google OAuth library and checks the backfill and verification scripts without starting a sync.
+To reproduce the full check from the repository root, run
+
+```sh
+cuenv sync -A
+cuenv ci --path projects/rawkode.academy/platform/youtube-control --pipeline check --all
+```
+
 ## Verify locally
 
 ```sh

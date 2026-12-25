@@ -45,7 +45,7 @@ in a clone that has the baseline commit.
 The forge applied the baseline configuration and discovered 80 projects, with
 12 native pipelines across six projects. The production environment reported
 these last passed default runs. They precede the baseline and none replaces
-one of the 164 remaining files.
+one of the original 164 files.
 
 | Project | Commit | Run |
 | --- | --- | --- |
@@ -77,7 +77,17 @@ Telemetry summaries are maintenance. Neither is a deployment.
   09:00 UTC schedule. Report acquisition failures separately from regressions.
 - At the baseline, cuenv 0.94.0 with the pinned v0.92.0 schema left every
   workflow unchanged but added two missing runtime entries to `cuenv.lock`
-  for Google Play and login-check. A clean-sync check needs that drift resolved.
+  for Google Play and login-check. At `04576a1` sync also adds infrastructure
+  entries for backups and Sough and drops both old application paths. A
+  clean-sync check needs that drift resolved.
+
+## Applied native checks
+
+See [the main runs for #245 and #248 and the repeat on #244](native.md)
+for 38 retained checks. The repeat provides complete results for two
+services whose first attempts had incomplete task logs. Each
+`run_id@sha` documents only the trigger in that attempt. Read the blocker
+and removal fields before claiming parity.
 
 ## Rehearsal evidence
 

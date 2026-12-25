@@ -106,6 +106,19 @@ When the monitor issue or a log says `reauthorization_required`, repeat step 2.
 
 `.github/workflows/youtube-sync-monitor.yml` reads `/status` hourly and opens an issue if the plan stopped running, or found drift or errors.
 
+## Tartan checks
+
+In Tartan Builds, select `rawkode-academy-platform-youtube-sync / check` and verify the
+`standalone` task on the pull request head. This task checks the Nix flake
+and runs the npm checks and tests in sequence with this project's lockfile.
+It also compiles the OAuth helper, imports the Google OAuth library and checks the call script without running plan or apply against the channel.
+To reproduce the full check from the repository root, run
+
+```sh
+cuenv sync -A
+cuenv ci --path projects/rawkode.academy/platform/youtube-sync --pipeline check --all
+```
+
 ## Verify locally
 
 ```sh
