@@ -42,3 +42,29 @@ tasks: dernTest: schema.#Task & {
 	// `cue export` reads the whole module and fetches its dependencies.
 	hermetic: false
 }
+
+// Every relevant pull, including forks. This pipeline uses only the
+// Digital Asset Links test. It has no infrastructure environment or OIDC
+// label and cannot select a plan or apply task.
+ci: pipelines: check: {
+	providers: ["tartan"]
+	when: {
+		pullRequest: true
+		manual:      true
+	}
+	tasks: [_t.checkAssociations]
+}
+
+tasks: checkAssociations: schema.#Task & {
+	description: _t.dernTest.description
+	command:     _t.dernTest.command
+	args:        _t.dernTest.args
+	hermetic:    false
+	inputs: ["**", schema.#ModuleFiles & {
+		paths: [
+			".github/workflows/infrastructure-dns-pullrequest.yml",
+			"env.cue", "infrastructure/env.cue", "cue.mod/**", "cuenv.lock",
+			"flake.nix", "flake.lock", "flakes/**",
+		]
+	}]
+}
