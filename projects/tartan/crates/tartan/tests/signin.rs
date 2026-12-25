@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tartan_config::deployment::Readers;
 use tartan_forge::{ReadEvents, identity_handle};
 use tartan_identity_api::{
-    AuthPurpose, BeginAuth, MAX_PENDING_SIGN_INS, PendingSignIn, SignInCapacity, SignInRefusal,
+    AuthPurpose, BeginAuth, CompleteAuth, PendingSignIn, SignInCapacity, SignInRefusal,
 };
 
 use common::{
@@ -784,7 +784,17 @@ async fn capacity(forge: &Forge) {
     let spoofed = start_sign_in(direct, "carol.test", "/", Some("203.0.113.1")).await;
     assert!(!spoofed.location.contains("/-/sign-in"), "{spoofed:?}");
 
-    // The forge-wide cap.
+    forge_wide_capacity(forge).await;
+}
+
+async fn forge_wide_capacity(forge: &Forge) {
+    // The sign-in spec allows 10,000 live requests. Expire the preceding scenarios
+    // and keep this set alive even when filling it takes longer than ten minutes.
+    const LIMIT: usize = 10_000;
+    let lifetime = Duration::from_secs(10 * 60);
+    let _frozen = forge.clock.freeze_wall();
+    forge.clock.advance(lifetime);
+
     let identity = identity_handle(&forge.client).expect("identity");
     let carol = forge
         .identity
@@ -792,71 +802,66 @@ async fn capacity(forge: &Forge) {
         .did("carol.test")
         .await
         .expect("carol");
-    let mut filled = 0;
-    while identity
-        .send(SignInCapacity {
-            client_ip: "198.51.100.200".into(),
-        })
-        .await
-        .expect("capacity")
-        .is_ok()
-    {
-        let batch: Vec<_> = (0..200)
-            .map(|i| {
-                let identity = &identity;
-                let carol = carol.clone();
-                let n = filled + i;
-                async move {
-                    identity
-                        .send(BeginAuth {
-                            pending: PendingSignIn {
-                                state: format!("filler-{n}"),
-                                purpose: AuthPurpose::OidcSignIn {
-                                    provider: common::PROVIDER.to_owned(),
-                                },
-                                did: carol,
-                                handle: None,
-                                issuer: "http://127.0.0.1".into(),
-                                pds: "http://127.0.0.1".into(),
-                                auth_request: "{}".into(),
-                                return_to: "/".into(),
-                                client_ip: format!("198.51.{}.{}", n / 250, n % 250),
-                                browser_sha256: "00".repeat(32),
-                            },
-                        })
-                        .await
-                }
-            })
-            .collect();
-        for result in futures_join(batch).await {
-            let _ = result.expect("begin");
-        }
-        filled += 200;
-        assert!(filled <= MAX_PENDING_SIGN_INS + 400, "the cap never closed");
-    }
-    assert_eq!(
+    let begin = async |n: usize| {
         identity
-            .send(SignInCapacity {
-                client_ip: "198.51.100.200".into()
+            .send(BeginAuth {
+                pending: PendingSignIn {
+                    state: format!("filler-{n}"),
+                    purpose: AuthPurpose::OidcSignIn {
+                        provider: common::PROVIDER.to_owned(),
+                    },
+                    did: carol.clone(),
+                    handle: None,
+                    issuer: "http://127.0.0.1".into(),
+                    pds: "http://127.0.0.1".into(),
+                    auth_request: "{}".into(),
+                    return_to: "/".into(),
+                    client_ip: format!("198.51.{}.{}", n / 250, n % 250),
+                    browser_sha256: "00".repeat(32),
+                },
             })
             .await
-            .expect("capacity"),
-        Err(SignInRefusal::Busy)
-    );
-    let busy = start_sign_in(direct, "alice.test", "/b", None).await;
+            .unwrap_or_else(|e| panic!("begin request {n}: {e}"))
+    };
+    let available = async || {
+        identity
+            .send(SignInCapacity {
+                client_ip: "198.51.100.200".into(),
+            })
+            .await
+            .expect("capacity")
+    };
+
+    for n in 1..LIMIT {
+        assert_eq!(begin(n).await, Ok(()), "early refusal at request {n}");
+    }
+    assert_eq!(available().await, Ok(()));
+
+    // Two callers can both preflight while one slot remains. The write must
+    // admit exactly one of them, regardless of the order in which they arrive.
+    let refused = match tokio::join!(begin(LIMIT), begin(LIMIT + 1)) {
+        (Ok(()), Err(SignInRefusal::Busy)) => LIMIT + 1,
+        (Err(SignInRefusal::Busy), Ok(())) => LIMIT,
+        results => panic!("one remaining slot, got {results:?}"),
+    };
+    let stored = identity
+        .send(CompleteAuth {
+            state: format!("filler-{refused}"),
+        })
+        .await
+        .expect("read refused request");
+    assert!(stored.is_none(), "a refused request was stored");
+    assert_eq!(available().await, Err(SignInRefusal::Busy));
+
+    let busy = start_sign_in(&forge.base, "alice.test", "/b", None).await;
     let query = assert_problem(&busy.location, "busy");
     assert_eq!(query.get("return_to").map(String::as_str), Some("/b"));
-    // The fillers expire, freeing the forge.
-    forge.clock.advance(Duration::from_secs(11 * 60));
-}
 
-async fn futures_join<F: std::future::Future>(futures: Vec<F>) -> Vec<F::Output> {
-    let mut outputs = Vec::with_capacity(futures.len());
-    let handles: Vec<_> = futures.into_iter().map(Box::pin).collect();
-    for handle in handles {
-        outputs.push(handle.await);
-    }
-    outputs
+    let tick = Duration::from_millis(1);
+    forge.clock.advance(lifetime - tick);
+    assert_eq!(available().await, Err(SignInRefusal::Busy));
+    forge.clock.advance(tick);
+    assert_eq!(available().await, Ok(()));
 }
 
 /// A sign-in with a provider the deployment does not list: a problem redirect.
