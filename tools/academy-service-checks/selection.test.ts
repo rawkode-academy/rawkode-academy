@@ -14,6 +14,16 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
+const workers = [
+	"collaboration-publisher",
+	"email-service",
+	"image-service",
+	"notifications",
+	"studio-recording-ingest",
+	"video-thumbnails",
+	"video-updates",
+];
+
 const root = resolve(import.meta.dir, "../..");
 const temp = mkdtempSync(join(tmpdir(), "academy-service-checks-"));
 const checkout = join(temp, "checkout");
@@ -108,7 +118,7 @@ test("the full check includes every generated platform service, game and content
 		)
 		.sort();
 	expect(services).toHaveLength(35);
-	expect(selected()).toEqual(services);
+	expect(selected()).toEqual([...services, ...workers].sort());
 }, 130_000);
 
 test("a platform test selects its own service", () => {
@@ -128,7 +138,7 @@ test("games and platform services with the same name stay distinct", () => {
 }, 130_000);
 
 test("a shared lockfile selects every service", () => {
-	expect(selected("bun.lock")).toHaveLength(35);
+	expect(selected("bun.lock")).toHaveLength(42);
 }, 130_000);
 
 test("an unrelated change selects nothing", () => {
@@ -139,7 +149,7 @@ test("cuenv treats an inherited env.cue change as a full check", () => {
 	const tasks = selected(
 		"projects/rawkode.academy/games/secrets-of-kubernetes/env.cue",
 	);
-	expect(tasks).toHaveLength(35);
+	expect(tasks).toHaveLength(42);
 	expect(tasks.filter((task) => task.startsWith("game-"))).toEqual([
 		"game-achievements",
 		"game-leaderboard",
@@ -155,4 +165,28 @@ test("a workflow change selects the corresponding service during migration", () 
 			".github/workflows/rawkode-academy-platform-leaderboard-pullrequest.yml",
 		),
 	).toEqual(["leaderboard"]);
+}, 130_000);
+
+test("an ingest contract also selects the publisher that consumes it", () => {
+	expect(
+		selected(
+			"projects/rawkode.academy/platform/studio-recording-ingest/src/contracts.ts",
+		),
+	).toEqual(["collaboration-publisher", "studio-recording-ingest"]);
+}, 130_000);
+
+test("a migration shared with the publisher selects both services", () => {
+	expect(
+		selected(
+			"projects/rawkode.academy/platform/collaboration-reviews/data-model/migrations/probe.sql",
+		),
+	).toEqual(["collaboration-publisher", "collaboration-reviews"]);
+}, 130_000);
+
+test("a thumbnail test does not select another Worker", () => {
+	expect(
+		selected(
+			"projects/rawkode.academy/platform/video-thumbnails/src/example.test.ts",
+		),
+	).toEqual(["video-thumbnails"]);
 }, 130_000);

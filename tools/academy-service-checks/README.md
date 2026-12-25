@@ -1,15 +1,16 @@
 # Academy service checks
 
-One Tartan job runs the test and Worker bundle checks of the 35 projects
-using `#PlatformService`. It shares one code generation step and one frozen
-Bun install. Every service gets its own task. A skipped suite (no tests
+One Tartan job runs the pull checks for 42 projects. The 35 projects using
+`#PlatformService` test and bundle their Workers. Seven other projects have
+individual task lists in [workers.cue](workers.cue). They share one code
+generation step and one frozen Bun install. Every service gets its own task. A skipped suite (no tests
 directory) still runs the bundle checks. A failure in one service should
 leave independent services free to finish.
 
 cuenv 0.94 can revisit a non-hermetic dependency for each selected task.
 The setup records the exact installed revision in the checkout only after
-both commands succeed. It checks each local cf binary before reusing that
-install. CI starts from a fresh checkout. Tasks explicitly enter the
+both commands succeed. It checks a required local binary for each project before reusing that
+install. A failed repair invalidates the completion marker. CI starts from a fresh checkout. Tasks explicitly enter the
 repository or service directory so they also work when launched from this
 project. Bundles use only the installed CLI. No executable is fetched on
 demand.
@@ -18,8 +19,15 @@ The job has no environment, cloud credentials or deployment step. Its inputs
 include the service directory, inherited CUE, shared packages, Bun and Nix
 inputs and the original check workflow during migration. A change to one
 service's code selects just that service. A lockfile change or an inherited
-`env.cue` change can run all 35. Names starting with `game-` distinguish the
+`env.cue` change can run all 42. Names starting with `game-` distinguish the
 games from platform services of the same name.
+
+The publisher depends on the ingest ready-marker contract and review
+migrations. Ingest bundles with Wrangler and email uses the local cf binary
+with both `--no-provision` and `--dry-run`. None of these tasks triggers a
+queue, creates resources or publishes. The Docker build for video processing
+and the two YouTube services have separate requirements and stay outside
+this Bun workspace.
 
 Run from a clean committed checkout. Sync the repository first, then run
 the selection tests. Each scenario uses a temporary Git commit and an
@@ -32,7 +40,7 @@ cuenv ci --pipeline check --path tools/academy-service-checks --all
 ```
 
 When adding a service, import its project and add its name to the pipeline
-and service map. The full-selection test compares the map against the
+and the appropriate service or Worker map. The full-selection test compares the map against the
 actual service definitions.
 
 ## Cutover

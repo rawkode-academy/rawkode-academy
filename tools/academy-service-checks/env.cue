@@ -43,7 +43,7 @@ import (
 
 schema.#Project
 
-// One machine and one frozen install for every affected #PlatformService.
+// One machine and one frozen install for affected Academy services.
 // The checks take their commands from the services. No environment, secret
 // or publish task is part of this pipeline.
 name:                "academy-service-checks"
@@ -98,6 +98,13 @@ ci: pipelines: check: {
 		_t."video-technologies",
 		_t."videos",
 		_t."watch-history",
+		_t."collaboration-publisher",
+		_t."email-service",
+		_t."image-service",
+		_t."notifications",
+		_t."studio-recording-ingest",
+		_t."video-thumbnails",
+		_t."video-updates",
 	]
 }
 
@@ -155,7 +162,7 @@ tasks: {
 		args: ["-eu", "-c", """
 			cd "$(git rev-parse --show-toplevel)"
 			exec sh tools/academy-service-checks/workspace.sh "$@"
-			""", "workspace", for _, service in _services {"\(service.root)"}]
+			""", "workspace", for _, service in _services {"\(service.root):cf"}, for _, worker in _workers {"\(worker.root):\(worker.binary)"}]
 		inputs: [schema.#ModuleFiles & {
 			paths: [
 				"tools/academy-service-checks/**", "projects/rawkode.academy/codegen/**",

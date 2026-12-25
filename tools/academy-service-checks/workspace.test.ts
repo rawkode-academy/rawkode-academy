@@ -37,7 +37,7 @@ test("only successful installs with complete binaries at this revision are reuse
 				"test: change revision",
 			]);
 		const setup = (extra?: Record<string, string>) =>
-			run("sh", [script, "pkg-a", "pkg-b"], extra);
+			run("sh", [script, "pkg-a:cf", "pkg-b:tsc"], extra);
 		const stamp = join(dir, "node_modules/.cache/academy-service-checks");
 		const calls = () =>
 			readFileSync(join(dir, "log"), "utf8").trim().split("\n");
@@ -54,7 +54,11 @@ test("only successful installs with complete binaries at this revision are reuse
 		for (const pkg of ["pkg-a", "pkg-b"]) {
 			const bin = join(dir, pkg, "node_modules/.bin");
 			mkdirSync(bin, { recursive: true });
-			writeFileSync(join(bin, "cf"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+			writeFileSync(
+				join(bin, pkg === "pkg-a" ? "cf" : "tsc"),
+				"#!/bin/sh\nexit 1\n",
+				{ mode: 0o755 },
+			);
 		}
 		expect(() => setup({ FAIL: "1" })).toThrow();
 		expect(existsSync(stamp)).toBeFalse();
@@ -68,9 +72,14 @@ test("only successful installs with complete binaries at this revision are reuse
 		commit();
 		setup();
 		expect(calls()).toHaveLength(6);
-		rmSync(join(dir, "pkg-b/node_modules/.bin/cf"));
+		const missing = join(dir, "pkg-b/node_modules/.bin/tsc");
+		rmSync(missing);
+		expect(() => setup({ FAIL: "1" })).toThrow();
+		expect(readFileSync(stamp, "utf8")).toBe("");
+		// A failed install may have restored the binary before failing.
+		writeFileSync(missing, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
 		setup();
-		expect(calls()).toHaveLength(8);
+		expect(calls()).toHaveLength(10);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

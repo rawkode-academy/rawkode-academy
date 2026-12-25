@@ -5,8 +5,10 @@ set -eu
 revision=$(git rev-parse --verify HEAD)
 stamp=node_modules/.cache/academy-service-checks
 ready=true
-for project do
-  if ! test -x "$project/node_modules/.bin/cf"; then
+for entry do
+  project=${entry%:*}
+  binary=${entry##*:}
+  if ! test -x "$project/node_modules/.bin/$binary"; then
     ready=false
   fi
   set -- "$@" "--filter=./$project"
@@ -14,6 +16,10 @@ for project do
 done
 if "$ready" && test "$(cat "$stamp" 2>/dev/null || true)" = "$revision"; then
   exit 0
+fi
+# A failed repair must not leave a reusable completion marker.
+if test -f "$stamp"; then
+  : >"$stamp"
 fi
 cuenv sync codegen -A >/dev/null
 bun install --frozen-lockfile --ignore-scripts "$@"
