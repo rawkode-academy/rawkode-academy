@@ -48,7 +48,7 @@ tasks: {
 		inputs: [
 			schema.#ModuleFiles & {paths: [
 				"bun.lock", "knip.json", "package.json", "env.cue",
-				"packages/**", "projects/**", "infrastructure/**", "content/**", "presentations/**",
+				"tools/**", "packages/**", "projects/**", "infrastructure/**", "content/**", "presentations/**",
 			]},
 			"env.cue",
 		]

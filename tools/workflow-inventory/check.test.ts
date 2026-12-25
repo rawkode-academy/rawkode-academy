@@ -57,3 +57,11 @@ test("a local rehearsal or a status change is insufficient to retire a workflow"
 	expect(audit([recorded], new Map())).toEqual([]);
 	expect(audit([recorded], new Map([[filename, source]]))).toHaveLength(1);
 });
+
+test("distinguishes a schedule list from an event object", () => {
+	const replaceEvent = (value: string) => source.replace("push:\n    branches: [main]", value);
+	expect(describe(replaceEvent('schedule:\n    - cron: "0 1 * * *"\n    - cron: "0 2 * * *"')).trigger)
+		.toBe("cron 0 1 * * *,cron 0 2 * * *");
+	expect(() => describe(replaceEvent("schedule: {}"))).toThrow("Expected a list");
+	expect(() => describe(replaceEvent("push: []"))).toThrow("Unexpected list");
+});

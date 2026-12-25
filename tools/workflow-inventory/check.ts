@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "../..");
 const workflowDir = join(root, ".github/workflows");
-export const columns = [
+const columns = [
 	"workflow", "sha256", "trigger", "runner", "dependencies", "permissions",
 	"credentials", "artifacts", "owner", "project", "result", "target", "PR",
 	"evidence", "blocker", "removal",
@@ -26,7 +26,7 @@ type Workflow = {
 		types?: string[];
 		inputs?: Record<string, unknown>;
 		paths?: string[];
-	} | null> & { schedule?: { cron: string }[] };
+	} | { cron: string }[] | null>;
 	permissions?: Record<string, string>;
 	jobs: Record<string, Job>;
 };
@@ -40,7 +40,11 @@ function summary(values: string[]) {
 export function describe(source: string) {
 	const w = Bun.YAML.parse(source) as Workflow;
 	const events = Object.entries(w.on).flatMap(([event, spec]) => {
-		if (event === "schedule") return w.on.schedule!.map(({ cron }) => "cron " + cron);
+		if (Array.isArray(spec)) {
+			if (event !== "schedule") throw new Error("Unexpected list for " + event);
+			return spec.map(({ cron }) => "cron " + cron);
+		}
+		if (event === "schedule") throw new Error("Expected a list of schedules");
 		const detail = [
 			...(spec?.branches ?? []), ...(spec?.tags ?? []), ...(spec?.types ?? []),
 			...Object.keys(spec?.inputs ?? {}),
