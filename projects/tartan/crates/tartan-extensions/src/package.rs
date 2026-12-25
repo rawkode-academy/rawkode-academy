@@ -38,6 +38,13 @@ pub struct Manifest {
     /// time and enforced on calls).
     #[serde(default)]
     pub permissions: Permissions,
+    /// Consumer projections, each narrowing one existing permissions.calls entry.
+    #[serde(
+        default,
+        rename = "readContracts",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub read_contracts: Vec<crate::ReadContract>,
     /// The permissions a repository's `access` can give people for this extension, by name.
     /// `open` of `pulls.tartan.rawkode.academy` is `pulls.open` there.
     #[serde(default)]
@@ -471,6 +478,7 @@ impl Manifest {
                 }
             }
         }
+        crate::reads::validate(&manifest).map_err(PackageError::Manifest)?;
         if manifest.permissions.git.contains(&GitPermission::Push)
             == manifest.egress.from.is_empty()
         {

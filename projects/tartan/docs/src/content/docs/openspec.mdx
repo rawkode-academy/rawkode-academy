@@ -47,16 +47,24 @@ Where the repository [needs an approval](/reviews/) for specifications, the view
 
 A file that doesn't follow OpenSpec's layout is shown as Markdown. Files outside the changes are only counted, and **Pull request** shows them. After a pull request lands, the view shows what landed.
 
+## The Pulls read contract
+
+OpenSpec 0.4.0 declares `summary_v1` over its existing `permissions.calls` entry for `pulls.tartan.rawkode.academy` → `get`. This version belongs to OpenSpec’s view of the record. Pulls needs no upgrade. Its public `get` and OpenSpec’s `review` keep their existing formats.
+
+A project looks in its own scope first. Only an absent installation falls back to repository Pulls. The host checks the same principal and repository, restricts the call to read access and validates the provider’s arguments. After the call, it selects the declared fields of `pull`, checks the closed schema and returns up to 8 KiB to the guest. Pulls still constructs its full response inside the forge. History, CI checks, author and body are excluded from the projection.
+
+The SDK checks the contract name before OpenSpec validates the requested number, state and full commit IDs. An unfetched remote can have an empty source tip. After merge the comparison uses the landed commit. On older hosts the same single `get` may return the original `pull` and `history` envelope. OpenSpec accepts that shape up to 256 KiB with the same record checks. A failed call, malformed result or unknown contract never triggers another read.
+
 ## Install
 
-The forge and web client must support the `markdownLibrary` and `specReview` UI nodes. The local development script publishes the module. For other deployments, [build and publish the extension](/extensions/#building-and-publishing) from `extensions/openspec` and include `tartan.rawkode.academy/openspec@v0.3.0` in the deployment's modules.
+The forge and web client must support the `markdownLibrary` and `specReview` UI nodes. The local development script publishes the module. For other deployments, [build and publish the extension](/extensions/#building-and-publishing) from `extensions/openspec` and include `tartan.rawkode.academy/openspec@v0.4.0` in the deployment's modules.
 
 Add this entry to the repository's [configuration](/configuration/) or the [project configuration](/projects/#configuring-a-project) in the directory that contains `openspec/`.
 
 ```cue
 package tartan
 
-extensions: "openspec.tartan.rawkode.academy": {version: "0.3.0", settings: {}}
+extensions: "openspec.tartan.rawkode.academy": {version: "0.4.0", settings: {}}
 ```
 
 The specification view and the proposals need [Pull requests](/pulls/) on the repository. For the view, install OpenSpec on the repository as well, because a pull request belongs to the repository and not to a project. A repository without its own `openspec/` folder lists the projects that have the tab.

@@ -3,11 +3,33 @@
 	"id": "openspec.tartan.rawkode.academy",
 	"name": "OpenSpec",
 	"description": "Read a specification on its pull request, compared with the current one, and browse specifications, changes in flight, their task progress, design decisions and archived changes.",
-	"version": "0.3.0",
+	"version": "0.4.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"storage": { "scope": "repo", "migrations": [] },
 	"permissions": { "calls": { "pulls.tartan.rawkode.academy": ["get", "list"] } },
+	"readContracts": [
+		{
+			"name": "summary_v1",
+			"extension": "pulls.tartan.rawkode.academy",
+			"tool": "get",
+			"field": "pull",
+			"output": {
+				"type": "object",
+				"additionalProperties": false,
+				"properties": {
+					"number": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+					"title": { "type": "string", "minLength": 1, "maxLength": 256 },
+					"state": { "type": "string", "enum": ["draft", "open", "merging", "merged", "closed"] },
+					"head": { "type": "string", "minLength": 1, "maxLength": 1024 },
+					"base_sha": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+					"head_sha": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})?$" },
+					"merged_sha": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" }
+				},
+				"required": ["number", "title", "state", "head", "base_sha", "head_sha"]
+			}
+		}
+	],
 	"contributes": {
 		"pages": [
 			{ "id": "library", "route": "", "title": "OpenSpec", "render": "library" }
@@ -43,7 +65,7 @@
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
-					"properties": { "number": { "type": "integer", "minimum": 1 } },
+					"properties": { "number": { "type": "integer", "minimum": 1, "maximum": 4294967295 } },
 					"required": ["number"]
 				},
 				"output": {

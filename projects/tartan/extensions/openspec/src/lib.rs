@@ -1,5 +1,7 @@
 //! Git content stays in the reader, fetched with the viewer's permissions. What the forge knows
 //! about pull requests comes from the Pull requests extension, when it is installed.
+mod summary;
+
 use tartan_ext::serde_json::{Value, json};
 use tartan_ext::ui::{self, Collection};
 use tartan_ext::{Error, Extension, Json, SlotContext, calls, export};
@@ -141,19 +143,12 @@ fn proposal(pull: &Value) -> Option<Value> {
 /// The two commits a pull request's specification is compared at. A landed branch may be gone
 /// and its commits rewritten, so what landed is read instead.
 fn review(ctx: &SlotContext, args: &Value) -> Result<Value, Error> {
-    let answer = pulls(ctx, "get", &json!({ "number": args["number"] }))?;
-    let pull = &answer["pull"];
-    let head = pull["merged_sha"]
-        .as_str()
-        .or_else(|| pull["head_sha"].as_str())
-        .unwrap_or_default();
-    Ok(json!({
-        "title": pull["title"],
-        "state": pull["state"],
-        "ref": pull["head"],
-        "base": pull["base_sha"],
-        "head": head,
-    }))
+    let repo = ctx
+        .repo
+        .as_deref()
+        .ok_or_else(|| Error::invalid("repository required"))?;
+    let request = summary::Request::new(&args["number"])?;
+    Ok(calls::read(repo, request)?.review())
 }
 
 export!(OpenSpec);

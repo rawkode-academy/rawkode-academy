@@ -1,6 +1,6 @@
 [package]
 name = "openspec"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 description = "Browse OpenSpec specifications and changes in Tartan"
@@ -13,6 +13,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
 tartan-ext = { path = "../../sdk/rust/tartan-ext" }
 
 [profile.release]

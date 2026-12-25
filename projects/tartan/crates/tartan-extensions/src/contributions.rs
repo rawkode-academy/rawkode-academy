@@ -1119,7 +1119,7 @@ fn compile_schema_pattern(pattern: &str) -> Result<regex::Regex, String> {
 
 /// Validates a JSON Schema object declared in a manifest (`tools[].input`, `tools[].output`,
 /// or `actions[].input`).
-fn validate_schema(schema: &Value, depth: usize) -> Result<(), String> {
+pub(crate) fn validate_schema(schema: &Value, depth: usize) -> Result<(), String> {
     if depth > 32 {
         return Err("schema nested too deeply".to_owned());
     }

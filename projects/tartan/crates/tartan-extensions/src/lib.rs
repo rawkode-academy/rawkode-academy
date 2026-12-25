@@ -27,6 +27,7 @@ mod held;
 mod host_state;
 mod migrations;
 mod package;
+mod reads;
 mod runtime;
 mod sql;
 mod statements;
@@ -55,6 +56,7 @@ pub use crate::package::{
     GitPermission, Manifest, ManifestLimits, PackageError, Permissions, StatementPermission,
     Storage, StorageScope, Subscription,
 };
+pub use crate::reads::ReadContract;
 pub use crate::runtime::{
     CallEntry, CallEnvironment, CallLimits, CallOutcome, ExtensionComponent, ExtensionRuntime,
 };

@@ -27,8 +27,8 @@ use tartan_extensions::contributions::{
 use tartan_extensions::{
     Actor as ExtensionActor, ActorKind, CallEntry, CallEnvironment, CallLimits, CallOutcome,
     Contributes, Effect, EntityRef, ExtensionError, FALLBACK_PERMISSION, Held, InstallMode,
-    Manifest, Right, SlotContext, SqlBackend, SqlRows, SqlValue, ToolCaller, apply_migrations,
-    check_statement,
+    Manifest, ReadContract, Right, SlotContext, SqlBackend, SqlRows, SqlValue, ToolCaller,
+    apply_migrations, check_statement,
 };
 use tartan_telemetry::{step, wait};
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -373,8 +373,7 @@ pub struct CallToolNested {
     pub call: CallTool,
     /// Installation IDs already active on this call chain.
     pub call_stack: Vec<String>,
-    /// Whether only a tool of access `read` may answer: a project's call that reaches the
-    /// repository's installation.
+    /// Only a declared `read` may answer a project fallback or a consumer read contract.
     #[serde(default)]
     pub read_only: bool,
 }
@@ -386,7 +385,7 @@ enum Nesting {
     Outer,
     /// Another installation of the same place.
     Nested,
-    /// A project's installation, which may only read from the repository's.
+    /// A project fallback or a consumer read contract.
     ReadOnly,
 }
 
@@ -816,6 +815,7 @@ impl Extension {
                     .as_ref()
                     .map_or_else(String::new, |p| p.name.clone()),
                 allowed: loaded.package.manifest.raw["permissions"]["calls"].clone(),
+                reads: loaded.package.manifest.read_contracts.clone(),
                 viewer: viewer.clone(),
                 rights,
                 call_stack,
@@ -1098,8 +1098,7 @@ impl Extension {
             return Ok(refusal(
                 CallErrorKind::Denied,
                 format!(
-                    "a project's extensions may only read from the repository's: {} {} is \
-                     declared access {}",
+                    "a read-only extension call requires read access: {} {} is declared access {}",
                     spec.extension_id,
                     action.tool,
                     declared.as_str()
@@ -2392,6 +2391,8 @@ struct InstallationCaller {
     project: String,
     /// `permissions.calls`: extension id to the tools it may call.
     allowed: Value,
+    // Snapshotted with the caller's permissions, never taken from guest arguments.
+    reads: Vec<ReadContract>,
     viewer: Caller,
     /// The rights of the call it serves, which every nested call is checked against.
     rights: Vec<String>,
@@ -2436,8 +2437,16 @@ impl ToolCaller for InstallationCaller {
                 project,
             })
         };
+        let projection = self
+            .reads
+            .iter()
+            .find(|r| r.extension == extension && r.tool == tool);
+        let rights = outbound_rights(&self.rights, projection);
+        if rights.is_empty() {
+            return Ok(Err(ExtensionError::Denied("read right required".into())));
+        }
         let mut installation = find(self.project.clone()).await?;
-        let mut read_only = false;
+        let mut read_only = projection.is_some();
         if installation.is_none() && !self.project.is_empty() {
             installation = find(String::new()).await?;
             read_only = true;
@@ -2470,16 +2479,41 @@ impl ToolCaller for InstallationCaller {
                     tool: tool.to_owned(),
                     args,
                     viewer: self.viewer.clone(),
-                    rights: self.rights.clone(),
+                    rights,
                 },
                 call_stack: self.call_stack.clone(),
                 read_only,
             })
             .await?;
-        Ok(match reply {
-            CallReply::Ok(value) => Ok(value.to_string()),
-            CallReply::Failed { kind, message, .. } => Err(kind.into_guest(message)),
-        })
+        Ok(outbound_reply(projection, reply))
+    }
+}
+
+// A projection only removes rights. The target also checks its own access
+// declaration under its installation lock, including for same-scope reads.
+fn outbound_rights(rights: &[String], projection: Option<&ReadContract>) -> Vec<String> {
+    if projection.is_none() {
+        return rights.to_vec();
+    }
+    if rights.iter().any(|r| r == "read" || r == "write") {
+        read_rights()
+    } else {
+        Vec::new()
+    }
+}
+
+fn outbound_reply(
+    projection: Option<&ReadContract>,
+    reply: CallReply,
+) -> Result<String, ExtensionError> {
+    match reply {
+        CallReply::Ok(value) => match projection {
+            Some(read) => read.project(value).ok_or_else(|| {
+                ExtensionError::Internal("incompatible extension read result".into())
+            }),
+            None => Ok(value.to_string()),
+        },
+        CallReply::Failed { kind, message, .. } => Err(kind.into_guest(message)),
     }
 }
 
@@ -2938,6 +2972,64 @@ mod tests {
         assert!(
             issue_count(ext, "issue.created", &json!({"number": 1, "state": "open"})).is_none()
         );
+    }
+
+    #[test]
+    fn openspec_summary_narrows_the_existing_call_and_preserves_failures() {
+        let manifest = Manifest::parse(include_bytes!(
+            "../../../../extensions/openspec/tartan.json"
+        ))
+        .expect("OpenSpec");
+        let read = &manifest.read_contracts[0];
+        let projection = Some(read);
+        let privileged = vec!["read".into(), "write".into(), "builds.read".into()];
+        let allowed = &manifest.raw["permissions"]["calls"];
+        let check = |repo: &str, tool: &str| {
+            check_outbound_call(
+                &manifest.id,
+                "repo-1",
+                allowed,
+                &privileged,
+                &[],
+                &read.extension,
+                Some(repo),
+                tool,
+                r#"{"number":188}"#,
+            )
+        };
+        assert!(check("repo-1", "get").is_ok());
+        assert!(matches!(
+            check("repo-1", "merge"),
+            Err(ExtensionError::Denied(_))
+        ));
+        assert!(matches!(
+            check("repo-2", "get"),
+            Err(ExtensionError::Denied(_))
+        ));
+        assert_eq!(outbound_rights(&privileged, projection), ["read"]);
+        assert_eq!(outbound_rights(&privileged, None), privileged);
+        assert!(outbound_rights(&["builds.read".into()], projection).is_empty());
+
+        let malformed = json!({"pull":{"private":"must not echo"}});
+        assert!(matches!(
+            outbound_reply(projection, CallReply::Ok(malformed.clone())),
+            Err(ExtensionError::Internal(message)) if !message.contains("must not echo")
+        ));
+        assert_eq!(
+            outbound_reply(None, CallReply::Ok(malformed.clone())).expect("legacy"),
+            malformed.to_string()
+        );
+        assert!(matches!(
+            outbound_reply(projection, refusal(CallErrorKind::Denied, "denied".into())),
+            Err(ExtensionError::Denied(_))
+        ));
+        assert!(matches!(
+            outbound_reply(
+                projection,
+                refusal(CallErrorKind::NotFound, "absent".into())
+            ),
+            Err(ExtensionError::NotFound(_))
+        ));
     }
 
     #[test]

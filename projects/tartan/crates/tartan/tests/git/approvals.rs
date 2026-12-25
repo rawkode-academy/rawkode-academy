@@ -78,7 +78,11 @@ pub(super) async fn approvals(
 ) {
     let modules = common::ModuleSource::default();
     modules.add_extension_modules();
-    for name in ["TARTAN_PULLS_PACKAGE", "TARTAN_REVIEWS_PACKAGE"] {
+    for name in [
+        "TARTAN_PULLS_PACKAGE",
+        "TARTAN_REVIEWS_PACKAGE",
+        "TARTAN_OPENSPEC_PACKAGE",
+    ] {
         let package = common::package(name);
         modules.publish(&package, &package.manifest.raw, None).await;
     }
@@ -126,6 +130,17 @@ pub(super) async fn approvals(
     world.git(&["init", "--quiet", "-b", "main"]).await;
     std::fs::write(work.join("cue.mod/module.cue"), common::PLAIN_MODULE).expect("write module");
     std::fs::write(work.join("approvals.cue"), RULE).expect("write the rule");
+    // Only the repository has Pulls. The project must reach it through
+    // the authorized read fallback, even when the outer client can write.
+    std::fs::create_dir_all(work.join("web")).expect("project");
+    std::fs::write(work.join("web/env.cue"), "package cuenv\nname: \"web\"\n").expect("project");
+    std::fs::write(
+        work.join("web/tartan.cue"),
+        r#"package tartan
+extensions: "openspec.tartan.rawkode.academy": version: "0.4.0"
+"#,
+    )
+    .expect("OpenSpec");
     let first = world.commit("tartan.cue", CONFIG, "configure").await;
     // The first commit has nothing it could need an approval against.
     world.push("main").await;
@@ -136,6 +151,12 @@ pub(super) async fn approvals(
     }
     .installed()
     .await;
+    let specs = World {
+        extension: "openspec.tartan.rawkode.academy",
+        repo: "/-/api/tree/acme/specs/-/projects/web",
+        ..world.clone()
+    };
+    specs.installed().await;
     carol.until_holds("pulls.*").await;
     owner.allows_main(&sessions.alice_browser).await;
 
@@ -159,6 +180,11 @@ pub(super) async fn approvals(
     // An owner's agent proposes a specification. Whoever may approve it is told.
     let proposal = "web/openspec/changes/levels/proposal.md";
     let (number, sha) = propose("spec", &first, proposal, "## Why\n\nLevels.\n").await;
+    let compared = specs.tool("review", json!({"number":number})).await;
+    assert_eq!(
+        compared,
+        json!({"title":"spec", "state":"draft", "ref":"spec", "base":first, "head":sha})
+    );
     let review = reviewed(&owner, number, |read| read["review"]["sha"] == sha).await;
     assert_eq!(review["review"]["needs"], proposal, "{review}");
     for who in [&owner_browser, &bob] {
@@ -234,9 +260,12 @@ pub(super) async fn approvals(
     let (status, answer) = approve(&owner_browser, number, &sha).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(answer["review"]["not_landed"], Value::Null, "{answer}");
-    owner
+    let merged = owner
         .until(number, "landed", |pull| pull["state"] == "merged")
         .await;
+    let compared = specs.tool("review", json!({"number":number})).await;
+    assert_eq!(compared["state"], "merged");
+    assert_eq!(compared["head"], merged["merged_sha"]);
 
     // What is behind it takes nothing out, so it lands without an approval.
     assert_eq!(carol.tool("ready", json!({"number": plain})).await.0, 200);
