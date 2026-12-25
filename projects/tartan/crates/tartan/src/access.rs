@@ -690,7 +690,9 @@ pub fn classify(method: &Method, path: &str) -> RouteClass {
         "/people" | "/people/resolve" => RouteClass::Read,
         // Only the caller's own notifications; marking them read changes nothing else.
         "/notifications" | "/notifications/read" => RouteClass::Read,
-        "/placements"
+        "/inventory"
+        | "/inventory/preview"
+        | "/placements"
         | "/placements/{*target}"
         | "/subscribers/{name}"
         | "/subscribers/{name}/events"
@@ -1071,6 +1073,8 @@ mod tests {
         let get = Method::GET;
         let post = Method::POST;
         assert_eq!(classify(&get, "/me"), RouteClass::Me);
+        assert_eq!(classify(&get, "/inventory"), RouteClass::Admin);
+        assert_eq!(classify(&post, "/inventory/preview"), RouteClass::Admin);
         assert_eq!(classify(&Method::PUT, "/placements"), RouteClass::Admin);
         assert_eq!(classify(&get, "/placements/{*target}"), RouteClass::Admin);
         assert_eq!(

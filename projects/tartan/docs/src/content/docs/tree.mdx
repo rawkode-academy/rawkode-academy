@@ -9,6 +9,8 @@ A forge holds one tree. Its top level holds groups and repositories, a group hol
 
 A slug is 1 to 64 lowercase letters, digits and `-`, and does not start or end with `-`. Slugs are unique among one parent's children, groups and repositories together. The tree has no depth limit, and a path is at most 1024 bytes. A forge owner can [rename and move](#renaming-and-moving) groups and repositories, so a path can change. A node's `id` never does.
 
+Owners can also [export the tree and manage it from CUE](/inventory/). Omitting a path from the inventory preserves its data.
+
 ## The tree API
 
 | Request | Answer |

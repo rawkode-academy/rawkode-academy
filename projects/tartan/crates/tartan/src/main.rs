@@ -231,6 +231,7 @@ async fn run(tasks: &mut supervisor::Background) -> Result<()> {
     }
     install_services(Services {
         forge_id,
+        inventory_repository: deployment.inventory_repository.clone(),
         git_host: Arc::new(git_host),
         public_url: settings.public_url.origin().to_owned(),
         extensions: extensions.clone(),

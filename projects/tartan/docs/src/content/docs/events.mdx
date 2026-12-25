@@ -95,6 +95,7 @@ An installation receives events from the moment it is installed. A pattern with 
 | `ref.signature.violation` | repo | a ref update broke the signing rule covering it, with the problem (such as `<oid> is unsigned`) |
 | `placement.set` | forge | a placement changed |
 | `subscriber.registered` | forge | a subscriber was added or changed |
+| `subscriber.stopped` | forge | the [inventory](/inventory/) stopped delivery and kept the recorded events |
 | `package.published` | forge | an extension package was published |
 | `config.applied`, `config.refused` | repo | a configuration was applied or refused (see [Configuration](/configuration/)) |
 | `extension.installed`, `.upgraded`, `.configured`, `.uninstalled` | repo | configuration changed an installation |

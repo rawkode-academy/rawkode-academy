@@ -294,6 +294,7 @@ async fn sign_in_sign_push_and_protect_main() {
     let alice = identity.owner_did.clone();
     let clock = Arc::new(common::TestClock::default());
     install_services(Services {
+        inventory_repository: None,
         public_url: base.clone(),
         extensions: extensions.clone(),
         forge_id: forge_id.clone(),

@@ -399,6 +399,7 @@ async fn identity_actor() {
         ResolverConfig::development("http://127.0.0.1:1", "http://127.0.0.1:1"),
     );
     install_services(Services {
+        inventory_repository: None,
         forge_id: format!("identity-{nanos}"),
         public_url: "http://127.0.0.1:1".to_owned(),
         git_host: Arc::new(FakeGitHost::default()),

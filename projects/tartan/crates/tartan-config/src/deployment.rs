@@ -44,7 +44,7 @@
 //!
 //! A configuration that does not evaluate,
 //! has a key other than `modules`, `sources`, `auth`, `owners`, `readers`, `participants`,
-//! `mirrors`, `secrets`, `file_signing`, `telemetry`, `refused_crawlers` and `ci`, lists a module that
+//! `inventory_repository`, `mirrors`, `secrets`, `file_signing`, `telemetry`, `refused_crawlers` and `ci`, lists a module that
 //! is not fully qualified or names no source for it, lists no owner, or lists an invalid or
 //! repeated identity reference, or one naming a provider it does not configure, is refused, and
 //! the forge does not start.
@@ -74,6 +74,9 @@ pub const PACKAGE: &str = "forge";
 /// A deployment's configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Deployment {
+    /// The immutable ID of the single repository authorized to administer the forge tree.
+    /// Grant this only to an owner-controlled repository. Disabled when absent.
+    pub inventory_repository: Option<String>,
     /// The module versions the forge makes available, in the order listed.
     pub modules: Vec<ModuleVersion>,
     /// The registries modules are copied from, by module path prefix.
@@ -409,6 +412,23 @@ pub fn parse(value: Value) -> Result<Deployment, DeploymentError> {
         return invalid(format!("the package {PACKAGE} is not a struct"));
     };
     let mut deployment = Deployment::default();
+    if let Some(value) = root.remove("inventory_repository") {
+        let Value::String(id) = value else {
+            return invalid("inventory_repository must be a repository ID".into());
+        };
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return invalid(
+                "inventory_repository must be an immutable repository ID, without a path or URL"
+                    .into(),
+            );
+        }
+        deployment.inventory_repository = Some(id);
+    }
     match root.remove("sources") {
         None => {}
         Some(Value::Object(sources)) => {
@@ -558,7 +578,7 @@ pub fn parse(value: Value) -> Result<Deployment, DeploymentError> {
     };
     if let Some(key) = root.keys().next() {
         return invalid(format!(
-            "{key:?} is not a setting: the package {PACKAGE} has modules, sources, auth, owners, readers, participants, mirrors, secrets, file_signing, telemetry, refused_crawlers and ci"
+            "{key:?} is not a setting: the package {PACKAGE} has modules, sources, auth, owners, readers, participants, inventory_repository, mirrors, secrets, file_signing, telemetry, refused_crawlers and ci"
         ));
     }
     Ok(deployment)
@@ -889,6 +909,29 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
     }
 
     #[test]
+    fn inventory_source_is_an_optional_deployment_id() {
+        let id = "01m9rnqh7xpjn7v7rm8d6a8tsp";
+        let config =
+            |source: Value| parse(json!({"owners": [OWNER], "inventory_repository":source}));
+        assert_eq!(
+            config(json!(id))
+                .expect("valid")
+                .inventory_repository
+                .as_deref(),
+            Some(id)
+        );
+        assert!(
+            parse(json!({"owners":[OWNER]}))
+                .expect("valid")
+                .inventory_repository
+                .is_none()
+        );
+        for value in [json!("a/b"), json!(""), json!("x y"), json!(true)] {
+            assert!(config(value).is_err());
+        }
+    }
+
+    #[test]
     fn owners_alone_make_a_configuration() {
         let dir = tempfile::tempdir().expect("temp dir");
         write(
@@ -1075,7 +1118,7 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
         assert!(
             unknown.contains("\"registry\" is not a setting")
                 && unknown.contains(
-                    "modules, sources, auth, owners, readers, participants, mirrors, secrets, file_signing, telemetry, refused_crawlers and ci"
+                    "modules, sources, auth, owners, readers, participants, inventory_repository, mirrors, secrets, file_signing, telemetry, refused_crawlers and ci"
                 ),
             "{unknown}"
         );

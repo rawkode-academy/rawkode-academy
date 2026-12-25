@@ -743,6 +743,8 @@ pub struct Services {
     /// This forge's id. It keys the forge's singleton actors, so several forges can share one
     /// Rivet namespace.
     pub forge_id: String,
+    /// Only this immutable repository ID can reconcile the global inventory from main.
+    pub inventory_repository: Option<String>,
     /// The Git host.
     pub git_host: Arc<dyn GitHost>,
     /// `TARTAN_PUBLIC_URL`, the browser-facing origin; repositories are cloned under it.

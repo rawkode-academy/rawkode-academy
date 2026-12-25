@@ -126,6 +126,8 @@ pub struct GatewayState {
 /// The gateway's routes.
 pub fn router(state: GatewayState) -> Router {
     let api = Router::new()
+        .route("/inventory", get(inventory))
+        .route("/inventory/preview", post(preview_inventory))
         .route("/placements", put(set_placement))
         .route("/placements/{*target}", get(placement))
         .route("/subscribers/{name}", put(register_subscriber))
@@ -310,6 +312,27 @@ pub(crate) async fn create_child(
 struct PlacementBody {
     target: String,
     pool: Option<String>,
+}
+
+/// Owner-only snapshot including private nodes and deployment IDs.
+async fn inventory(
+    State(state): State<GatewayState>,
+) -> Result<Json<tartan_forge::inventory::Snapshot>, ApiError> {
+    Ok(Json(
+        tartan_forge::inventory::snapshot(&state.client).await?,
+    ))
+}
+
+/// The same pure diff used on main. No mutation endpoint for a proposed inventory.
+async fn preview_inventory(
+    State(state): State<GatewayState>,
+    Json(wanted): Json<tartan_config::Inventory>,
+) -> Result<Json<tartan_forge::inventory::Plan>, ApiError> {
+    let snapshot = tartan_forge::inventory::snapshot(&state.client).await?;
+    snapshot
+        .plan(&wanted)
+        .map(Json)
+        .map_err(|error| ApiError::BadRequest(error.to_string()))
 }
 
 async fn set_placement(

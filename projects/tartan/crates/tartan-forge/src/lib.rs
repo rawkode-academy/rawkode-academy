@@ -28,6 +28,7 @@ pub mod faults;
 #[cfg(not(any(test, feature = "test-utils")))]
 mod faults;
 mod git_objects;
+pub mod inventory;
 pub mod oidc_source;
 mod outbox;
 mod plan;

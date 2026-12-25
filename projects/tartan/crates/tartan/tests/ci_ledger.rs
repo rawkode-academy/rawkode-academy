@@ -310,6 +310,7 @@ async fn m1_ci_ledger_end_to_end() {
     };
 
     install_services(Services {
+        inventory_repository: None,
         forge_id: format!("ci-test-{nanos}"),
         git_host: Arc::new(NoopGitHost),
         public_url: base.clone(),

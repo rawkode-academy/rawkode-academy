@@ -483,6 +483,12 @@ pub async fn evaluate_project(
             None => Config::default(),
         }
     };
+    if config.inventory.is_some() {
+        return Err(ConfigError::Invalid(
+            "inventory: only a designated repository's root package may declare the forge tree"
+                .into(),
+        ));
+    }
     if config.signing.is_some() {
         return Err(ConfigError::Invalid(
             "signing: the signing rule is the repository's, not a project's".into(),

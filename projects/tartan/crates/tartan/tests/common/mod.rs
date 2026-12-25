@@ -1326,6 +1326,7 @@ pub struct Forge {
 /// How a [`Forge`] differs from the plain one.
 #[derive(Default)]
 struct ForgeOptions<'a> {
+    inventory_repository: Option<String>,
     readers: Readers,
     identity_limits: tartan_forge::IdentityLimits,
     host: Option<Arc<dyn GitHost>>,
@@ -1349,6 +1350,21 @@ impl Forge {
 
     /// Starts a forge whose deployment admits `readers` and whose identity actor enforces
     /// `identity_limits` (tests lower caps so they can be reached).
+    pub async fn start_with_inventory(name: &str, id: &str) -> Self {
+        Self::start_as(
+            name,
+            ForgeOptions {
+                inventory_repository: Some(id.into()),
+                ..ForgeOptions::default()
+            },
+        )
+        .await
+    }
+
+    pub fn pool(&self) -> &str {
+        &self.actors.as_ref().expect("actors are running").pool
+    }
+
     pub async fn start_with(
         name: &str,
         readers: Readers,
@@ -1409,6 +1425,7 @@ impl Forge {
 
     async fn start_as(name: &str, options: ForgeOptions<'_>) -> Self {
         let ForgeOptions {
+            inventory_repository,
             readers,
             identity_limits,
             host,
@@ -1443,6 +1460,7 @@ impl Forge {
         let listener = gateway_listener().await;
         let base = format!("http://{}", listener.local_addr().expect("address"));
         install_services(Services {
+            inventory_repository,
             forge_id: forge_id.clone(),
             git_host: host.unwrap_or_else(|| git.clone()),
             public_url: mcp_origin.unwrap_or(&base).to_owned(),

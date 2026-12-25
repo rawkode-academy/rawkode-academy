@@ -352,6 +352,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     #[cfg(feature = "dev-identity")]
     let updater = updater.with_private_remotes();
     install_services(Services {
+        inventory_repository: None,
         public_url: base.clone(),
         extensions: extensions.clone(),
         forge_id: format!("git-test-{nanos}"),

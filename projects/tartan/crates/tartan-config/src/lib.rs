@@ -109,9 +109,33 @@ pub(crate) fn newer(a: &str, b: &str) -> bool {
     matches!((parse(a), parse(b)), (Some(a), Some(b)) if a > b)
 }
 
+/// The inventory in the root `tartan` package. Omission always preserves existing data.
+/// Path, subscriber and placement semantics are shared with the forge's API planner.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Inventory {
+    /// Full paths to groups.
+    pub groups: Vec<String>,
+    /// Full paths to repositories.
+    pub repositories: Vec<String>,
+    /// Explicit `group/path` or `repo/path` placement rules, excluding inherited rules.
+    pub placements: BTreeMap<String, String>,
+    /// Names and event patterns of store subscribers.
+    pub subscribers: BTreeMap<String, String>,
+    /// Explicitly remove these placement overrides. Existing actors keep their pool.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reset_placements: Vec<String>,
+    /// Stop future delivery without dropping the subscriber's stored events.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stop_subscribers: Vec<String>,
+}
+
 /// An evaluated configuration.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Config {
+    /// Forge-wide declarations. Only an explicitly trusted repository may apply them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory: Option<Inventory>,
     /// Only forge readers may browse this repository.
     #[serde(default)]
     pub private: bool,
@@ -393,7 +417,20 @@ fn check_scope(value: Value, project: bool) -> Result<Config, ConfigError> {
     let Value::Object(mut root) = value else {
         return invalid("the package tartan is not a struct".into());
     };
-    let mut config = Config::default();
+    let inventory = root
+        .remove("inventory")
+        .map(|value| {
+            if !value.is_object() {
+                return Err(ConfigError::Invalid("inventory is not a struct".into()));
+            }
+            serde_json::from_value(value)
+                .map_err(|error| ConfigError::Invalid(format!("inventory: {error}")))
+        })
+        .transpose()?;
+    let mut config = Config {
+        inventory,
+        ..Config::default()
+    };
     if let Some(private) = root.remove("private") {
         let Value::Bool(private) = private else {
             return invalid("private must be a boolean".into());
@@ -450,7 +487,7 @@ fn check_scope(value: Value, project: bool) -> Result<Config, ConfigError> {
     if let Some(key) = root.keys().next() {
         return invalid(format!(
             "{key:?} is not a setting: the package {PACKAGE} has private, image, extensions, \
-             signing, access and projects"
+             signing, access, inventory and projects"
         ));
     }
     let Some(extensions) = extensions else {
@@ -928,6 +965,32 @@ extensions: "kanban.tartan.rawkode.academy": version: "0.2.0"
         let mirrors = json!({"mirrors": {"github": {"url": "git@github.com:acme/web.git"}}});
         let error = check(mirrors).expect_err("no such setting").to_string();
         assert!(error.contains("mirrors.tartan.rawkode.academy"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn inventory_is_a_closed_exported_root_setting() {
+        let config = evaluate(one(r#"package tartan
+inventory: {
+  groups: ["work"]
+  repositories: ["work/forge"]
+  placements: "group/work": "dedicated"
+  subscribers: audit: "repo.>"
+}
+"#))
+        .await
+        .expect("inventory");
+        let inventory = config.inventory.expect("declared");
+        assert_eq!(inventory.groups, ["work"]);
+        assert_eq!(inventory.repositories, ["work/forge"]);
+        assert_eq!(inventory.placements["group/work"], "dedicated");
+        assert_eq!(inventory.subscribers["audit"], "repo.>");
+        for value in [
+            json!({"repositories": "work/forge"}),
+            json!({"delete": ["work"]}),
+            json!({"ci_paused": true}),
+        ] {
+            assert!(check(json!({"inventory":value})).is_err());
+        }
     }
 
     #[tokio::test]

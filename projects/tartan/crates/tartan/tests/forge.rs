@@ -224,6 +224,7 @@ async fn forge_end_to_end() {
         .expect("bind");
     let base = format!("http://{}", listener.local_addr().expect("address"));
     install_services(Services {
+        inventory_repository: None,
         public_url: base.clone(),
         extensions: extensions.clone(),
         forge_id: format!("test-{nanos}"),

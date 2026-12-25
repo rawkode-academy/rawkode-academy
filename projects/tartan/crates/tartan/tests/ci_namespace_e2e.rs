@@ -931,6 +931,7 @@ async fn namespace_adapter_full_offline_e2e_lifecycle() {
     extensions.set_available([]);
 
     install_services(Services {
+        inventory_repository: None,
         forge_id,
         git_host: Arc::new(NoopGitHost),
         public_url: base.clone(),

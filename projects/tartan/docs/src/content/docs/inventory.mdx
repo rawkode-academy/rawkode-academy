@@ -1,0 +1,110 @@
+---
+title: Manage the forge tree in CUE
+description: Export the current tree, review a plan and apply groups, repositories, placements and subscribers from a trusted repository.
+sidebar:
+  order: 3.6
+---
+
+A forge owner can designate **one repository** to administer the tree. The
+default is off. Only the root `package tartan` on that repository's `main` can
+declare `inventory`. Each push goes through the ordinary configuration and
+signature checks. Another repository cannot grant itself this authority.
+
+## Start with the current tree
+
+Create or select a private, owner-controlled repository. Treat anyone able to
+change its `main`, its imported configuration or its landing rules as a forge
+administrator. Restrict pushes and configure [signing](/signing/) before enabling
+the feature. Keep this repository separate from untrusted imports.
+
+Use a forge owner's administrative credential. The export includes **private
+repository names, actor IDs, placement rules and subscriber names**. Keep the
+file private. This example assumes the repository is called `ops/forge`.
+
+```sh
+curl --fail --silent --show-error -H "Authorization: Bearer $TOKEN" \
+  "$FORGE/-/api/inventory" > inventory.json
+jq -er '.nodes["ops/forge"].id' inventory.json
+jq -er '"package tartan\n\ninventory: " + (.inventory | tojson)' inventory.json > inventory.cue
+cue fmt inventory.cue
+```
+
+Keep `inventory.cue` in the root CUE module beside `tartan.cue`. The exported
+`inventory` field contains declarations. The separate `nodes` field describes
+live IDs and the pool each actor actually uses. An initial export should
+preview with no changes. Add `inventory_repository` to the deployment's
+`package forge` in `TARTAN_CONFIG` using the exact ID printed above. Roll that
+configuration out to every actor pool before pushing to `main`.
+
+```cue
+package forge
+
+inventory_repository: "01m9rnqh7xpjn7v7rm8d6a8tsp"
+```
+
+The binding follows a renamed repository. A new repository at the old path
+gets a different ID and cannot take over. To disable future reconciliation,
+remove the deployment field and restart all pools. The tree stays intact.
+
+## Review a change
+
+An example inventory for a small forge follows. Declare each missing parent.
+Existing groups and repositories can also be created in the UI, imported or
+created over the API. Add their paths to the file to adopt them. Repeating a path
+with a different kind fails validation.
+
+```cue
+package tartan
+
+inventory: {
+    groups: ["ops", "product", "product/platform"]
+    repositories: ["ops/forge", "product/platform/api"]
+    placements: {
+        "group/product": "general"
+        "repo/product/platform/api": "dedicated"
+    }
+    subscribers: audit: "repo.>"
+}
+```
+
+Check that the named [pools](/placement/) are running. The preview validates
+names and paths without contacting the machines. Run it from the inventory
+repository with the same registry and dependencies as the forge.
+
+```sh
+cue export .:tartan -e inventory > proposed.json
+curl --fail-with-body --silent --show-error -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' --data-binary @proposed.json \
+  "$FORGE/-/api/inventory/preview" | jq
+```
+
+The response shows `create`, changed `placements`, changed `subscribers` and
+`stop_subscribers`. Paths in `preserved` are omitted but will remain.
+`fixed_pools` compares the current pool with the pool a new actor would get.
+Placement changes affect future creation only. The export and preview are
+owner-only operations. A preview never writes a proposed inventory.
+
+## Apply and recover
+
+Push the reviewed file to `main`. The planner validates the entire declaration,
+including event patterns and the group tree. Tartan sets placement rules first,
+creates parents before descendants, then updates the [subscribers](/events/).
+Check the repository's `config.applied` or `config.refused` event and preview
+again. Keep the export in sync with [manual moves](/tree/#renaming-and-moving)
+to avoid recreating a former path.
+
+- Removing a declaration or the whole file preserves all nodes, issues, Git
+  data, placement rules and subscriptions. To restore inheritance explicitly,
+  use `reset_placements: ["group/product"]`. To stop future delivery use
+  `stop_subscribers: ["audit"]`. Already queued deliveries can finish and
+  recorded events remain. Remove these directives once the change is applied.
+- The planner refuses conflicting declarations before making changes. Each actor
+  commits its own changes with its events. If a pool is unavailable, some
+  earlier steps can already be durable. Restore the pool and let configuration
+  reconciliation retry. If retries are exhausted, refresh `main` or push a
+  corrected configuration. Repeating an applied inventory skips unchanged work.
+- Inventory collection stops at 4,096 nodes and refuses an incomplete export.
+  Keep the CUE package within the normal configuration limits. Wait for any
+  ongoing tree move to finish before previewing or applying.
+- The CI emergency pause remains an API operation. Issues, pull requests,
+  releases and other application data are never part of the inventory.

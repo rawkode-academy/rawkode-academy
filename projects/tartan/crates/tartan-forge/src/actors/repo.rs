@@ -1232,6 +1232,14 @@ impl Repo {
                     own = Err(problems);
                 }
             }
+            if own.is_ok()
+                && let Some(inventory) = &config.inventory
+                && let Err(problems) =
+                    crate::inventory::reconcile(&ctx.client()?, &self.id, &node, &sha, inventory)
+                        .await?
+            {
+                own = Err(problems);
+            }
             let accepted = own.is_ok();
             match own {
                 Ok(packages) => {

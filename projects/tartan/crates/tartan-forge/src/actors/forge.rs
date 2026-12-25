@@ -185,6 +185,26 @@ impl Action for Placement {
     const NAME: &'static str = "placement";
 }
 
+/// Explicit overrides only. A resolved placement can also be inherited.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ListPlacements {}
+
+impl Action for ListPlacements {
+    type Output = std::collections::BTreeMap<String, String>;
+    const NAME: &'static str = "listPlacements";
+}
+
+/// Retire a registration, retaining its stored events.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StopSubscriber {
+    pub(crate) name: Slug,
+}
+
+impl Action for StopSubscriber {
+    type Output = ();
+    const NAME: &'static str = "stopSubscriber";
+}
+
 /// Adds a subscriber, or changes its pattern.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RegisterSubscriber {
@@ -299,6 +319,8 @@ crate::actors::action_set!(
         Placement,
         RegisterSubscriber,
         ListSubscribers,
+        ListPlacements,
+        StopSubscriber,
         ListRecipients,
         PublishPackage,
         PackageQuery,
@@ -584,6 +606,12 @@ impl Forge {
     ) -> Result<()> {
         let subscriber = action.subscriber;
         let subscriber_name = subscriber.name.as_str().to_owned();
+        // Only publish the registration once delivery has a live target. If the actor
+        // cannot start, the next inventory diff must still see a missing registration.
+        let client = ctx.client()?;
+        subscriber_handle(&client, &subscriber_name)?
+            .send(Received { after: 0, limit: 1 })
+            .await?;
         crate::sql::run_tx(ctx.sql(), "register_subscriber", move |tx| async move {
             tx.execute(
                 "INSERT INTO subscribers (name, pattern) VALUES (?, ?)
@@ -599,11 +627,6 @@ impl Forge {
             Ok(())
         })
         .await?;
-        // Ensure the subscriber actor exists before any outbox attempts `get_typed` delivery.
-        let client = ctx.client()?;
-        subscriber_handle(&client, &subscriber_name)?
-            .send(Received { after: 0, limit: 1 })
-            .await?;
         self.flush_later(&ctx).await;
         // The identity actor's events are forge-wide, so a new subscriber gets their history
         // now rather than with the next identity event.
@@ -617,6 +640,64 @@ impl Forge {
             }
         });
         Ok(())
+    }
+}
+
+impl Handler<ListPlacements> for Forge {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        _: ListPlacements,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        trace_actor_rpc(
+            CallerSpan::of(&ctx),
+            "forge",
+            ListPlacements::NAME,
+            async move {
+                ctx.sql()
+                    .query("SELECT target, pool FROM placements ORDER BY target", None)
+                    .await?
+                    .rows
+                    .iter()
+                    .map(|row| Ok((text(row, 0)?, text(row, 1)?)))
+                    .collect()
+            },
+        )
+        .await
+    }
+}
+
+impl Handler<StopSubscriber> for Forge {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: StopSubscriber) -> Result<()> {
+        trace_actor_rpc(
+            CallerSpan::of(&ctx),
+            "forge",
+            StopSubscriber::NAME,
+            async move {
+                crate::sql::run_tx(ctx.sql(), "stop_subscriber", move |tx| async move {
+                    let removed = tx
+                        .execute(
+                            "DELETE FROM subscribers WHERE name = ?",
+                            Some(vec![param_text(action.name.as_str())]),
+                        )
+                        .await?;
+                    if removed.changes != 0 {
+                        append(
+                            &tx,
+                            SOURCE,
+                            "subscriber.stopped",
+                            json!({"name": action.name}),
+                        )
+                        .await?;
+                    }
+                    Ok(())
+                })
+                .await?;
+                self.flush_later(&ctx).await;
+                Ok(())
+            },
+        )
+        .await
     }
 }
 
@@ -803,7 +884,7 @@ async fn subscribers(ctx: &Ctx<Forge>) -> Result<Vec<SubscriberSpec>> {
 }
 
 /// The kind and path a placement target names: `group/<path>` or `repo/<path>`.
-fn parse_placement_target(target: &str) -> Option<(&str, NodePath)> {
+pub(crate) fn parse_placement_target(target: &str) -> Option<(&str, NodePath)> {
     let (kind, path) = target.split_once('/')?;
     if !matches!(kind, "group" | "repo") {
         return None;
