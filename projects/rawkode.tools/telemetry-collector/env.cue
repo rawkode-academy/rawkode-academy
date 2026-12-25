@@ -51,12 +51,15 @@ ci: pipelines: {
 			defaultBranch: true
 			manual:        true
 		}
-		tasks: [_t.test, _t.deploy]
+		tasks: [_t.test, _t."retention-test", _t."summaries-test", _t.deploy]
 	}
 
-	// Every branch.
+	// Only branches named for telemetry: on every branch it would hold a build
+	// machine for about two minutes per push to find nothing to do. Main runs
+	// the same tests.
 	check: {
 		providers: ["tartan"]
+		when: branch: ["*telemetry*", "*/*telemetry*"]
 		tasks: [_t.test, _t."retention-test", _t."summaries-test", _t."deploy-dry-run"]
 	}
 
