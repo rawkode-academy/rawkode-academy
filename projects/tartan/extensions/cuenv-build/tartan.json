@@ -3,7 +3,7 @@
 	"id": "cuenv-build.tartan.rawkode.academy",
 	"name": "Cuenv Build",
 	"description": "Every cuenv CI run of the repository, queued, running, failed or passed: each attempt, why it failed, and the task graph cuenv ran with each task's state, cache result, time and output, live. Starts pipelines on their schedule or when somebody asks.",
-	"version": "0.8.0",
+	"version": "0.8.1",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"requires": [],
@@ -13,7 +13,8 @@
 			"migrations/0001_builds.sql",
 			"migrations/0002_attempt_streams.sql",
 			"migrations/0003_pipelines.sql",
-			"migrations/0004_failing_schedules.sql"
+			"migrations/0004_failing_schedules.sql",
+			"migrations/0005_output_positions.sql"
 		]
 	},
 	"subscribe": [
@@ -220,7 +221,7 @@
 				"allow": [
 					"builds.read"
 				],
-				"description": "Get the task graph cuenv ran in a CI run's newest attempt (each task's state, cache result, time, exit code and error) and the last lines of output of one task, or of every failed task when none is named.",
+				"description": "Get the task graph cuenv ran in a CI run's newest attempt (each task's state, cache result, time, exit code and error) and the first and last output lines of one task, or of every failed task when none is named. Each output reports omitted lines and gaps. A one-line request returns the last line.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,

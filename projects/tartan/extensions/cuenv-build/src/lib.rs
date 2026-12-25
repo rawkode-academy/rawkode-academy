@@ -556,8 +556,8 @@ fn task_doc(ctx: &SlotContext, run_id: &str, name: &str) -> Result<Value, Error>
         nodes.push(ui::alert(Tone::Danger, error, None));
     }
     nodes.push(ui::heading("Output", 3));
-    let lines = stream::output(&stream.attempt_id, &task.name)?;
-    if lines.is_empty() {
+    let window = stream::output(&stream.attempt_id, task, stream::SHOWN_LINES)?;
+    if window.lines.is_empty() {
         nodes.push(ui::text_toned(
             if task.lines > 0 {
                 "This output is no longer shown here. Tartan still has it among its stored build events."
@@ -569,25 +569,16 @@ fn task_doc(ctx: &SlotContext, run_id: &str, name: &str) -> Result<Value, Error>
             Tone::Muted,
         ));
     } else {
-        let shown = i64::try_from(lines.len()).unwrap_or(i64::MAX);
-        if task.lines > shown {
+        if window.omitted > 0 && window.gaps.is_empty() {
             nodes.push(ui::text_toned(
-                format!("The last {shown} of {} lines.", task.lines),
+                format!(
+                    "{} lines omitted. Older output may lack the final lines.",
+                    window.omitted
+                ),
                 Tone::Muted,
             ));
         }
-        let text = lines
-            .iter()
-            .map(|(stream, line)| {
-                if stream == "stderr" {
-                    format!("! {line}")
-                } else {
-                    line.clone()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        nodes.push(ui::code(text, Some("log")));
+        nodes.push(ui::code(window.display(), Some("log")));
     }
     Ok(ui::stack(nodes))
 }
@@ -632,7 +623,7 @@ const ID: &str = "cuenv-build.tartan.rawkode.academy";
 /// Output lines the `tasks` tool returns per task unless asked for more or fewer.
 const TOOL_LINES: i64 = 200;
 
-/// The `tasks` tool: the newest attempt's task graph with each task's state, and the tail of
+/// The `tasks` tool: the newest attempt's task graph with each task's state, and the start and end of
 /// the output of the task asked for, or else of every failed task (the runner's own steps,
 /// such as `tartan:runner-log`, included).
 fn tasks_tool(input: &Value, project: Option<&str>) -> Result<Value, Error> {
@@ -647,27 +638,19 @@ fn tasks_tool(input: &Value, project: Option<&str>) -> Result<Value, Error> {
     let Some(attempt) = stream::newest(run_id)? else {
         return Ok(json!({ "attempt": Value::Null, "output": [] }));
     };
-    let shown: Vec<&str> = match input["task"].as_str() {
-        Some(name) => {
-            if !attempt.tasks.iter().any(|t| t.name == name) {
-                return Err(Error::not_found(format!("task {name}")));
-            }
-            vec![name]
-        }
-        None => attempt
-            .tasks
-            .iter()
-            .filter(|t| t.state == "failed")
-            .map(|t| t.name.as_str())
-            .collect(),
-    };
     let mut output = Vec::new();
-    for name in shown {
-        let lines: Vec<Value> = stream::tail(&attempt.attempt_id, name, limit)?
-            .into_iter()
-            .map(|(stream, line)| json!({ "stream": stream, "line": line }))
-            .collect();
-        output.push(json!({ "task": name, "lines": lines }));
+    let named = input["task"].as_str();
+    for task in &attempt.tasks {
+        if named.map_or(task.state != "failed", |name| name != task.name) {
+            continue;
+        }
+        let window = stream::output(&attempt.attempt_id, task, limit)?;
+        output.push(json!({ "task": task.name, "lines": window.lines, "omitted": window.omitted, "gaps": window.gaps }));
+    }
+    if let Some(name) = named
+        && output.is_empty()
+    {
+        return Err(Error::not_found(format!("task {name}")));
     }
     Ok(json!({ "attempt": attempt, "output": output }))
 }

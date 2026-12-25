@@ -479,6 +479,37 @@ async fn a_pipeline_starts_on_its_schedule_or_when_asked() {
         ]
     );
 
+    // Keep the failing tail across the 5,000-line retention boundary.
+    let long = (1..=8607).map(|i| format!("line {i}")).collect::<Vec<_>>();
+    for (index, chunk) in long.chunks(300).enumerate() {
+        world
+            .print(&released[0], index as i64 + 2, "long", chunk)
+            .await;
+    }
+    let shown = world.printed(&released[0], "long", 8607).await;
+    assert_eq!(shown.len(), 200);
+    assert_eq!(shown[0]["line"], "line 1");
+    assert_eq!(shown[99]["line"], "line 100");
+    assert_eq!(shown[100]["line"], "line 8508");
+    assert_eq!(shown[199]["line"], "line 8607");
+    for limit in [1, 3, 2000] {
+        let (status, found) = world
+            .tool(
+                "tasks",
+                json!({"run_id": released[0].run_id, "task": "long", "lines": limit}),
+            )
+            .await;
+        assert_eq!(status, 200);
+        let section = &found["output"][0];
+        assert_eq!(section["omitted"], 8607 - limit);
+        assert_eq!(
+            section["gaps"],
+            json!([{"after": limit / 2, "lines": 8607 - limit}])
+        );
+        assert_eq!(section["lines"][limit as usize - 1]["line"], "line 8607");
+    }
+    assert_eq!(world.printed(&released[0], "build", 2).await.len(), 2);
+
     // A later commit without the schedule takes it away.
     let without = PIPELINES.replace("scheduled: \"* * * * *\"", "manual: true");
     world

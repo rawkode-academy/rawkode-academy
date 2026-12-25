@@ -11,7 +11,7 @@ package cuenv_build
 // An installation of Cuenv Build on a repository or a project.
 #Extension: {
 	id:       "cuenv-build.tartan.rawkode.academy"
-	version:  "0.8.0"
+	version:  "0.8.1"
 	settings: #Settings
 }
 

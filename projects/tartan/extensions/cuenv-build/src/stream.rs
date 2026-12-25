@@ -8,10 +8,10 @@ use tartan_ext::Error;
 use tartan_ext::serde_json::{self, Value};
 use tartan_ext::sql::{self, params};
 
-/// The most output lines kept per task; later lines are counted, not kept.
+/// Keep half the budget at the start and a rolling half at the end.
 pub const MAX_TASK_LINES: i64 = 5000;
 
-/// The most output lines a task's page shows: its last ones.
+/// The most output lines a task's page shows.
 pub const SHOWN_LINES: i64 = 2000;
 
 /// The most lines one statement writes: two parameters each, under the host's limit of 1000.
@@ -133,28 +133,40 @@ fn append(attempt: &str, output: &Output) -> Result<(), Error> {
     )?
     .and_then(|row| row.int("lines"))
     .unwrap_or_default();
-    let room = usize::try_from(MAX_TASK_LINES - written).unwrap_or(0);
-    let kept = &output.lines[..output.lines.len().min(room)];
-    for lines in kept.chunks(LINES_PER_INSERT) {
-        let mut values = params![attempt, output.task].to_vec();
+    let mut position = written;
+    for lines in output.lines.chunks(LINES_PER_INSERT) {
+        let mut values = params![attempt, output.task, position].to_vec();
         for (stream, line) in lines {
             values.push(stream.as_str().into());
             values.push((*line).into());
         }
         sql::execute(&insert_lines(lines.len()), &values)?;
+        position += lines.len() as i64;
     }
-    let count = i64::try_from(output.lines.len()).unwrap_or(i64::MAX);
+    if position > MAX_TASK_LINES {
+        // Use the task index, not global row numbers. Other tasks interleave,
+        // and quota eviction may already have removed some of the prefix.
+        sql::execute(
+            "DELETE FROM attempt_output WHERE attempt_id = ?1 AND task = ?2
+             AND n > (SELECT n FROM attempt_output WHERE attempt_id = ?1 AND task = ?2
+                      ORDER BY n LIMIT 1 OFFSET ?3)
+             AND n < (SELECT n FROM attempt_output WHERE attempt_id = ?1 AND task = ?2
+                      ORDER BY n DESC LIMIT 1 OFFSET ?3)",
+            &params![attempt, output.task, MAX_TASK_LINES / 2 - 1],
+        )?;
+    }
+    let count = position - written;
     set(attempt, output.task, "lines = lines + ?", &[count.into()])
 }
 
-/// The statement that writes `count` lines of one task: the attempt and the task are its first
-/// two parameters, then each line's stream and text.
+/// The statement that writes `count` lines of one task: bind the attempt, task and number of
+/// lines already written once, then each line's stream and text.
 fn insert_lines(count: usize) -> String {
     let rows: Vec<String> = (0..count)
-        .map(|i| format!("(?1, ?2, ?{}, ?{})", 2 * i + 3, 2 * i + 4))
+        .map(|i| format!("(?1, ?2, ?3 + {}, ?{}, ?{})", i + 1, 2 * i + 4, 2 * i + 5))
         .collect();
     format!(
-        "INSERT INTO attempt_output (attempt_id, task, stream, line) VALUES {}",
+        "INSERT INTO attempt_output (attempt_id, task, position, stream, line) VALUES {}",
         rows.join(", ")
     )
 }
@@ -423,28 +435,93 @@ fn tasks(attempt_id: &str) -> Result<Vec<Task>, Error> {
     .collect())
 }
 
-/// The last [`SHOWN_LINES`] output lines of `task`, oldest first, stderr marked.
-pub fn output(attempt_id: &str, task: &str) -> Result<Vec<(String, String)>, Error> {
-    tail(attempt_id, task, SHOWN_LINES)
+#[derive(Serialize)]
+pub struct Line {
+    stream: String,
+    line: String,
 }
 
-/// The last `limit` output lines of `task` as `(stream, line)`, oldest first.
-pub fn tail(attempt_id: &str, task: &str, limit: i64) -> Result<Vec<(String, String)>, Error> {
-    let mut lines: Vec<(String, String)> = sql::query(
-        "SELECT stream, line FROM attempt_output WHERE attempt_id = ? AND task = ?
-         ORDER BY n DESC LIMIT ?",
-        &params![attempt_id, task, limit],
-    )?
-    .iter()
-    .map(|r| {
-        (
-            r.text("stream").unwrap_or("stdout").to_owned(),
-            r.text("line").unwrap_or_default().to_owned(),
-        )
-    })
-    .collect();
-    lines.reverse();
-    Ok(lines)
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct Gap {
+    /// Number of returned lines before this gap.
+    after: usize,
+    lines: i64,
+}
+
+/// The UI and tool share one window. Unknown positions in pre-upgrade
+/// logs contribute to the total but never imply a fabricated line number.
+#[derive(Serialize)]
+pub struct Window {
+    pub lines: Vec<Line>,
+    pub omitted: i64,
+    pub gaps: Vec<Gap>,
+}
+
+impl Window {
+    fn new(total: i64, rows: impl IntoIterator<Item = (Option<i64>, Line)>) -> Self {
+        let mut lines = Vec::new();
+        let mut gaps = Vec::new();
+        let mut previous = Some(0);
+        for (position, line) in rows {
+            if let (Some(last), Some(next)) = (previous, position)
+                && next > last + 1
+            {
+                gaps.push(Gap {
+                    after: lines.len(),
+                    lines: next - last - 1,
+                });
+            }
+            previous = position;
+            lines.push(line);
+        }
+        Self {
+            omitted: (total - lines.len() as i64).max(0),
+            lines,
+            gaps,
+        }
+    }
+
+    pub fn display(&self) -> String {
+        let mut result = Vec::new();
+        let mut gaps = self.gaps.iter().peekable();
+        for (index, line) in self.lines.iter().enumerate() {
+            if let Some(gap) = gaps.next_if(|gap| gap.after == index) {
+                result.push(format!("… {} lines omitted …", gap.lines));
+            }
+            result.push(if line.stream == "stderr" {
+                format!("! {}", line.line)
+            } else {
+                line.line.clone()
+            });
+        }
+        result.join("\n")
+    }
+}
+
+/// UNION removes overlap on short logs. Including the primary key keeps
+/// identical output lines distinct. An odd budget favours the last line.
+pub fn output(attempt_id: &str, task: &Task, limit: i64) -> Result<Window, Error> {
+    let first = limit / 2;
+    let rows = sql::query(
+        "SELECT * FROM (SELECT n, position, stream, line FROM attempt_output
+            WHERE attempt_id = ?1 AND task = ?2 ORDER BY n LIMIT ?3)
+         UNION SELECT * FROM (SELECT n, position, stream, line FROM attempt_output
+            WHERE attempt_id = ?1 AND task = ?2 ORDER BY n DESC LIMIT ?4)
+         ORDER BY n",
+        &params![attempt_id, &task.name, first, limit - first],
+    )?;
+    Ok(Window::new(
+        task.lines,
+        rows.iter().map(|r| {
+            (
+                r.int("position"),
+                Line {
+                    stream: r.text("stream").unwrap_or("stdout").to_owned(),
+                    line: r.text("line").unwrap_or_default().to_owned(),
+                },
+            )
+        }),
+    ))
 }
 
 /// How a task's state shows: its label and tone.
@@ -494,8 +571,53 @@ mod tests {
 
     #[test]
     fn lines_are_written_with_one_statement() {
-        assert!(insert_lines(2).ends_with("VALUES (?1, ?2, ?3, ?4), (?1, ?2, ?5, ?6)"));
-        assert!(insert_lines(LINES_PER_INSERT).ends_with("(?1, ?2, ?801, ?802)"));
+        assert!(
+            insert_lines(2).ends_with("VALUES (?1, ?2, ?3 + 1, ?4, ?5), (?1, ?2, ?3 + 2, ?6, ?7)")
+        );
+        assert!(insert_lines(LINES_PER_INSERT).ends_with("(?1, ?2, ?3 + 400, ?802, ?803)"));
+    }
+
+    #[test]
+    fn log_gaps_keep_stderr_and_do_not_guess_legacy_positions() {
+        let line = |pos, stream: &str, value: &str| {
+            (
+                pos,
+                Line {
+                    stream: stream.into(),
+                    line: value.into(),
+                },
+            )
+        };
+        let shown = Window::new(
+            8607,
+            [
+                line(Some(1), "stdout", "begin"),
+                line(Some(8607), "stderr", "link failed"),
+            ],
+        );
+        assert_eq!(shown.omitted, 8605);
+        assert_eq!(
+            shown.gaps,
+            [Gap {
+                after: 1,
+                lines: 8605
+            }]
+        );
+        assert_eq!(
+            shown.display(),
+            "begin\n… 8605 lines omitted …\n! link failed"
+        );
+        let older = Window::new(8000, [line(None, "stdout", "old")]);
+        assert_eq!(older.omitted, 7999);
+        assert!(older.gaps.is_empty());
+        let trimmed = Window::new(
+            8,
+            [
+                line(Some(7), "stdout", "seven"),
+                line(Some(8), "stdout", "eight"),
+            ],
+        );
+        assert_eq!(trimmed.gaps, [Gap { after: 0, lines: 6 }]);
     }
 
     #[test]
