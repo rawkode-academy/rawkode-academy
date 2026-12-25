@@ -229,7 +229,7 @@ async fn a_program_on_the_persons_computer_signs_in_on_any_port() {
             json!({"kind":"repo","slug":"mono"}),
         )
         .await;
-    forge
+    let map = forge
         .push_files(
             "acme/tools/mono",
             &[
@@ -291,6 +291,58 @@ async fn a_program_on_the_persons_computer_signs_in_on_any_port() {
         assert!(answer.status().is_success(), "{}", answer.status());
         answer.json::<Value>().await.expect("JSON")["result"].clone()
     };
+    forge
+        .git
+        .mains
+        .lock()
+        .expect("refs")
+        .insert("acme/tools/mono".into(), map.clone());
+    let handshake = rpc("initialize", json!({})).await;
+    let workflow = handshake["instructions"].as_str().expect("guidance");
+    assert!(workflow.contains("get_repository_context"));
+    assert!(!workflow.contains("Test forge guidance"));
+    assert!(!workflow.contains("acme/tools/mono"));
+
+    let context = rpc(
+        "tools/call",
+        json!({"name":"get_repository_context","arguments":{"repository":"acme/tools/mono", "project":"tartan"}}),
+    )
+    .await;
+    let guide = &context["structuredContent"]["agentGuidance"];
+    assert_eq!(guide["workflow"], workflow, "{context}");
+    assert_eq!(guide["forge"], "Test forge guidance");
+    assert_eq!(guide["project"]["root"], "projects/tartan");
+    assert_eq!(guide["project"]["sha"], map);
+    assert_eq!(guide["project"]["ciPipelines"], json!([]));
+
+    // A push is visible to Git before discovery catches up.
+    forge
+        .git
+        .mains
+        .lock()
+        .expect("refs")
+        .insert("acme/tools/mono".into(), "a".repeat(40));
+    let changed = rpc(
+        "tools/call",
+        json!({"name":"get_repository_context","arguments":{"repository":"acme/tools/mono", "project":"tartan"}}),
+    )
+    .await;
+    assert_eq!(changed["structuredContent"]["projectsAtHead"], false);
+    assert!(changed["structuredContent"]["agentGuidance"]["project"].is_null());
+    assert_eq!(
+        changed["structuredContent"]["agentGuidance"]["workflow"],
+        workflow
+    );
+
+    let hidden = rpc(
+        "tools/call",
+        json!({"name":"get_repository_context","arguments":{"repository":"secret/vault"}}),
+    )
+    .await;
+    assert_eq!(hidden["isError"], true);
+    assert!(!hidden.to_string().contains("Test forge guidance"));
+    assert!(!hidden.to_string().contains(&private));
+
     let catalogue = rpc("tools/list", json!({})).await;
     let tools = catalogue["tools"].as_array().expect("tools");
     for name in ["find_projects", "find_repositories"] {

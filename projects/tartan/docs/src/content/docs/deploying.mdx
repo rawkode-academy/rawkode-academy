@@ -137,6 +137,7 @@ People sign in with a listed OpenID provider and link their ATProto account; the
 | `TARTAN_PUBLIC_URL` | the browser-facing origin, `https` with no port or path. In production it serves the web interface, answering every app route (any path but the gateway's, such as `/acme/api/-/issues` or `/-/settings`) with its `index.html`, and proxies `/-/api/`, `/-/auth/`, `/-/oidc/jwks.json`, `/.well-known/openid-configuration`, `/-/hooks/`, `/-/health`, `/v2` and Git's smart HTTP endpoints (`<path>.git/info/refs`, `<path>.git/git-upload-pack` and `<path>.git/git-receive-pack`, and without `.git` a GET of `<path>/info/refs` whose query names a Git `service` and a POST to the other two, all unbuffered, with no request size limit) to the gateway from that one origin, since clone URLs are `<TARTAN_PUBLIC_URL>/<path>.git`; it is not the gateway's own address. OpenID providers redirect to it, ATProto authorization servers fetch the forge's client metadata from it, and (when CI `self_issuer` is enabled) Namespace IAM fetches `/.well-known/openid-configuration` and `/-/oidc/jwks.json` from it, so it must be reachable over public HTTPS |
 | `TARTAN_WEB_DIR` | optional: the built web interface (`npm --prefix web run build` writes `web/dist`) for the gateway to serve itself, so `TARTAN_PUBLIC_URL` can front the gateway alone. It serves the build's files and `index.html` for every app route. Unset, something else must serve the web interface |
 | `TARTAN_OAUTH_KEYS_FILE` | the forge's private ES256 JWKS (mode 0600 or narrower) for linking ATProto accounts, made with `tt admin oauth keygen > keys.json`; the first key signs. Optional: without it, accounts cannot link ATProto identities |
+| `TARTAN_MCP_GUIDANCE` | optional [shared conventions](#mcp-guidance) for all MCP repository context reads |
 | `TARTAN_MCP_REDIRECT_URI` | optional: turns on the [MCP server](/agents/) and lists the addresses an agent's sign-in may return to, separated by commas. Each is matched exactly, except that a local one without a port (`http://127.0.0.1/callback`, or the same on `[::1]` or `localhost`) admits any port. Listing local addresses lets any program on a person's own computer ask them for access |
 | `TARTAN_TRUSTED_PROXIES` | comma-separated CIDRs of your reverse proxies, whose `X-Forwarded-For` gives the client's address for rate limits; list exactly the proxy's addresses (empty by default) |
 | `TARTAN_JETSTREAM_URL` | the Jetstream the forge follows to learn of deleted signature records and account changes; default `wss://jetstream2.us-east.bsky.network/subscribe`, empty to disable |
@@ -161,6 +162,14 @@ People sign in with a listed OpenID provider and link their ATProto account; the
 1. Deploy the new binary with an `auth: oidc:` provider and its client secret, `owners` in the configuration, `TARTAN_PUBLIC_URL`, and `TARTAN_OAUTH_KEYS_FILE` from `tt admin oauth keygen`, and remove `TARTAN_ADMIN_TOKEN`. The forge refuses to start until all of this is done, so a half-migrated forge never starts. Before enabling public access, ensure each restricted repository has an applied `private: true` configuration.
 2. Replace scripts' admin token with an operator token from `tt admin token create`.
 3. List `tartan.rawkode.academy/types@v0.2.1` and the matching Issues and Kanban versions in `modules`, and bump repositories' dependencies when they want people stored as account ids or DIDs; repositories on `v0.1.0` keep working.
+
+## MCP guidance
+
+Set `TARTAN_MCP_GUIDANCE` on the gateway to share a short set of public conventions with every repository. A client reads them in [repository context](/agents/#get-the-shared-workflow) after authorization. Use the same setting on all replicas. Leave it unset or blank for the built-in workflow alone.
+
+The value is plain UTF-8 text, limited to 4096 bytes including whitespace. Invalid or oversized values prevent startup with MCP enabled. Keep credentials, private project details and changing PR or CI status out of this text. The gateway never reads guidance from a pull request.
+
+In this repository, edit `gitops/mcp-guidance.md` once. Kustomize loads it into `tartan-env`, whose content hash rolls the gateway when the deployment is applied. Other deployments can provide the environment variable directly. No repository file is required for MCP onboarding.
 
 ## MCP event delivery
 

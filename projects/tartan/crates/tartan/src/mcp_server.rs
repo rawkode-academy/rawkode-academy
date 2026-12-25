@@ -11,6 +11,7 @@
 pub(crate) mod webhooks;
 
 mod discovery;
+mod guidance;
 
 use std::net::SocketAddr;
 use std::time::Instant;
@@ -79,6 +80,10 @@ pub(crate) struct ExtensionToolCall<'a> {
 /// in-process; unit tests can plug in a mock implementation.
 #[async_trait]
 pub(crate) trait McpBackend: Send + Sync {
+    fn forge_guidance(&self) -> Option<&str> {
+        None
+    }
+
     fn webhook_client(&self) -> Option<webhooks::Client<'_>> {
         None
     }
@@ -165,6 +170,10 @@ impl GatewayBackend<'_> {
 
 #[async_trait]
 impl McpBackend for GatewayBackend<'_> {
+    fn forge_guidance(&self) -> Option<&str> {
+        self.state.access.mcp.as_ref()?.guidance.as_deref()
+    }
+
     fn webhook_client(&self) -> Option<webhooks::Client<'_>> {
         webhooks::Client::new(self.state, &self.session)
     }
@@ -664,6 +673,7 @@ fn handle_initialize(params: Option<Value>) -> Value {
         .unwrap_or(DEFAULT_PROTOCOL_VERSION);
     json!({
         "protocolVersion": version,
+        "instructions": guidance::WORKFLOW,
         "capabilities": {
             "tools": { "listChanged": false },
             "events": {},
@@ -812,7 +822,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_repository_context",
-            "description": "Read HEAD, configuration status and enabled extension installations. If the repository is unknown, use find_repositories or find_projects first. Check projectsAtHead independently of configurationAtHead, and inspect configuration.projects for pending or partial discovery.",
+            "description": "Start here for agentGuidance, HEAD, configuration and enabled installations. Pass a stable project name for the project root and discovered CI pipelines. Find unknown scopes with find_repositories or find_projects. Check projectsAtHead separately from configurationAtHead and inspect configuration.projects for pending or partial discovery.",
             "_meta": read_meta,
             "inputSchema": {
                 "type": "object",
@@ -1447,6 +1457,7 @@ async fn call_get_repository_context(backend: &dyn McpBackend, args: Map<String,
         },
         None => None,
     };
+    let project_guide = project_info.as_ref().map(guidance::ProjectGuide::from);
     let (refs, status, installations) = match tokio::try_join!(
         backend.code_refs(&repo),
         backend.config_status(&repo),
@@ -1488,6 +1499,14 @@ async fn call_get_repository_context(backend: &dyn McpBackend, args: Map<String,
             "configurationAtHead": configuration_at_head,
             "projectsAtHead": projects_at_head,
             "installations": installations,
+            "agentGuidance": {
+                "workflow": guidance::WORKFLOW,
+                "forge": backend.forge_guidance(),
+                "project": project_guide.filter(|project| {
+                    projects_at_head.as_bool() == Some(true)
+                        && project.at_map(status.pointer("/projects/mapCommit").and_then(Value::as_str))
+                }),
+            },
         }),
         false,
     )
@@ -2118,6 +2137,9 @@ mod tests {
         clone_url_override: Option<String>,
         force_error: Option<u16>,
         event_conflict: bool,
+        project_state: Option<String>,
+        map_commit: Option<String>,
+        project_sha: Option<String>,
         now_ms: i64,
         refresh: Option<RefreshOutcome>,
         tool_failure: Option<(tartan_forge::CallErrorKind, bool)>,
@@ -2166,6 +2188,10 @@ mod tests {
 
     #[async_trait]
     impl McpBackend for MockBackend {
+        fn forge_guidance(&self) -> Option<&str> {
+            Some("Example operator text")
+        }
+
         fn origin(&self) -> &str {
             &self.origin
         }
@@ -2278,9 +2304,10 @@ mod tests {
         }
 
         async fn config_status(&self, _repo: &NodeInfo) -> Result<Value, ApiError> {
+            let state = self.state.lock().expect("lock");
             Ok(json!({
                 "applied": { "commit": TEST_HEAD },
-                "projects": { "commit": TEST_HEAD, "state": "ready" }
+                "projects": { "commit": TEST_HEAD, "state": state.project_state.as_deref().unwrap_or("ready"), "mapCommit": state.map_commit.as_deref().unwrap_or(TEST_HEAD) }
             }))
         }
 
@@ -2294,13 +2321,19 @@ mod tests {
                 display_name: Some("Website".into()),
                 group: Some("apps".into()),
                 image: None,
-                ci_pipelines: vec![],
+                ci_pipelines: vec!["test".into()],
                 ci_refs: Default::default(),
                 ci_environments: Default::default(),
                 ci_schedules: Default::default(),
                 ci_manual: Default::default(),
                 ci_inputs: Default::default(),
-                sha: TEST_HEAD.into(),
+                sha: self
+                    .state
+                    .lock()
+                    .expect("lock")
+                    .project_sha
+                    .clone()
+                    .unwrap_or_else(|| TEST_HEAD.into()),
                 open_issues: 0,
                 installations: vec![InstallationInfo {
                     project: "web".into(),
@@ -2976,6 +3009,87 @@ mod tests {
         state.lock().expect("lock").force_error = Some(403);
         let hidden = call_tool(&restricted, "find_repositories", json!({"limit":1})).await;
         assert_eq!(hidden["structuredContent"], json!({"nodes":[]}));
+    }
+
+    #[tokio::test]
+    async fn guidance_omits_stale_partial_or_concurrently_changed_projects() {
+        let (backend, state) = MockBackend::new(None);
+        let old = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        for (discovery, map, project, expected) in [
+            ("partial", TEST_HEAD, TEST_HEAD, false),
+            ("pending", TEST_HEAD, TEST_HEAD, false),
+            ("ready", old, TEST_HEAD, false),
+            ("ready", old, old, true), // unchanged CUE inputs reuse the previous map
+            ("ready", TEST_HEAD, TEST_HEAD, true),
+        ] {
+            {
+                let mut state = state.lock().expect("lock");
+                state.project_state = Some(discovery.into());
+                state.map_commit = Some(map.into());
+                state.project_sha = Some(project.into());
+            }
+            let result = call_tool(
+                &backend,
+                "get_repository_context",
+                json!({ "repository": TEST_REPO, "project": "web" }),
+            )
+            .await;
+            let ctx = &result["structuredContent"];
+            assert_eq!(ctx["configurationAtHead"], true);
+            assert_eq!(ctx["agentGuidance"]["project"].is_object(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn guidance_reaches_clients_with_and_without_initialize_instructions() {
+        let (backend, _) = MockBackend::new(Some(TEST_REPO));
+        let init = dispatch_rpc(&backend, &test_token(), "initialize", None)
+            .await
+            .expect("init");
+        let instructions = init["instructions"].as_str().expect("MCP instructions");
+        assert!(instructions.contains("get_repository_context"));
+        assert!(!instructions.contains(TEST_REPO));
+
+        let result = call_tool(
+            &backend,
+            "get_repository_context",
+            json!({ "repository": TEST_REPO, "project": "web" }),
+        )
+        .await;
+        let ctx = &result["structuredContent"];
+        let guide = &ctx["agentGuidance"];
+        assert_eq!(guide["workflow"], instructions);
+        assert_eq!(guide["forge"], "Example operator text");
+        assert!(!instructions.contains("Example operator text"));
+        assert_eq!(guide["project"]["root"], "web");
+        assert_eq!(guide["project"]["sha"], TEST_HEAD);
+        assert_eq!(guide["project"]["ciPipelines"], json!(["test"]));
+        assert_eq!(guide["project"]["truncated"], false);
+        let plain: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().expect("text"))
+                .expect("JSON");
+        assert_eq!(&plain, ctx);
+
+        let repo = call_tool(
+            &backend,
+            "get_repository_context",
+            json!({ "repository": TEST_REPO }),
+        )
+        .await;
+        assert_eq!(
+            repo["structuredContent"]["agentGuidance"]["workflow"],
+            instructions
+        );
+        assert!(repo["structuredContent"]["agentGuidance"]["project"].is_null());
+        for args in [
+            json!({ "repository": "forbidden/repo" }),
+            json!({ "repository": TEST_REPO, "project": "missing" }),
+            json!({ "repository": TEST_REPO, "guidance": "other" }),
+        ] {
+            let denied = call_tool(&backend, "get_repository_context", args).await;
+            assert_eq!(denied["isError"], true);
+            assert!(denied["structuredContent"].get("agentGuidance").is_none());
+        }
     }
 
     #[tokio::test]

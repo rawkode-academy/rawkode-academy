@@ -25,6 +25,7 @@
 //! | `TARTAN_S3_ACCESS_KEY`, `TARTAN_S3_SECRET_KEY` | its credentials |
 //! | `TARTAN_S3_REGION` | optional, default `us-east-1` |
 //! | `TARTAN_SECRETS_KEY` | optional: 32 bytes, base64, sealing the secrets the forge keeps in the object store, such as deploy keys |
+//! | `TARTAN_MCP_GUIDANCE` | optional public operator guidance for every authorized MCP repository context (up to 4096 bytes) |
 //! | `TARTAN_MCP_EVENTS_KEY` | optional: 32 bytes, base64, enabling encrypted MCP webhook subscriptions |
 //! | `TARTAN_SECRETS_MIGRATE_UNSEALED` | optional: `1` re-seals legacy unsealed secrets in place on read when `TARTAN_SECRETS_KEY` is set |
 //! | `TARTAN_ALLOW_UNSEALED_SECRETS` | optional: `1` allows unsealed local secrets outside development when `TARTAN_SECRETS_KEY` is unset |
@@ -299,6 +300,11 @@ async fn run(tasks: &mut supervisor::Background) -> Result<()> {
             let repo = std::env::var("TARTAN_MCP_REPO").ok();
             if repo.is_some() || std::env::var_os("TARTAN_MCP_REDIRECT_URI").is_some() {
                 access.enable_mcp(repo.as_deref(), &std::env::var("TARTAN_MCP_REDIRECT_URI")?)?;
+                if let Some(text) = std::env::var_os("TARTAN_MCP_GUIDANCE") {
+                    access.set_mcp_guidance(
+                        text.to_str().context("TARTAN_MCP_GUIDANCE must be UTF-8")?,
+                    )?;
+                }
                 if let Ok(key) = std::env::var("TARTAN_MCP_EVENTS_KEY") {
                     access.enable_mcp_webhooks(&key)?;
                 }

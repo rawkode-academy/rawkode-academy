@@ -17,6 +17,8 @@ configMapGenerator:
     files:
       - forge.cue
   - name: tartan-env
+    files:
+      - TARTAN_MCP_GUIDANCE=mcp-guidance.md
     literals:
       - TARTAN_PUBLIC_URL=https://code.rawkode.dev
       - TARTAN_CONFIG=/etc/tartan/config/forge.cue

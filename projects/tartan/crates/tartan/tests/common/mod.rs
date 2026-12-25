@@ -1037,6 +1037,22 @@ impl GitBrowser for FakeGitHost {
         _query: Option<&str>,
         _if_none_match: Option<&str>,
     ) -> Result<tartan_forge::BrowseReply> {
+        if rest == "refs" {
+            let path = self.key(owner, name);
+            let head = self
+                .mains
+                .lock()
+                .expect("never poisoned")
+                .get(&path)
+                .map(|sha| json!({"name": "main", "sha": sha}));
+            return Ok(tartan_forge::BrowseReply {
+                status: 200,
+                content_type: Some("application/json".into()),
+                cache_control: None,
+                etag: None,
+                body: serde_json::to_vec(&json!({"head": head}))?,
+            });
+        }
         let branch = rest
             .strip_prefix("resolve/")
             .ok_or_else(|| anyhow::anyhow!("git.test does not serve {rest}"))?;
@@ -1506,13 +1522,15 @@ impl Forge {
                 let mut access =
                     identity.access(mcp_origin.unwrap_or(&base), readers, clock.clone());
                 if mcp_origin.is_some() {
-                    Arc::get_mut(&mut access)
-                        .expect("unique")
-                        .enable_mcp(
+                    let access = Arc::get_mut(&mut access).expect("unique");
+                    access.enable_mcp(
                             None,
                             "https://client.example/callback,https://other.example/cb,http://127.0.0.1/callback,http://localhost/callback",
                         )
                         .expect("config");
+                    access
+                        .set_mcp_guidance("Test forge guidance\n")
+                        .expect("operator guidance");
                 }
                 access
             },

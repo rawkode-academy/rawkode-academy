@@ -230,6 +230,7 @@ impl OAuthGrantStore for InMemoryGrantStore {
 pub(crate) struct Server {
     pub(crate) repo: Option<NodePath>,
     pub(crate) webhooks: Option<crate::mcp_server::webhooks::Webhooks>,
+    pub(crate) guidance: Option<String>,
     redirects: Vec<Callback>,
     grants: Arc<dyn OAuthGrantStore>,
     register_limit: RateLimiter,
@@ -304,6 +305,7 @@ impl Access {
         self.mcp = Some(Server {
             repo: path,
             webhooks: None,
+            guidance: None,
             redirects: urls,
             grants: Arc::new(InMemoryGrantStore::new()),
             register_limit: RateLimiter::new(20, 3_000, clock.clone()),

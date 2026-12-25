@@ -27,6 +27,26 @@ codex mcp add tartan --url https://code.rawkode.academy/mcp
 
 The client opens Tartan in your browser. Sign in, check the account, the requested access and where access goes, and choose **Allow**. For a program on your own computer, such as Codex or Claude Code, the page can't tell which program is asking, so allow it only if you started the sign-in just now. Request `repo:read` to read, clone and call read tools. Add `repo:write` to push, open draft pull requests and call participate or write tools. The connection is an MCP connector session: it follows your current rights, stays connected while the client uses it at least once every 30 days, survives Tartan restarts, and ends when you end it under **Settings → Sessions**. The client holds a refresh token and swaps it for a new 30-minute access token as needed. There is no secret to paste. A program on your computer keeps the refresh token there, so end its session if you lose the computer.
 
+## Get the shared workflow
+
+Tartan sends a short workflow in `initialize.instructions`. A client can also start by calling `get_repository_context`, including when it does not show initialization instructions. Both paths use the same server text. For example, pass these arguments for Tartan itself.
+
+```json
+{"repository":"rawkode-academy/monorepo","project":"tartan"}
+```
+
+Read `agentGuidance` in the result. It is also available to text-only clients.
+
+| Field | Meaning |
+| --- | --- |
+| `workflow` | Shared discovery, verification and handoff steps. |
+| `forge` | Optional public conventions from the forge operator, or `null`. Every authorized repository sees the same conventions. |
+| `project` | For a current project, its repository-relative `root`, discovery `sha` and up to 32 declared `ciPipelines`. An empty root is the repository root. `truncated` indicates more pipelines. |
+
+Omitting `project` gives repository guidance with a null project. If a requested project's guidance is null, check `configuration.projects` and read again after discovery catches up. A ready map can retain an older `mapCommit` when the configuration files did not change. The returned project must match that map. Pipeline names describe available checks. Use the build extension for results on a specific ref and commit.
+
+Only the server's built-in workflow appears in the handshake. Repository files, issues and extension descriptions never become startup instructions. Guidance grants no permissions. Operators maintain [shared conventions](/deploying/#mcp-guidance) once for the forge.
+
 ## Find a project issue
 
 With only “Tartan issue 36”, use the read scope and keep the project name and repository together throughout the lookup.

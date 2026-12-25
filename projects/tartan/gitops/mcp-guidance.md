@@ -1,0 +1,5 @@
+Use the repository's existing local instructions. For cuenv workspaces run `cuenv sync -A` at the Git root before dependency installs, tests or generated CI checks. Check the project's `env.cue` for the commands and prerequisites. Use conventional commits scoped to the project. In CUE, compose definitions and lookups instead of using if comprehensions.
+
+In Rust projects use the pinned toolchain and locked dependencies. Reproduce a bug in a focused test. Prefer narrow capability traits at service boundaries, keep policy in the owning component and check formatting, Clippy and the relevant feature sets.
+
+When using Tartan, keep issues scoped to the project and pull requests scoped to the repository. Link the issue URL, include regression evidence and identify any parent PR. Check CI on the exact source ref and commit. If a parent is squashed, re-read the target and compare the surviving diff before continuing. Approval to run CI on external code is separate from a protected review. In a handoff, give the issue, PR, source and target, checks, blocker and next action.
