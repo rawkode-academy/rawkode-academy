@@ -28,7 +28,7 @@ Creating an org, or a repository in an org, SHALL return the existing one when t
 - **THEN** the API answers 404
 
 ### Requirement: An owner deletes a repository or an empty group
-`DELETE /-/api/tree/<path>` SHALL delete the repository at `path` with its Git host storage and every installation's data, or the group at `path` only when it has no children (409 otherwise), and record `repo.deleted` or `group.deleted` in the parent's log. The top level SHALL NOT be deleted (400). A deleted node's path SHALL be free: a node created there later is a new node with a new id and Git host location. A deletion that fails part way SHALL leave the node listed, and repeating it SHALL resume it.
+`DELETE /-/api/tree/<path>` SHALL delete a repository, its Git storage and all installation data, or an empty group. It SHALL reject a nonempty group with 409 and the top level with 400. Success records `repo.deleted` or `group.deleted` in the parent's log and frees the path. Reuse creates a fresh node ID and Git host location. A partial failure SHALL leave the node listed so the next deletion can resume.
 
 #### Scenario: Repository deleted
 - **WHEN** an owner deletes `attic/old`

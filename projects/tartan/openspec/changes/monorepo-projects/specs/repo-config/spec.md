@@ -8,7 +8,7 @@ The forge SHALL evaluate modules that declare `language: version` up to `v0.18.0
 - **THEN** the configuration evaluates
 
 ### Requirement: A project's configuration
-A project's configuration SHALL be every `*.cue` file in the project's root directory that declares `package tartan`, unified with the `projects` field of the repository's root `package tartan` when there is one. It SHALL have the shape of a repository's configuration (`extensions`), and it SHALL be checked and evaluated the same way, within the same module. The root package's `projects` field SHALL NOT be part of the repository's own configuration. A project with neither its own package nor `projects` defaults SHALL have the empty configuration.
+The forge SHALL unify all `*.cue` files declaring `package tartan` in the project's root directory with any `projects` defaults in the repository's root `package tartan`. It SHALL use the repository's `extensions` shape, validation and evaluation in the same module. The root's `projects` field SHALL be excluded from repository settings. A project with neither a package nor defaults SHALL have empty settings.
 
 #### Scenario: Defaults for every project
 - **WHEN** the root `tartan.cue` sets `projects: extensions: "issues.tartan.rawkode.academy": issues.#Extension & {settings: properties: {}}`, and no project has its own package

@@ -6,7 +6,11 @@ Signing in to the forge with an ATProto identity through ATProto OAuth, and the 
 ## Requirements
 
 ### Requirement: The forge publishes confidential client metadata
-The forge SHALL serve its OAuth client metadata at `<TARTAN_PUBLIC_URL>/-/auth/client-metadata.json` (its `client_id`), where `TARTAN_PUBLIC_URL` is the browser-facing origin serving the web UI and proxying the gateway's paths (`/-/api/`, `/-/auth/`) to the gateway, with `application_type` `web`, the callback `/-/auth/callback` as its only redirect URI, `response_types` `["code"]`, `grant_types` `["authorization_code"]`, `dpop_bound_access_tokens` true, `private_key_jwt` with ES256, and `jwks_uri` `/-/auth/jwks.json`.
+The forge SHALL serve OAuth client metadata at `<TARTAN_PUBLIC_URL>/-/auth/client-metadata.json`, its `client_id`. This public web origin proxies `/-/api/` and `/-/auth/` to the gateway. The web client SHALL use only `/-/auth/callback` for redirects, `private_key_jwt` with ES256, and `/-/auth/jwks.json` as its `jwks_uri`.
+
+#### Scenario: Confidential web client
+- **WHEN** an authorization server reads the client metadata
+- **THEN** `application_type` is `web`, `response_types` is `["code"]`, `grant_types` is `["authorization_code"]` and `dpop_bound_access_tokens` is true
 
 #### Scenario: Metadata matches its URL
 - **WHEN** an authorization server fetches the `client_id` URL

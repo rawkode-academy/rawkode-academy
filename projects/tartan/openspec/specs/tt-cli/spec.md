@@ -114,7 +114,7 @@ Once the CLI session is stored, unless `--no-signing` is given or a signing sess
 - **THEN** `tt status` shows the token's principal and `tt token create` exits with an error saying a session is needed
 
 ### Requirement: Git uses the sign-in
-`tt login` SHALL make `tt` the credential helper of the person's Git for that forge alone, leaving out the helpers for every site, and SHALL print the settings when it cannot write them. As the helper, `tt` SHALL exchange the CLI session for a token that lasts five minutes and works for the one repository Git names, asking to write only when the forge's challenge asks for it or Git passes none. It SHALL NOT store that token, and SHALL mark it as not to be stored. `tt logout` SHALL remove the settings.
+`tt login` SHALL configure `tt` as Git's credential helper only for this forge, bypass global helpers there and print the settings when it cannot write them. The helper SHALL exchange the CLI session for a five-minute token for the requested repository. It SHALL request write access only when the challenge asks for it or Git supplies none. It SHALL mark the token as non-storable and never store it. `tt logout` SHALL remove the settings.
 
 #### Scenario: Plain Git
 - **WHEN** a person who ran `tt login` runs `git clone`, `git fetch` and `git push` of a branch with the forge's clone URL

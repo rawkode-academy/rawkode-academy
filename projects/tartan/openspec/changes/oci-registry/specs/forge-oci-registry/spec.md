@@ -27,7 +27,7 @@ The registry SHALL treat a name whose first element has no dot, and which the de
 - **THEN** the registry serves it
 
 ### Requirement: Blob uploads
-The registry SHALL accept a blob in one `POST …/blobs/uploads/?digest=` or through a session: `POST` opens it (202 with `Location`), `PATCH` appends a chunk whose `Content-Range` must start at the session's size (else 416), `PUT ?digest=` completes it, `GET` reports its range and `DELETE` cancels it. A blob whose content does not have the given digest SHALL be refused with `DIGEST_INVALID`. A completed blob SHALL be stored by digest and recorded as held by the image. Blobs SHALL be at most 10 GiB.
+The registry SHALL accept blobs up to 10 GiB via `POST …/blobs/uploads/?digest=` or a session. A session starts with `POST` (202 and `Location`). `PATCH` appends a chunk, returning 416 unless `Content-Range` starts at the current size. `GET` reads the range, `DELETE` cancels and `PUT ?digest=` completes. The registry SHALL reject a mismatched digest with `DIGEST_INVALID` and store completed blobs by digest as held by the image.
 
 #### Scenario: Chunked upload
 - **WHEN** a client sends a layer in two `PATCH`es and completes it with its digest
@@ -45,7 +45,11 @@ The registry SHALL accept a blob in one `POST …/blobs/uploads/?digest=` or thr
 - **THEN** the registry answers 201 and `acme/api/worker` serves the layer
 
 ### Requirement: Manifests and tags
-The registry SHALL accept OCI and Docker v2 image manifests and indexes up to 4 MiB by tag or digest. A manifest whose `mediaType` differs from its `Content-Type`, whose media type is not one of those, or whose descriptors lack sha256 digests SHALL be refused with `MANIFEST_INVALID`. A manifest naming a blob (or, for an index, a manifest) the image does not hold SHALL be refused with `MANIFEST_BLOB_UNKNOWN`. Pushing by digest SHALL require the digest to match. A pushed tag SHALL point at the manifest until it is pushed again. Manifests SHALL be served by tag or digest, and `tags/list` SHALL list the image's tags, sorted.
+The registry SHALL accept and serve OCI and Docker v2 image manifests and indexes up to 4 MiB by tag or digest. A push by digest SHALL match it. A tag SHALL point to its last pushed manifest and `tags/list` SHALL return sorted tags. An unsupported type, `mediaType` differing from `Content-Type` or a descriptor lacking a sha256 digest SHALL return `MANIFEST_INVALID`.
+
+#### Scenario: Missing content in the image
+- **WHEN** a manifest references a blob the image does not hold or an index references a manifest it does not hold
+- **THEN** the registry rejects the push with `MANIFEST_BLOB_UNKNOWN`
 
 #### Scenario: Missing layer
 - **WHEN** a manifest names a layer that was never pushed to the image

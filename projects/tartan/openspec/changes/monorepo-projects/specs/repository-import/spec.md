@@ -6,7 +6,7 @@ Importing a GitHub repository into the forge: its code, the configuration that i
 ## ADDED Requirements
 
 ### Requirement: A CUE module is configured without touching cue.mod
-When issues are imported and the source has no `tartan.cue`, the import SHALL commit a `tartan.cue` on `main` that installs Issues, even if the source is already a CUE module. For a source that is already a CUE module, the import SHALL leave `cue.mod/` as it is, and its `tartan.cue` SHALL import no module: it SHALL spell out the values Issues' module would give (`id`, `version` and `settings`). The import SHALL NOT fail because the source is a CUE module, or because it holds other packages such as cuenv's `env.cue`.
+When importing issues from a source without `tartan.cue`, the importer SHALL commit one on `main` to install Issues. Existing CUE modules and other packages, including cuenv's `env.cue`, SHALL be accepted. For an existing module the importer SHALL preserve `cue.mod/` and spell out the Issues `id`, `version` and `settings` in `tartan.cue` without importing a module.
 
 #### Scenario: cuenv monorepo
 - **WHEN** a repository whose root holds `cue.mod/module.cue` (language v0.18.0) and `env.cue` declaring `package cuenv` is imported with its issues

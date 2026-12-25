@@ -7,14 +7,22 @@ What an extension's manifest contributes to the forge's UI (pages, slot entries,
 ## ADDED Requirements
 
 ### Requirement: The host defines the slot catalogue
-The forge SHALL define the slot catalogue `tartan-slots@1`: `repo.tab` and `repo.page` (open a page; route parameters), `repo.overview.widget`, `repo.sidebar` and `settings.repo` (render in place; `settings.repo` needs `admin`), `entity.panel:<kind>` (the entity, of that kind), `file.renderer:<glob>` and `file.decorator` (ref and path), `change.panel` (ref and a `change` entity), `command`, and the reserved org slots `org.dashboard.widget` and `org.nav`, which SHALL be accepted in manifests but not served.
+The forge SHALL define `tartan-slots@1` with `repo.tab` and `repo.page` (pages with route parameters), `repo.overview.widget`, `repo.sidebar` and `settings.repo` (in place, settings needs `admin`), `entity.panel:<kind>` (matching entity), `file.renderer:<glob>` and `file.decorator` (ref and path), `change.panel` (ref and `change` entity) and `command`. The forge SHALL accept `org.dashboard.widget` and `org.nav` in manifests but SHALL NOT serve these reserved slots.
 
 #### Scenario: Unknown slot
 - **WHEN** a module's manifest contributes to `repo.tabs`
 - **THEN** its package is not available and the sync names the slot
 
 ### Requirement: Contributions are checked at registration
-A manifest's `contributes` MAY declare `pages`, `slots`, `actions` and `commands`. Registering a package SHALL refuse it unless every slot is in the catalogue with a valid parameter; page, slot and command ids are unique and well formed, and action ids unique; every page slot names a declared page and every page is opened by a slot; routes are well formed; `invalidates`, `$ref` inputs and command actions resolve; every `right` is `read`, `write` or `admin`, at least the slot's least right, `write` or `admin` for actions, and at least its action's for a command; and no entry has a field the catalogue does not define (such as `when` or `role`).
+A manifest's `contributes` MAY declare `pages`, `slots`, `actions` and `commands`. Registration SHALL reject unknown fields, invalid slot names or parameters, malformed routes, malformed page, slot or command IDs, duplicate IDs including actions, and unresolved references. Every page slot SHALL name a declared page and every page SHALL have a slot. Every `right` SHALL be `read`, `write` or `admin` and meet the slot's minimum.
+
+#### Scenario: Invalid references or permissions
+- **WHEN** an `invalidates` entry, `$ref` input or command action cannot resolve, an action lacks `write` or `admin`, or a command requires less than its action
+- **THEN** the forge rejects registration
+
+#### Scenario: Undeclared catalogue fields
+- **WHEN** a contribution sets an unsupported field such as `when` or `role`
+- **THEN** the forge rejects registration
 
 #### Scenario: Page slot without its page
 - **WHEN** a manifest's `repo.tab` names page `board` and `pages` has none
@@ -29,7 +37,7 @@ A manifest's `contributes` MAY declare `pages`, `slots`, `actions` and `commands
 - **THEN** their packages are available with their pages, slots and actions
 
 ### Requirement: The forge lists contributions per caller
-`GET /-/api/orgs/<org>/repos/<repo>/contributions` SHALL return the catalogue name, the caller's rights, and the pages and slot entries, actions and commands of the repository's enabled installations, in installation order, leaving out every entry whose right the caller lacks and every org slot. Each slot entry SHALL name its extension, id, slot, kind, title (its page's when it names none), icon, right, the name to render, its page and route when it opens one, and its badge value when it declares a badge.
+`GET /-/api/orgs/<org>/repos/<repo>/contributions` SHALL return the catalogue name, caller's rights and enabled installations' pages, slot entries, actions and commands in installation order. It SHALL omit org slots and entries beyond the caller's rights. Each slot entry SHALL give its extension, ID, slot, kind, title (defaulting to its page's), icon, right, renderer, page and route when applicable, and the badge value when declared.
 
 #### Scenario: Reader
 - **WHEN** a reader lists the contributions of a repository with Issues and Kanban installed
@@ -44,7 +52,16 @@ A manifest's `contributes` MAY declare `pages`, `slots`, `actions` and `commands
 - **THEN** its tab, issue panel, settings section and `ping` command are listed from its manifest alone
 
 ### Requirement: Rendering a contribution
-`POST …/extensions/<extension>/render/<contribution>` SHALL render a declared page or slot entry with the body `{props?, route?, ref?, path?, entity?}` and SHALL refuse other bodies with 400. The forge SHALL refuse an undeclared contribution with 404 and a caller without its right with 403. It SHALL call `render` with the entry's renderer and a context naming the catalogue slot and the contribution, the caller's rights, and only what the slot provides: a page's route parameters (404 when the route does not match), the ref and path of a file slot (404 when the path does not match a `file.renderer` glob), and the entity of an entity slot (400 when it is missing or of another kind).
+`POST …/extensions/<extension>/render/<contribution>` SHALL render a declared page or slot entry with `{props?, route?, ref?, path?, entity?}`. It SHALL reject malformed bodies with 400, unknown contributions with 404 and insufficient rights with 403. It SHALL pass the entry's renderer to `render` with a context containing the slot, contribution, caller's rights and only the slot's inputs.
+
+#### Scenario: Page and file context
+- **WHEN** a caller requests a page or a file slot
+- **THEN** a page receives its route parameters and a file slot receives the ref and path
+- **AND** a mismatched page route or `file.renderer` glob returns 404
+
+#### Scenario: Entity context
+- **WHEN** a caller requests an entity slot
+- **THEN** the slot receives its entity, or the forge returns 400 for a missing or mismatched entity kind
 
 #### Scenario: Page with a route
 - **WHEN** an owner renders the fixture's tab with `{"route": "overview", "path": "x"}`
@@ -70,7 +87,19 @@ A manifest's `contributes` MAY declare `pages`, `slots`, `actions` and `commands
 - **THEN** the forge answers 400 and no card moves
 
 ### Requirement: Documents are tartan-ui@2
-`render` SHALL return a `tartan-ui@2` document as `sdk/tartan-ui.schema.json` defines it, and `on-action` an action result `{v: 2, toast?, navigate?, render?, invalidate?}`. The forge SHALL refuse, as `internal`, a document with more than 500 nodes, larger than 64 KiB or nesting nodes more than 16 deep; a node type the schema does not define, or an `html`, `innerHTML` or `dangerouslySetInnerHTML` key; a link that is not an http(s) URL, a forge path or a relative path; a tone other than `neutral`, `info`, `success`, `warning`, `danger` or `muted`; an `action`, `onMove`, `onChange` or `onSave` naming an undeclared action; a `query` naming a tool that is not one of the extension's read tools; a `navigate` that is not a forge path; and an `invalidate` naming anything but the extension's pages and slot entries.
+`render` SHALL return a `tartan-ui@2` document matching `sdk/tartan-ui.schema.json` and `on-action` SHALL return `{v: 2, toast?, navigate?, render?, invalidate?}`. The forge SHALL reject a document as `internal` if it exceeds 500 nodes, 64 KiB or 16 levels of node nesting, contains an unknown node type or uses an `html`, `innerHTML` or `dangerouslySetInnerHTML` key.
+
+#### Scenario: Invalid link or tone
+- **WHEN** a link is neither an HTTP(S) URL nor a forge or relative path, or a tone falls outside `neutral`, `info`, `success`, `warning`, `danger` and `muted`
+- **THEN** the forge rejects the document as `internal`
+
+#### Scenario: Undeclared action or query
+- **WHEN** `action`, `onMove`, `onChange` or `onSave` names an undeclared action, or `query` names anything other than the extension's own read tool
+- **THEN** the forge rejects the document as `internal`
+
+#### Scenario: Navigation or invalidation beyond the extension
+- **WHEN** `navigate` is not a forge path or `invalidate` names something other than the extension's pages or slot entries
+- **THEN** the forge rejects the result as `internal`
 
 #### Scenario: Script link
 - **WHEN** a render returns a link to `javascript:alert(1)`

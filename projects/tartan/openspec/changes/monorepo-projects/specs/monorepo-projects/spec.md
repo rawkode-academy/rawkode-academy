@@ -6,7 +6,11 @@ A repository that is a cuenv module is made of projects. The forge discovers the
 ## ADDED Requirements
 
 ### Requirement: Projects are the module's cuenv projects
-When a repository's `refs/heads/main` moves to a commit, the forge SHALL find the repository's projects at that commit. A project SHALL be a directory of the module whose `package cuenv` instance exports a concrete string `name`, which is what cuenv's `#Project` requires. Directories whose instance has no `name`, such as a `#Base` at the root, SHALL NOT be projects. A project SHALL have its `name` and its root path: the directory relative to the repository root, with `""` for the root itself. When the commit changes no `*.cue` file and no file under `cue.mod/`, the forge SHALL keep the project graph it already has.
+When `refs/heads/main` moves, the forge SHALL discover projects at the new commit unless no `*.cue` file or file under `cue.mod/` changed, in which case it SHALL retain the graph. A project is a module directory whose `package cuenv` exports a concrete string `name` as required by `#Project`. Each project SHALL have that name and a repository-relative root path, `""` for the root itself.
+
+#### Scenario: A base package without a project
+- **WHEN** the root provides only a `#Base` with no project `name`
+- **THEN** the forge excludes the root from the project list
 
 #### Scenario: Monorepo projects
 - **WHEN** `projects/rawkode.chat/env.cue` declares `package cuenv` with `name: "rawkode-chat"`, and the root `env.cue` is a `#Base` with no `name`
@@ -57,7 +61,20 @@ When the project graph changes, the forge SHALL record `projects.changed` with t
 - **THEN** each project has its name, root path and installations
 
 ### Requirement: The web is project focused when a repository has several projects
-A repository with two or more projects SHALL be shown project first. The sidebar tree SHALL list its projects below the repository, under a folder for each cuenv group with ungrouped projects last, and SHALL open them when the repository's or a project's page is shown; each project SHALL expand into the tabs its installations contribute to the `repo.tab` slot. The repository's landing page SHALL be its overview, with no separate project index page. Each project SHALL have its own overview at `/<repo path>/-/p/<name>`, with its README at its root path, its code tree rooted there, and a tab for each page its installations contribute. A project's extension pages SHALL be at `/<repo path>/-/p/<name>/x/<extension>/…`. The header SHALL show the current project with a switcher, and a repository's own installations (such as the issues an import brought in) SHALL appear as a "Repository" entry in that switcher. A repository with one project or none SHALL be shown as it is today, with the single project's installations as tabs of the repository. An unknown project name SHALL show the not-found page.
+A repository with two or more projects SHALL present projects first. Its landing page SHALL be its overview with no project index. Each project SHALL have an overview at `/<repo path>/-/p/<name>` with its root README, code rooted there and a tab per contributed page. Extension pages SHALL use `/<repo path>/-/p/<name>/x/<extension>/…`. An unknown project SHALL show the not-found page.
+
+#### Scenario: Navigate a project tree
+- **WHEN** the repository or a project is open
+- **THEN** the sidebar expands the repository's projects in folders by cuenv group, with ungrouped projects last
+- **AND** expanding a project shows the tabs contributed to `repo.tab` by its installations
+
+#### Scenario: Switch between project and repository work
+- **WHEN** the repository has its own installations alongside project installations
+- **THEN** the header shows the current project and a switcher with a Repository entry for the repository's installations
+
+#### Scenario: Keep small repositories direct
+- **WHEN** the repository has zero or one project
+- **THEN** it keeps the repository layout with the single project's installations, if any, as repository tabs
 
 #### Scenario: Monorepo landing
 - **WHEN** a reader opens `/rawkode-academy/rawkode-academy`, which has 76 projects

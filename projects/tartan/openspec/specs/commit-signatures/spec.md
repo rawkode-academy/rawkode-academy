@@ -8,7 +8,14 @@ Verifying Tartan signatures on pushed commits and tags (each a reference to a `a
 ### Requirement: New objects are checked after each push
 For each `ref.updated` on `refs/heads/*` or `refs/tags/*` (not deletions), the forge SHALL list the commit `new` resolves to, the annotated tag if `new` is one, and every commit in `old..new`, newest first, at most 1000, and SHALL verify those it has no stored result for, within the verification bounds. Objects with a stored result SHALL NOT be verified again. Commits beyond the limit SHALL be `not_checked`.
 
-For a branch or tag that no signing rule covers, other than `main`, the list SHALL leave out the commits that another branch or tag already holds, when that ref's own updates are all checked with nothing left over. The commit `new` resolves to is always listed. A ref the rule covers, `main` and a re-check SHALL list all of `old..new`, so the rule judges every commit it did before.
+#### Scenario: Skip history verified on a different ref
+- **WHEN** a push updates a branch or tag outside the signing rules and other than `main`
+- **AND** another branch or tag already contains part of its history and has no unchecked updates
+- **THEN** the list skips that shared history but always includes the commit `new` resolves to
+
+#### Scenario: Check a protected ref or repeat verification
+- **WHEN** a ref covered by a signing rule or `main` moves, or the forge rechecks a ref
+- **THEN** the list includes all of `old..new` up to the limit, even for history shared with another ref
 
 #### Scenario: Fast-forward
 - **WHEN** `main` moves from `A` to `C` with `B` in between

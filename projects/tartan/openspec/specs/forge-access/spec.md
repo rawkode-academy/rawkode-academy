@@ -20,11 +20,11 @@ A principal SHALL be an owner when its DID, or the DID it acts on behalf of, is 
 - **THEN** `GET /-/api/me` answers their DID, handle and `owner: true`
 
 ### Requirement: What callers may do
-Anonymous callers SHALL be able to read `GET /-/api/me`, browse the tree, render public views and run public repositories' read-only tools. Other API routes require authentication. A repository is public unless its applied root CUE package `tartan` sets `private: true`. Only owners, readers and participants may browse private repositories, subject to token restrictions.
+Visitors SHALL be able to read `GET /-/api/me`, browse the tree, render public views and call public repositories' read tools. Other protected API calls require authentication. Repositories are public unless the applied root `package tartan` sets `private: true`. Private access SHALL require ownership or `repository.read` under the repository's `access` policy, subject to token limits. Forge read or participation rights alone do not suffice.
 
 #### Scenario: Private repository
-- **WHEN** an anonymous visitor or a session without forge read rights browses the tree
-- **THEN** group and flat listings omit private repositories and direct reads of those repositories and their resources answer 404
+- **WHEN** a visitor or a forge reader without permission for a private repository browses the tree
+- **THEN** group and flat listings omit that repository and direct reads of its resources answer 404
 
 #### Scenario: Public repository
 - **WHEN** the applied configuration omits `private` or sets it to `false`
@@ -100,19 +100,19 @@ The web UI SHALL show public repositories to anonymous visitors and sessions wit
 - **THEN** the UI preserves the URL and offers sign-in without requiring it
 
 ### Requirement: Readers are set in the deployment configuration
-The deployment configuration's `readers` SHALL decide which additional people may read private repositories: `"owners"` (the default) admits none, `"signed_in"` admits every signed-in person, and a list admits those DIDs. At startup the forge SHALL log the mode in force. A sign-in SHALL record `person.signed_in` and make the DID known only when the DID may read.
+The deployment's `readers` setting SHALL control forge-wide reading. The default `"owners"` grants no additional access, `"signed_in"` admits every signed-in person and a list admits accounts matching the listed identity references. Participants SHALL also have forge read rights. The forge SHALL log the active mode at startup. Private repositories apply their own access check.
 
 #### Scenario: Default private repository access
-- **WHEN** a forge starts with a configuration that has `owners` but no `readers`
-- **THEN** it logs that there are no additional readers of private repositories
+- **WHEN** a forge starts with `owners` and no `readers` or `participants`
+- **THEN** it logs the owners-only read mode and grants no extra access to private repositories
 
 #### Scenario: Listed reader
-- **WHEN** `readers` is `["did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"]` and that DID signs in
-- **THEN** it may read but not write, and an unlisted non-participant can only browse public repositories
+- **WHEN** `readers` lists an account's provider and subject and the account signs in
+- **THEN** it can read forge resources but receives no write access from that setting
 
 #### Scenario: Stranger signs in to a private forge
-- **WHEN** a DID with no read right signs in
-- **THEN** it gets a session, but no `person.signed_in` is recorded and the forge does not watch the DID
+- **WHEN** an account without read or participation rights signs in
+- **THEN** it receives a session and no additional right to read the forge or its private repositories
 
 ### Requirement: Inactive accounts are refused
 The forge SHALL refuse sessions and tokens of a DID whose verified account status is inactive (any status but active, throttled or desynchronized), within 30 seconds of learning it. Status SHALL come only from the DID's verified PLC log and `com.atproto.sync.getRepoStatus` on its verified PDS, refreshed on Jetstream identity or account events, at sign-in and at least every 6 hours; a Jetstream event's payload SHALL never set it, and a failed fetch SHALL keep the last status.
@@ -174,11 +174,11 @@ The database engine SHALL enforce that a read-only extension call writes nothing
 - **THEN** the statement fails and the installation's data is unchanged
 
 ### Requirement: Other signed-in people
-People without forge read rights may access public repositories, `GET /-/api/me`, which reports `rights: []`, their own sessions at `/-/api/sessions`, and the `self` routes.
+The forge SHALL let people without forge read rights browse public repositories, use their own `/-/api/sessions` and `self` routes and read `GET /-/api/me` with `rights: []`. Forge-wide operations requiring read access SHALL answer 403. Direct repository access still follows the repository's applied policy.
 
 #### Scenario: Forge-wide access
-- **WHEN** a signed-in non-owner of a forge with `readers: "owners"` calls `GET /-/api/packages`
-- **THEN** the forge answers 403, and `GET /-/api/me` answers `rights: []`
+- **WHEN** a signed-in non-owner with no participation rights calls `GET /-/api/packages` on a forge with `readers: "owners"`
+- **THEN** the forge answers 403 and `GET /-/api/me` answers `rights: []`
 
 ### Requirement: Changes need an owner
 Writes (extension `tool` and `act` calls) SHALL need an owner. Creating orgs, repositories, placements and subscribers SHALL need `admin` rights.

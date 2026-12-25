@@ -55,7 +55,19 @@ Writes (extension `tool` and `act` calls of tools declared `access: "write"`) SH
 ## MODIFIED Requirements
 
 ### Requirement: What callers may do
-Anonymous callers SHALL get 401 from `/-/api` except `GET /-/api/me`. Readers (non-owners the configuration's `readers` admits) SHALL only read: `GET` routes, extension `render` calls, and calls of the tools an extension's manifest declares `access: "read"`, which the forge SHALL run read-only (no writes, no effects, and calls to other installations only of their read tools, also read-only). Participants SHALL do what readers do and call tools declared `access: "participate"`. Owners SHALL do everything their token's scopes allow. A tool's `access` SHALL be `read`, `participate` or `write`.
+Visitors SHALL be able to read `GET /-/api/me` and browse public repositories. Only owners and people with `repository.read` in the applied `access` policy MAY read a `private: true` repository, within their credential's limits. Readers may browse, render and run `read` tools. Participants may also run `participate` tools. Owners may use `write` tools within their token scopes.
+
+#### Scenario: Read-only tool execution
+- **WHEN** a reader calls a tool declared `access: "read"`
+- **THEN** the tool cannot write or produce effects, and calls to other installations are limited to their read-only tools
+
+#### Scenario: Private repository
+- **WHEN** a visitor or a forge reader without permission for a private repository browses the tree
+- **THEN** group and flat listings omit that repository and direct reads of its resources answer 404
+
+#### Scenario: Public repository
+- **WHEN** the applied configuration omits `private` or sets it to `false`
+- **THEN** a visitor can browse that repository without signing in
 
 #### Scenario: Person who is not an owner
 - **WHEN** a signed-in reader who is not an owner calls an Issues tool that creates an issue
@@ -70,8 +82,8 @@ Anonymous callers SHALL get 401 from `/-/api` except `GET /-/api/me`. Readers (n
 - **THEN** the answer is returned, and a call of a tool not declared `access: "read"` (such as Kanban's `move`) answers 403 with the read-only explanation
 
 #### Scenario: Non-owner on a private forge
-- **WHEN** `readers` is unset or `"owners"`, `participants` does not admit them, and a signed-in person who is not an owner lists a group's children
-- **THEN** the forge answers 403, and `GET /-/api/me` answers their DID with `rights: []`
+- **WHEN** `readers` is unset or `"owners"` and a signed-in non-owner without participation rights lists a group's children
+- **THEN** the list contains only public repositories and `GET /-/api/me` answers `rights: []`
 
 #### Scenario: Non-owner on an open forge
 - **WHEN** `readers` is `"signed_in"` and a signed-in person who is not an owner lists a group's children
@@ -86,7 +98,11 @@ Anonymous callers SHALL get 401 from `/-/api` except `GET /-/api/me`. Readers (n
 - **THEN** the forge answers 403
 
 ### Requirement: The web UI shows read-only access
-For a principal whose rights from `GET /-/api/me` are empty, the web UI SHALL show a private-forge page instead of the forge. For one whose rights hold `read` but lack `write`, it SHALL hide or disable its write controls, except the controls of `participate` tools when its rights hold `participate`; show "Read-only: only the forge owner can make changes." (or, for a participant, "You can open issues and comment; only the forge owner can make other changes."); and show that message for a 403 from a write call instead of the response body. The owner-only controls (creating groups and repositories) SHALL show for owners only.
+The web UI SHALL keep public repositories visible to visitors and sessions without forge read rights. Readers SHALL see a read-only notice and disabled or hidden write controls. Participants SHALL see a participation notice and may use participation controls. Only owners see controls to create groups or repositories. On a denied write the UI SHALL explain the caller's rights without showing the raw 403 response.
+
+#### Scenario: Anonymous repository link
+- **WHEN** a visitor opens a public repository URL
+- **THEN** the UI preserves the URL and offers sign-in without requiring it
 
 #### Scenario: Non-owner opens the issues page
 - **WHEN** a signed-in person who is neither an owner nor a participant opens a repository's issues
@@ -105,23 +121,27 @@ For a principal whose rights from `GET /-/api/me` are empty, the web UI SHALL sh
 - **THEN** no control to create a group or repository shows, and an owner sees both
 
 #### Scenario: Private forge page
-- **WHEN** a signed-in person whose `GET /-/api/me` rights are empty opens any forge page
-- **THEN** the UI shows "This forge is private; ask the owner for access." with their handle and a sign-out button, and no raw 403
+- **WHEN** a signed-in person without forge read rights opens a public repository in a forge with restricted readership
+- **THEN** the UI shows the public page without owner controls and hides private repositories they may not read
 
 ### Requirement: Readers are set in the deployment configuration
-The deployment configuration's `readers` SHALL decide which non-owners may read: `"owners"` (the default) admits none, `"signed_in"` admits every signed-in person, and a list admits those DIDs. Participants SHALL read too. At startup the forge SHALL log the mode in force. A sign-in SHALL record `person.signed_in` and make the DID known only when the DID may read or participate.
+The deployment's `readers` setting SHALL control forge-wide reading. The default `"owners"` grants no additional access, `"signed_in"` admits every signed-in person and a list admits accounts matching the listed identity references. Participants SHALL also have forge read rights. The forge SHALL log the active mode at startup. Private repositories apply their own access check.
+
+#### Scenario: Default private repository access
+- **WHEN** a forge starts with `owners` and no `readers` or `participants`
+- **THEN** it logs the owners-only read mode and grants no extra access to private repositories
 
 #### Scenario: Upgraded forge stays private
-- **WHEN** a forge starts with a configuration that has `owners` but no `readers`
-- **THEN** it logs that only owners can read, and a non-owner who signs in reads nothing
+- **WHEN** the operator upgrades a forge with `owners` and no additional access settings
+- **THEN** only owners can read a private repository with no access grants
 
 #### Scenario: Listed reader
-- **WHEN** `readers` is `["did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"]` and that DID signs in
-- **THEN** it may read but not write, and another non-owner gets 403
+- **WHEN** `readers` lists an account's provider and subject and the account signs in
+- **THEN** it can read forge resources but receives no write access from that setting
 
 #### Scenario: Stranger signs in to a private forge
-- **WHEN** a DID with no read or participate right signs in
-- **THEN** it gets a session, but no `person.signed_in` is recorded and the forge does not watch the DID
+- **WHEN** an account without read or participation rights signs in
+- **THEN** it receives a session and no additional right to read the forge or its private repositories
 
 ### Requirement: Session writes come from the forge's own pages
 A request authenticated by the session cookie with a method other than `GET` or `HEAD` SHALL be refused with 403 unless its `Origin` header is the origin of `TARTAN_PUBLIC_URL`, the browser-facing origin that serves the web UI and proxies `/-/` to the gateway. Requests authenticated by a bearer token SHALL not need it.
@@ -139,11 +159,15 @@ A request authenticated by the session cookie with a method other than `GET` or 
 - **THEN** the `Origin` check passes
 
 ### Requirement: Other signed-in people
-Signed-in non-owners whom neither `readers` nor `participants` admits SHALL get 403 except `GET /-/api/me`, which reports `rights: []`, their own sessions at `/-/api/sessions`, and the `self` routes.
+The forge SHALL let people without forge read rights browse public repositories, use their own `/-/api/sessions` and `self` routes and read `GET /-/api/me` with `rights: []`. Forge-wide operations requiring read access SHALL answer 403. Direct repository access still follows the repository's applied policy.
+
+#### Scenario: Forge-wide access
+- **WHEN** a signed-in non-owner with no participation rights calls `GET /-/api/packages` on a forge with `readers: "owners"`
+- **THEN** the forge answers 403 and `GET /-/api/me` answers `rights: []`
 
 #### Scenario: Private forge
 - **WHEN** a signed-in non-owner of a forge with `readers: "owners"` and `participants: "owners"` calls `GET /-/api/tree`
-- **THEN** the forge answers 403, and `GET /-/api/me` answers `rights: []`
+- **THEN** it returns public entries and `GET /-/api/me` reports `rights: []`
 
 ## REMOVED Requirements
 
