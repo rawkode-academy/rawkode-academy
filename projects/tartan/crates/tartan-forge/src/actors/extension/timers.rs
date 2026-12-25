@@ -26,7 +26,7 @@ pub(super) async fn store(tx: &SqliteTransaction, timers: &BTreeMap<String, i64>
             "INSERT INTO _tartan_timers (key, event_id, at_ms, generation, pending)
              VALUES (?, '', ?, ?, 1)
              ON CONFLICT (key) DO UPDATE SET at_ms = excluded.at_ms,
-                 generation = excluded.generation, pending = 1",
+                 generation = excluded.generation, pending = 1 WHERE opening IS NULL",
             Some(vec![
                 param_text(key.as_str()),
                 param_integer(*at),
@@ -36,6 +36,46 @@ pub(super) async fn store(tx: &SqliteTransaction, timers: &BTreeMap<String, i64>
         .await?;
     }
     Ok(())
+}
+
+/// Only outstanding deliveries have a payload. The scheduler sees opaque
+/// identifiers, never a client, credential, repository path or commit.
+#[derive(Serialize, Deserialize)]
+struct Opening {
+    repo_id: String,
+    sha: String,
+    event: crate::provenance::Observation,
+}
+
+const INSERT_OPENING: &str =
+    "INSERT INTO _tartan_timers (key,event_id,at_ms,generation,pending,opening)
+        VALUES (?, '', ?, ?, 1, ?)";
+
+pub(super) async fn stage_opening(
+    tx: &SqliteTransaction,
+    repo_id: &str,
+    opening: &crate::provenance::McpOpening,
+    reply: &Value,
+) -> Result<bool> {
+    let Some((sha, event)) = opening.event(reply)? else {
+        return Ok(false);
+    };
+    let payload = Opening {
+        repo_id: repo_id.to_owned(),
+        sha: sha.to_owned(),
+        event,
+    };
+    tx.execute(
+        INSERT_OPENING,
+        Some(vec![
+            param_text(format!("opening:{}", Ulid::new())),
+            param_integer(now_ms()),
+            param_text(Ulid::new().to_string()),
+            param_text(serde_json::to_string(&payload)?),
+        ]),
+    )
+    .await?;
+    Ok(true)
 }
 
 /// One pass at a time, with at most one pass waiting behind it. A commit
@@ -217,17 +257,24 @@ impl Extension {
     async fn fire_timer(&self, ctx: &Ctx<Self>, timer: &TimerDue) -> Result<()> {
         // Skip obsolete deliveries without contacting the repository. The
         // delete below fences replacements that race the plan lookup.
-        if ctx
+        let rows = ctx
             .sql()
             .query(
-                "SELECT 1 FROM _tartan_timers WHERE key = ? AND generation = ?",
+                "SELECT opening FROM _tartan_timers WHERE key = ? AND generation = ?",
                 Some(timer.identity()),
             )
-            .await?
-            .rows
-            .is_empty()
-        {
+            .await?;
+        let Some(row) = rows.rows.first() else {
             return Ok(());
+        };
+        if let Some(payload) = crate::sql::optional_text(row, 0)? {
+            // Never ask the guest to reconstruct an opening from today's head.
+            // Discard only after the leased write (or exact replay) succeeds.
+            anyhow::ensure!(crate::provenance::enabled(), "agent notes paused");
+            let opening: Opening = serde_json::from_str(&payload)?;
+            let location = branch_updates::git_location(&ctx.client()?, &opening.repo_id).await?;
+            crate::provenance::record_opening(&location, &opening.sha, &opening.event).await?;
+            return timer.discard(ctx).await;
         }
         if !self.ask_plan(ctx).await? {
             return timer.discard(ctx).await;
@@ -239,7 +286,7 @@ impl Extension {
         let call = async {
             let claim = tx
                 .execute(
-                    "DELETE FROM _tartan_timers WHERE key = ? AND generation = ?",
+                    "DELETE FROM _tartan_timers WHERE key = ? AND generation = ? AND opening IS NULL",
                     Some(timer.identity()),
                 )
                 .await?;
@@ -285,5 +332,111 @@ impl Extension {
                 Err(error)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actors::{Columns, setup_sql};
+    use crate::provenance::{McpOpening, Note};
+
+    #[test]
+    fn upgrade_and_replay_only_the_committed_opening() -> Result<()> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE _tartan_timers(key TEXT PRIMARY KEY,event_id TEXT NOT NULL,at_ms INTEGER NOT NULL,generation TEXT NOT NULL,pending INTEGER NOT NULL);
+          INSERT INTO _tartan_timers VALUES ('guest','old',100,'g',0)")?;
+        let mut columns = Columns::new();
+        columns.insert(
+            "_tartan_timers".into(),
+            ["key", "event_id", "at_ms", "generation", "pending"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+        db.execute_batch(&setup_sql(SETUP, &columns, "_tartan_schema_test")?)?;
+        assert_eq!(
+            db.query_row(
+                "SELECT event_id FROM _tartan_timers WHERE opening IS NULL",
+                [],
+                |row| row.get::<_, String>(0)
+            )?,
+            "old"
+        );
+        let client = McpOpening {
+            client: Some("codex".into()),
+            version: Some("1.2".into()),
+        };
+        let mut reply =
+            json!({"created":true,"pull":{"number":1,"created_ms":123,"head_sha":"a".repeat(40)}});
+        let (sha, event) = client
+            .event(&reply)?
+            .ok_or_else(|| anyhow!("missing opening"))?;
+        let payload = serde_json::to_string(&Opening {
+            repo_id: "repo".into(),
+            sha: sha.into(),
+            event,
+        })?;
+        for commit in [false, true] {
+            let tx = db.transaction()?;
+            tx.execute(
+                INSERT_OPENING,
+                rusqlite::params!["opening:1", 123, "generation", payload],
+            )?;
+            if commit {
+                tx.commit()?;
+            } else {
+                tx.rollback()?;
+            }
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM _tartan_timers WHERE pending=1",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                i64::from(commit)
+            );
+        }
+        reply["created"] = json!(false);
+        reply["pull"]["head_sha"] = json!("b".repeat(40));
+        assert!(McpOpening::default().event(&reply)?.is_none());
+        let saved: String = db.query_row(
+            "SELECT opening FROM _tartan_timers WHERE pending=1",
+            [],
+            |row| row.get(0),
+        )?;
+        let recovered: Opening = serde_json::from_str(&saved)?;
+        assert_eq!(recovered.sha, "a".repeat(40));
+        assert_eq!(recovered.event.at_ms, 123);
+        let mut note = Note::decode(&recovered.sha, None)?;
+        assert!(note.append(&recovered.event)?.is_some());
+        assert!(note.append(&recovered.event)?.is_none());
+        assert_eq!(note.opening_client(1).as_deref(), Some("codex"));
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_schema_and_unknown_clients() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(&setup_sql(SETUP, &Columns::new(), "_tartan_schema_test")?)?;
+        db.prepare(INSERT_OPENING)?;
+        let reply =
+            json!({"created":true,"pull":{"number":7,"head_sha":"a".repeat(40),"created_ms":1}});
+        let (_, event) = McpOpening::default()
+            .event(&reply)?
+            .ok_or_else(|| anyhow!("missing opening"))?;
+        assert_eq!(event.client, None);
+        assert!(
+            McpOpening {
+                client: Some("token:tartan-mcp".into()),
+                version: None
+            }
+            .event(&reply)
+            .is_err()
+        );
+        let mut fork = reply;
+        fork["pull"]["source"] = json!("elsewhere");
+        assert!(McpOpening::default().event(&fork)?.is_none());
+        Ok(())
     }
 }

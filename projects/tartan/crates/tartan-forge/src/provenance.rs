@@ -172,7 +172,44 @@ impl Note {
     }
 }
 
-/// Called by the authenticated MCP gateway on a fresh local opening only.
+/// Host-only metadata on a direct, authenticated MCP pull opening.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct McpOpening {
+    /// Reviewed self-reported product, if available.
+    pub client: Option<String>,
+    /// Reviewed numeric release.
+    pub version: Option<String>,
+}
+
+impl McpOpening {
+    /// A replay may return a different head or come from a different client.
+    /// Legacy replies without a creation flag provide no opening evidence.
+    pub fn event<'a>(
+        &self,
+        reply: &'a serde_json::Value,
+    ) -> Result<Option<(&'a str, Observation)>> {
+        let pull = &reply["pull"];
+        if reply["created"] != true || !pull["source"].is_null() {
+            return Ok(None);
+        }
+        let sha = pull["head_sha"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing opening SHA"))?;
+        Note::decode(sha, None)?;
+        let event = Observation {
+            kind: "pull_open".into(),
+            id: pull["number"].as_u64().unwrap_or_default(),
+            at_ms: pull["created_ms"].as_i64().unwrap_or_default(),
+            source: "mcp_oauth".into(),
+            client: self.client.clone(),
+            version: self.version.clone(),
+        };
+        ensure!(event.valid(), "invalid opening observation");
+        Ok(Some((sha, event)))
+    }
+}
+
+/// Publish the exact event staged by the installation's opening transaction.
 pub async fn record_opening(location: &str, sha: &str, event: &Observation) -> Result<()> {
     ensure!(enabled(), "agent notes disabled");
     let (owner, name) = location

@@ -358,19 +358,20 @@ impl McpBackend for GatewayBackend<'_> {
                 name: call.tool.to_owned(),
                 pin: Some(call.pin),
                 allow_grant: !call.read_only,
+                opening: if !call.read_only
+                    && call.scope.is_empty()
+                    && call.extension == crate::pull_routes::EXTENSION
+                    && call.tool == "open"
+                {
+                    crate::pull_routes::opening(self.session.user.reported.as_ref())
+                } else {
+                    None
+                },
             },
             call.arguments,
             &caller,
         )
         .await?;
-        if !call.read_only
-            && call.scope.is_empty()
-            && call.extension == crate::pull_routes::EXTENSION
-            && call.tool == "open"
-        {
-            crate::pull_routes::record_opening(repo, &value, self.session.user.reported.as_ref())
-                .await;
-        }
         Ok(value)
     }
 }

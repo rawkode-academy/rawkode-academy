@@ -659,6 +659,7 @@ async fn handle(
                             name: name.clone(),
                             pin: query.tool_pin,
                             allow_grant: query.read_only != Some(true),
+                            opening: None,
                         },
                         input,
                         &caller,

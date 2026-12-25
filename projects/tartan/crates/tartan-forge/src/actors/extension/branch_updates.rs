@@ -247,7 +247,10 @@ impl GitAccess for RepoGit {
     }
 }
 
-async fn git_location(client: &rivetkit::client::Client, repo_id: &str) -> Result<String> {
+pub(super) async fn git_location(
+    client: &rivetkit::client::Client,
+    repo_id: &str,
+) -> Result<String> {
     Ok(existing_repo_handle(client, repo_id)?
         .send(crate::RepoStatusQuery {})
         .await?

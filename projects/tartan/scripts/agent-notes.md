@@ -82,9 +82,8 @@ Skip the initial fetch only after confirming the remote ref does not exist.
 3. Run the dry run, inspect the resulting counts after local application,
    then verify an identical rerun changes zero commits. Validate the badge,
    timeline, authenticated account, retries, blocked pushes and CI trust
-   against disposable infrastructure. Check for failed opening writes
-   in logs. PR writes occur after the extension transaction and a crash in
-   this interval requires reconciliation. A retry must never relabel a PR.
+   against disposable infrastructure. Check pending opening timers and
+   deferral warnings. A retry must never relabel a PR.
 4. Only after verification generate a new copy. This removes precisely
    `pulls.snapshot.author.agent` and the matching `opened` entry's
    `entries.author.agent`. Accounts and later actions, including approvals
@@ -103,6 +102,27 @@ python3 scripts/agent_notes.py copy.git --pulls export.db --labels reviewed.json
 python3 scripts/agent_notes.py copy.git --pulls export.db --labels reviewed.json --clean-copy verified.db
 ```
 
+### Delivery and recovery
+
+Upgrade all hosts before enabling capture. Do not downgrade a host while
+opening deliveries remain pending. Older timer handlers cannot publish them.
+
+The host stages the exact opening observation in the installation's existing
+timer queue in the same transaction as the PR. Only a fresh local creation
+from authenticated MCP can stage it. The gateway never supplies an opening
+from a replay. The first render may still show the generic badge while the
+worker publishes. The badge and statistics read only Git.
+
+The scheduler receives an opaque key and generation. A failed write defers
+the same payload for 30 seconds. Actor startup checks pending or missing
+schedules. A lost acknowledgement replays the identical event. The worker
+removes the timer only after Git accepts or already contains that event.
+Turning capture off pauses publication. Never purge outstanding deliveries.
+Check each installation's offline snapshot with
+`SELECT count(*) FROM _tartan_timers WHERE opening IS NOT NULL` before
+reconciliation or retirement. Investigate persistent deferrals, especially
+conflicting observations, before proceeding.
+
 ### Recovering a missed opening
 
 A failure to publish the note leaves the PR open. Check the original
@@ -110,7 +130,8 @@ A failure to publish the note leaves the PR open. Check the original
 write whose acknowledgement was lost can already be present. Inspect by
 opening SHA **and** PR number, even if the branch has moved since.
 
-If the original authenticated event is still available, retry that exact
+For historical gaps without a pending delivery, if the original authenticated
+event is still available, retry that exact
 event. The writer accepts an identical event once and refuses conflicting
 content. Do not repeat the PR request to reconstruct the event. The reply
 to an existing PR cannot identify its opening client. If only the shared

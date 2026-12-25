@@ -1084,8 +1084,8 @@ mod provenance_tests {
     #[tokio::test]
     async fn rejected_opening_is_recoverable_only_from_original_evidence() -> Result<()> {
         use crate::mcp_oauth::ReportedClient;
-        use crate::pull_routes::opening_event;
         use serde_json::json;
+        use tartan_forge::provenance::McpOpening;
 
         let root = tempfile::tempdir()?;
         let repo = root.path().join("host.git");
@@ -1113,7 +1113,12 @@ mod provenance_tests {
         let client = ReportedClient::parse(&json!({"name":"codex","version":"1.2.3"}));
         let reply =
             json!({"created":true,"pull":{"number":7,"head_sha":original,"created_ms":123}});
-        let (sha, event) = opening_event(&reply, client.as_ref()).context("fresh opening")?;
+        let client = client.context("reported client")?;
+        let opening = McpOpening {
+            client: Some(client.name),
+            version: client.version,
+        };
+        let (sha, event) = opening.event(&reply)?.context("fresh opening")?;
 
         host.line(&["config", "receive.hideRefs", REF]).await?;
         assert!(writer.provenance(sha, Some(&event)).await.is_err());
@@ -1124,9 +1129,9 @@ mod provenance_tests {
         let mut replay = reply.clone();
         replay["created"] = json!(false);
         replay["pull"]["head_sha"] = json!(moved);
-        assert!(opening_event(&replay, None).is_none());
+        assert!(McpOpening::default().event(&replay)?.is_none());
         replay["created"] = json!(null);
-        assert!(opening_event(&replay, None).is_none());
+        assert!(McpOpening::default().event(&replay)?.is_none());
 
         host.line(&["config", "--unset", "receive.hideRefs"])
             .await?;

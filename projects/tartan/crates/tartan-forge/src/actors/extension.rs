@@ -166,7 +166,8 @@ const SCHEMA: &str = "
         event_id TEXT NOT NULL,
         at_ms INTEGER NOT NULL,
         generation TEXT NOT NULL DEFAULT '',
-        pending INTEGER NOT NULL DEFAULT 0
+        pending INTEGER NOT NULL DEFAULT 0,
+        opening TEXT
     );
 ";
 
@@ -332,6 +333,10 @@ impl Caller {
 /// Calls one of the extension's tools.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CallTool {
+    /// Authenticated MCP opening metadata. Never inherited by nested calls
+    /// or placed in the guest's arguments, viewer, or event stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<crate::provenance::McpOpening>,
     /// The plan the caller found the installation in.
     #[serde(default)]
     pub plan: Option<PlanRef>,
@@ -530,6 +535,7 @@ const SETUP: &[Setup] = &[
     Setup::Schema(SCHEMA),
     column("_tartan_timers", "generation", "TEXT NOT NULL DEFAULT ''"),
     column("_tartan_timers", "pending", "INTEGER NOT NULL DEFAULT 0"),
+    column("_tartan_timers", "opening", "TEXT"),
     column("_tartan_cursors", "through", "INTEGER DEFAULT 0"),
     column("_tartan_cursors", "repo_id", "TEXT"),
     column("_tartan_cursors", "attempts", "INTEGER NOT NULL DEFAULT 0"),
@@ -911,7 +917,9 @@ impl Extension {
         prepared: PreparedEffects,
     ) -> Result<CommitEffectsOutcome, StageError> {
         if !prepared.timers.is_empty() {
-            let existing = tx.execute("SELECT key FROM _tartan_timers", None).await?;
+            let existing = tx
+                .execute("SELECT key FROM _tartan_timers WHERE opening IS NULL", None)
+                .await?;
             let existing_keys: BTreeSet<String> = existing
                 .rows
                 .iter()
@@ -1227,13 +1235,28 @@ impl Extension {
                 return Err(error);
             }
         };
-        let staged = match self.stage_effects_in_tx(&tx, &spec, prepared).await {
+        let mut staged = match self.stage_effects_in_tx(&tx, &spec, prepared).await {
             Ok(staged) => staged,
             Err(error) => {
                 let _ = tx.rollback().await;
                 return Err(error.into());
             }
         };
+        if !nested
+            && crate::provenance::enabled()
+            && spec.project.is_none()
+            && spec.extension_id == "pulls.tartan.rawkode.academy"
+            && action.tool == "open"
+            && let (Some(opening), CallReply::Ok(value)) = (&action.opening, &reply)
+        {
+            match timers::stage_opening(&tx, &spec.repo_id, opening, value).await {
+                Ok(queued) => staged.has_timers |= queued,
+                Err(error) => {
+                    let _ = tx.rollback().await;
+                    return Err(error);
+                }
+            }
+        }
         if let Err(error) = tx.commit().await {
             let _ = tx.rollback().await;
             return Err(error);
@@ -1453,7 +1476,7 @@ impl Handler<Disable> for Extension {
                 .execute("UPDATE _tartan_installation SET disabled = 1", None)
                 .await?;
             ctx.sql()
-                .execute("DELETE FROM _tartan_timers", None)
+                .execute("DELETE FROM _tartan_timers WHERE opening IS NULL", None)
                 .await?;
             branch_updates::forget_all(&ctx).await?;
             self.forget_deploy_keys(&ctx).await?;
@@ -2476,6 +2499,7 @@ impl ToolCaller for InstallationCaller {
         let reply = target
             .send(CallToolNested {
                 call: CallTool {
+                    opening: None,
                     plan: Some(plan),
                     pin: None,
                     granted: false,

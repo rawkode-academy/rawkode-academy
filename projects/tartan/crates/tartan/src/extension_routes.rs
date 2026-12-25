@@ -319,6 +319,7 @@ pub(crate) struct Operation<'a> {
     pub pin: Option<String>,
     /// Only a direct tool request can consume an agent grant.
     pub allow_grant: bool,
+    pub opening: Option<tartan_forge::provenance::McpOpening>,
 }
 
 impl Operation<'static> {
@@ -329,6 +330,7 @@ impl Operation<'static> {
             name: name.into(),
             pin: None,
             allow_grant: false,
+            opening: None,
         }
     }
 }
@@ -352,6 +354,7 @@ pub(crate) async fn call_read_tool(
             plan: Some(installation.plan(&repo.id)),
             pin: None,
             granted: false,
+            opening: None,
             tool: tool.to_owned(),
             args,
             viewer,
@@ -375,6 +378,7 @@ pub(crate) async fn call_extension(
         name,
         mut pin,
         allow_grant,
+        opening,
     } = operation;
     if pin.is_some() && call != "tools" {
         return Err(ApiError::BadRequest(
@@ -442,6 +446,7 @@ pub(crate) async fn call_extension(
                     plan,
                     pin,
                     granted,
+                    opening,
                     tool: name,
                     args: input,
                     viewer,
