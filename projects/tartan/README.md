@@ -149,14 +149,25 @@ everything. State lives in `.dev/demo`; each run starts fresh, and `--keep` reus
 
 ## Running
 
-Needs Rust 1.98, `git`, `rustfs` and `rclone` on `PATH`, and a walgit binary built from
-[github.com/tobi/walgit](https://github.com/tobi/walgit) at `80e9a20` (its build needs `protoc`):
-`cargo build --release -p walgit-cli`, then set `WALGIT_BIN` to `target/release/walgit`.
+From the monorepo root, run `cuenv sync -A` and change to `projects/tartan`.
+`nix develop` provides the tools below. Rustup selects the compiler pinned in
+`rust-toolchain.toml`. See `Cargo.toml` for the minimum supported Rust version.
 
 ```sh
-WALGIT_BIN=/path/to/walgit scripts/e2e.sh   # fmt, clippy and every test, git included
-scripts/e2e.sh tests                        # one part only: checks, tests or suites (as CI runs them)
-WALGIT_BIN=/path/to/walgit scripts/dev.sh   # RustFS, the Rivet engine, walgit, tartan-devnet and the gateway
+cargo test --locked -p tartan-config --lib
+rustup target add wasm32-unknown-unknown
+scripts/e2e.sh routes
+```
+
+To start the forge or run the full end-to-end suites, build the patched
+`walgit-server` and export its absolute path as `WALGIT_BIN`. Follow the
+[local setup guide](docs/src/content/docs/running-locally.mdx#build-the-git-server)
+for the same revision, patch and build flags as the `e2e` task in `env.cue`.
+
+```sh
+scripts/e2e.sh tests   # workspace tests with dev-identity
+scripts/e2e.sh         # checks, tests and suites, including Git
+REGISTRY_BIN="$(command -v registry)" scripts/dev.sh
 ```
 
 A deployed forge needs `TARTAN_CONFIG` listing at least one OpenID provider under `auth: oidc:` and at least one

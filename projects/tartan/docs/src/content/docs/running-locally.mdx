@@ -7,21 +7,46 @@ sidebar:
 
 ## What you need
 
-- Rust 1.98, with the `wasm32-unknown-unknown` target for extensions
+Start at the monorepo root. Run `cuenv sync -A` before installing dependencies or testing, then `cd projects/tartan`. Run the rest of these commands there. The development shell (`nix develop`) supplies the tools to build the forge and its Git server.
+
+- Rustup selects the toolchain in `rust-toolchain.toml`. The minimum supported Rust version is in `Cargo.toml`. Run `rustup target add wasm32-unknown-unknown` for extensions.
 - Go, to build the CUE evaluator
 - `git`, `rustfs`, `rclone`, `wasm-tools` and `jq` on `PATH`; Git 2.19 or later to sign commits with `tt` (the demo signs its commits), and 2.40 or later to see `tt`'s own error messages when signing fails
 - `tt`, built with the development identity network: `cargo build -p tt --features dev-identity` (a release `tt` refuses to talk to the development network)
 - `npm`, for the web interface
 - The `cue` command, v0.14 or later: set `CUE_BIN` when it is not `cue` on `PATH`
 - A CNCF [distribution](https://github.com/distribution/distribution) `registry` binary, the source registry extension modules are published to: set `REGISTRY_BIN` to it
-- A walgit binary: build [walgit](https://github.com/tobi/walgit) at `80e9a20` with `cargo build --release -p walgit-cli` (it needs `protoc`), and set `WALGIT_BIN` to `target/release/walgit`
+- `protoc` to build the patched [Walgit](https://github.com/tobi/walgit) server for the development forge and Git suites
+- Nix for the full end-to-end suites
 
 `scripts/rivet-engine.sh` downloads the Rivet engine matching the `rivetkit` crate and checks its checksum.
+
+## Run a first test
+
+```sh
+cargo test --locked -p tartan-config --lib
+```
+
+For the repository and project HTTP checks, run `scripts/e2e.sh routes`. This uses local registries and the WebAssembly target. Neither check needs Walgit.
+
+## Build the Git server
+
+Use the revision and patch from this checkout, as the `e2e` task in `env.cue` does. Rebuild when either file changes. Keep the temporary directory while you use the server.
+
+```sh
+walgit_src="$(mktemp -d)"
+git -C "$walgit_src" init -q
+git -C "$walgit_src" fetch --depth 1 https://github.com/tobi/walgit "$(cat dev/walgit-rev)"
+git -C "$walgit_src" checkout --detach FETCH_HEAD
+git -C "$walgit_src" apply "$PWD/dev/walgit.patch"
+(cd "$walgit_src" && cargo build --release --locked -p walgit-cli --bin walgit-server --target-dir target)
+export WALGIT_BIN="$walgit_src/target/release/walgit-server"
+```
 
 ## Run the forge
 
 ```sh
-WALGIT_BIN=/path/to/walgit REGISTRY_BIN=/path/to/registry scripts/dev.sh
+REGISTRY_BIN="$(command -v registry)" scripts/dev.sh
 ```
 
 This starts RustFS on port 9100, walgit on 9200, a source CUE registry on 9300, the development identity network (`tartan-devnet`) on 9400, the Rivet engine on 6420 and the gateway on 8080, with development credentials only. The forge is built with `--features dev-identity` and runs with `TARTAN_DEV_IDENTITY=1`: its PLC directory, handle resolver, Jetstream and sign-in provider are the devnet's (`auth: oidc: devnet`), and its owner is the devnet's alice (`devnet:sub:alice`). There is no admin token: you [sign in](/identity/) in the web interface with Devnet, as alice or any of the devnet's people (bob, carol, dave, erin), link your `@<name>.test` ATProto account in Settings to sign, and scripts use [access tokens](/tokens/), such as an owner's from `tt admin token create --owner devnet:sub:alice`.
@@ -49,7 +74,7 @@ To try the forge with seeded issues and boards in the web interface, run the [de
 ## Run the tests
 
 ```sh
-WALGIT_BIN=/path/to/walgit REGISTRY_BIN=/path/to/registry scripts/e2e.sh
+REGISTRY_BIN="$(command -v registry)" scripts/e2e.sh
 ```
 
 It builds and lints the docs, checks formatting and lints, then runs every test: unit tests, the extensions' own checks and tests, and end-to-end tests against the real Rivet engine, walgit and RustFS. For the end-to-end tests it starts a fresh source registry and fixes the address the forge under test serves its registry on (`CUE_REGISTRY`). It builds Issues and Kanban as modules and publishes them, with `tartan.rawkode.academy/types`, to the source registry, then runs the modules' own CUE checks (`cue/types/test.sh` and `extensions/kanban/cue/test.sh`). The tests sync those modules, and test extension modules they publish with `cue mod publish`, into the forge under test, as a deployment does at startup; the Kanban and Git tests push repository configurations that import the modules the forge serves.
