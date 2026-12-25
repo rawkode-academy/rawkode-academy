@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { css } from "styled-system/css";
 import { Button } from "../components/ds";
-import EmptyState from "../components/ui/EmptyState.vue";
+import { EmptyState } from "../components/ds/index.ts";
 
 const page = css({ display: "grid", placeItems: "center", minH: "calc(100dvh - 14rem)", py: "8" });
 const box = css({ w: "full", maxW: "xl" });

@@ -10,8 +10,7 @@ import { button } from "styled-system/recipes";
 import { registry } from "../../lib/client.ts";
 import { openPalette } from "../../lib/command-palette.ts";
 import { commands } from "../../lib/contributions.ts";
-import Kbd from "../ds/Kbd.vue";
-import Icon from "../ui/Icon.vue";
+import { Kbd, Icon } from "../ds/index.ts";
 
 const props = defineProps<{ org: string; repo: string }>();
 

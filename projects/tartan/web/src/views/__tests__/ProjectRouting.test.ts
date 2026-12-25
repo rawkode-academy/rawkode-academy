@@ -1,6 +1,6 @@
 /**
  * Monorepo projects in the web (spec monorepo-projects): a repository with two or more cuenv
- * projects lists them in the sidebar tree, by cuenv group, and gains a project switcher, each project has its own
+ * projects lists them in the repository browser, by cuenv group, and gains a project switcher, each project has its own
  * overview and extension pages below `/-/p/<name>`, and a repository with one project or none
  * looks as it always has.
  */
@@ -63,7 +63,7 @@ describe("routes", () => {
 describe("pages", () => {
 	test("a repository with several projects lands on its overview and lists them in the tree, with a switcher", async () => {
 		const { calls } = as(sampleOwner(), withProjects([project("api", "services/api"), project("site", "site"), project("tools", "")]));
-		const { wrapper } = await mountAt("/acme/platform/web", App);
+		const { wrapper } = await mountAt("/acme/platform/web", App, { browse: true });
 		const tree = "[data-testid='tree-repo-acme/platform/web']";
 		await settleUntil(() => wrapper.findAll(`${tree} a`).length === 3);
 		const links = wrapper.findAll(`${tree} a`).map((a) => [a.text().trim(), a.attributes("href")]);
@@ -81,7 +81,7 @@ describe("pages", () => {
 	test("a project's configured image appears in the tree and in its header", async () => {
 		const image = "https://example.com/api.svg";
 		as(sampleOwner(), withProjects([{ ...project("api", "services/api"), image }, project("site", "site")]));
-		const index = await mountAt("/acme/platform/web", App);
+		const index = await mountAt("/acme/platform/web", App, { browse: true });
 		await settleUntil(() => index.wrapper.find("[data-testid='tree-project-acme/platform/web/-/p/api']").exists());
 		expect(index.wrapper.find(`[data-testid='tree-project-acme/platform/web/-/p/api'] img[src="${image}"]`).exists()).toBe(true);
 		expect(index.wrapper.find("[data-testid='tree-project-acme/platform/web/-/p/site'] img").exists()).toBe(false);
@@ -103,7 +103,7 @@ describe("pages", () => {
 			projects: { state: "pending", ...report },
 		};
 		as(sampleOwner(), state);
-		const { wrapper } = await mountAt("/acme/platform/web", App);
+		const { wrapper } = await mountAt("/acme/platform/web", App, { browse: true });
 		await settleUntil(() => wrapper.text().includes("Indexing cuenv projects"));
 		expect(wrapper.get("[data-testid=project-map]").text()).toContain("Indexing cuenv projects");
 		expect(wrapper.find("[data-testid='tree-project-acme/platform/web/-/p/site']").exists()).toBe(false);
@@ -143,7 +143,7 @@ describe("pages", () => {
 			{ ...project("portal", "apps/docs"), group: "Docs", displayName: "Portal" },
 			project("tools", "scripts"),
 		]));
-		const { wrapper } = await mountAt("/acme/platform/web", App);
+		const { wrapper } = await mountAt("/acme/platform/web", App, { browse: true });
 		const tree = "[data-testid='tree-repo-acme/platform/web']";
 		await settleUntil(() => wrapper.find("[data-testid='tree-toggle-acme/platform/web/-/g/Academy']").exists());
 		const rows = () => wrapper.get(tree).findAll(":scope > li").map((li) => li.text().trim());
@@ -161,7 +161,7 @@ describe("pages", () => {
 			{ ...project("api", "services/api"), group: "Services" },
 			project("site", "site"),
 		]));
-		const { wrapper } = await mountAt("/acme/platform/web/-/p/api", App);
+		const { wrapper } = await mountAt("/acme/platform/web/-/p/api", App, { browse: true });
 		await settleUntil(() => wrapper.find("[data-testid='tree-project-acme/platform/web/-/p/api']").exists());
 		const row = wrapper.get("[data-testid='tree-project-acme/platform/web/-/p/api']").element.closest("li")!;
 		expect(row.getAttribute("aria-current")).toBe("page");
@@ -208,7 +208,7 @@ describe("pages", () => {
 		await settleUntil(() => wrapper.find("[data-testid=project-overview]").exists());
 		expect(wrapper.find("[data-testid=project-overview]").text()).toContain("services/api");
 		expect(calls).toContain("GET /-/api/tree/acme/platform/web/-/projects/api/contributions");
-		expect(wrapper.get("[data-testid=project-overview]").text()).toContain("0.10.0");
+		expect(wrapper.get("[data-testid=page-work]").text()).toContain("0.10.0");
 		const href = wrapper.get("[data-testid=import-issues]").attributes("href")!;
 		expect(appRouter().resolve(href).query).toEqual({ issues: "acme/platform/web", project: "api" });
 		expect(wrapper.find("[data-testid=github-imports]").exists()).toBe(false);

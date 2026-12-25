@@ -6,7 +6,7 @@
 import { useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { Badge, Button } from "../ds";
-import Icon from "../ui/Icon.vue";
+import { Icon, Skeleton } from "../ds/index.ts";
 import { panel } from "./panel.ts";
 import SettingsSection from "./SettingsSection.vue";
 import { setAccount } from "../../lib/account.ts";
@@ -17,7 +17,6 @@ import { absoluteTime, relativeTime } from "../../lib/time.ts";
 import { notify } from "../../lib/toast.ts";
 import type { SessionInfo } from "../../lib/types.ts";
 import ProblemAlert from "../ui/ProblemAlert.vue";
-import Skeleton from "../ui/Skeleton.vue";
 
 const router = useRouter();
 const sessions = useResource((signal) => client.sessions(signal), [() => settings.sandbox]);

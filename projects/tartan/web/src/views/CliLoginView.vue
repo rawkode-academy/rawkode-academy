@@ -10,7 +10,7 @@ import { computed, ref } from "vue";
 import { useRoute } from "vue-router";
 import { css } from "styled-system/css";
 import { Alert, Button } from "../components/ds";
-import Icon from "../components/ui/Icon.vue";
+import { Icon } from "../components/ds/index.ts";
 import Logo from "../components/ui/Logo.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import { describeMe, signedIn } from "../lib/account.ts";

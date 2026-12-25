@@ -32,6 +32,8 @@ const proxy = {
 
 export default defineConfig({
 	output: "static",
+	// Astro’s floating toolbar intercepts taps on the phone’s page switch.
+	devToolbar: { enabled: false },
 	server: { port: 4321, host: "127.0.0.1" },
 	integrations: [vue()],
 	vite: {

@@ -9,7 +9,7 @@ import { reactive } from "vue";
 import type { Router } from "vue-router";
 import { type ActionBody, resolveHref } from "./contributions.ts";
 import type { ActionResult, Tone } from "./tartan-ui.ts";
-import { notify, type Toast } from "./toast.ts";
+import { notify, type ToastTone } from "./toast.ts";
 
 type Listener = (extension: string, ids: readonly string[]) => void;
 const listeners = new Set<Listener>();
@@ -26,7 +26,7 @@ export const onInvalidate = (listener: Listener): (() => void) => {
 };
 
 /** How an extension's tone shows as a toast. */
-export const toastTone = (tone: Tone): Toast["tone"] =>
+export const toastTone = (tone: Tone): ToastTone =>
 	tone === "success" || tone === "danger" || tone === "warning" || tone === "info" ? tone : "neutral";
 
 /** Whether a forge path is one the web may go to: `/…`, never `//host`. */

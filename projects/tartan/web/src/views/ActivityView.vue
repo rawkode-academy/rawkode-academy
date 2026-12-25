@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import ActivityWeave from "../components/ActivityWeave.vue";
+import WorkSide from "../components/WorkSide.vue";
 /**
  * A repository's activity, newest first and grouped by day: pushes and branch changes,
  * signature checks and configuration changes, from the repository's event log. Older events
@@ -8,13 +10,10 @@ import { computed, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
 import { card } from "styled-system/recipes";
-import { Button } from "../components/ds/index.ts";
+import { Button, EmptyState, Icon, Skeleton } from "../components/ds/index.ts";
 import PersonDisplay from "../components/PersonDisplay.vue";
-import EmptyState from "../components/ui/EmptyState.vue";
-import Icon from "../components/ui/Icon.vue";
 import Id from "../components/ui/Id.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
-import Skeleton from "../components/ui/Skeleton.vue";
 import { describe, shown, type ActivityEvent, type ActivityTone } from "../lib/activity.ts";
 import { client } from "../lib/client.ts";
 import { ACTIVITY_PAGE, activityRead } from "../lib/page-reads.ts";
@@ -127,6 +126,9 @@ const styles = {
 </script>
 
 <template>
+	<WorkSide v-if="events.length" title="Activity">
+		<ActivityWeave :timestamps="events.map((event) => event.at_ms)" noun="events" />
+	</WorkSide>
 	<ProblemAlert v-if="first.error.value" :error="first.error.value" @retry="first.reload()" />
 	<Skeleton v-else-if="!first.data.value" :rows="8" />
 	<EmptyState

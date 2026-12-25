@@ -3,7 +3,7 @@
  * The command palette, over every page. Ctrl/Cmd-K searches the forge: groups and repositories,
  * the forge's pages, the current repository's pages and tabs, and its files at the default
  * branch. Typing `>` first (or opening it with Ctrl/Cmd-Shift-K) searches commands: the current
- * repository's extension commands and the forge's own (theme, palette, sidebar, sign out).
+ * repository's extension commands and the forge's own (theme, palette, repository browser, sign out).
  * Arrow keys move, Enter opens, Escape closes; deleting the `>` goes back to searching.
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
@@ -15,17 +15,15 @@ import { client, registry, signOut } from "../lib/client.ts";
 import { closePalette, COMMAND_PREFIX, modeOf, openPalette, palette, paletteShortcut, rank, termOf, type PaletteItem } from "../lib/command-palette.ts";
 import { basePath, commands, pagePath, tabs } from "../lib/contributions.ts";
 import { iconFor } from "../lib/icons.ts";
-import { toggleSidebar } from "../lib/layout.ts";
 import { PALETTES } from "../lib/palettes.ts";
 import { joinPath, nodeLocation, orgParam, projectLocation, repoLocation, repoParams, splitPath } from "../lib/paths.ts";
 import { projectTitle } from "../lib/projects.ts";
 import { settings } from "../lib/settings.ts";
 import type { ProjectInfo } from "../lib/types.ts";
 import { runAction } from "../lib/ui-actions.ts";
-import Kbd from "./ds/Kbd.vue";
-import Spinner from "./ds/Spinner.vue";
-import Icon from "./ui/Icon.vue";
+import { Kbd, Spinner, Icon } from "./ds/index.ts";
 
+const emit = defineEmits<{ browse: [] }>();
 const route = useRoute();
 const router = useRouter();
 const id = useId();
@@ -232,7 +230,7 @@ const commandItems = computed((): PaletteItem[] => {
 	}
 	const section = "Tartan";
 	items.push(
-		{ id: "cmd:sidebar", section, title: "Toggle the sidebar", icon: "sidebar", keywords: "tree navigation hide show", run: toggleSidebar },
+		{ id: "cmd:browse", section, title: "Browse groups and repositories", icon: "org", keywords: "tree navigation", run: () => emit("browse") },
 		{ id: "cmd:theme:light", section, title: "Theme: Light", icon: "sun", keywords: "appearance mode", run: () => (settings.theme = "light") },
 		{ id: "cmd:theme:dark", section, title: "Theme: Dark", icon: "moon", keywords: "appearance mode", run: () => (settings.theme = "dark") },
 		{ id: "cmd:theme:system", section, title: "Theme: Match the system", icon: "monitor", keywords: "appearance mode auto", run: () => (settings.theme = "system") },
@@ -423,7 +421,7 @@ const styles = {
 
 <template>
 	<DialogRoot v-model:open="open">
-		<DialogPortal>
+		<DialogPortal v-if="open">
 			<DialogOverlay :class="recipe.overlay" />
 			<div :class="recipe.positioner">
 				<DialogContent :class="[recipe.content, styles.content]" data-testid="command-palette" @open-auto-focus="focusInput">

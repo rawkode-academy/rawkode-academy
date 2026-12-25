@@ -9,7 +9,7 @@ import { compareProjects, projectOption } from "../../lib/projects.ts";
 import { computed, ref } from "vue";
 import { useRouter } from "vue-router";
 import { notify, Picker } from "../ds/index.ts";
-import type { Option } from "../ds/types.ts";
+import type { Option } from "@tartan/design-system";
 import { client } from "../../lib/client.ts";
 import { scopeOf } from "../../lib/paths.ts";
 import { useRepo } from "../../lib/repo-context.ts";

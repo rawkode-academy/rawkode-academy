@@ -13,7 +13,7 @@ import { useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { card } from "styled-system/recipes";
 import { Alert, Button, Checkbox, Field, Input, Spinner } from "../components/ds";
-import Icon from "../components/ui/Icon.vue";
+import { Icon } from "../components/ds/index.ts";
 import PageHeader from "../components/ui/PageHeader.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import { hasRight } from "../lib/account.ts";

@@ -6,6 +6,10 @@
 .github
 .claude
 .direnv
+design-system/dist
+design-system/styled-system
+design-system/test-results
+design-system/playwright-report
 web/dist
 web/.astro
 web/styled-system

@@ -8,8 +8,7 @@ import { css } from "styled-system/css";
 import { client } from "../../lib/client.ts";
 import { shortSha, type RefHead } from "../../lib/code.ts";
 import { button, menu } from "styled-system/recipes";
-import { Input, Popover } from "../ds/index.ts";
-import Icon from "../ui/Icon.vue";
+import { Input, Popover, Icon } from "../ds/index.ts";
 
 const props = defineProps<{ org: string; repo: string; current: string; kind?: string }>();
 const emit = defineEmits<{ select: [string] }>();

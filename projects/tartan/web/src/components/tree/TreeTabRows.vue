@@ -8,7 +8,7 @@ import { RouterLink, useRoute } from "vue-router";
 import { registry } from "../../lib/client.ts";
 import { basePath, pagePath, tabs as tabsOf } from "../../lib/contributions.ts";
 import { iconFor } from "../../lib/icons.ts";
-import Icon from "../ui/Icon.vue";
+import { Icon } from "../ds/index.ts";
 import { leafIndent, treeStyles as styles } from "./styles.ts";
 
 const props = defineProps<{ org: string; scopes: string[]; depth: number }>();

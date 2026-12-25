@@ -14,7 +14,7 @@ import type { NodeOf } from "../../lib/tartan-ui.ts";
 import { useUiContext } from "../../lib/ui-context.ts";
 import { Avatar, Button, Kbd, MarkdownEditor } from "../ds";
 import MarkdownView from "../issues/MarkdownView.vue";
-import Icon from "../ui/Icon.vue";
+import { Icon } from "../ds/index.ts";
 
 const props = defineProps<{ node: NodeOf<"markdownEditor"> }>();
 const context = useUiContext();

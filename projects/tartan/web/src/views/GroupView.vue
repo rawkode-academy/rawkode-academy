@@ -7,14 +7,9 @@ import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 
 import { RouterLink, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { tabs as tabsRecipe } from "styled-system/recipes";
-import Alert from "../components/ds/Alert.vue";
-import Avatar from "../components/ds/Avatar.vue";
-import Badge from "../components/ds/Badge.vue";
-import Button from "../components/ds/Button.vue";
+import { Alert, Avatar, Badge, Button, EmptyState, Icon } from "../components/ds/index.ts";
 import CreateSlugForm from "../components/CreateSlugForm.vue";
 import CopyButton from "../components/ui/CopyButton.vue";
-import EmptyState from "../components/ui/EmptyState.vue";
-import Icon from "../components/ui/Icon.vue";
 import PageHeader from "../components/ui/PageHeader.vue";
 import { hasRight } from "../lib/account.ts";
 import { client } from "../lib/client.ts";
@@ -157,10 +152,10 @@ const styles = {
 			<Avatar :name="props.node.slug" shape="square" size="xl" />
 		</template>
 		<template #eyebrow>
-			<div :class="styles.eyebrow">
+			<span :class="styles.eyebrow">
 				<Icon name="org" :size="14" /> Group
 				<Badge v-if="props.node.hosted_in" tone="neutral">pool {{ props.node.hosted_in }}</Badge>
-			</div>
+			</span>
 		</template>
 		<template v-if="hasRight('admin') && !props.settings" #actions>
 			<Button icon="org" :aria-expanded="creating === 'group'" @click="toggle('group')">New group</Button>

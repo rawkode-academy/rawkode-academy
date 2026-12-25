@@ -6,8 +6,7 @@ import { joinPath, orgParam, projectLocation, scopeOf } from "../../lib/paths.ts
 import { projectTitle } from "../../lib/projects.ts";
 import { projectKey, splitRepo, treeNav } from "../../lib/tree-nav.ts";
 import type { ProjectInfo } from "../../lib/types.ts";
-import Avatar from "../ds/Avatar.vue";
-import Icon from "../ui/Icon.vue";
+import { Avatar, Icon } from "../ds/index.ts";
 import TreeTabRows from "./TreeTabRows.vue";
 import { indent, treeStyles as styles } from "./styles.ts";
 

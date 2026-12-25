@@ -13,7 +13,7 @@ import { client } from "../lib/client.ts";
 import { isAccountId } from "../lib/account-id.ts";
 import { isDid } from "../lib/did.ts";
 import { isPerson } from "../lib/people.ts";
-import Icon from "./ui/Icon.vue";
+import { Icon } from "./ds/index.ts";
 import PersonDisplay from "./PersonDisplay.vue";
 
 const props = defineProps<{

@@ -18,7 +18,7 @@ import { toneBadge, toneText, UiCell } from "../ext/nodes.ts";
 import PersonAvatar from "../ext/PersonAvatar.vue";
 import PropertyChips from "../ext/PropertyChips.vue";
 import { propertyTitle } from "../../lib/properties.ts";
-import Icon from "../ui/Icon.vue";
+import { Icon } from "../ds/index.ts";
 
 const props = defineProps<{
 	card: BoardCard;

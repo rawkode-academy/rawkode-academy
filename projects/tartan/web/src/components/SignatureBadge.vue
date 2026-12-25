@@ -6,7 +6,7 @@ import { badge } from "styled-system/recipes";
 import { personLabel, requestPeople } from "../lib/people.ts";
 import { signatureLabel } from "../lib/signatures.ts";
 import type { CommitSignature } from "../lib/types.ts";
-import Icon from "./ui/Icon.vue";
+import { Icon } from "./ds/index.ts";
 
 const props = defineProps<{ result: CommitSignature }>();
 

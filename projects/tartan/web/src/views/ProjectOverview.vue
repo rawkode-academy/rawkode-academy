@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import WorkSide from "../components/WorkSide.vue";
 /**
  * A project's overview (`/<repo>/-/p/<name>`): where it lives, what is installed on it, what
  * its installations contribute to the overview, and its README and recent changes from its
@@ -8,10 +9,9 @@ import { projectLabel } from "../lib/projects.ts";
 import { computed } from "vue";
 import { css } from "styled-system/css";
 import { card } from "styled-system/recipes";
-import { Badge } from "../components/ds/index.ts";
+import { Badge, Icon } from "../components/ds/index.ts";
 import ExtSlot from "../components/ext/ExtSlot.vue";
 import RepoCodeSummary from "../components/code/RepoCodeSummary.vue";
-import Icon from "../components/ui/Icon.vue";
 import { extensionsOf } from "../lib/contributions.ts";
 import { useRepo } from "../lib/repo-context.ts";
 
@@ -37,13 +37,16 @@ const styles = {
 			</div>
 			<div :class="styles.facts">
 				<span>In <code :class="styles.root">{{ info.root || "/" }}</code></span>
-				<span aria-hidden="true">·</span>
+			</div>
+		</section>
+		<WorkSide title="Extensions">
+			<div :class="styles.facts">
 				<span v-if="info.installations.length === 0">No extensions installed</span>
 				<Badge v-for="installation in info.installations" v-else :key="installation.extension_id" tone="neutral">
 					{{ nameOf(installation.extension_id) }} {{ installation.version }}
 				</Badge>
 			</div>
-		</section>
+		</WorkSide>
 		<ExtSlot :org="org" :repo="scope" slot="repo.overview.widget" />
 		<RepoCodeSummary :org="org" :repo="repo" :root="info.root" />
 	</div>

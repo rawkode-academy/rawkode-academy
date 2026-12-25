@@ -1,0 +1,502 @@
+{
+	"root": [
+		{
+			"name": ".agents",
+			"kind": "folder",
+			"change": "Import a local recording without YouTube",
+			"when": "9 days ago",
+			"minor": true
+		},
+		{
+			"name": ".buildkite",
+			"kind": "folder",
+			"change": "Sync ci",
+			"when": "12 months ago",
+			"minor": true
+		},
+		{
+			"name": ".claude",
+			"kind": "folder",
+			"change": "Audit and update technology profiles with swamp",
+			"when": "6 weeks ago",
+			"minor": true
+		},
+		{
+			"name": ".factory",
+			"kind": "folder",
+			"change": "Factory droid skill for front-end-design",
+			"when": "last year",
+			"minor": true
+		},
+		{
+			"name": ".github",
+			"kind": "folder",
+			"change": "Accept the port in the old address's redirect",
+			"when": "yesterday",
+			"minor": true
+		},
+		{
+			"name": ".impeccable",
+			"kind": "folder",
+			"change": "Rework partnerships sales page for conversion",
+			"when": "6 months ago",
+			"minor": true
+		},
+		{
+			"name": "assets",
+			"kind": "folder",
+			"change": "Give the repository its Tartan icon",
+			"when": "today"
+		},
+		{
+			"name": "cdrs",
+			"kind": "folder",
+			"change": "Serve the Waddle web client at rawkode.chat",
+			"when": "3 weeks ago"
+		},
+		{
+			"name": "content",
+			"kind": "folder",
+			"change": "Launch Klustered x KodeKloud Season 1",
+			"when": "2 weeks ago"
+		},
+		{
+			"name": "courses",
+			"kind": "folder",
+			"change": "First part of BGP course",
+			"when": "in 2022"
+		},
+		{
+			"name": "cue.mod",
+			"kind": "folder",
+			"change": "Pin the cuenv CUE module back to v0.92.0 so Tartan can resolve it",
+			"when": "6 days ago",
+			"minor": true
+		},
+		{
+			"name": "docs",
+			"kind": "folder",
+			"change": "Deliver every push to the forge, and add Decisions at the monorepo root",
+			"when": "8 days ago"
+		},
+		{
+			"name": "extensions",
+			"kind": "folder",
+			"change": "Dispatch transcodes to Cloudflare",
+			"when": "2 weeks ago"
+		},
+		{
+			"name": "flakes",
+			"kind": "folder",
+			"change": "Replace devenv with composed Nix flakes",
+			"when": "4 weeks ago",
+			"minor": true
+		},
+		{
+			"name": "infrastructure",
+			"kind": "folder",
+			"change": "Point code.rawkode.academy at rawkode.cloud, where it redirects",
+			"when": "yesterday"
+		},
+		{
+			"name": "models",
+			"kind": "folder",
+			"change": "Author articles in git and generate them statically",
+			"when": "6 weeks ago"
+		},
+		{
+			"name": "packages",
+			"kind": "folder",
+			"change": "Sentry SDK error and log collector into Basin",
+			"when": "9 days ago"
+		},
+		{
+			"name": "presentations",
+			"kind": "folder",
+			"change": "Take the security updates for the presentations, collab and Dern",
+			"when": "2 days ago"
+		},
+		{
+			"name": "projects",
+			"kind": "folder",
+			"change": "Offer cuenv 0.94.0",
+			"when": "today"
+		},
+		{
+			"name": "vaults",
+			"kind": "folder",
+			"change": "Audit and update technology profiles with swamp",
+			"when": "6 weeks ago",
+			"minor": true
+		},
+		{
+			"name": "wallpapers",
+			"kind": "folder",
+			"change": "Add dark with rawkode logo",
+			"when": "in 2024",
+			"minor": true
+		},
+		{
+			"name": "workflows",
+			"kind": "folder",
+			"change": "Author articles in git and generate them statically",
+			"when": "6 weeks ago"
+		},
+		{
+			"name": ".editorconfig",
+			"kind": "file",
+			"change": "Add code formatting section to CLAUDE.md",
+			"when": "last year",
+			"minor": true
+		},
+		{
+			"name": ".gitignore",
+			"kind": "file",
+			"change": "Move to Scaleway Elastic Metal",
+			"when": "3 days ago",
+			"minor": true
+		},
+		{
+			"name": ".pr_agent.toml",
+			"kind": "file",
+			"change": "Preparing for klustered '26",
+			"when": "last year",
+			"minor": true
+		},
+		{
+			"name": ".swamp.yaml",
+			"kind": "file",
+			"change": "Audit and update technology profiles with swamp",
+			"when": "6 weeks ago",
+			"minor": true
+		},
+		{
+			"name": "AGENTS.md",
+			"kind": "file",
+			"change": "Replace CDKTF with cuenv infrastructure",
+			"when": "2 months ago",
+			"minor": true
+		},
+		{
+			"name": "bun.lock",
+			"kind": "file",
+			"change": "Accept OpenTelemetry metrics and traces",
+			"when": "2 days ago",
+			"minor": true
+		},
+		{
+			"name": "CLAUDE.md",
+			"kind": "file",
+			"change": "Replace devenv with layered Nix flakes (#1718)",
+			"when": "4 weeks ago",
+			"minor": true
+		},
+		{
+			"name": "CODE_OF_CONDUCT.md",
+			"kind": "file",
+			"change": "Add code of conduct",
+			"when": "in 2024",
+			"minor": true
+		},
+		{
+			"name": "CODEOWNERS",
+			"kind": "file",
+			"change": "Keep credentials out of pull requests",
+			"when": "6 weeks ago",
+			"minor": true
+		},
+		{
+			"name": "CONTRIBUTING.md",
+			"kind": "file",
+			"change": "Serve the Waddle web client at rawkode.chat",
+			"when": "3 weeks ago"
+		},
+		{
+			"name": "cuenv.lock",
+			"kind": "file",
+			"change": "Move to Scaleway Elastic Metal",
+			"when": "3 days ago",
+			"minor": true
+		},
+		{
+			"name": "deno.lock",
+			"kind": "file",
+			"change": "Add Grafana dual-write and restore Faro SDK",
+			"when": "last year",
+			"minor": true
+		},
+		{
+			"name": "env.cue",
+			"kind": "file",
+			"change": "Run the cluster with cuenv infrastructure",
+			"when": "5 days ago"
+		},
+		{
+			"name": "flake.lock",
+			"kind": "file",
+			"change": "Generate cloudflare.config.ts and deploy with cf",
+			"when": "8 days ago",
+			"minor": true
+		},
+		{
+			"name": "flake.nix",
+			"kind": "file",
+			"change": "Generate cloudflare.config.ts and deploy with cf",
+			"when": "8 days ago"
+		},
+		{
+			"name": "GAME.md",
+			"kind": "file",
+			"change": "Add Secret of Kubernetes Island game",
+			"when": "last year",
+			"minor": true
+		},
+		{
+			"name": "knip.json",
+			"kind": "file",
+			"change": "Add MCP resources article and one example server",
+			"when": "2 weeks ago",
+			"minor": true
+		},
+		{
+			"name": "LICENSE",
+			"kind": "file",
+			"change": "Add MIT License",
+			"when": "in 2024"
+		},
+		{
+			"name": "package.json",
+			"kind": "file",
+			"change": "Flutter Android RSS & podcast app with Android Auto and ATProto spaces",
+			"when": "2 weeks ago",
+			"minor": true
+		},
+		{
+			"name": "README.adoc",
+			"kind": "file",
+			"change": "Remove dagger modules and the tfstate stack",
+			"when": "2 months ago",
+			"minor": true
+		},
+		{
+			"name": "README.md",
+			"kind": "file",
+			"change": "Remove dagger modules and the tfstate stack",
+			"when": "2 months ago"
+		},
+		{
+			"name": "SECURITY.md",
+			"kind": "file",
+			"change": "Prepare reliable live production",
+			"when": "7 weeks ago",
+			"minor": true
+		},
+		{
+			"name": "tartan.cue",
+			"kind": "file",
+			"change": "Give the repository its Tartan icon",
+			"when": "today"
+		},
+		{
+			"name": "test-file.txt",
+			"kind": "file",
+			"change": "Course UI improvements",
+			"when": "last year",
+			"minor": true
+		}
+	],
+	"tartan": [
+		{
+			"name": "assets",
+			"kind": "folder",
+			"change": "Read configured images from files in the repository",
+			"when": "7 days ago"
+		},
+		{
+			"name": "container",
+			"kind": "folder",
+			"change": "Keep clones whole when branches share deltas",
+			"when": "2 days ago"
+		},
+		{
+			"name": "crates",
+			"kind": "folder",
+			"change": "Delete old build output before the CI ledger is full",
+			"when": "yesterday"
+		},
+		{
+			"name": "cue",
+			"kind": "folder",
+			"change": "Add scoped agents, reviews, delivery and GitHub refresh",
+			"when": "10 days ago"
+		},
+		{
+			"name": "deploy",
+			"kind": "folder",
+			"change": "Copy the engine from Fly.io for rawkode.cloud",
+			"when": "yesterday"
+		},
+		{
+			"name": "dev",
+			"kind": "folder",
+			"change": "CI through cuenv, a container image, and deployment to code.rawkode.academy",
+			"when": "2 weeks ago",
+			"minor": true
+		},
+		{
+			"name": "docs",
+			"kind": "folder",
+			"change": "Offer cuenv 0.94.0",
+			"when": "today"
+		},
+		{
+			"name": "extensions",
+			"kind": "folder",
+			"change": "Show the builds page again",
+			"when": "yesterday"
+		},
+		{
+			"name": "gitops",
+			"kind": "folder",
+			"change": "Offer cuenv 0.94.0",
+			"when": "today"
+		},
+		{
+			"name": "lexicons",
+			"kind": "folder",
+			"change": "Import Tartan with its history",
+			"when": "2 weeks ago"
+		},
+		{
+			"name": "openspec",
+			"kind": "folder",
+			"change": "Rename and move groups and repositories",
+			"when": "yesterday"
+		},
+		{
+			"name": "scripts",
+			"kind": "folder",
+			"change": "Rename and move groups and repositories",
+			"when": "yesterday"
+		},
+		{
+			"name": "sdk",
+			"kind": "folder",
+			"change": "Start pipelines on a schedule or by hand",
+			"when": "yesterday"
+		},
+		{
+			"name": "web",
+			"kind": "folder",
+			"change": "Rename and move groups and repositories",
+			"when": "yesterday"
+		},
+		{
+			"name": "wit",
+			"kind": "folder",
+			"change": "Start pipelines on a schedule or by hand",
+			"when": "yesterday"
+		},
+		{
+			"name": ".dockerignore",
+			"kind": "file",
+			"change": "CI through cuenv, a container image, and deployment to code.rawkode.academy",
+			"when": "2 weeks ago",
+			"minor": true
+		},
+		{
+			"name": ".envrc",
+			"kind": "file",
+			"change": "Import Tartan with its history",
+			"when": "2 weeks ago",
+			"minor": true
+		},
+		{
+			"name": ".gitattributes",
+			"kind": "file",
+			"change": "Import Tartan with its history",
+			"when": "2 weeks ago",
+			"minor": true
+		},
+		{
+			"name": ".gitignore",
+			"kind": "file",
+			"change": "CI through cuenv, a container image, and deployment to code.rawkode.academy",
+			"when": "2 weeks ago",
+			"minor": true
+		},
+		{
+			"name": "Cargo.lock",
+			"kind": "file",
+			"change": "Set who may do what in tartan.cue",
+			"when": "yesterday",
+			"minor": true
+		},
+		{
+			"name": "Cargo.toml",
+			"kind": "file",
+			"change": "Send the forge's telemetry to Basin",
+			"when": "yesterday"
+		},
+		{
+			"name": "Dockerfile",
+			"kind": "file",
+			"change": "Move MCP server into Rust, harden web client/sandbox/types, and decouple move routes",
+			"when": "6 days ago"
+		},
+		{
+			"name": "env.cue",
+			"kind": "file",
+			"change": "Start runs in an environment only when it lets them",
+			"when": "yesterday"
+		},
+		{
+			"name": "flake.lock",
+			"kind": "file",
+			"change": "Import Tartan with its history",
+			"when": "2 weeks ago",
+			"minor": true
+		},
+		{
+			"name": "flake.nix",
+			"kind": "file",
+			"change": "CI through cuenv, a container image, and deployment to code.rawkode.academy",
+			"when": "2 weeks ago",
+			"minor": true
+		},
+		{
+			"name": "LICENSE",
+			"kind": "file",
+			"change": "Import Tartan with its history",
+			"when": "2 weeks ago",
+			"minor": true
+		},
+		{
+			"name": "README.md",
+			"kind": "file",
+			"change": "Add the Mirrors extension",
+			"when": "yesterday"
+		},
+		{
+			"name": "rust-toolchain.toml",
+			"kind": "file",
+			"change": "Evaluate CUE v0.18 modules; propose first-class monorepo projects",
+			"when": "13 days ago",
+			"minor": true
+		},
+		{
+			"name": "rustfmt.toml",
+			"kind": "file",
+			"change": "Import Tartan with its history",
+			"when": "2 weeks ago",
+			"minor": true
+		},
+		{
+			"name": "tartan.cue",
+			"kind": "file",
+			"change": "Take the extension versions with their own permissions",
+			"when": "yesterday",
+			"minor": true
+		}
+	]
+}

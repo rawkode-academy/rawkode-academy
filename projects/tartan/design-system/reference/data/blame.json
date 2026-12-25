@@ -1,0 +1,255 @@
+{
+	"lines": [
+		{
+			"number": 69,
+			"text": "",
+			"change": "fcdb336"
+		},
+		{
+			"number": 70,
+			"text": "projects: extensions: \"issues.tartan.rawkode.academy\": issues",
+			"change": "fcdb336"
+		},
+		{
+			"number": 71,
+			"text": "",
+			"change": "eff3703"
+		},
+		{
+			"number": 72,
+			"text": "// Reviews follow branch tips. Delivery follows the Issues and Reviews installed here.",
+			"change": "eff3703"
+		},
+		{
+			"number": 73,
+			"text": "extensions: \"reviews.tartan.rawkode.academy\": {",
+			"change": "eff3703"
+		},
+		{
+			"number": 74,
+			"text": "  version: \"0.1.0\"",
+			"change": "eff3703"
+		},
+		{
+			"number": 75,
+			"text": "  settings: {}",
+			"change": "eff3703"
+		},
+		{
+			"number": 76,
+			"text": "}",
+			"change": "eff3703"
+		},
+		{
+			"number": 77,
+			"text": "extensions: \"delivery.tartan.rawkode.academy\": {",
+			"change": "eff3703"
+		},
+		{
+			"number": 78,
+			"text": "  version: \"0.1.0\"",
+			"change": "eff3703"
+		},
+		{
+			"number": 79,
+			"text": "  settings: {}",
+			"change": "eff3703"
+		},
+		{
+			"number": 80,
+			"text": "}",
+			"change": "eff3703"
+		},
+		{
+			"number": 81,
+			"text": "",
+			"change": "1376b91"
+		},
+		{
+			"number": 82,
+			"text": "// Pull requests land branches on main, and nothing else moves it: a push is refused. People who",
+			"change": "15f4106"
+		},
+		{
+			"number": 83,
+			"text": "// administer the forge may still push, so that a mistake here can be fixed. Fast-forward is for",
+			"change": "15f4106"
+		},
+		{
+			"number": 84,
+			"text": "// catching up with commits that were merged on GitHub.",
+			"change": "15f4106"
+		},
+		{
+			"number": 85,
+			"text": "extensions: \"pulls.tartan.rawkode.academy\": {",
+			"change": "15f4106"
+		},
+		{
+			"number": 86,
+			"text": "  version: \"0.5.2\"",
+			"change": "96892f4"
+		},
+		{
+			"number": 87,
+			"text": "  settings: {",
+			"change": "15f4106"
+		},
+		{
+			"number": 88,
+			"text": "    protected: [\"main\"]",
+			"change": "15f4106"
+		},
+		{
+			"number": 89,
+			"text": "    strategies: [\"rebase\", \"squash\", \"fast_forward\"]",
+			"change": "15f4106"
+		},
+		{
+			"number": 90,
+			"text": "    // Images are built only on main, so a branch has no image check to wait for.",
+			"change": "cf6d575"
+		},
+		{
+			"number": 91,
+			"text": "    checks: [{project: \"tartan\", pipeline: \"test\"}]",
+			"change": "cf6d575"
+		},
+		{
+			"number": 92,
+			"text": "  }",
+			"change": "15f4106"
+		},
+		{
+			"number": 93,
+			"text": "}",
+			"change": "15f4106"
+		},
+		{
+			"number": 94,
+			"text": "",
+			"change": "15f4106"
+		},
+		{
+			"number": 95,
+			"text": "// Monorepo-wide architecture decision records, in MADR format.",
+			"change": "1376b91"
+		},
+		{
+			"number": 96,
+			"text": "extensions: \"adr.tartan.rawkode.academy\": {",
+			"change": "1376b91"
+		},
+		{
+			"number": 97,
+			"text": "  version: \"0.1.0\"",
+			"change": "1376b91"
+		},
+		{
+			"number": 98,
+			"text": "  settings: path: \"docs/decisions\"",
+			"change": "1376b91"
+		},
+		{
+			"number": 99,
+			"text": "}",
+			"change": "1376b91"
+		},
+		{
+			"number": 100,
+			"text": "",
+			"change": "c8f0da4"
+		},
+		{
+			"number": 101,
+			"text": "// Cuenv Build shows every CI run of this repository's Tartan pipelines: queued, running,",
+			"change": "c8f0da4"
+		},
+		{
+			"number": 102,
+			"text": "// failed and passed, with each attempt and why it failed, and live, the task graph cuenv runs",
+			"change": "e647134"
+		},
+		{
+			"number": 103,
+			"text": "// with each task's state, cache result, time and output. Installed on every cuenv project",
+			"change": "e647134"
+		},
+		{
+			"number": 104,
+			"text": "// too, so each project has Builds of its own; the repository's tab shows them all.",
+			"change": "abe6188"
+		},
+		{
+			"number": 105,
+			"text": "let build = extensions.\"cuenv-build.tartan.rawkode.academy\"",
+			"change": "abe6188"
+		},
+		{
+			"number": 106,
+			"text": "",
+			"change": "abe6188"
+		},
+		{
+			"number": 107,
+			"text": "extensions: \"cuenv-build.tartan.rawkode.academy\": {",
+			"change": "c8f0da4"
+		}
+	],
+	"changes": [
+		{
+			"id": "cf6d575",
+			"date": "23 Dec",
+			"title": "Require Tartan's tests on main",
+			"lines": 2
+		},
+		{
+			"id": "96892f4",
+			"date": "23 Dec",
+			"title": "Take the extension versions with their own permissions",
+			"lines": 1
+		},
+		{
+			"id": "15f4106",
+			"date": "22 Dec",
+			"title": "Install Pull requests on the monorepo and protect main",
+			"lines": 10
+		},
+		{
+			"id": "e647134",
+			"date": "19 Dec",
+			"title": "Stream cuenv CI events into Cuenv Build",
+			"lines": 2
+		},
+		{
+			"id": "c8f0da4",
+			"date": "18 Dec",
+			"title": "Cuenv Build extension shows every CI run",
+			"lines": 3
+		},
+		{
+			"id": "abe6188",
+			"date": "18 Dec",
+			"title": "Cuenv Build on every cuenv project of the monorepo",
+			"lines": 3
+		},
+		{
+			"id": "1376b91",
+			"date": "16 Dec",
+			"title": "Deliver every push to the forge, and add Decisions at the monorepo root",
+			"lines": 6
+		},
+		{
+			"id": "eff3703",
+			"date": "14 Dec",
+			"title": "Add scoped agents, reviews, delivery and GitHub refresh",
+			"lines": 10
+		},
+		{
+			"id": "fcdb336",
+			"date": "11 Dec",
+			"title": "List cuenv's module and give rawkode-academy's projects Issues",
+			"lines": 2
+		}
+	]
+}

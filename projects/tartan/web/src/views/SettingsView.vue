@@ -16,7 +16,7 @@ import SessionSettings from "../components/settings/SessionSettings.vue";
 import SettingsSection from "../components/settings/SettingsSection.vue";
 import SigningSettings from "../components/settings/SigningSettings.vue";
 import TokenSettings from "../components/settings/TokenSettings.vue";
-import Icon, { type IconName } from "../components/ui/Icon.vue";
+import { Icon, type IconName } from "../components/ds/index.ts";
 import PageHeader from "../components/ui/PageHeader.vue";
 import {
 	cueRegistry,

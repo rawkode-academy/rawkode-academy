@@ -312,7 +312,8 @@ describe("interaction", () => {
 		await w.findAll("button").at(0)!.trigger("click");
 		expect(ctx.rerender).toHaveBeenCalledWith({ state: "open" });
 		const t = renderDoc(closed, ctx);
-		await t.find("button").trigger("click");
+		await t.get('input[type="checkbox"]').trigger("click");
+		await flushPromises();
 		expect(ctx.rerender).toHaveBeenLastCalledWith({ state: true });
 	});
 

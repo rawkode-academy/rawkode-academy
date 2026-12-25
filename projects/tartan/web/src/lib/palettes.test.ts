@@ -3,7 +3,7 @@ import { luminance, paletteCss, paletteOf, PALETTES, tokensFor } from "./palette
 
 describe("palettes", () => {
 	it("defaults to Rosé Pine for an unknown id", () => {
-		expect(paletteOf("nope").id).toBe("rose-pine");
+		expect(paletteOf("nope").id).toBe("sett");
 	});
 	it("sets every semantic token and label hue in both modes", () => {
 		for (const p of PALETTES) {

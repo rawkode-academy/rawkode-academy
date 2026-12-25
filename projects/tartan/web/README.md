@@ -1,12 +1,31 @@
 # Tartan web
 
-The forge's web interface: an Astro + Vue single-page app styled with Panda CSS.
-`npm run dev` serves it against a gateway; `npm test`, `npm run check` and `npm run build`
-verify it.
+The forge uses Astro and Vue with the [Tartan design system](../design-system/README.md).
+Build the package before installing the app. Run these commands from `web/`.
+
+```sh
+npm --prefix ../design-system ci
+npm --prefix ../design-system run build
+npm ci
+./scripts/sandbox-extensions.sh
+npm run dev
+```
+
+The local package is copied so that Vue has a single instance. After changing the
+package, rebuild it and run `npm ci` here again. Run `npm run check`, `npm test` and
+`npm run build` before sending a change. In `../design-system` run `npm run check`,
+`npm test`, `npm run test:browser` for the reference screens and `npm run test:web`
+for real app routes using sandbox data. Set `TARTAN_CHROMIUM` to the Chromium binary
+or install one with `npx playwright install chromium`.
+
+`App.vue` renders the path and both sides of a `Page`. Route components use
+`WorkSide` to move controls and panels into the work area. Standalone views render
+both portions together. Opening the repository browser from the path or command
+palette loads the tree on demand. A phone switches sides without remounting forms.
 
 ## Theming contract: Sett tokens as CSS custom properties
 
-The interface's design system, Sett, is defined in `panda.config.ts`. Every semantic token is
+The package defines the Sett theme in `../design-system/src/theme`. Every semantic token is
 published on `:root` as a CSS custom property, switched for dark mode by
 `[data-theme=dark]` on `<html>`. Extension-rendered UI should use these names, not raw
 colours; they are stable, and a rename comes with a migration.

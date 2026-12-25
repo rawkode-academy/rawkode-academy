@@ -11,7 +11,7 @@ import { isTone, type NodeOf, type PersonRef } from "../../lib/tartan-ui.ts";
 import { absoluteTime, relativeTime } from "../../lib/time.ts";
 import { Avatar } from "../ds";
 import PersonDisplay from "../PersonDisplay.vue";
-import Icon from "../ui/Icon.vue";
+import { Icon } from "../ds/index.ts";
 import { UiNodeView } from "./nodes.ts";
 
 const props = defineProps<{ node: NodeOf<"timeline"> }>();

@@ -26,9 +26,8 @@ import { useResource } from "../../lib/resource.ts";
 import type { NodeOf, Tone } from "../../lib/tartan-ui.ts";
 import { useUiContext } from "../../lib/ui-context.ts";
 import MarkdownView from "../issues/MarkdownView.vue";
-import Icon from "../ui/Icon.vue";
+import { Icon, Skeleton } from "../ds/index.ts";
 import ProblemAlert from "../ui/ProblemAlert.vue";
-import Skeleton from "../ui/Skeleton.vue";
 import { toneBadge } from "./nodes.ts";
 
 const props = defineProps<{ node: NodeOf<"decisionLog"> }>();

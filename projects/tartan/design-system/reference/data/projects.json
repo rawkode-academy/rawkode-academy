@@ -1,0 +1,382 @@
+[
+	{
+		"value": "dern",
+		"label": "Dern",
+		"meta": "Applications"
+	},
+	{
+		"value": "infrastructure-bootstrap",
+		"label": "Bootstrap",
+		"meta": "Infrastructure"
+	},
+	{
+		"value": "infrastructure-dns",
+		"label": "DNS",
+		"meta": "Infrastructure"
+	},
+	{
+		"value": "infrastructure-platform-databases",
+		"label": "Platform Databases",
+		"meta": "Infrastructure"
+	},
+	{
+		"value": "infrastructure-review-drafts",
+		"label": "Review Drafts",
+		"meta": "Infrastructure"
+	},
+	{
+		"value": "infrastructure-tartan",
+		"label": "Tartan",
+		"meta": "Infrastructure"
+	},
+	{
+		"value": "infrastructure-website-turnstile",
+		"label": "Website Turnstile",
+		"meta": "Infrastructure"
+	},
+	{
+		"value": "klustered-dev",
+		"label": "Klustered",
+		"meta": "Sites"
+	},
+	{
+		"value": "presentation-lets-meet-cdktf-python",
+		"label": "Let’s Meet CDKTF with Python",
+		"meta": "Presentations"
+	},
+	{
+		"value": "rawkode-academy-api",
+		"label": "API",
+		"meta": "Rawkode Academy"
+	},
+	{
+		"value": "rawkode-academy-collab",
+		"label": "Collaboration",
+		"meta": "Rawkode Academy"
+	},
+	{
+		"value": "rawkode-academy-content",
+		"label": "Content",
+		"meta": "Rawkode Academy"
+	},
+	{
+		"value": "rawkode-academy-design-system",
+		"label": "Design System",
+		"meta": "Packages"
+	},
+	{
+		"value": "rawkode-academy-game-sok-achievements",
+		"label": "Achievements",
+		"meta": "Secrets of Kubernetes"
+	},
+	{
+		"value": "rawkode-academy-game-sok-leaderboard",
+		"label": "Leaderboard",
+		"meta": "Secrets of Kubernetes"
+	},
+	{
+		"value": "rawkode-academy-game-sok-player-learned-phrases",
+		"label": "Player Learned Phrases",
+		"meta": "Secrets of Kubernetes"
+	},
+	{
+		"value": "rawkode-academy-game-sok-player-stats",
+		"label": "Player Stats",
+		"meta": "Secrets of Kubernetes"
+	},
+	{
+		"value": "rawkode-academy-game-sok-share-cards",
+		"label": "Share Cards",
+		"meta": "Secrets of Kubernetes"
+	},
+	{
+		"value": "rawkode-academy-identity",
+		"label": "Identity",
+		"meta": "Rawkode Academy"
+	},
+	{
+		"value": "rawkode-academy-platform-achievements",
+		"label": "Achievements",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-adrs",
+		"label": "ADRs",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-brackets",
+		"label": "Brackets",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-casting-credits",
+		"label": "Casting Credits",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-changelog",
+		"label": "Changelog",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-chapters",
+		"label": "Chapters",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-collaboration-publisher",
+		"label": "Collaboration Publisher",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-collaboration-reviews",
+		"label": "Collaboration Reviews",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-courses",
+		"label": "Courses",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-email-preferences",
+		"label": "Email Preferences",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-email-service",
+		"label": "Email Service",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-emoji-reactions",
+		"label": "Emoji Reactions",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-episodes",
+		"label": "Episodes",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-image-service",
+		"label": "Image Service",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-leaderboard",
+		"label": "Leaderboard",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-news",
+		"label": "News",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-notifications",
+		"label": "Notifications",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-people",
+		"label": "People",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-people-biographies",
+		"label": "People Biographies",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-people-links",
+		"label": "People Links",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-show-hosts",
+		"label": "Show Hosts",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-show-seasons",
+		"label": "Show Seasons",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-shows",
+		"label": "Shows",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-studio-recording-ingest",
+		"label": "Studio Recording Ingest",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-supporters",
+		"label": "Supporters",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-technologies",
+		"label": "Technologies",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-testimonials",
+		"label": "Testimonials",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-transcription-terms",
+		"label": "Transcription Terms",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-transcriptions",
+		"label": "Transcriptions",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-video-channels",
+		"label": "Video Channels",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-video-collaborations",
+		"label": "Video Collaborations",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-video-guests",
+		"label": "Video Guests",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-video-processing",
+		"label": "Video Processing",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-video-technologies",
+		"label": "Video Technologies",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-video-thumbnails",
+		"label": "Video Thumbnails",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-video-updates",
+		"label": "Video Updates",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-videos",
+		"label": "Videos",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-watch-history",
+		"label": "Watch History",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-youtube-control",
+		"label": "YouTube Control",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-platform-youtube-sync",
+		"label": "YouTube Sync",
+		"meta": "Rawkode Academy Platform"
+	},
+	{
+		"value": "rawkode-academy-studio",
+		"label": "Studio",
+		"meta": "Rawkode Academy"
+	},
+	{
+		"value": "rawkode-academy-task-random-social-post",
+		"label": "Random Social Post",
+		"meta": "Rawkode Academy Tasks"
+	},
+	{
+		"value": "rawkode-academy-task-remove-content-prefix",
+		"label": "Remove Content Prefix",
+		"meta": "Rawkode Academy Tasks"
+	},
+	{
+		"value": "rawkode-academy-task-video-importer",
+		"label": "Video Importer",
+		"meta": "Rawkode Academy Tasks"
+	},
+	{
+		"value": "rawkode-academy-website",
+		"label": "Website",
+		"meta": "Rawkode Academy"
+	},
+	{
+		"value": "rawkode-arcade",
+		"label": "Rawkode Arcade",
+		"meta": "Sites"
+	},
+	{
+		"value": "rawkode-chat",
+		"label": "Rawkode Chat",
+		"meta": "Sites"
+	},
+	{
+		"value": "rawkode-cloud",
+		"label": "Rawkode Cloud",
+		"meta": "Sites"
+	},
+	{
+		"value": "rawkode-dev",
+		"label": "Rawkode Dev",
+		"meta": "Sites"
+	},
+	{
+		"value": "rawkode-link",
+		"label": "Rawkode Link",
+		"meta": "Sites"
+	},
+	{
+		"value": "rawkode-news",
+		"label": "Rawkode News",
+		"meta": "Sites"
+	},
+	{
+		"value": "rawkode-tools-mcp",
+		"label": "MCP",
+		"meta": "Rawkode Tools"
+	},
+	{
+		"value": "rawkode-tools-observability-collector",
+		"label": "Observability Collector",
+		"meta": "Rawkode Tools"
+	},
+	{
+		"value": "rawkode-tools-star-catcher",
+		"label": "Star Catcher",
+		"meta": "Rawkode Tools"
+	},
+	{
+		"value": "rawkode-tools-telemetry-collector",
+		"label": "Telemetry Collector",
+		"meta": "Rawkode Tools"
+	},
+	{
+		"value": "sough",
+		"label": "Sough",
+		"meta": "Applications"
+	},
+	{
+		"value": "tartan",
+		"label": "Tartan",
+		"meta": "Applications"
+	}
+]

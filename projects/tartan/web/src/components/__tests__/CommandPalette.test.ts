@@ -31,7 +31,7 @@ afterEach(() => {
 
 test("Ctrl-K opens a search over groups, repositories and pages, and Enter goes there", async () => {
 	as(sampleOwner());
-	const { router, wrapper } = track(await mountAt("/-/settings", App));
+	const { router } = track(await mountAt("/-/settings", App));
 	expect(document.querySelector("[data-testid=palette-trigger]")).not.toBeNull();
 	await press({ key: "k", ctrlKey: true });
 	expect(palette.open).toBe(true);

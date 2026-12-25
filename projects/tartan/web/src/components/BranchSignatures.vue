@@ -28,7 +28,7 @@ import { personLabel, requestPeople } from "../lib/people.ts";
 import { useResource } from "../lib/resource.ts";
 import { settings } from "../lib/settings.ts";
 import type { SigningViolation } from "../lib/types.ts";
-import Icon from "./ui/Icon.vue";
+import { Icon } from "./ds/index.ts";
 import Id from "./ui/Id.vue";
 import ProblemAlert from "./ui/ProblemAlert.vue";
 import SignatureBadge from "./SignatureBadge.vue";

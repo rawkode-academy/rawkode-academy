@@ -10,8 +10,7 @@ import { css } from "styled-system/css";
 import { badge } from "styled-system/recipes";
 import { ApiError, isUnreachable } from "../../lib/api.ts";
 import { gatewayOrigin, settings } from "../../lib/settings.ts";
-import Button from "../ds/Button.vue";
-import Icon from "./Icon.vue";
+import { Button, Icon } from "../ds/index.ts";
 
 const props = defineProps<{ error: unknown; title?: string; compact?: boolean; noRetry?: boolean }>();
 const emit = defineEmits<{ retry: [] }>();

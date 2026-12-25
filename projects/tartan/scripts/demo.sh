@@ -393,7 +393,10 @@ pids+=($!)
 wait_for "the gateway" "$state/logs/tartan.log" curl -fsS "$gateway/-/health"
 
 step "Starting the web interface on $web"
-[[ -d "$root/web/node_modules" ]] || npm --prefix "$root/web" ci --silent
+# npm copies the built package into web. Refresh it when starting a demo.
+npm --prefix "$root/design-system" ci --silent
+npm --prefix "$root/design-system" run --silent build
+npm --prefix "$root/web" ci --silent
 (cd "$root/web" && ./node_modules/.bin/panda codegen >/dev/null)
 # --ignore-lock keeps the dev server in the foreground of this script, so stopping the script
 # stops it, whatever environment it runs in.

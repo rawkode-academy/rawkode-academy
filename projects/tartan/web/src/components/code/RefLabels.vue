@@ -4,7 +4,7 @@ import { RouterLink } from "vue-router";
 import { css, cx } from "styled-system/css";
 import { chip } from "styled-system/recipes";
 import type { RefLabel } from "../../lib/code.ts";
-import Icon from "../ui/Icon.vue";
+import { Icon } from "../ds/index.ts";
 import { repoParams } from "../../lib/paths.ts";
 
 defineProps<{ labels: readonly RefLabel[]; org: string; repo: string }>();

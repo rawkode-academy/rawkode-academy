@@ -18,9 +18,8 @@ import { headingText, mapLimit, sectionHeadings, taskProgress } from "../../lib/
 import type { MarkdownCollection, NodeOf } from "../../lib/tartan-ui.ts";
 import { useUiContext } from "../../lib/ui-context.ts";
 import MarkdownView from "../issues/MarkdownView.vue";
-import Icon from "../ui/Icon.vue";
+import { Icon, Skeleton } from "../ds/index.ts";
 import ProblemAlert from "../ui/ProblemAlert.vue";
-import Skeleton from "../ui/Skeleton.vue";
 
 const props = defineProps<{ node: NodeOf<"markdownLibrary"> }>();
 const ui = useUiContext();

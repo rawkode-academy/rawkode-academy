@@ -6,7 +6,7 @@
  */
 
 import { reactive } from "vue";
-import type { IconName } from "../components/ui/Icon.vue";
+import type { IconName } from "@tartan/design-system";
 
 export type PaletteMode = "search" | "commands";
 

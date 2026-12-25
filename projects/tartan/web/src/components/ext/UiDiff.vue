@@ -16,7 +16,7 @@ import { useResource } from "../../lib/resource.ts";
 import { isTone, type NodeOf } from "../../lib/tartan-ui.ts";
 import { useUiContext } from "../../lib/ui-context.ts";
 import CodeDiff from "../code/CodeDiff.vue";
-import Icon from "../ui/Icon.vue";
+import { Icon } from "../ds/index.ts";
 import Id from "../ui/Id.vue";
 import { toneBadge } from "./nodes.ts";
 

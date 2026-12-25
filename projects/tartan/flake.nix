@@ -55,6 +55,9 @@
             protobuf
             # The CNCF distribution `registry` binary (REGISTRY_BIN).
             distribution
+          ] ++ lib.optionals stdenv.isLinux [
+            # The reference screens and the app run in the same local browser in CI.
+            chromium
           ];
 
           shellHook = ''

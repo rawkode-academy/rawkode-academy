@@ -4,7 +4,7 @@ import { nextTick, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { css, cx } from "styled-system/css";
 import ProblemAlert from "../ui/ProblemAlert.vue";
-import Skeleton from "../ui/Skeleton.vue";
+import { Skeleton } from "../ds/index.ts";
 import { prose } from "../ui/prose.ts";
 import { isNotFound } from "../../lib/api.ts";
 import { renderAsciidoc } from "../../lib/asciidoc.ts";

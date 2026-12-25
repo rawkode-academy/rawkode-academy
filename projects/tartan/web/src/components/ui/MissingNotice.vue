@@ -4,8 +4,7 @@
  * gateway answers both with 404, so the words cover both. Not an error to retry.
  */
 import type { RouteLocationRaw } from "vue-router";
-import Button from "../ds/Button.vue";
-import EmptyState from "./EmptyState.vue";
+import { Button, EmptyState } from "../ds/index.ts";
 
 const props = defineProps<{ what: string; back: RouteLocationRaw; backLabel: string }>();
 </script>

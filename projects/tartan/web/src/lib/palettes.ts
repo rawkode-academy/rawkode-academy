@@ -37,7 +37,7 @@ export interface Palette {
 	dark: Colours;
 }
 
-export const DEFAULT_PALETTE: PaletteId = "rose-pine";
+export const DEFAULT_PALETTE: PaletteId = "sett";
 
 export const PALETTES: Palette[] = [
 	{

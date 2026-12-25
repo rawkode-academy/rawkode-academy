@@ -10,7 +10,7 @@ import { card } from "styled-system/recipes";
 import { registry } from "../../lib/client.ts";
 import { inSlot, type ViewContext } from "../../lib/contributions.ts";
 import { iconFor } from "../../lib/icons.ts";
-import Icon from "../ui/Icon.vue";
+import { Icon } from "../ds/index.ts";
 import ExtView from "./ExtView.vue";
 
 const props = defineProps<{ org: string; repo: string; slot: string; view?: ViewContext }>();

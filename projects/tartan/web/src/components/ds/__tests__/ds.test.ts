@@ -1,13 +1,13 @@
 import { mount } from "@vue/test-utils";
 import { describe, expect, it } from "vitest";
 import { defineComponent, h, nextTick, ref, type Component } from "vue";
-import Avatar from "../Avatar.vue";
-import Field from "../Field.vue";
-import InlineEditSfc from "../InlineEdit.vue";
+import { Avatar } from "../index.ts";
+import { Field } from "../index.ts";
+import { InlineEdit as InlineEditSfc } from "../index.ts";
 
 /** astro check reads .vue types without defineModel's props, so tests mount it untyped. */
 const InlineEdit = InlineEditSfc as Component;
-import Input from "../Input.vue";
+import { Input } from "../index.ts";
 
 describe("Field", () => {
 	it("labels its control and describes it by the error once there is one", async () => {

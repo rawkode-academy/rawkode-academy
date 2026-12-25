@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Flipper">
+	<title>Flipper</title>
+	<defs>
+		<clipPath id="tile"><rect width="64" height="64" rx="14"/></clipPath>
+	</defs>
+	<g clip-path="url(#tile)">
+		<rect width="64" height="64" fill="#334C74"/>
+		<g fill="#6E93CF">
+			<rect x="4" width="12" height="64" opacity="0.45"/>
+			<rect x="48" width="12" height="64" opacity="0.45"/>
+			<rect y="4" width="64" height="12" opacity="0.36"/>
+			<rect y="48" width="64" height="12" opacity="0.36"/>
+		</g>
+		<g fill="#16233B" opacity="0.5">
+			<rect x="9" width="2" height="64"/>
+			<rect x="53" width="2" height="64"/>
+			<rect y="9" width="64" height="2"/>
+			<rect y="53" width="64" height="2"/>
+		</g>
+		<g fill="#FFC857" opacity="0.75">
+			<rect x="20" width="2" height="64"/>
+			<rect y="42" width="64" height="2"/>
+		</g>
+	</g>
+	<g transform="translate(-1.2 -.2) scale(1.55)"><path d="M12 16h17m0 0-4.5-4.5M29 16l-4.5 4.5M30 26H13m0 0 4.5-4.5M13 26l4.5 4.5" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></g>
+</svg>

@@ -9,8 +9,7 @@ import { badge, button } from "styled-system/recipes";
 import { describeMe, signedIn } from "../lib/account.ts";
 import { signOut } from "../lib/client.ts";
 import { notify } from "../lib/toast.ts";
-import Icon from "./ui/Icon.vue";
-import Avatar from "./ds/Avatar.vue";
+import { Icon, Avatar } from "./ds/index.ts";
 import Id from "./ui/Id.vue";
 
 const router = useRouter();

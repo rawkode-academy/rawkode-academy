@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import WorkSide from "../components/WorkSide.vue";
 /**
  * A repository's overview: its installed extensions, what they contribute here (overview
  * widgets and sidebar entries), and the files and commands that configure it. Extensions are
@@ -10,12 +11,10 @@ import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
 import { button, card, stepNumber } from "styled-system/recipes";
 import BranchSignatures, { type SignatureSources } from "../components/BranchSignatures.vue";
-import { Badge, IconButton } from "../components/ds/index.ts";
+import { Badge, IconButton, Icon, Skeleton } from "../components/ds/index.ts";
 import CodeBlock from "../components/ui/CodeBlock.vue";
-import Icon from "../components/ui/Icon.vue";
 import Id from "../components/ui/Id.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
-import Skeleton from "../components/ui/Skeleton.vue";
 import ExtSlot from "../components/ext/ExtSlot.vue";
 import RepoCodeSummary from "../components/code/RepoCodeSummary.vue";
 import { extensionsOf, inSlot, tabs } from "../lib/contributions.ts";
@@ -68,13 +67,6 @@ const signatures: SignatureSources = (() => {
 const cardStyles = card();
 const styles = {
 	notices: css({ display: "grid", gap: "3", mb: "6", _empty: { display: "none" } }),
-	grid: css({
-		display: "grid",
-		gridTemplateColumns: { base: "minmax(0, 1fr)", lg: "minmax(0, 1fr) 300px", xl: "minmax(0, 1fr) 320px" },
-		columnGap: { base: "6", xl: "10" },
-		rowGap: "8",
-		alignItems: "start",
-	}),
 	main: css({ display: "grid", gap: "6", minW: 0 }),
 	side: css({
 		display: "grid",
@@ -147,7 +139,7 @@ const styles = {
 	<div :class="styles.notices">
 		<BranchSignatures :org="org" :repo="repo" part="notices" :sources="signatures" />
 	</div>
-	<div :class="styles.grid">
+	<div>
 		<div :class="styles.main">
 			<RepoCodeSummary :org="org" :repo="repo" :refs="props.refs" @code="hasCode = $event" />
 			<section :class="cardStyles.root" aria-labelledby="setup-title">
@@ -215,45 +207,44 @@ const styles = {
 			</section>
 		</div>
 
-		<aside :class="styles.side" aria-label="About this repository">
-			<section v-if="info.data.value" :class="styles.section" aria-labelledby="details-title">
-				<div :class="styles.sectionHead"><h2 id="details-title" :class="styles.sectionTitle">About</h2></div>
-				<dl :class="styles.dl">
-					<dt>Path</dt><dd>{{ info.data.value.org_slug }}/{{ info.data.value.slug }}</dd>
-					<dt>Actor</dt><dd><Id :value="info.data.value.id" /></dd>
-					<dt>Pool</dt><dd>{{ info.data.value.hosted_in ?? "default" }}</dd>
-				</dl>
-			</section>
-
-			<BranchSignatures :org="org" :repo="repo" part="branches" :sources="signatures" />
-
-			<section :class="styles.section" aria-labelledby="ext-title">
-				<div :class="styles.sectionHead">
-					<h2 id="ext-title" :class="styles.sectionTitle">
-						Extensions
-						<span v-if="extensions.data.value?.length" :class="styles.count" data-numeric>{{ extensions.data.value.length }}</span>
-					</h2>
-					<IconButton icon="refresh" label="Refresh extensions" size="xs" @click="refreshExtensions()" />
-				</div>
-				<ProblemAlert v-if="extensions.error.value" :error="extensions.error.value" compact @retry="refreshExtensions()" />
-				<Skeleton v-else-if="!extensions.data.value" :rows="2" />
-				<p v-else-if="extensions.data.value.length === 0" :class="styles.empty">
-					None yet. Push a <code>tartan.cue</code> that installs extensions, then refresh.
-				</p>
-				<div v-else>
-					<div v-for="ext in extensions.data.value" :key="ext.installation_id" :class="styles.ext">
-						<span :class="styles.extIcon"><Icon :name="iconOf(ext.extension_id)" :size="15" /></span>
-						<div :class="styles.extText">
-							<span :class="styles.extName">{{ nameOf(ext.extension_id) }}</span>
-							<span :class="styles.extId"><Id :value="ext.extension_id" muted /></span>
-						</div>
-						<Badge tone="muted" :title="ext.digest" data-numeric>v{{ ext.version }}</Badge>
+		<WorkSide>
+			<div :class="styles.side" aria-label="About this repository">
+				<section v-if="info.data.value" :class="styles.section" aria-labelledby="details-title">
+					<div :class="styles.sectionHead"><h2 id="details-title" :class="styles.sectionTitle">About</h2></div>
+					<dl :class="styles.dl">
+						<dt>Path</dt><dd>{{ info.data.value.org_slug }}/{{ info.data.value.slug }}</dd>
+						<dt>Actor</dt><dd><Id :value="info.data.value.id" /></dd>
+						<dt>Pool</dt><dd>{{ info.data.value.hosted_in ?? "default" }}</dd>
+					</dl>
+				</section>
+				<BranchSignatures :org="org" :repo="repo" part="branches" :sources="signatures" />
+				<section :class="styles.section" aria-labelledby="ext-title">
+					<div :class="styles.sectionHead">
+						<h2 id="ext-title" :class="styles.sectionTitle">
+							Extensions
+							<span v-if="extensions.data.value?.length" :class="styles.count" data-numeric>{{ extensions.data.value.length }}</span>
+						</h2>
+						<IconButton icon="refresh" label="Refresh extensions" size="xs" @click="refreshExtensions()" />
 					</div>
-				</div>
-			</section>
-
-			<ExtSlot v-if="has('repo.overview.widget')" :org="org" :repo="repo" slot="repo.overview.widget" />
-			<ExtSlot v-if="has('repo.sidebar')" :org="org" :repo="repo" slot="repo.sidebar" />
-		</aside>
+					<ProblemAlert v-if="extensions.error.value" :error="extensions.error.value" compact @retry="refreshExtensions()" />
+					<Skeleton v-else-if="!extensions.data.value" :rows="2" />
+					<p v-else-if="extensions.data.value.length === 0" :class="styles.empty">
+						None yet. Push a <code>tartan.cue</code> that installs extensions, then refresh.
+					</p>
+					<div v-else>
+						<div v-for="ext in extensions.data.value" :key="ext.installation_id" :class="styles.ext">
+							<span :class="styles.extIcon"><Icon :name="iconOf(ext.extension_id)" :size="15" /></span>
+							<div :class="styles.extText">
+								<span :class="styles.extName">{{ nameOf(ext.extension_id) }}</span>
+								<span :class="styles.extId"><Id :value="ext.extension_id" muted /></span>
+							</div>
+							<Badge tone="muted" :title="ext.digest" data-numeric>v{{ ext.version }}</Badge>
+						</div>
+					</div>
+				</section>
+				<ExtSlot v-if="has('repo.overview.widget')" :org="org" :repo="repo" slot="repo.overview.widget" />
+				<ExtSlot v-if="has('repo.sidebar')" :org="org" :repo="repo" slot="repo.sidebar" />
+			</div>
+		</WorkSide>
 	</div>
 </template>

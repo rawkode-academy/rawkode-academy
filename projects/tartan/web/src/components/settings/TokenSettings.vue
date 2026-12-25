@@ -17,11 +17,10 @@ import { absoluteTime, relativeTime } from "../../lib/time.ts";
 import { notify } from "../../lib/toast.ts";
 import type { NewToken, TokenScope } from "../../lib/types.ts";
 import CopyButton from "../ui/CopyButton.vue";
-import Icon from "../ui/Icon.vue";
+import { Icon, Skeleton } from "../ds/index.ts";
 import { panel } from "./panel.ts";
 import SettingsSection from "./SettingsSection.vue";
 import ProblemAlert from "../ui/ProblemAlert.vue";
-import Skeleton from "../ui/Skeleton.vue";
 
 const id = useId();
 const tokens = useResource((signal) => client.tokens(signal), [() => settings.sandbox]);

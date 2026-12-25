@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Rockhopper">
+	<title>Rockhopper</title>
+	<defs>
+		<clipPath id="tile"><rect width="64" height="64" rx="14"/></clipPath>
+	</defs>
+	<g clip-path="url(#tile)">
+		<rect width="64" height="64" fill="#B23A32"/>
+		<g fill="#0D1220">
+			<rect x="4" width="12" height="64" opacity="0.45"/>
+			<rect x="48" width="12" height="64" opacity="0.45"/>
+			<rect y="4" width="64" height="12" opacity="0.36"/>
+			<rect y="48" width="64" height="12" opacity="0.36"/>
+		</g>
+		<g fill="#FFB3A6" opacity="0.35">
+			<rect x="9" width="2" height="64"/>
+			<rect x="53" width="2" height="64"/>
+			<rect y="9" width="64" height="2"/>
+			<rect y="53" width="64" height="2"/>
+		</g>
+		<g fill="#F5C84C" opacity="0.9">
+			<rect x="20" width="2" height="64"/>
+			<rect y="42" width="64" height="2"/>
+		</g>
+	</g>
+	<g transform="translate(-1 -2) scale(2.06)"><path
+    d="M16 4.5c-4.2 0-6.6 3.3-6.6 7.4v4.6c-1.9 1.9-2.9 4.3-2.9 7C6.5 26.8 9.2 29 13 29h6c3.8 0 6.5-2.2 6.5-5.5 0-2.7-1-5.1-2.9-7v-4.6c0-4.1-2.4-7.4-6.6-7.4z"
+    fill="#0d1220"></path><ellipse cx="16" cy="21.6" rx="5.4" ry="6.6" fill="#f4f1ea"></ellipse><circle cx="13.2" cy="10.6" r="1.15" fill="#ff5a4f"></circle><circle cx="18.8" cy="10.6" r="1.15" fill="#ff5a4f"></circle><path d="M14.6 12.6 16 15.4l1.4-2.8z" fill="#f08a24"></path><g fill="none" stroke="#f5c84c" stroke-width="1.5" stroke-linecap="round"><path d="M12.6 8.9c-1.9-.4-3.8-1.6-5.3-3.7"></path><path d="M12.1 9.8c-1.7.1-3.6-.4-5.4-1.6"></path><path d="M19.4 8.9c1.9-.4 3.8-1.6 5.3-3.7"></path><path d="M19.9 9.8c1.7.1 3.6-.4 5.4-1.6"></path></g></g>
+</svg>

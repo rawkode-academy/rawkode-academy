@@ -7,7 +7,7 @@
 import { computed, defineAsyncComponent, watch } from "vue";
 import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
-import Skeleton from "../components/ui/Skeleton.vue";
+import { Skeleton } from "../components/ds/index.ts";
 import { isNotFound, repoFromNode } from "../lib/api.ts";
 import { nodeRead } from "../lib/page-reads.ts";
 import { nodeLocation, splitPath } from "../lib/paths.ts";

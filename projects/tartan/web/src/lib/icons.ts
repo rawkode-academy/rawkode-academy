@@ -4,7 +4,7 @@
  * puzzle piece.
  */
 
-import type { IconName } from "../components/ui/Icon.vue";
+import type { IconName } from "@tartan/design-system";
 
 const KNOWN: Record<string, IconName> = {
 	"issue-opened": "issue-open",

@@ -15,7 +15,7 @@ import { useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { Alert, Avatar, Button } from "../components/ds";
 import Logo from "../components/ui/Logo.vue";
-import Tartan from "../components/ds/Tartan.vue";
+import { Tartan } from "../components/ds/index.ts";
 import { describeMe, devIdentity, signedIn } from "../lib/account.ts";
 import { client, loadAccount } from "../lib/client.ts";
 import { type OutcomeDetails, problemText, safeReturnTo } from "../lib/signin.ts";

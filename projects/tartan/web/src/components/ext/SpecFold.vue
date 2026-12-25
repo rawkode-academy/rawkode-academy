@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** A part of a specification behind its title. Parts with the same `group` open one at a time. */
 import { css } from "styled-system/css";
-import Icon from "../ui/Icon.vue";
+import { Icon } from "../ds/index.ts";
 
 const props = defineProps<{ title: string; note?: string; open?: boolean; group?: string }>();
 

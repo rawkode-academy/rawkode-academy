@@ -91,33 +91,31 @@ test("a missing repository says so, with a way back, and no retry", async () => 
 	expect(wrapper.find("[role=alert]").exists()).toBe(false);
 });
 
-test("the sidebar button collapses the sidebar beside a wide page and remembers it", async () => {
-	const state = sampleState();
-	state.me = sampleOwner();
-	gateway(state);
-	const { wrapper } = await mountAt("/", App);
-	const toggle = wrapper.find("[data-testid=sidebar-toggle]");
-	expect(toggle.attributes("aria-expanded")).toBe("true");
-	await toggle.trigger("click");
-	expect(wrapper.find("#sidebar").attributes("data-collapsed")).toBe("true");
-	expect(toggle.attributes("aria-expanded")).toBe("false");
-	await vi.waitFor(() => expect(localStorage.getItem("tartan.shell.v1")).toBe('{"collapsed":true}'));
-	await toggle.trigger("click");
-	expect(wrapper.find("#sidebar").attributes("data-collapsed")).toBe("false");
-});
-
-test("on a narrow window the sidebar opens as a drawer that closes on navigating", async () => {
-	const matchMedia = vi.spyOn(globalThis, "matchMedia").mockImplementation(
-		(query: string) => ({ matches: false, media: query }) as MediaQueryList,
-	);
+test("the path replaces the fixed sidebar and the tree loads on request", async () => {
 	const state = sampleState();
 	state.me = sampleOwner();
 	gateway(state);
 	const { wrapper, router } = await mountAt("/", App);
-	await wrapper.find("[data-testid=sidebar-toggle]").trigger("click");
-	expect(wrapper.find("#sidebar").attributes("data-open")).toBe("true");
-	expect(wrapper.find("[data-testid=sidebar-scrim]").exists()).toBe(true);
+	expect(wrapper.find("#sidebar").exists()).toBe(false);
+	expect(wrapper.get("[data-testid=breadcrumbs] a").attributes("href")).toBe("/");
+	expect(document.querySelector("[data-testid=tree-jump]")).toBeNull();
+	await wrapper.get("[data-testid=browse-tree]").trigger("click");
+	await vi.waitFor(() => expect(document.querySelector("[role=dialog] [data-testid=tree-jump]")).not.toBeNull());
 	await router.push("/-/settings");
-	await vi.waitFor(() => expect(wrapper.find("#sidebar").exists() ? wrapper.find("#sidebar").attributes("data-open") : "false").toBe("false"));
-	matchMedia.mockRestore();
+	await vi.waitFor(() => expect(document.querySelector("[data-testid=tree-jump]")).toBeNull());
+	wrapper.unmount();
+});
+
+test("a phone switches between the page and work and opens the next page on its main side", async () => {
+	const state = sampleState();
+	state.me = sampleOwner();
+	gateway(state);
+	const { wrapper, router } = await mountAt("/", App);
+	const buttons = wrapper.findAll("nav[aria-label=Side] button");
+	expect(buttons.map((item) => item.text())).toEqual(["Repositories", "Work"]);
+	await buttons[1]!.trigger("click");
+	expect(wrapper.get("main").attributes("data-side")).toBe("work");
+	await router.push("/-/settings");
+	expect(wrapper.get("main").attributes("data-side")).toBe("main");
+	wrapper.unmount();
 });

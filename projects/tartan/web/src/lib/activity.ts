@@ -3,7 +3,7 @@
  * each event reads in the feed.
  */
 
-import type { IconName } from "../components/ui/Icon.vue";
+import type { IconName } from "@tartan/design-system";
 
 /** One event of the log, as the feed serves it. */
 export interface ActivityEvent {

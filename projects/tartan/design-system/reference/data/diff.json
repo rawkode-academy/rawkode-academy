@@ -1,0 +1,270 @@
+{
+	"lines": [
+		{
+			"kind": "same",
+			"old": 30,
+			"new": 30,
+			"text": "const COMMANDS_MAX: usize = 4 * 1024 * 1024;"
+		},
+		{
+			"kind": "same",
+			"old": 31,
+			"new": 31,
+			"text": "/// The branch that only the forge's owners push to, whose configuration applies."
+		},
+		{
+			"kind": "same",
+			"old": 32,
+			"new": 32,
+			"text": "const MAIN: &str = \"refs/heads/main\";"
+		},
+		{
+			"kind": "added",
+			"new": 33,
+			"text": "/// Where the forge keeps commits for extensions. Only the forge writes there."
+		},
+		{
+			"kind": "added",
+			"new": 34,
+			"text": "const RESERVED: [&str; 2] = [\"refs/pulls\", \"refs/stacks\"];"
+		},
+		{
+			"kind": "same",
+			"old": 33,
+			"new": 35,
+			"text": "const NO_COMMIT: &str = \"0000000000000000000000000000000000000000\";"
+		},
+		{
+			"kind": "same",
+			"old": 34,
+			"new": 36,
+			"text": ""
+		},
+		{
+			"kind": "same",
+			"old": 35,
+			"new": 37,
+			"text": "/// The ref commands of a push, and what its client understands."
+		},
+		{
+			"kind": "skipped",
+			"text": "5 lines"
+		},
+		{
+			"kind": "same",
+			"old": 41,
+			"new": 43,
+			"text": "}"
+		},
+		{
+			"kind": "same",
+			"old": 42,
+			"new": 44,
+			"text": ""
+		},
+		{
+			"kind": "added",
+			"new": 45,
+			"text": "/// Why nobody may make `changes`, if one is to a ref the forge keeps for itself."
+		},
+		{
+			"kind": "added",
+			"new": 46,
+			"text": "fn against_reserved(changes: &[RefChange]) -> Option<String> {"
+		},
+		{
+			"kind": "added",
+			"new": 47,
+			"text": "    changes.iter().find_map(|change| {"
+		},
+		{
+			"kind": "added",
+			"new": 48,
+			"text": "        let reserved = RESERVED.iter().find(|kept| {"
+		},
+		{
+			"kind": "added",
+			"new": 49,
+			"text": "            let below = change.ref_name.strip_prefix(**kept);"
+		},
+		{
+			"kind": "added",
+			"new": 50,
+			"text": "            below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))"
+		},
+		{
+			"kind": "added",
+			"new": 51,
+			"text": "        })?;"
+		},
+		{
+			"kind": "added",
+			"new": 52,
+			"text": "        Some(format!(\"{reserved}/ is written by the forge only\"))"
+		},
+		{
+			"kind": "added",
+			"new": 53,
+			"text": "    })"
+		},
+		{
+			"kind": "added",
+			"new": 54,
+			"text": "}"
+		},
+		{
+			"kind": "skipped",
+			"text": "75 lines"
+		},
+		{
+			"kind": "same",
+			"old": 114,
+			"new": 130,
+			"text": "    let failed = |error: anyhow::Error| Box::new(ApiError::Unavailable(error).into_response());"
+		},
+		{
+			"kind": "removed",
+			"old": 115,
+			"text": "    let ruled = !pusher.owner || matches!(pusher.kind, PrincipalKind::Token { .. });"
+		},
+		{
+			"kind": "same",
+			"old": 116,
+			"new": 131,
+			"text": "    let gates = match ref_gates(&state.client, &repo.id).await {"
+		},
+		{
+			"kind": "removed",
+			"old": 117,
+			"text": "        Ok(gates) if gates.is_empty() && !ruled => return Ok(body),"
+		},
+		{
+			"kind": "same",
+			"old": 118,
+			"new": 132,
+			"text": "        Ok(gates) => gates,"
+		}
+	],
+	"files": [
+		{
+			"area": "tartan-extensions",
+			"path": "src/host_state.rs",
+			"added": 12,
+			"removed": 2
+		},
+		{
+			"area": "tartan-forge",
+			"path": "src/actors/extension.rs",
+			"added": 31,
+			"removed": 7
+		},
+		{
+			"area": "tartan-forge",
+			"path": "src/actors/extension/branch_updates.rs",
+			"added": 169,
+			"removed": 56
+		},
+		{
+			"area": "tartan-forge",
+			"path": "src/branch_updates.rs",
+			"added": 60,
+			"removed": 10
+		},
+		{
+			"area": "tartan-forge",
+			"path": "src/lib.rs",
+			"added": 3,
+			"removed": 3
+		},
+		{
+			"area": "tartan",
+			"path": "src/branch_updates.rs",
+			"added": 95,
+			"removed": 55
+		},
+		{
+			"area": "tartan",
+			"path": "src/branch_updates/tests.rs",
+			"added": 97,
+			"removed": 22
+		},
+		{
+			"area": "tartan",
+			"path": "src/push_gate.rs",
+			"added": 50,
+			"removed": 4
+		},
+		{
+			"area": "tartan",
+			"path": "tests/git.rs",
+			"added": 7,
+			"removed": 1
+		},
+		{
+			"area": "tartan",
+			"path": "tests/git/landing.rs",
+			"added": 179,
+			"removed": 0
+		},
+		{
+			"area": "tartan",
+			"path": "tests/subscriptions.rs",
+			"added": 4,
+			"removed": 0
+		},
+		{
+			"area": "docs",
+			"path": "docs/extensions.mdx",
+			"added": 2,
+			"removed": 2
+		},
+		{
+			"area": "fixture",
+			"path": "migrations/0001_seen.sql",
+			"added": 5,
+			"removed": 0
+		},
+		{
+			"area": "fixture",
+			"path": "src/lib.rs",
+			"added": 42,
+			"removed": 4
+		},
+		{
+			"area": "fixture",
+			"path": "tartan.json",
+			"added": 33,
+			"removed": 1
+		},
+		{
+			"area": "openspec",
+			"path": "extension-calls/spec.md",
+			"added": 4,
+			"removed": 0
+		},
+		{
+			"area": "openspec",
+			"path": "git-hosting/spec.md",
+			"added": 7,
+			"removed": 0
+		},
+		{
+			"area": "tartan-ext",
+			"path": "src/context.rs",
+			"added": 6,
+			"removed": 0
+		},
+		{
+			"area": "web",
+			"path": "lib/sandbox/host.ts",
+			"added": 5,
+			"removed": 0
+		},
+		{
+			"area": "wit",
+			"path": "tartan.wit",
+			"added": 4,
+			"removed": 2
+		}
+	]
+}

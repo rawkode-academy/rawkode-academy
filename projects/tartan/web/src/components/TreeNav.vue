@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * The sidebar: the forge's tree of groups and repositories, expanded lazily, with the page's
+ * The dialog lists the forge's tree of groups and repositories, expanded lazily, with the page's
  * node highlighted and its ancestors open, top-level repositories above groups, and a jump field
  * that goes to any path, listing the paths and abbreviations (`a/p` for `acme/platform`) that
  * match as it is typed.
@@ -59,11 +59,14 @@ const topGroups = computed(() => (top.value.children ?? []).filter((child) => ch
 const jump = ref("");
 const paths = ref<string[] | null>(null);
 const loadPaths = async () => {
-	if (paths.value) return;
+	if (paths.value || !jump.value.trim()) return;
+	const sandbox = settings.sandbox;
+	paths.value = [];
 	try {
-		paths.value = (await client.allNodes()).map((n) => n.path);
+		const known = (await client.allNodes()).map((n) => n.path);
+		if (settings.sandbox === sandbox) paths.value = known;
 	} catch {
-		paths.value = [];
+		if (settings.sandbox === sandbox) paths.value = null;
 	}
 };
 const matches = computed(() => jumpMatches(jump.value, paths.value ?? []));
@@ -143,7 +146,7 @@ const styles = {
 				aria-controls="tree-nav-matches"
 				autocomplete="off"
 				data-testid="tree-jump"
-				@focus="loadPaths"
+				@input="loadPaths"
 			/>
 			<ul v-if="matches.length > 0" id="tree-nav-matches" :class="styles.matches" role="listbox" aria-label="Matching paths">
 				<li v-for="path in matches" :key="path" role="option" :aria-selected="false">

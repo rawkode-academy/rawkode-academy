@@ -1,0 +1,122 @@
+{
+	"name": "@tartan/design-system",
+	"version": "0.1.0",
+	"private": true,
+	"license": "MIT",
+	"type": "module",
+	"description": "Tartan's design system: a Panda CSS preset and accessible Vue components",
+	"files": [
+		"LICENSE",
+		"README.md",
+		"dist/components",
+		"dist/panda",
+		"dist/types",
+		"fonts.css",
+		"styled-system"
+	],
+	"sideEffects": [
+		"*.css"
+	],
+	"engines": {
+		"node": ">=22.23.4"
+	},
+	"exports": {
+		".": {
+			"types": "./dist/types/components/index.d.ts",
+			"default": "./dist/components/index.js"
+		},
+		"./fonts.css": "./fonts.css",
+		"./panda/*": "./dist/panda/*",
+		"./css": {
+			"types": "./styled-system/css/index.d.ts",
+			"default": "./styled-system/css/index.js"
+		},
+		"./css/*": {
+			"types": "./styled-system/css/*.d.ts",
+			"default": "./styled-system/css/*.js"
+		},
+		"./recipes": {
+			"types": "./styled-system/recipes/index.d.ts",
+			"default": "./styled-system/recipes/index.js"
+		},
+		"./recipes/*": {
+			"types": "./styled-system/recipes/*.d.ts",
+			"default": "./styled-system/recipes/*.js"
+		},
+		"./patterns": {
+			"types": "./styled-system/patterns/index.d.ts",
+			"default": "./styled-system/patterns/index.js"
+		},
+		"./patterns/*": {
+			"types": "./styled-system/patterns/*.d.ts",
+			"default": "./styled-system/patterns/*.js"
+		},
+		"./jsx": {
+			"types": "./styled-system/jsx/index.d.ts",
+			"default": "./styled-system/jsx/index.js"
+		},
+		"./jsx/*": {
+			"types": "./styled-system/jsx/*.d.ts",
+			"default": "./styled-system/jsx/*.js"
+		},
+		"./tokens": {
+			"types": "./styled-system/tokens/index.d.ts",
+			"default": "./styled-system/tokens/index.js"
+		},
+		"./helpers": {
+			"types": "./styled-system/helpers.d.ts",
+			"default": "./styled-system/helpers.js"
+		},
+		"./types": {
+			"types": "./styled-system/types/index.d.ts"
+		}
+	},
+	"scripts": {
+		"build": "panda codegen && panda build && panda lib --spec && vite build && vue-tsc -p tsconfig.build.json",
+		"dev": "panda codegen && cd reference && panda build -c panda.config.ts && vite --config vite.config.ts",
+		"check": "panda codegen && panda build && panda check && vue-tsc --noEmit -p tsconfig.json",
+		"test": "panda codegen && panda build && vitest run",
+		"test:browser": "playwright test",
+		"test:web": "playwright test --config playwright.web.config.ts"
+	},
+	"dependencies": {
+		"@fontsource-variable/atkinson-hyperlegible-mono": "5.3.1",
+		"@fontsource-variable/atkinson-hyperlegible-next": "5.3.1",
+		"@zag-js/checkbox": "2.0.0-next.7",
+		"@zag-js/clipboard": "2.0.0-next.7",
+		"@zag-js/collapsible": "2.0.0-next.7",
+		"@zag-js/combobox": "2.0.0-next.7",
+		"@zag-js/dialog": "2.0.0-next.7",
+		"@zag-js/listbox": "2.0.0-next.7",
+		"@zag-js/menu": "2.0.0-next.7",
+		"@zag-js/popover": "2.0.0-next.7",
+		"@zag-js/radio-group": "2.0.0-next.7",
+		"@zag-js/select": "2.0.0-next.7",
+		"@zag-js/switch": "2.0.0-next.7",
+		"@zag-js/tabs": "2.0.0-next.7",
+		"@zag-js/toast": "2.0.0-next.7",
+		"@zag-js/tooltip": "2.0.0-next.7",
+		"@zag-js/vue": "2.0.0-next.7"
+	},
+	"peerDependencies": {
+		"@pandacss/dev": "^2.8.0",
+		"vue": "^3.5.0"
+	},
+	"devDependencies": {
+		"@axe-core/playwright": "4.14.1",
+		"@pandacss/dev": "2.8.0",
+		"@pandacss/preset-base": "2.8.0",
+		"@pandacss/preset-panda": "2.8.0",
+		"@playwright/test": "1.66.1",
+		"@types/node": "22.20.8",
+		"@vitejs/plugin-vue": "6.1.2",
+		"@vue/test-utils": "2.6.0",
+		"happy-dom": "21.0.4",
+		"typescript": "6.0.3",
+		"vite": "8.4.5",
+		"vitest": "5.1.2",
+		"vue": "3.5.48",
+		"vue-router": "5.7.6",
+		"vue-tsc": "3.4.4"
+	}
+}

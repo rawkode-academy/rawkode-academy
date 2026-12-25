@@ -18,7 +18,7 @@ import { type OutcomeDetails, problemText } from "../../lib/signin.ts";
 import { notify } from "../../lib/toast.ts";
 import type { AccountIdentity, AuthProviders } from "../../lib/types.ts";
 import CopyButton from "../ui/CopyButton.vue";
-import Icon from "../ui/Icon.vue";
+import { Icon } from "../ds/index.ts";
 import Id from "../ui/Id.vue";
 import { panel } from "./panel.ts";
 import SettingsSection from "./SettingsSection.vue";

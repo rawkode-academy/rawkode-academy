@@ -1,6 +1,6 @@
 /**
  * Path routing and the tree (spec tree-navigation): every group and repository at its path,
- * repository pages after `/-/`, breadcrumbs by path, the sidebar tree with lazy expansion and
+ * repository pages after `/-/`, breadcrumbs by path, the repository browser with lazy expansion and
  * a jump field, and create controls for owners only.
  */
 import { beforeEach, describe, expect, test } from "vitest";
@@ -112,6 +112,7 @@ describe("pages", () => {
 		await settleUntil(() => wrapper.text().includes("Overview"));
 		const crumbs = wrapper.findAll("[data-testid=breadcrumbs] a").map((a) => [a.text(), a.attributes("href")]);
 		expect(crumbs).toEqual([
+			["Tartan", "/"],
 			["acme", "/acme"],
 			["platform", "/acme/platform"],
 			["web", "/acme/platform/web"],
@@ -148,10 +149,10 @@ const bareRepo = (slug: string): SandboxRepo => ({
 	config: { applied: null, pending: null },
 });
 
-describe("the sidebar tree", () => {
+describe("the repository browser", () => {
 	test("expands the groups above the page, highlights it, and keeps expansion per browser", async () => {
 		as(sampleOwner());
-		const { wrapper } = await mountAt("/acme/platform/web", App);
+		const { wrapper } = await mountAt("/acme/platform/web", App, { browse: true });
 		await settleUntil(() => wrapper.find("[data-testid='tree-link-acme/platform/web']").exists());
 		const current = wrapper.find("[role=tree] [aria-current=page]");
 		expect(current.find("a").attributes("href")).toBe("/acme/platform/web");
@@ -166,7 +167,7 @@ describe("the sidebar tree", () => {
 
 	test("lists a group's children only when it is expanded", async () => {
 		const { calls } = as(sampleOwner());
-		const { wrapper } = await mountAt("/", App);
+		const { wrapper } = await mountAt("/", App, { browse: true });
 		await settleUntil(() => wrapper.find("[data-testid='tree-link-acme']").exists());
 		expect(calls.filter((c) => c === "GET /-/api/tree")).toHaveLength(1);
 		expect(calls.filter((c) => c === "GET /-/api/tree/acme")).toHaveLength(0);
@@ -177,7 +178,7 @@ describe("the sidebar tree", () => {
 
 	test("the jump field goes to a path, or to the match of an abbreviation", async () => {
 		as(sampleOwner());
-		const { wrapper, router } = await mountAt("/", App);
+		const { wrapper, router } = await mountAt("/", App, { browse: true });
 		const jump = wrapper.find<HTMLInputElement>("[data-testid=tree-jump]");
 		await jump.trigger("focus");
 		await jump.setValue("acme/p");
@@ -187,20 +188,24 @@ describe("the sidebar tree", () => {
 			"acme/platform/web",
 		]);
 		await jump.setValue("/acme/platform/");
-		await jump.element.form!.dispatchEvent(new Event("submit"));
+		jump.element.form!.dispatchEvent(new Event("submit"));
 		await settleUntil(() => router.currentRoute.value.fullPath === "/acme/platform");
 		expect(router.currentRoute.value.fullPath).toBe("/acme/platform");
 
-		await jump.setValue("a/p/w");
+		await wrapper.get("[data-testid=browse-tree]").trigger("click");
+		await settleUntil(() => wrapper.find("[data-testid=tree-jump]").exists());
+		const next = wrapper.get<HTMLInputElement>("[data-testid=tree-jump]");
+		await next.trigger("focus");
+		await next.setValue("a/p/w");
 		await settleUntil(() => wrapper.find("[data-testid='tree-match-acme/platform/web']").exists());
 		await wrapper.find("[data-testid='tree-match-acme/platform/web']").trigger("click");
 		await settleUntil(() => router.currentRoute.value.fullPath === "/acme/platform/web");
 		expect(router.currentRoute.value.fullPath).toBe("/acme/platform/web");
 	});
 
-	test("sidebar tree hides open-issue counts while GroupView keeps them", async () => {
+	test("repository browser hides open-issue counts while GroupView keeps them", async () => {
 		as(sampleOwner());
-		const { wrapper } = await mountAt("/acme", App);
+		const { wrapper } = await mountAt("/acme", App, { browse: true });
 		await settleUntil(() => wrapper.find("[data-testid='tree-toggle-acme']").exists(), 20_000);
 		await wrapper.find("[data-testid='tree-toggle-acme']").trigger("click");
 		await settleUntil(() => wrapper.find("[data-testid='tree-link-acme/api']").exists(), 20_000);
@@ -215,7 +220,7 @@ describe("the sidebar tree", () => {
 		state.repos.set("zebra", bareRepo("zebra"));
 		state.repos.set("alpha", bareRepo("alpha"));
 		as(sampleOwner(), state);
-		const { wrapper } = await mountAt("/", App);
+		const { wrapper } = await mountAt("/", App, { browse: true });
 		await settleUntil(() => wrapper.find("[data-testid='tree-link-zebra']").exists());
 		const topRows = wrapper.findAll("[role=tree] > li");
 		expect(topRows).toHaveLength(4);
@@ -233,7 +238,7 @@ describe("the sidebar tree", () => {
 
 	test("shows no divider when only groups or only repos exist at the top level", async () => {
 		as(sampleOwner());
-		const groupsOnly = await mountAt("/", App);
+		const groupsOnly = await mountAt("/", App, { browse: true });
 		await settleUntil(() => groupsOnly.wrapper.find("[data-testid='tree-link-acme']").exists());
 		expect(groupsOnly.wrapper.find("[data-testid=tree-divider]").exists()).toBe(false);
 
@@ -244,7 +249,7 @@ describe("the sidebar tree", () => {
 		reposState.orgs.clear();
 		reposState.repos.set("handbook", bareRepo("handbook"));
 		as(sampleOwner(), reposState);
-		const reposOnly = await mountAt("/", App);
+		const reposOnly = await mountAt("/", App, { browse: true });
 		await settleUntil(() => reposOnly.wrapper.find("[data-testid='tree-link-handbook']").exists());
 		expect(reposOnly.wrapper.find("[data-testid=tree-divider]").exists()).toBe(false);
 	});

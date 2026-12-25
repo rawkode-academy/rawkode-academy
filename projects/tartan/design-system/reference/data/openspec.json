@@ -1,0 +1,222 @@
+{
+	"specs": [
+		{
+			"name": "access-tokens",
+			"purpose": "Scoped, expiring, revocable bearer tokens through which agents and automation act on behalf of a person's DID, never with more rights than that person",
+			"requirements": 6,
+			"scenarios": 11
+		},
+		{
+			"name": "actor-placement",
+			"purpose": "A placement directory decides which Rivet pool hosts an org's or repository's actors, so a large one can run on its own machines while staying part of the forge",
+			"requirements": 1,
+			"scenarios": 2
+		},
+		{
+			"name": "agent-workflows",
+			"purpose": "Developers, product teams and agents need to coordinate work in a monorepo without mixing installations or losing the relationship between decisions and commits",
+			"requirements": 8,
+			"scenarios": 18
+		},
+		{
+			"name": "atproto-identity",
+			"purpose": "How the forge knows a person: their ATProto DID is the identifier, their handle is only for display, and every fact about a DID that the forge relies on is checked rather than taken from an HTTP response on trust",
+			"requirements": 9,
+			"scenarios": 18
+		},
+		{
+			"name": "commit-signatures",
+			"purpose": "Verifying Tartan signatures on pushed commits and tags (each a reference to a academy.rawkode.tartan.signature record in the signer's ATProto repository), keeping the result and its proof from push time, and enforcing a repository's signing rule",
+			"requirements": 20,
+			"scenarios": 73
+		},
+		{
+			"name": "config-reconciliation",
+			"purpose": "Applies the configuration committed in each repository (its root package tartan) to the forge: what the repository installs and how each extension is configured",
+			"requirements": 8,
+			"scenarios": 26
+		},
+		{
+			"name": "config-types",
+			"purpose": "The tartan.rawkode.academy/types CUE module: the typed property definitions that extension modules and repositories import",
+			"requirements": 6,
+			"scenarios": 10
+		},
+		{
+			"name": "event-delivery",
+			"purpose": "Every change in the forge is an event; subscribers receive the events matching their pattern, in order per source and at least once",
+			"requirements": 3,
+			"scenarios": 5
+		},
+		{
+			"name": "extension-calls",
+			"purpose": "An installation calls another installation's tools through the calls import, when its manifest permits it, so extensions compose without sharing data",
+			"requirements": 2,
+			"scenarios": 3
+		},
+		{
+			"name": "extension-config-schemas",
+			"purpose": "An extension is one CUE module carrying its settings schema and its package, and repositories' configuration evaluates natively against the modules they import",
+			"requirements": 3,
+			"scenarios": 5
+		},
+		{
+			"name": "extension-events",
+			"purpose": "Installations receive the events their manifest subscribes to through on-event, scoped to where they are installed",
+			"requirements": 2,
+			"scenarios": 3
+		},
+		{
+			"name": "extension-installations",
+			"purpose": "An installation is a published package installed on an org or a repository, with its own actor and database, called over the API",
+			"requirements": 4,
+			"scenarios": 6
+		},
+		{
+			"name": "extension-packages",
+			"purpose": "Extension packages (manifest, component, migrations) are published to object storage and are immutable per id and version",
+			"requirements": 4,
+			"scenarios": 5
+		},
+		{
+			"name": "extension-runtime",
+			"purpose": "Extensions are WebAssembly components of the tartan:ext@0.1.0 world (wit/tartan.wit), run by the forge with their own database and limits",
+			"requirements": 6,
+			"scenarios": 8
+		},
+		{
+			"name": "forge-access",
+			"purpose": "Who is calling the forge (a signed-in person, an agent acting for one, or nobody), who the forge's owners are, and what each caller may do",
+			"requirements": 14,
+			"scenarios": 35
+		},
+		{
+			"name": "forge-cue-registry",
+			"purpose": "The forge is the CUE registry for its repositories, and its deployment configuration decides which modules it serves",
+			"requirements": 6,
+			"scenarios": 13
+		},
+		{
+			"name": "forge-hierarchy",
+			"purpose": "Orgs and repositories: how they are named, created and found, and who may call the forge API",
+			"requirements": 4,
+			"scenarios": 9
+		},
+		{
+			"name": "git-hosting",
+			"purpose": "Git repositories are hosted by walgit in an object store; the forge turns walgit's ref events into forge events",
+			"requirements": 6,
+			"scenarios": 9
+		},
+		{
+			"name": "github-imports",
+			"purpose": "An owner can bring new commits to an existing monorepo and direct issue imports to the teams that own the work, preserving Tartan's history and local issue data",
+			"requirements": 4,
+			"scenarios": 7
+		},
+		{
+			"name": "issues-extension",
+			"purpose": "issues.tartan.rawkode.academy: numbered issues per repository with typed properties from its configuration, emitting a snapshot of each issue on every write",
+			"requirements": 5,
+			"scenarios": 9
+		},
+		{
+			"name": "kanban-extension",
+			"purpose": "kanban.tartan.rawkode.academy: boards over a repository's issues, or one project's, with columns, lanes and groups from Issues' properties; moving a card updates the issue",
+			"requirements": 8,
+			"scenarios": 17
+		},
+		{
+			"name": "repo-config",
+			"purpose": "A repository's root CUE package tartan declares the extensions it installs and their settings",
+			"requirements": 7,
+			"scenarios": 12
+		},
+		{
+			"name": "sign-in",
+			"purpose": "Signing in to the forge with an ATProto identity through ATProto OAuth, and the forge session that follows, so people use the web UI as themselves",
+			"requirements": 17,
+			"scenarios": 33
+		},
+		{
+			"name": "tt-cli",
+			"purpose": "tt, the forge's command-line interface: signing in to a forge from a terminal, keeping its credentials, managing access tokens, resolving identities, and the operator commands that work without anyone signed in",
+			"requirements": 16,
+			"scenarios": 36
+		},
+		{
+			"name": "tt-sign",
+			"purpose": "tt sign: Git's signing and verification program for Tartan signatures",
+			"requirements": 27,
+			"scenarios": 65
+		}
+	],
+	"changes": [
+		{
+			"name": "ci-image-lane",
+			"done": 12,
+			"tasks": 13
+		},
+		{
+			"name": "extension-contributions",
+			"done": 13,
+			"tasks": 16
+		},
+		{
+			"name": "extension-inboxes",
+			"done": 8,
+			"tasks": 9
+		},
+		{
+			"name": "mirrors-extension",
+			"done": 15,
+			"tasks": 15
+		},
+		{
+			"name": "monorepo-projects",
+			"done": 22,
+			"tasks": 23
+		},
+		{
+			"name": "oci-registry",
+			"done": 12,
+			"tasks": 13
+		},
+		{
+			"name": "oidc-accounts",
+			"done": 21,
+			"tasks": 22
+		},
+		{
+			"name": "pull-requests-extension",
+			"done": 19,
+			"tasks": 19
+		},
+		{
+			"name": "releases-extension",
+			"done": 7,
+			"tasks": 9
+		},
+		{
+			"name": "rename-and-move",
+			"done": 9,
+			"tasks": 10
+		},
+		{
+			"name": "repository-access",
+			"done": 13,
+			"tasks": 14
+		},
+		{
+			"name": "rich-issue-editing",
+			"done": 14,
+			"tasks": 14
+		},
+		{
+			"name": "single-owner-group-tree",
+			"done": 35,
+			"tasks": 38
+		}
+	],
+	"archived": 5
+}

@@ -78,7 +78,7 @@ ci: pipelines: {
 	// tartan.cue).
 	test: {
 		providers: ["tartan"]
-		tasks: [_t.rust, _t.extensions, _t.web, _t.docs]
+		tasks:     [_t.rust, _t.extensions, _t.web, _t.docs]
 	}
 }
 
@@ -117,19 +117,30 @@ tasks: {
 	}
 
 	web: schema.#Task & {
-		description: "The web interface, with its sandbox's extensions built from source"
+		description: "The design system, web interface, browser flows and sandbox extensions built from source"
 		env:         _env
 		command:     "bash"
 		args: ["-euo", "pipefail", "-c", """
 			rustup target add wasm32-unknown-unknown
-			cd web
+			cd design-system
+			npm ci --no-audit --no-fund
+			npm run check
+			npm test -- --maxWorkers=2
+			npm run build
+			if command -v chromium >/dev/null; then
+			  export TARTAN_CHROMIUM="$(command -v chromium)"
+			fi
+			npm run test:browser -- --workers=2
+			cd ../web
 			npm ci --no-audit --no-fund
 			scripts/sandbox-extensions.sh
 			npm run check
-			npm test
+			npm test -- --maxWorkers=2
 			npm run build
+			cd ../design-system
+			npm run test:web -- --workers=2
 			"""]
-		inputs: ["web/**", "extensions/**", "sdk/**", "wit/**", "scripts/**"]
+		inputs: ["design-system/**", "web/**", "extensions/**", "sdk/**", "wit/**", "scripts/**"]
 	}
 
 	image: schema.#Task & {
@@ -158,7 +169,7 @@ tasks: {
 			  --opt build-arg:SOURCE_URL=https://github.com/rawkode-academy/rawkode-academy/tree/main/projects/tartan \\
 			  --output "type=image,name=$TARTAN_CI_IMAGE_PREFIX/tartan:$TARTAN_CI_REVISION,push=true,annotation-manifest.org.opencontainers.image.revision=$TARTAN_CI_REVISION"
 			"""]
-		inputs: list.Concat([_rust, ["Dockerfile", ".dockerignore", "web/**", "extensions/**", "sdk/**", "wit/**", "dev/**"]])
+		inputs: list.Concat([_rust, ["Dockerfile", ".dockerignore", "design-system/**", "web/**", "extensions/**", "sdk/**", "wit/**", "dev/**"]])
 	}
 
 	docs: schema.#Task & {

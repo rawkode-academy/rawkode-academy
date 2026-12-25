@@ -12,7 +12,7 @@ import { type LabelHue, optionHue } from "../../lib/hue.ts";
 import { formatValue, isEmpty, optionTitle, propertyTitle } from "../../lib/properties.ts";
 import type { PropertyDef, PropertyValue } from "../../lib/types.ts";
 import PersonDisplay from "../PersonDisplay.vue";
-import Icon, { type IconName } from "../ui/Icon.vue";
+import { Icon, type IconName } from "../ds/index.ts";
 
 const props = defineProps<{
 	defs: PropertyDef[];

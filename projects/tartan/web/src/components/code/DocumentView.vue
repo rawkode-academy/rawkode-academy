@@ -2,7 +2,7 @@
 /** A document of the repository, rendered by the markup its name says: AsciiDoc or Markdown. */
 import { computed, defineAsyncComponent } from "vue";
 import MarkdownView from "../issues/MarkdownView.vue";
-import Skeleton from "../ui/Skeleton.vue";
+import { Skeleton } from "../ds/index.ts";
 import { isAsciidoc } from "../../lib/code.ts";
 
 const AsciidocView = defineAsyncComponent({

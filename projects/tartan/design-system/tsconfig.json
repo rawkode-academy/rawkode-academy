@@ -1,0 +1,23 @@
+{
+	"compilerOptions": {
+		"target": "ES2023",
+		"lib": ["ES2023", "DOM", "DOM.Iterable"],
+		"module": "ESNext",
+		"moduleResolution": "bundler",
+		"allowImportingTsExtensions": true,
+		"noEmit": true,
+		"strict": true,
+		"noUncheckedIndexedAccess": true,
+		"noImplicitOverride": true,
+		"verbatimModuleSyntax": true,
+		"skipLibCheck": true,
+		"jsx": "preserve",
+		"types": ["node", "vite/client"],
+		"paths": {
+			"@tartan/design-system": ["./src/components/index.ts"],
+			"@tartan/design-system/*": ["./styled-system/*"]
+		}
+	},
+	"include": ["src", "reference", "tests", "*.ts"],
+	"exclude": ["dist", "node_modules"]
+}

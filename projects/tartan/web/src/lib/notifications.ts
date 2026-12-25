@@ -7,7 +7,7 @@
 import { reactive } from "vue";
 import { slugProblem } from "./slug.ts";
 import { describe, shortRef, type ActivityLine, type ActivityTone } from "./activity.ts";
-import type { IconName } from "../components/ui/Icon.vue";
+import type { IconName } from "@tartan/design-system";
 
 /** Why a notification was filed. */
 export type NotificationReason =

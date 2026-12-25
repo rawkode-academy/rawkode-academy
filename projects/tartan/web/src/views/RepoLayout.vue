@@ -5,13 +5,11 @@ import { computed, defineAsyncComponent, nextTick, provide, ref, watch } from "v
 import { RouterLink, RouterView, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { tabs as tabsRecipe } from "styled-system/recipes";
-import { Badge, Button, Picker, Popover } from "../components/ds/index.ts";
-import type { Option } from "../components/ds/types.ts";
+import { Badge, Button, Picker, Popover, Avatar, Icon } from "../components/ds/index.ts";
+import type { Option } from "@tartan/design-system";
 import AgentSetup from "../components/AgentSetup.vue";
 import ProjectMap from "../components/projects/ProjectMap.vue";
 import CopyButton from "../components/ui/CopyButton.vue";
-import Avatar from "../components/ds/Avatar.vue";
-import Icon from "../components/ui/Icon.vue";
 import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import CommandMenu from "../components/ext/CommandMenu.vue";

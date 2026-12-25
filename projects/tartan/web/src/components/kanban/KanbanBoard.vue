@@ -10,7 +10,7 @@ import { optionHue } from "../../lib/hue.ts";
 import { cellGroups, columnCount, laneCount } from "../../lib/kanban.ts";
 import type { BoardCard, BoardNode } from "../../lib/tartan-ui.ts";
 import { UiNodeView } from "../ext/nodes.ts";
-import Icon from "../ui/Icon.vue";
+import { Icon } from "../ds/index.ts";
 import KanbanCard from "./KanbanCard.vue";
 
 const props = defineProps<{

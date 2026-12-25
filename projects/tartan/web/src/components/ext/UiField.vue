@@ -8,7 +8,7 @@ import { css } from "styled-system/css";
 import { chip, field, switchControl } from "styled-system/recipes";
 import type { NodeOf } from "../../lib/tartan-ui.ts";
 import { formStateKey } from "../../lib/ui-context.ts";
-import Icon from "../ui/Icon.vue";
+import { Icon } from "../ds/index.ts";
 
 const props = defineProps<{ node: NodeOf<"input" | "textarea" | "select" | "checkbox"> }>();
 const id = useId();

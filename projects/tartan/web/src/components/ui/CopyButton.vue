@@ -6,7 +6,7 @@
 import { ref } from "vue";
 import { css } from "styled-system/css";
 import { button } from "styled-system/recipes";
-import Icon from "./Icon.vue";
+import { Icon } from "../ds/index.ts";
 
 const props = withDefaults(
 	defineProps<{ text: string; label?: string; iconOnly?: boolean; size?: "xs" | "sm" }>(),

@@ -4,15 +4,15 @@
  * README. The two panels load independently once the branch is known. Empty repositories
  * still show just the setup steps.
  */
+import WorkSide from "../WorkSide.vue";
+import ActivityWeave from "../ActivityWeave.vue";
 import { computed, watch } from "vue";
 import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
 import { card } from "styled-system/recipes";
 import DocumentView from "./DocumentView.vue";
-import { Avatar, Button } from "../ds/index.ts";
-import Icon from "../ui/Icon.vue";
+import { Avatar, Button, Icon, Skeleton } from "../ds/index.ts";
 import Id from "../ui/Id.vue";
-import Skeleton from "../ui/Skeleton.vue";
 import { client } from "../../lib/client.ts";
 import { directoryAt, refsRead } from "../../lib/page-reads.ts";
 import { readmeOf, shortChange, type Refs } from "../../lib/code.ts";
@@ -62,9 +62,10 @@ const readmeLink = computed(() => {
 
 const cardStyles = card();
 const styles = {
-	head: css({ display: "flex", alignItems: "center", gap: "2", minW: 0, "& svg": { color: "fg.muted" } }),
+	header: css({ flexWrap: "wrap" }),
+	head: css({ display: "flex", flexWrap: "wrap", overflowWrap: "anywhere", alignItems: "center", gap: "2", minW: 0, "& svg": { color: "fg.muted" } }),
 	branch: css({ display: "inline-flex", alignItems: "center", gap: "1", fontFamily: "mono", fontSize: "sm", color: "fg.subtle", fontWeight: "normal" }),
-	links: css({ display: "flex", gap: "1", flexShrink: 0 }),
+	links: css({ display: "flex", gap: "1", flexWrap: "wrap" }),
 	list: css({ display: "grid" }),
 	row: css({
 		position: "relative",
@@ -101,8 +102,10 @@ const styles = {
 <template>
 	<Skeleton v-if="refs.loading.value" :rows="3" />
 	<template v-else-if="head">
+		<WorkSide title="Recent activity">
+		<ActivityWeave v-if="recent.data.value?.commits.length" :timestamps="recent.data.value.commits.map((commit) => Date.parse(commit.commit_date))" noun="commits" />
 		<section :class="cardStyles.root" aria-labelledby="recent-title">
-			<div :class="cardStyles.header">
+			<div :class="[cardStyles.header, styles.header]">
 				<h2 id="recent-title" :class="[cardStyles.title, styles.head]">
 					<Icon name="history" :size="15" /> Recent changes
 					<span :class="styles.branch"><Icon name="branch" :size="12" />{{ head.name }}</span>
@@ -126,9 +129,10 @@ const styles = {
 				</article>
 			</div>
 		</section>
+		</WorkSide>
 
 		<section :class="cardStyles.root" aria-label="README">
-			<div :class="cardStyles.header">
+			<div :class="[cardStyles.header, styles.header]">
 				<h2 :class="[cardStyles.title, styles.head]">
 					<Icon name="file" :size="15" /> {{ readme?.name ?? "Files" }}
 				</h2>

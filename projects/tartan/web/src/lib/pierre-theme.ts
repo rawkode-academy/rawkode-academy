@@ -10,8 +10,8 @@ export const pierreThemeType = (): "system" | "light" | "dark" => settings.theme
 
 /** CSS for Pierre's shadow roots: the page's monospace face and size. */
 export const PIERRE_CSS = `:host {
-	--diffs-font-family: "JetBrains Mono Variable", ui-monospace, monospace;
-	--diffs-header-font-family: "Inter Variable", system-ui, sans-serif;
+	--diffs-font-family: var(--fonts-mono, ui-monospace);
+	--diffs-header-font-family: var(--fonts-body, system-ui);
 	--diffs-font-size: 12.5px;
 	--diffs-line-height: 20px;
 }`;

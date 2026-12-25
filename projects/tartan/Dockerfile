@@ -42,6 +42,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 # ---- The web interface (web/dist), served by the gateway from TARTAN_WEB_DIR ------------------
 # The in-browser sandbox runs the extensions above, transpiled with jco.
 FROM docker.io/library/node:${NODE_VERSION}-${DEBIAN_RELEASE}-slim AS web
+WORKDIR /src/design-system
+COPY design-system/ ./
+RUN --mount=type=cache,target=/root/.npm \
+	npm ci --no-audit --no-fund && npm run build
 WORKDIR /src/web
 COPY web/ ./
 COPY --from=extensions /out/ /tmp/packages/

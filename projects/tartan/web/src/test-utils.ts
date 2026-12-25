@@ -39,12 +39,17 @@ export const appRouter = () => {
 const Shell = defineComponent({ render: () => h(RouterView) });
 
 /** Mounts `root` (the bare routed view by default) at `path`, once its loads have settled. */
-export const mountAt = async (path: string, root: Component = Shell) => {
+export const mountAt = async (path: string, root: Component = Shell, options: { browse?: boolean } = {}) => {
 	const router = appRouter();
 	await router.push(path);
 	await router.isReady();
-	const wrapper = mount(root, { global: { plugins: [router] }, attachTo: document.body });
+	// Tree assertions use the same wrapper for the page and the open dialog.
+	const wrapper = mount(root, { global: { plugins: [router], stubs: options.browse ? { teleport: true } : {} }, attachTo: document.body });
 	await settle();
+	if (options.browse) {
+		await wrapper.get("[data-testid=browse-tree]").trigger("click");
+		await settle();
+	}
 	return { wrapper, router };
 };
 

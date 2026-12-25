@@ -1,4 +1,4 @@
-import type { Option } from "../components/ds/types.ts";
+import type { Option } from "@tartan/design-system";
 import type { ProjectInfo } from "./types.ts";
 
 export const UNGROUPED_KEY = "";

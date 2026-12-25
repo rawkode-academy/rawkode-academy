@@ -11,7 +11,7 @@ import { useRoute } from "vue-router";
 import { joinPath, orgParam, scopeOf } from "../../lib/paths.ts";
 import { groupProjects } from "../../lib/projects.ts";
 import { groupKey, projectKey, splitRepo, treeNav } from "../../lib/tree-nav.ts";
-import Icon from "../ui/Icon.vue";
+import { Icon } from "../ds/index.ts";
 import TreeProjectRow from "./TreeProjectRow.vue";
 import TreeTabRows from "./TreeTabRows.vue";
 import { indent, leafIndent, treeStyles as styles } from "./styles.ts";

@@ -102,13 +102,13 @@ describe("GitHub imports", () => {
 		await wrapper.get("form").trigger("submit");
 		expect(start).not.toHaveBeenCalled();
 		expect(wrapper.text()).toContain("1 to 25");
-		await wrapper.get('[role="checkbox"]').trigger("click");
+		await wrapper.get('input[type="checkbox"]').trigger("click");
 		await settle();
 		expect(wrapper.get('button[type="submit"]').text()).toContain("Import all issues");
 		await router.replace("/-/import?issues=acme/platform/web&project=web&repository=acme/web");
 		await wrapper.get("form").trigger("submit");
 		expect(start).not.toHaveBeenCalled();
-		await wrapper.get('[role="checkbox"]').trigger("click");
+		await wrapper.get('input[type="checkbox"]').trigger("click");
 		await settle();
 		await wrapper.get("form").trigger("submit");
 		await settleUntil(() => start.mock.calls.length === 1);

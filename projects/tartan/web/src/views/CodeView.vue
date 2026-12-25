@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import WorkSide from "../components/WorkSide.vue";
 /**
  * A repository's files at a ref: `-/tree/<ref>/<path>` lists a directory, `-/blob/<ref>/<path>`
  * shows a file. The address is resolved by the forge (a branch name may hold slashes), then
@@ -9,17 +10,14 @@ import { computed, defineAsyncComponent, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { card, segmented } from "styled-system/recipes";
-import { Avatar, Button } from "../components/ds/index.ts";
+import { Avatar, Button, EmptyState, Icon, Skeleton } from "../components/ds/index.ts";
 import DocumentView from "../components/code/DocumentView.vue";
 import RefPicker from "../components/code/RefPicker.vue";
 import ExtSlot from "../components/ext/ExtSlot.vue";
 import ExtView from "../components/ext/ExtView.vue";
-import EmptyState from "../components/ui/EmptyState.vue";
-import Icon from "../components/ui/Icon.vue";
 import Id from "../components/ui/Id.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
-import Skeleton from "../components/ui/Skeleton.vue";
-import { useWide } from "../lib/layout.ts";
+import { useWorkVisible } from "../lib/layout.ts";
 import { isNotFound } from "../lib/api.ts";
 import { settings } from "../lib/settings.ts";
 import { client } from "../lib/client.ts";
@@ -44,7 +42,7 @@ import { useResource } from "../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../lib/time.ts";
 import { repoParams } from "../lib/paths.ts";
 
-const wide = useWide();
+const workVisible = useWorkVisible();
 const CodeFile = defineAsyncComponent({
 	loader: () => import("../components/code/CodeFile.vue"),
 	loadingComponent: Skeleton,
@@ -123,13 +121,13 @@ const page = useResource<Page | undefined>(async (signal) => {
 // A slow parent directory must not hold up the file or directory the user requested.
 const parents = useResource(async (signal) => {
 	const at = resolved.data.value;
-	if (!at || !wide.value) return [];
+	if (!at || !workVisible.value) return [];
 	const paths = mode.value === "blob" ? dirs.value : dirs.value.slice(0, -1);
 	return (await Promise.all(paths.map(async (path) => {
 		const listing = await directory(at, path, signal);
 		return treePaths(path, listing.entries);
 	}))).flat();
-}, [resolved.data, wide]);
+}, [resolved.data, workVisible]);
 const treePathsState = computed(() => {
 	const current = page.data.value;
 	const paths = parents.data.value ?? [];
@@ -213,16 +211,10 @@ const commitLink = (sha: string) => ({ name: "change", params: { ...repoParams(o
 const cardStyles = card();
 const segmentedStyles = segmented();
 const styles = {
-	layout: css({
-		display: "grid",
-		gridTemplateColumns: { base: "minmax(0, 1fr)", lg: "260px minmax(0, 1fr)", xl: "288px minmax(0, 1fr)" },
-		gap: "6",
-		alignItems: "start",
-	}),
 	side: css({
 		position: { lg: "sticky" },
 		top: "4",
-		h: { lg: "calc(100dvh - 14rem)" },
+		h: "clamp(20rem, calc(100dvh - 14rem), 50rem)",
 		minH: "80",
 		bg: "bg.surface",
 		borderWidth: "1px",
@@ -230,7 +222,7 @@ const styles = {
 		borderRadius: "xl",
 		boxShadow: "xs",
 		overflow: "hidden",
-		display: { base: "none", lg: "block" },
+		minW: 0,
 	}),
 	main: css({ display: "grid", gap: "4", minW: 0 }),
 	bar: css({ display: "flex", alignItems: "center", gap: "3", flexWrap: "wrap", minH: "8" }),
@@ -303,7 +295,7 @@ const styles = {
 	fileTools: css({ display: "flex", alignItems: "center", gap: "2", ml: "auto" }),
 	notice: css({ px: "5", py: "10", color: "fg.muted", textAlign: "center", fontSize: "md" }),
 	readme: css({ px: { base: "4", sm: "8" }, py: { base: "5", sm: "6" } }),
-	headTitle: css({ "& svg": { color: "fg.muted" } }),
+	headTitle: css({ display: "flex", alignItems: "center", gap: "2", minW: 0, "& svg": { color: "fg.muted" } }),
 };
 </script>
 
@@ -317,21 +309,23 @@ const styles = {
 	<ProblemAlert v-else-if="resolved.error.value" :error="resolved.error.value" @retry="resolved.reload()" />
 	<ProblemAlert v-else-if="page.error.value" :error="page.error.value" @retry="page.reload()" />
 	<Skeleton v-else-if="!page.data.value" :rows="8" />
-	<div v-else :class="styles.layout">
-		<aside v-if="wide" :class="styles.side">
-			<ProblemAlert v-if="parents.error.value" :error="parents.error.value" @retry="parents.reload()" />
-			<Skeleton v-else-if="!parents.data.value" :rows="5" />
-			<CodeTree
-				v-else
-				:key="page.data.value.at.sha"
-				:paths="treePathsState"
-				:expanded="expanded"
-				:selected="selected"
-				:load="loadDir"
-				label="Files"
-				@select="open"
-			/>
-		</aside>
+	<div v-else>
+		<WorkSide v-if="workVisible" title="Files">
+			<div :class="styles.side">
+				<ProblemAlert v-if="parents.error.value" :error="parents.error.value" @retry="parents.reload()" />
+				<Skeleton v-else-if="!parents.data.value" :rows="5" />
+				<CodeTree
+					v-else
+					:key="page.data.value.at.sha"
+					:paths="treePathsState"
+					:expanded="expanded"
+					:selected="selected"
+					:load="loadDir"
+					label="Files"
+					@select="open"
+				/>
+			</div>
+		</WorkSide>
 		<div :class="styles.main">
 			<div :class="styles.bar">
 				<RefPicker :org="org" :repo="repo" :current="refName" :kind="page.data.value.at.kind" @select="switchRef" />

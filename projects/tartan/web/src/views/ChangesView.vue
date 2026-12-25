@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import ActivityWeave from "../components/ActivityWeave.vue";
+import WorkSide from "../components/WorkSide.vue";
 /**
  * A repository's history from a ref, newest first and grouped by day. Commits Jujutsu wrote
  * lead with their change id, which stays the same as a change is rewritten; the commit id
@@ -8,14 +10,11 @@ import { computed, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { button, card } from "styled-system/recipes";
-import { Avatar, Badge, Button } from "../components/ds/index.ts";
+import { Avatar, Badge, Button, EmptyState, Icon, Skeleton } from "../components/ds/index.ts";
 import RefLabels from "../components/code/RefLabels.vue";
 import RefPicker from "../components/code/RefPicker.vue";
-import EmptyState from "../components/ui/EmptyState.vue";
-import Icon from "../components/ui/Icon.vue";
 import Id from "../components/ui/Id.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
-import Skeleton from "../components/ui/Skeleton.vue";
 import { client } from "../lib/client.ts";
 import { HISTORY_PAGE, historyRead, refsRead } from "../lib/page-reads.ts";
 import { byDay, shortChange, type Commit } from "../lib/code.ts";
@@ -169,6 +168,9 @@ const styles = {
 </script>
 
 <template>
+	<WorkSide v-if="commits.length" title="Activity">
+		<ActivityWeave :timestamps="commits.map((commit) => Date.parse(commit.commit_date))" noun="commits" />
+	</WorkSide>
 	<EmptyState v-if="empty" icon="history" title="No history yet" description="Push a branch and its changes appear here." />
 	<div v-else>
 		<div :class="styles.bar">

@@ -4,7 +4,7 @@ import { computed } from "vue";
 import { css } from "styled-system/css";
 import { PALETTES, type PaletteId } from "../../lib/palettes.ts";
 import { settings } from "../../lib/settings.ts";
-import Icon from "../ui/Icon.vue";
+import { Icon } from "@tartan/design-system";
 import Tartan from "./Tartan.vue";
 
 const model = defineModel<PaletteId>({ required: true });

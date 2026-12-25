@@ -1,13 +1,15 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { createMemoryHistory, createRouter } from "vue-router";
 import { ApiError } from "./api.ts";
-import { toasts } from "./toast.ts";
+import { notify } from "./toast.ts";
 import { applyResult, isForgePath, navigateTarget, onInvalidate, runAction, running } from "./ui-actions.ts";
+
+vi.mock("./toast.ts", () => ({ notify: vi.fn() }));
 
 const router = () => createRouter({ history: createMemoryHistory(), routes: [{ path: "/:p(.*)*", component: { template: "<div />" } }] });
 
 afterEach(() => {
-	toasts.splice(0);
+	vi.mocked(notify).mockClear();
 	vi.unstubAllGlobals();
 });
 
@@ -25,7 +27,7 @@ describe("applying a result", () => {
 		stop();
 		await r.isReady();
 		await new Promise((resolve) => setTimeout(resolve, 0));
-		expect(toasts.map((t) => [t.message, t.tone])).toEqual([["Opened #8", "success"]]);
+		expect(vi.mocked(notify).mock.calls.map(([message, tone]) => [message, tone])).toEqual([["Opened #8", "success"]]);
 		expect(replace).toHaveBeenCalledWith(doc);
 		expect(seen).toEqual([["x.ext", ["issues"]]]);
 		expect(r.currentRoute.value.fullPath).toBe("/acme/api/issues/8");
@@ -37,7 +39,7 @@ describe("applying a result", () => {
 		applyResult({ v: 2, navigate: "//evil.example/x", toast: { text: "hm", tone: "muted" } }, { extension: "x", router: r });
 		applyResult({ v: 2, navigate: "https://evil.example" }, { extension: "x", router: r });
 		expect(push).not.toHaveBeenCalled();
-		expect(toasts[0]!.tone).toBe("neutral");
+		expect(vi.mocked(notify).mock.calls[0]![1]).toBe("neutral");
 		expect(isForgePath("/acme")).toBe(true);
 		expect(isForgePath("/")).toBe(true);
 		expect(isForgePath("//host")).toBe(false);
@@ -55,7 +57,7 @@ describe("applying a result", () => {
 	test("an empty result does nothing", () => {
 		applyResult({ v: 2 }, { extension: "x" });
 		applyResult(null, { extension: "x" });
-		expect(toasts).toHaveLength(0);
+		expect(notify).not.toHaveBeenCalled();
 	});
 });
 
@@ -65,7 +67,7 @@ describe("running an action", () => {
 		const result = await runAction(act, "x.ext", { id: "ping" }, { payload: { a: 1 }, route: "" });
 		expect(act).toHaveBeenCalledWith("x.ext", "ping", { payload: { a: 1 }, route: "" });
 		expect(result).toEqual({ v: 2, toast: { text: "Pong", tone: "info" } });
-		expect(toasts.map((t) => t.message)).toEqual(["Pong"]);
+		expect(vi.mocked(notify).mock.calls.map(([message]) => message)).toEqual(["Pong"]);
 		expect(running.size).toBe(0);
 	});
 
@@ -85,7 +87,7 @@ describe("running an action", () => {
 			throw error;
 		});
 		await expect(runAction(act, "x", { id: "update" }, {})).rejects.toBe(error);
-		expect(toasts.map((t) => [t.message, t.tone])).toEqual([["the issue changed", "danger"]]);
+		expect(vi.mocked(notify).mock.calls.map(([message, tone]) => [message, tone])).toEqual([["the issue changed", "danger"]]);
 		expect(running.size).toBe(0);
 	});
 });

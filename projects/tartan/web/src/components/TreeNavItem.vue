@@ -9,8 +9,7 @@ import { css } from "styled-system/css";
 import { nodeLocation } from "../lib/paths.ts";
 import { treeNav } from "../lib/tree-nav.ts";
 import type { TreeChild } from "../lib/types.ts";
-import Icon from "./ui/Icon.vue";
-import Avatar from "./ds/Avatar.vue";
+import { Icon, Avatar } from "./ds/index.ts";
 import TreeRepoRows from "./tree/TreeRepoRows.vue";
 
 defineOptions({ name: "TreeNavItem" });

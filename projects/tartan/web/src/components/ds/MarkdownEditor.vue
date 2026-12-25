@@ -11,8 +11,8 @@ import { css, cx } from "styled-system/css";
 import { tabs as tabsRecipe } from "styled-system/recipes";
 import { applyFormat, continueList, pasteLink, type Format, type TextState } from "../../lib/markdown-format.ts";
 import MarkdownView from "../issues/MarkdownView.vue";
-import IconButton from "./IconButton.vue";
-import type { IconName } from "./types.ts";
+import { IconButton } from "@tartan/design-system";
+import type { IconName } from "@tartan/design-system";
 
 const model = defineModel<string>({ default: "" });
 const props = withDefaults(

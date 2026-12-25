@@ -21,7 +21,7 @@ import type { UiContext } from "../../lib/ui-context.ts";
 import { IconButton } from "../ds";
 import MissingNotice from "../ui/MissingNotice.vue";
 import ProblemAlert from "../ui/ProblemAlert.vue";
-import Skeleton from "../ui/Skeleton.vue";
+import { Skeleton } from "../ds/index.ts";
 import UiRenderer from "./UiRenderer.vue";
 import { repoLocation } from "../../lib/paths.ts";
 

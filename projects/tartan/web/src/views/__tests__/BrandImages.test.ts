@@ -27,13 +27,13 @@ test("configured repository images appear in its group listing and repository he
 	repo.wrapper.unmount();
 });
 
-test("the sidebar shows a configured image, and the kind icon otherwise", async () => {
+test("the repository browser shows a configured image, and the kind icon otherwise", async () => {
 	const state = sampleState();
 	const repoImage = "https://example.com/api.svg";
 	state.orgs.get("acme")!.repos.get("api")!.image = repoImage;
 	as(sampleOwner(), state);
 
-	const { wrapper } = await mountAt("/acme", App);
+	const { wrapper } = await mountAt("/acme", App, { browse: true });
 	await settleUntil(() => wrapper.find("[data-testid='tree-toggle-acme']").exists(), 20_000);
 	await wrapper.find("[data-testid='tree-toggle-acme']").trigger("click");
 	await settleUntil(() => wrapper.find("[data-testid='tree-link-acme/api']").exists(), 20_000);

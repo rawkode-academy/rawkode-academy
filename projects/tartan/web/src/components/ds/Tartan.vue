@@ -6,7 +6,7 @@
 import { computed } from "vue";
 import { css } from "styled-system/css";
 import { HOUSE_TARTAN, settStripes, tartan } from "../../lib/tartan.ts";
-import type { LabelHue } from "./types.ts";
+import type { LabelHue } from "@tartan/design-system";
 
 const props = withDefaults(
 	defineProps<{

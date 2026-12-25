@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import WorkSide from "../components/WorkSide.vue";
 /**
  * An extension's page, mounted generically: `/:org/:repo/-/x/:ext/<page route>`, or under the
  * extension's tab alias (`/:org/:repo/issues/7`). The page is the extension's page contribution
@@ -7,21 +8,21 @@
  * the end of its document's aside when the document is a `split`. It also gets the entity's views,
  * chosen by a switch above it: the page opens on the first one that is for this entity.
  */
-import { computed, defineComponent, h, nextTick, onBeforeUnmount, provide, ref, shallowRef, watch } from "vue";
+import { computed, defineComponent, h, inject, nextTick, onBeforeUnmount, provide, ref, shallowRef, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 import { css } from "styled-system/css";
 import { tabs as tabsRecipe } from "styled-system/recipes";
 import ExtSlot from "../components/ext/ExtSlot.vue";
 import ExtView from "../components/ext/ExtView.vue";
 import MoveIssueButton from "../components/issues/MoveIssueButton.vue";
-import Icon from "../components/ui/Icon.vue";
+import { Icon, Skeleton } from "../components/ds/index.ts";
 import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
-import Skeleton from "../components/ui/Skeleton.vue";
 import { registry } from "../lib/client.ts";
 import { entityPanels, entityViews, matchPage, pageEntity, resolveAlias } from "../lib/contributions.ts";
 import { changeShown, viewKey, viewsFor } from "../lib/entity-views.ts";
 import { iconFor } from "../lib/icons.ts";
+import { workOutlet } from "../lib/layout.ts";
 import { pagePanelsKey } from "../lib/page-panels.ts";
 import { pullChanged } from "../lib/pulls.ts";
 import { useRepo } from "../lib/repo-context.ts";
@@ -116,6 +117,9 @@ const active = computed(() => {
 });
 /** The name of the page's own content in the address. */
 const OWN = "page";
+// An alternative view keeps the original document mounted but hidden.
+// Return its controls to the hidden document while the alternative is on screen.
+const outlet = inject(workOutlet, null);
 const deciding = computed(() => views.value.length > 0 && !settled.value && !active.value && route.query.view !== OWN);
 const viewLink = (view: string) => ({ path: route.path, query: { ...route.query, view } });
 
@@ -126,13 +130,9 @@ const onDoc = (doc: UiDocument | undefined) => {
 	if (doc && route.hash) void nextTick(() => document.getElementById(route.hash.slice(1))?.scrollIntoView());
 };
 
+provide(workOutlet, computed(() => active.value || deciding.value ? null : outlet?.value ?? null));
+
 const styles = {
-	grid: css({
-		display: "grid",
-		gridTemplateColumns: { base: "minmax(0, 1fr)", lg: "minmax(0, 1fr) 320px", "2xl": "minmax(0, 1fr) 360px" },
-		gap: "6",
-		alignItems: "start",
-	}),
 	aside: css({ display: "grid", gap: "4", position: { lg: "sticky" }, top: { lg: "20" } }),
 	switch: css({ mb: "5" }),
 	tools: css({ display: "flex", justifyContent: "flex-end", mb: "3", _empty: { display: "none" } }),
@@ -170,7 +170,7 @@ const tabStyles = tabsRecipe();
 			</RouterLink>
 		</nav>
 		<Skeleton v-if="deciding" :rows="6" />
-		<div v-show="!deciding" :class="hasPanels && (active || !split) ? styles.grid : undefined">
+		<div v-show="!deciding">
 			<div>
 				<div v-show="!active">
 					<ExtView :org="org" :repo="repo" :contribution="match.contribution" :view="view" page @doc="onDoc" @failed="settle" />
@@ -186,9 +186,11 @@ const tabStyles = tabsRecipe();
 					/>
 				</KeepAlive>
 			</div>
-			<aside v-if="hasPanels && (active || !split)" :class="styles.aside" aria-label="Panels">
-				<ExtSlot :org="org" :repo="repo" :slot="`entity.panel:${entity!.kind}`" :view="panelView" />
-			</aside>
+			<WorkSide v-if="!deciding && hasPanels && (active || !split)" title="Panels">
+				<div :class="styles.aside" aria-label="Panels">
+					<ExtSlot :org="org" :repo="repo" :slot="`entity.panel:${entity!.kind}`" :view="panelView" />
+				</div>
+			</WorkSide>
 		</div>
 	</template>
 </template>

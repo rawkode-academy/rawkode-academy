@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import WorkSide from "../components/WorkSide.vue";
 /**
  * One change: its description, change and commit ids, author, parents and signature, then its
  * diff against its first parent through Pierre's `FileDiff`, with Pierre's file tree of the
@@ -7,22 +8,21 @@
  * Extensions add panels below (`change.panel`), given the commit.
  */
 import { parsePatchFiles, type FileDiffMetadata } from "@pierre/diffs";
-import { computed, ref, watch } from "vue";
+import { computed, inject, nextTick, ref, watch } from "vue";
+import { pageSide } from "../lib/layout.ts";
 import { RouterLink, useRoute } from "vue-router";
 import { css } from "styled-system/css";
 import { card, segmented } from "styled-system/recipes";
-import { Avatar, Badge, Button } from "../components/ds/index.ts";
+import { Avatar, Badge, Button, Icon, Skeleton } from "../components/ds/index.ts";
 import ProjectImpact from "../components/projects/ProjectImpact.vue";
 import CodeDiff from "../components/code/CodeDiff.vue";
 import ConflictView from "../components/code/ConflictView.vue";
 import RefLabels from "../components/code/RefLabels.vue";
 import CodeTree from "../components/code/CodeTree.vue";
 import ExtSlot from "../components/ext/ExtSlot.vue";
-import Icon from "../components/ui/Icon.vue";
 import Id from "../components/ui/Id.vue";
 import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
-import Skeleton from "../components/ui/Skeleton.vue";
 import { isNotFound } from "../lib/api.ts";
 import { client } from "../lib/client.ts";
 import { ancestorDirs, isConflictBookkeeping, shortChange, shortSha, statusOf, totals, type Revision } from "../lib/code.ts";
@@ -133,8 +133,11 @@ const diffStyle = ref<"split" | "unified">(
 );
 watch(diffStyle, (value) => globalThis.localStorage?.setItem(STYLE_KEY, value));
 
-const jump = (path: string) => {
+const side = inject(pageSide, null);
+const jump = async (path: string) => {
 	if (path.endsWith("/")) return;
+	if (side) side.value = "main";
+	await nextTick();
 	document.getElementById(`diff-${path}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
 };
 
@@ -189,23 +192,17 @@ const styles = {
 	add: css({ color: "success.fg" }),
 	del: css({ color: "danger.fg" }),
 	spacer: css({ flex: 1 }),
-	layout: css({
-		display: "grid",
-		gridTemplateColumns: { base: "minmax(0, 1fr)", lg: "248px minmax(0, 1fr)", xl: "272px minmax(0, 1fr)" },
-		gap: "6",
-		alignItems: "start",
-	}),
 	side: css({
 		position: { lg: "sticky" },
 		top: "4",
-		h: { lg: "min(calc(100dvh - 8rem), 32rem)" },
+		h: "min(65dvh, 32rem)",
 		bg: "bg.surface",
 		borderWidth: "1px",
 		borderColor: "border.default",
 		borderRadius: "xl",
 		boxShadow: "xs",
 		overflow: "hidden",
-		display: { base: "none", lg: "block" },
+		minW: 0,
 	}),
 	none: css({ color: "fg.muted", px: "5", py: "10", textAlign: "center", fontSize: "md" }),
 	panels: css({ mt: "8", _empty: { display: "none" } }),
@@ -347,15 +344,19 @@ const styles = {
 		<p v-else-if="files.length === 0" :class="[cardStyles.root, styles.none]">
 			{{ since ? `The two revisions agree on every file this change touches.` : "This change touches no files." }}
 		</p>
-		<div v-else :class="styles.layout">
-			<aside :class="styles.side">
-				<CodeTree :key="`${since ?? ''}..${props.sha}`" :paths="paths" :expanded="expanded" :status="status" label="Changed files" @select="jump" />
-			</aside>
+		<div v-else>
+			<WorkSide title="Changed files">
+				<div :class="styles.side">
+					<CodeTree :key="`${since ?? ''}..${props.sha}`" :paths="paths" :expanded="expanded" :status="status" label="Changed files" @select="jump" />
+				</div>
+			</WorkSide>
 			<CodeDiff :files="files" :diff-style="diffStyle" />
 		</div>
 
+		<WorkSide>
 		<div :class="styles.panels">
 			<ExtSlot :org="org" :repo="repo" slot="change.panel" :view="changeView" />
 		</div>
+		</WorkSide>
 	</template>
 </template>

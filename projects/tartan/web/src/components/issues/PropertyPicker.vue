@@ -27,7 +27,7 @@ import type { PropertyDef, PropertyValue } from "../../lib/types.ts";
 import { Button, MarkdownEditor, OptionList, Popover } from "../ds";
 import PersonDisplay from "../PersonDisplay.vue";
 import PersonInput from "../PersonInput.vue";
-import Icon, { type IconName } from "../ui/Icon.vue";
+import { Icon, type IconName } from "../ds/index.ts";
 import MarkdownView from "./MarkdownView.vue";
 
 const props = defineProps<{

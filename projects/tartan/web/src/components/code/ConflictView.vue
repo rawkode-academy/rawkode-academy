@@ -9,7 +9,7 @@ import { computed } from "vue";
 import { css } from "styled-system/css";
 import { card } from "styled-system/recipes";
 import { conflictSides, type Conflicts } from "../../lib/code.ts";
-import Icon from "../ui/Icon.vue";
+import { Icon } from "../ds/index.ts";
 import CodeDiff from "./CodeDiff.vue";
 
 const props = defineProps<{ conflicts: Conflicts; diffStyle?: "split" | "unified" }>();
