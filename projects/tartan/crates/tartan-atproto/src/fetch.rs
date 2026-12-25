@@ -36,9 +36,9 @@ use crate::Mode;
 /// The default per-request timeout.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The default body cap for requests made through jacquard's [`HttpClient`] trait.
+/// The default body cap for requests made through Jacquard's [`HttpClient`] trait.
 ///
-/// [`HttpClient`]: jacquard_common::http_client::HttpClient
+/// [`HttpClient`]: https://docs.rs/jacquard-common/0.12.2/jacquard_common/http_client/trait.HttpClient.html
 pub const DEFAULT_BODY_CAP: usize = 1024 * 1024;
 
 /// The most redirects [`FetchClient::get_following`] follows.

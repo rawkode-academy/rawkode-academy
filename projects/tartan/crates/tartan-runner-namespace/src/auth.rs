@@ -139,6 +139,8 @@ impl fmt::Debug for CachedTenantToken {
 ///
 /// Tokens are cached strictly in memory behind a single-flight [`Mutex`], never written to disk,
 /// SQLite, logs, or VM container environments.
+///
+/// [`Mutex`]: https://docs.rs/tokio/1.54.1/tokio/sync/struct.Mutex.html
 pub struct NamespaceAuth {
     iam_endpoint: String,
     tenant_id: String,

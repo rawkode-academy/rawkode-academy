@@ -10,6 +10,8 @@
 //! *Panic paths on untrusted input*). The legacy `EcdsaSecp256k1VerificationKey2019` and
 //! `EcdsaSecp256r1VerificationKey2019` forms carry no multicodec prefix at all and are decoded
 //! here (design D9).
+//!
+//! [`Verifier`]: https://docs.rs/atrium-crypto/0.1.3/atrium_crypto/verify/struct.Verifier.html
 
 use std::borrow::Cow;
 
@@ -168,7 +170,9 @@ impl AtprotoKey {
             .map_err(|_| KeyError::BadSignature)
     }
 
-    /// The key as jacquard's [`PublicKey`], for `jacquard_repo::commit::proof::verify_proofs`.
+    /// The key as Jacquard's [`PublicKey`], for `jacquard_repo::commit::proof::verify_proofs`.
+    ///
+    /// [`PublicKey`]: https://docs.rs/jacquard-common/0.12.2/jacquard_common/types/crypto/struct.PublicKey.html
     pub fn to_jacquard(&self) -> PublicKey<'static> {
         PublicKey {
             codec: match self.curve {

@@ -199,8 +199,9 @@ pub fn token_source_from_config(
 
 /// Fly.io Machine local API OIDC source over a Unix domain socket (default `/.fly/api`).
 ///
-/// Speaks HTTP/1.1 directly over [`tokio::net::UnixStream`] (`POST /v1/tokens/oidc`) in-process
-/// with no external binaries.
+/// Sends `POST /v1/tokens/oidc` over a [`tokio::net::UnixStream`] using HTTP/1.1.
+///
+/// [`tokio::net::UnixStream`]: https://docs.rs/tokio/1.54.1/tokio/net/struct.UnixStream.html
 #[derive(Clone, Debug)]
 pub struct FlyOidcSource {
     socket_path: PathBuf,

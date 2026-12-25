@@ -1,5 +1,11 @@
 //! W3C Trace Context (`traceparent` / `tracestate`) and Baggage propagation helpers for HTTP
 //! boundaries, actor envelopes, CI launch specifications, and spawned Tokio tasks.
+//!
+//! HTTP helpers extract and inject an OpenTelemetry [`Context`]. Task helpers
+//! capture [`tracing::Span::current()`] before spawning work.
+//!
+//! [`Context`]: https://docs.rs/opentelemetry/0.28.0/opentelemetry/struct.Context.html
+//! [`tracing::Span::current()`]: https://docs.rs/tracing/0.1.44/tracing/struct.Span.html#method.current
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -17,8 +23,8 @@ pub const TRACEPARENT_HEADER: &str = "traceparent";
 /// Standard W3C Trace Context `tracestate` header name.
 pub const TRACESTATE_HEADER: &str = "tracestate";
 
-/// Extracts an OpenTelemetry [`Context`] from incoming HTTP headers using the globally configured
-/// propagator (falling back to W3C `TraceContextPropagator` if none was installed yet).
+/// Extracts trace context from incoming HTTP headers using the global propagator.
+/// Falls back to W3C `TraceContextPropagator` if the extracted span context is invalid.
 pub fn extract_http_context(headers: &http::HeaderMap) -> Context {
     let cx =
         global::get_text_map_propagator(|propagator| propagator.extract(&HeaderExtractor(headers)));
@@ -28,7 +34,7 @@ pub fn extract_http_context(headers: &http::HeaderMap) -> Context {
     TraceContextPropagator::new().extract(&HeaderExtractor(headers))
 }
 
-/// Injects the OpenTelemetry [`Context`] of `tracing::Span::current()` into outgoing HTTP headers.
+/// Injects the current span's OpenTelemetry context into outgoing HTTP headers.
 ///
 /// Works with both Axum and `reqwest` `HeaderMap`s.
 pub fn inject_http_context(headers: &mut http::HeaderMap) {
@@ -36,7 +42,7 @@ pub fn inject_http_context(headers: &mut http::HeaderMap) {
     inject_context_into_headers(&cx, headers);
 }
 
-/// Injects an explicit OpenTelemetry [`Context`] into outgoing HTTP headers.
+/// Injects the supplied OpenTelemetry context into outgoing HTTP headers.
 pub fn inject_context_into_headers(cx: &Context, headers: &mut http::HeaderMap) {
     if !cx.span().span_context().is_valid() {
         return;
@@ -87,8 +93,7 @@ pub fn current_tracestate() -> Option<String> {
     current_trace_headers().1
 }
 
-/// Extracts an OpenTelemetry [`Context`] from raw `traceparent` (and optional `tracestate`)
-/// strings.
+/// Extracts trace context from `traceparent` and an optional `tracestate`.
 pub fn context_from_traceparent(traceparent: &str, tracestate: Option<&str>) -> Context {
     let mut carrier: HashMap<String, String> = HashMap::with_capacity(2);
     carrier.insert(TRACEPARENT_HEADER.to_owned(), traceparent.to_owned());
@@ -131,8 +136,7 @@ pub fn is_valid_traceparent(value: &str) -> bool {
         .is_valid()
 }
 
-/// Spawns a Tokio task instrumented with [`tracing::Span::current()`] so trace context never drops
-/// across async task boundaries.
+/// Spawns a Tokio task with the current tracing span and dispatcher.
 pub fn spawn_instrumented<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
@@ -144,8 +148,7 @@ where
     tokio::spawn(future.instrument(span).with_subscriber(dispatch))
 }
 
-/// Spawns a blocking Tokio task executing `f` inside [`tracing::Span::current()`] so blocking work
-/// inherits the active trace context.
+/// Runs `f` in a blocking Tokio task with the current tracing span and dispatcher.
 pub fn spawn_blocking_instrumented<F, R>(f: F) -> tokio::task::JoinHandle<R>
 where
     F: FnOnce() -> R + Send + 'static,
