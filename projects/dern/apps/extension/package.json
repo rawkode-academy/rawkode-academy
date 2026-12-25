@@ -21,7 +21,7 @@
   "devDependencies": {
     "@types/chrome": "^0.3.10",
     "@types/jsdom": "^30.0.0",
-    "@types/node": "^22.15.0",
+    "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
     "jsdom": "^26.1.0",
     "playwright": "1.63.0",
