@@ -109,7 +109,10 @@ describe("pages", () => {
 	test("a nested repository opens its overview with breadcrumbs and a single node lookup", async () => {
 		const { calls } = as(sampleOwner());
 		const { wrapper } = await mountAt("/acme/platform/web", App);
-		await settleUntil(() => wrapper.text().includes("Overview"));
+		// The mobile side switch also says “Overview” before the repository has loaded.
+		const activeTab = "nav[aria-label=Repository] [aria-current=page]";
+		await settleUntil(() => wrapper.find(activeTab).exists());
+		expect(wrapper.get(activeTab).text()).toBe("Overview");
 		const crumbs = wrapper.findAll("[data-testid=breadcrumbs] a").map((a) => [a.text(), a.attributes("href")]);
 		expect(crumbs).toEqual([
 			["Tartan", "/"],

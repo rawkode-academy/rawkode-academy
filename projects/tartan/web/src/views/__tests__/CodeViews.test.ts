@@ -1,10 +1,12 @@
-import { expect, test, vi } from "vitest";
+import { beforeAll, expect, test, vi } from "vitest";
 import { setAccount } from "../../lib/account.ts";
 import { sampleOwner, sampleState } from "../../lib/sandbox.ts";
 import { SAMPLE_COMMITS, SAMPLE_CONFLICTED, SAMPLE_EARLIER_REVISION } from "../../lib/sandbox/code.ts";
-import { appRouter, gateway, mountAt, settleUntil } from "../../test-utils.ts";
+import { appRouter, gateway, loadTestRoute, mountAt, settleUntil } from "../../test-utils.ts";
 
 const [tip, middle] = SAMPLE_COMMITS;
+
+beforeAll(() => loadTestRoute("/acme/api/-/tree"));
 
 test("the Code tab lists the default branch's root, with its README and latest change", async () => {
 	const { calls } = gateway();

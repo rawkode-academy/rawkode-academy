@@ -3,7 +3,7 @@
 import { flushPromises, mount } from "@vue/test-utils";
 import { vi } from "vitest";
 import { type Component, defineComponent, h } from "vue";
-import { createMemoryHistory, createRouter, RouterView } from "vue-router";
+import { createMemoryHistory, createRouter, loadRouteLocation, RouterView } from "vue-router";
 import { setAccount } from "./lib/account.ts";
 import { createSandboxFetch, sampleState, type SandboxState } from "./lib/sandbox.ts";
 import { guard, routes } from "./router.ts";
@@ -34,6 +34,11 @@ export const appRouter = () => {
 	const router = createRouter({ history: createMemoryHistory(), routes });
 	guard(router);
 	return router;
+};
+
+/** Compile the lazy route in suite setup, without navigating, mounting or making any requests. */
+export const loadTestRoute = async (path: string) => {
+	await loadRouteLocation(appRouter().resolve(path));
 };
 
 const Shell = defineComponent({ render: () => h(RouterView) });

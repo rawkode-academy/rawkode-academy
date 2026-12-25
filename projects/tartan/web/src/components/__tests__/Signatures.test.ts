@@ -1,10 +1,12 @@
-import { expect, test } from "vitest";
+import { beforeAll, expect, test } from "vitest";
 import { setAccount } from "../../lib/account.ts";
 import { SAMPLE_PEOPLE, sampleOwner, sampleReader, sampleState } from "../../lib/sandbox.ts";
 import type { RefSignature, StoredSignature } from "../../lib/types.ts";
-import { gateway, mountAt, settle, settleUntil } from "../../test-utils.ts";
+import { gateway, loadTestRoute, mountAt, settle, settleUntil } from "../../test-utils.ts";
 
 const MAIN = "4f1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c";
+
+beforeAll(() => loadTestRoute("/acme/api"));
 
 test("each branch head has a badge, and a non-compliant branch a banner", async () => {
 	gateway();
