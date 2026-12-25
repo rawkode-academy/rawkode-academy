@@ -44,6 +44,17 @@ walgit posts each batch of ref changes to `/-/hooks/git-host`, signed with `X-Wa
 
 Without bucket notifications, walgit's event bridge wakes on its sweep (`events.sweep_interval`, one second in development). In production, point the object store's bucket notifications at walgit's `/_events/notify`. A request that the object store never answers is given up after 10 to 30 seconds and tried again, so it delays events instead of stopping them; `dev/walgit.patch` adds these limits for S3.
 
+walgit folds a repository's log into a checkpoint every 256 entries, or when the log passes 8 MB. The event bridge reads the log, so a checkpoint waits until every entry it would fold has been delivered to the forge, and the bridge writes it then. While the forge doesn't answer, the log grows and no event is lost. `dev/walgit.patch` adds this too: before it, the push that reached the limit was usually folded before the bridge read it, and the forge never heard of it.
+
+### A push the forge never heard of
+
+The branch on the Git host is ahead of what the forge shows: the push is missing from the repository's activity, its pull request still has the old commit, and no build started. Give a late event ten minutes first. `git ls-remote` shows the branch's real commit; `push.accepted` events carry walgit's `host_seq`, and a missing number just before the next push is the lost one (walgit's own maintenance also uses numbers, so a gap alone proves nothing).
+
+- Push another commit to the branch. The forge then sees the branch's current commit, with the missed one in its history, and starts builds, mirrors and pull request updates from there. Pushing the same commit again changes nothing.
+- For `main`, the MCP tool `refresh_repository` applies the configuration and projects at once. It starts no builds.
+
+walgit counts every skipped entry in `events_bridge_gap_total{repo}` and logs `entries folded into a checkpoint before they were published`. Any increase means events were lost. `walgit_checkpoints_total{outcome="deferred"}` counts checkpoints that waited; with a rising `events_bridge_lag_entries{repo}`, deliveries to the forge are failing.
+
 ## Browsing code
 
 The forge serves a repository's files, history and diffs from walgit's read-only browsing API under `/-/api/tree/<repo path>/-/code/`, with the caller's read access: `refs`, `refs/branches` and `refs/tags`, `resolve/<ref>/<path>`, `tree/<sha>/<path>`, `blob/<sha>/<path>` (`?raw` for the exact bytes up to 16 MiB, with HTTP 413 above that limit), `commits?ref=&path=&skip=&n=` (at most 200 a page) and `commit/<sha>`, whose unified patch the web app renders with Pierre's diff view. Nothing else on the Git host is reachable this way.

@@ -528,6 +528,181 @@ index a069202..c07c738 100644
 +        "{receive:?}"
 +    );
 +}
+diff --git a/crates/walgit-server/src/bridge.rs b/crates/walgit-server/src/bridge.rs
+index 349ff18..06d9c66 100644
+--- a/crates/walgit-server/src/bridge.rs
++++ b/crates/walgit-server/src/bridge.rs
+@@ -27,17 +27,10 @@ use anyhow::Context;
+ use chrono::Utc;
+ use walgit_git::RepoId;
+ use walgit_store::{ObjectStoreExt, PutMode, StoreError};
++use walgit_wal::events_cursor::{EventsCursor, KEY as CURSOR_KEY};
+ 
+ use crate::events::{self, RefEvent, Sink};
+ 
+-const CURSOR_KEY: &str = "events/cursor.json";
+-
+-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+-struct Cursor {
+-    published_seq: u64,
+-    updated_at: String,
+-}
+-
+ /// What one `catch_up` did.
+ #[derive(Debug, Clone, Default, serde::Serialize)]
+ pub struct CatchUp {
+@@ -112,7 +105,8 @@ impl Bridge {
+ 
+         let (cursor, version) = match store.get_bytes(CURSOR_KEY).await? {
+             Some((meta, bytes)) => {
+-                let c: Cursor = serde_json::from_slice(&bytes).context("events/cursor.json")?;
++                let c: EventsCursor =
++                    serde_json::from_slice(&bytes).context("events/cursor.json")?;
+                 (Some(c.published_seq), Some(meta.version))
+             }
+             None => (None, None),
+@@ -148,7 +142,7 @@ impl Bridge {
+         }
+ 
+         if cursor != Some(head) {
+-            let body = serde_json::to_vec(&Cursor {
++            let body = serde_json::to_vec(&EventsCursor {
+                 published_seq: head,
+                 updated_at: Utc::now().to_rfc3339(),
+             })?;
+@@ -167,6 +161,11 @@ impl Bridge {
+             }
+         }
+         metrics::gauge!("events_bridge_lag_entries", "repo" => id.to_string()).set(0.0);
++        if head > from {
++            // The writer that crossed a trigger deferred its checkpoint until
++            // these entries were published.
++            handle.trigger_checkpoint_if_due();
++        }
+         if report.emitted > 0 {
+             tracing::info!(repo = %id, from = from, head = head, emitted = report.emitted,
+                 "events bridge: published");
+diff --git a/crates/walgit-server/src/maintain.rs b/crates/walgit-server/src/maintain.rs
+index 2684657..dddcadd 100644
+--- a/crates/walgit-server/src/maintain.rs
++++ b/crates/walgit-server/src/maintain.rs
+@@ -156,6 +156,7 @@ pub async fn next_unit(state: &Arc<AppState>, id: &RepoId) -> anyhow::Result<Uni
+     }
+     if cfg.maintenance.checkpoints
+         && let Some(trigger) = handle.checkpoint_due()
++        && !handle.events_unpublished().await?
+     {
+         return Ok(Unit::Checkpoint(trigger.to_string()));
+     }
+diff --git a/crates/walgit-server/tests/events.rs b/crates/walgit-server/tests/events.rs
+index dbc9898..f0599e7 100644
+--- a/crates/walgit-server/tests/events.rs
++++ b/crates/walgit-server/tests/events.rs
+@@ -261,3 +261,104 @@ async fn bridge_sink_failure_keeps_the_cursor() -> TestResult {
+     assert_eq!(resp.status(), 503, "non-2xx so Pub/Sub redelivers");
+     Ok(())
+ }
++
++/// A push that crosses a checkpoint trigger before the bridge has run keeps its
++/// log entry, so its events still go out; the bridge then writes the checkpoint.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn checkpoint_waits_for_unpublished_events() -> TestResult {
++    let (url, captured) = webhook().await;
++    let server = Server::start_with_tweak(|c| {
++        bridge_cfg(&url, Duration::ZERO)(c);
++        c.wal.snapshot_every_entries = 2;
++        c.wal.checkpoint_interval = Duration::ZERO;
++    })
++    .await?;
++    let bridge = server.state.bridge.clone().expect("bridge enabled");
++    server.put_repo("t", "r").await?;
++    let id = walgit_git::RepoId::new("t", "r")?;
++    let handle = server.state.registry.open(&id).await?;
++
++    let src = TestRepo::synthetic(1, 1)?;
++    git_in(&src, &["commit", "--allow-empty", "-m", "a"])?;
++    git_in(&src, &["branch", "-M", "main"])?;
++    git_in(
++        &src,
++        &["remote", "add", "origin", &server.repo_url("t", "r")],
++    )?;
++    git_in(&src, &["push", "-u", "origin", "main"])?;
++
++    // Nothing published yet (cold cursor): the log stays whole.
++    let err = handle.write_checkpoint().await.expect_err("cold cursor");
++    assert!(
++        matches!(
++            err,
++            walgit_wal::WalError::EventsUnpublished {
++                published: 0,
++                head: 1
++            }
++        ),
++        "{err}"
++    );
++    let r = bridge.catch_up(&id).await?;
++    assert_eq!((r.head_seq, r.emitted, r.gap), (1, 1, None));
++
++    // Entry 2 makes a checkpoint due. The bridge has only published entry 1.
++    git_in(&src, &["commit", "--allow-empty", "-m", "b"])?;
++    git_in(&src, &["push"])?;
++    let err = handle.write_checkpoint().await.expect_err("entry 2 unsent");
++    assert!(
++        matches!(
++            err,
++            walgit_wal::WalError::EventsUnpublished {
++                published: 1,
++                head: 2
++            }
++        ),
++        "{err}"
++    );
++    let r = bridge.catch_up(&id).await?;
++    assert_eq!((r.from_seq, r.head_seq, r.emitted, r.gap), (1, 2, 1, None));
++
++    // The bridge writes the checkpoint that was held back.
++    let t0 = std::time::Instant::now();
++    while handle.manifest().checkpoint.as_ref().map(|c| c.seq) != Some(2) {
++        assert!(t0.elapsed() < Duration::from_secs(10), "no checkpoint");
++        tokio::time::sleep(Duration::from_millis(20)).await;
++    }
++    assert_eq!(handle.manifest().min_seq, 3);
++
++    // Later pushes are published as before.
++    git_in(&src, &["commit", "--allow-empty", "-m", "c"])?;
++    git_in(&src, &["push"])?;
++    let r = bridge.catch_up(&id).await?;
++    assert_eq!((r.from_seq, r.head_seq, r.emitted, r.gap), (2, 3, 1, None));
++    assert_eq!(captured.lock().unwrap().len(), 3);
++    Ok(())
++}
++
++/// A webhook that does not answer holds the checkpoint back too.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn checkpoint_waits_for_a_failed_delivery() -> TestResult {
++    let server = Server::start_with_tweak(|c| {
++        bridge_cfg("http://127.0.0.1:1/events", Duration::ZERO)(c);
++        c.wal.snapshot_every_entries = 1;
++    })
++    .await?;
++    let bridge = server.state.bridge.clone().expect("bridge enabled");
++    server.put_repo("t", "r").await?;
++    let id = walgit_git::RepoId::new("t", "r")?;
++    let handle = server.state.registry.open(&id).await?;
++    let src = TestRepo::synthetic(1, 1)?;
++    git_in(&src, &["branch", "-M", "main"])?;
++    git_in(
++        &src,
++        &["remote", "add", "origin", &server.repo_url("t", "r")],
++    )?;
++    git_in(&src, &["push", "-u", "origin", "main"])?;
++    bridge.catch_up(&id).await.expect_err("webhook down");
++    assert!(handle.events_unpublished().await?);
++    handle.write_checkpoint().await.expect_err("nothing sent");
++    assert!(handle.manifest().checkpoint.is_none());
++    assert_eq!(handle.read_log(1, None).await?.len(), 1);
++    Ok(())
++}
 diff --git a/crates/walgit-store/Cargo.toml b/crates/walgit-store/Cargo.toml
 index fe39646..34ee435 100644
 --- a/crates/walgit-store/Cargo.toml
@@ -1089,3 +1264,165 @@ index d788cc2..e23627d 100644
 +        assert!(matches!(body, Err(StoreError::Retryable(_))));
 +    }
  }
+diff --git a/crates/walgit-wal/src/checkpoint.rs b/crates/walgit-wal/src/checkpoint.rs
+index 5834c20..d833c0c 100644
+--- a/crates/walgit-wal/src/checkpoint.rs
++++ b/crates/walgit-wal/src/checkpoint.rs
+@@ -103,6 +103,9 @@ pub(crate) async fn write_checkpoint_impl(handle: &RepoHandle) -> Result<Checkpo
+         span.record("outcome", "ok");
+         metrics::histogram!("walgit_checkpoint_seconds").record(t0.elapsed().as_secs_f64());
+         metrics::counter!("walgit_checkpoints_total", "outcome" => "ok").increment(1);
++    } else if matches!(r, Err(WalError::EventsUnpublished { .. })) {
++        span.record("outcome", "deferred");
++        metrics::counter!("walgit_checkpoints_total", "outcome" => "deferred").increment(1);
+     } else {
+         span.record("outcome", "error");
+         metrics::counter!("walgit_checkpoints_total", "outcome" => "error").increment(1);
+@@ -137,6 +140,17 @@ async fn write_checkpoint_inner(handle: &RepoHandle) -> Result<CheckpointRef, Wa
+         ));
+     }
+ 
++    // Only entries up to `seq` are folded below, so a push that lands after
++    // this read keeps its entry in the log.
++    if let Some(published) = crate::events_cursor::fold_limit(handle, manifest).await?
++        && published < seq
++    {
++        return Err(WalError::EventsUnpublished {
++            published,
++            head: seq,
++        });
++    }
++
+     // Build refs snapshot from local repo
+     let snap = &view.refs;
+     let snap_bytes =
+diff --git a/crates/walgit-wal/src/error.rs b/crates/walgit-wal/src/error.rs
+index aa4bb9b..701211d 100644
+--- a/crates/walgit-wal/src/error.rs
++++ b/crates/walgit-wal/src/error.rs
+@@ -32,6 +32,10 @@ pub enum WalError {
+     Invalid(String),
+     #[error("retry exhausted after {attempts} attempts")]
+     Retry { attempts: u32 },
++    /// A checkpoint now would drop log entries whose ref events the webhook has
++    /// not acknowledged. The bridge writes it once it has caught up.
++    #[error("ref events are published up to seq {published} of {head}; checkpoint deferred")]
++    EventsUnpublished { published: u64, head: u64 },
+     /// The CAS may have committed or may still land. Absence of evidence is
+     /// not a definite rejection and must never become report-status `ng`.
+     #[error("commit outcome unknown: {0}")]
+diff --git a/crates/walgit-wal/src/events_cursor.rs b/crates/walgit-wal/src/events_cursor.rs
+new file mode 100644
+index 0000000..bd8ec95
+--- /dev/null
++++ b/crates/walgit-wal/src/events_cursor.rs
+@@ -0,0 +1,39 @@
++//! The events bridge's durable cursor (`docs/EVENTS.md`): the last log entry
++//! whose ref events the webhook has acknowledged. The bridge writes it; a
++//! checkpoint reads it, because folding an entry the bridge has not published
++//! would lose its events.
++
++use walgit_proto::v1::Manifest;
++use walgit_store::ObjectStoreExt;
++
++use crate::error::WalError;
++use crate::handle::RepoHandle;
++
++pub const KEY: &str = "events/cursor.json";
++
++#[derive(Debug, serde::Serialize, serde::Deserialize)]
++pub struct EventsCursor {
++    pub published_seq: u64,
++    pub updated_at: String,
++}
++
++/// The newest entry a checkpoint may fold. `None` = no limit: no webhook is
++/// configured, so nothing waits for the log. Without a cursor the bridge starts
++/// at the oldest readable entry, so everything still in the log is unpublished.
++pub(crate) async fn fold_limit(
++    handle: &RepoHandle,
++    manifest: &Manifest,
++) -> Result<Option<u64>, WalError> {
++    if handle.cfg.events.webhook_url.is_none() {
++        return Ok(None);
++    }
++    let published = match handle.store.get_bytes(KEY).await? {
++        Some((_, bytes)) => {
++            serde_json::from_slice::<EventsCursor>(&bytes)
++                .map_err(|e| WalError::Corrupt(format!("{KEY}: {e}")))?
++                .published_seq
++        }
++        None => manifest.min_seq.saturating_sub(1),
++    };
++    Ok(Some(published))
++}
+diff --git a/crates/walgit-wal/src/handle.rs b/crates/walgit-wal/src/handle.rs
+index 85b262b..3e3f61f 100644
+--- a/crates/walgit-wal/src/handle.rs
++++ b/crates/walgit-wal/src/handle.rs
+@@ -1212,6 +1212,21 @@ impl RepoHandle {
+         crate::checkpoint::write_checkpoint_impl(self).await
+     }
+ 
++    /// Whether a checkpoint at the current head would drop log entries the
++    /// events bridge has not published (see [`WalError::EventsUnpublished`]).
++    pub async fn events_unpublished(&self) -> Result<bool, WalError> {
++        let manifest = self.manifest();
++        Ok(crate::events_cursor::fold_limit(self, &manifest)
++            .await?
++            .is_some_and(|published| published < manifest.head_seq))
++    }
++
++    /// Start a checkpoint in the background if one is due: the events bridge
++    /// calls it after publishing, for the checkpoint the writer deferred.
++    pub fn trigger_checkpoint_if_due(&self) {
++        crate::publish::maybe_trigger_checkpoint(self);
++    }
++
+     /// Attach side-files (rev/bitmap/commit-graph) to a published pack and
+     /// advertise them in the manifest (CAS). See `publish::annotate_pack_impl`.
+     pub async fn annotate_pack(
+diff --git a/crates/walgit-wal/src/lib.rs b/crates/walgit-wal/src/lib.rs
+index 1ff0a98..2e67372 100644
+--- a/crates/walgit-wal/src/lib.rs
++++ b/crates/walgit-wal/src/lib.rs
+@@ -5,6 +5,7 @@ mod checkpoint;
+ mod classification;
+ mod closure;
+ mod error;
++pub mod events_cursor;
+ mod handle;
+ mod index_cache;
+ pub mod lockwait;
+diff --git a/crates/walgit-wal/src/publish.rs b/crates/walgit-wal/src/publish.rs
+index 07a23bd..4ff339d 100644
+--- a/crates/walgit-wal/src/publish.rs
++++ b/crates/walgit-wal/src/publish.rs
+@@ -897,7 +897,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
+             }
+ 
+             // Maybe trigger checkpoint
+-            maybe_trigger_checkpoint(handle, last_seq);
++            maybe_trigger_checkpoint(handle);
+ 
+             span.record("seq", last_seq);
+             span.record("cas_retries", attempts);
+@@ -959,7 +959,7 @@ fn finish_with_error_msg(
+     Err(err)
+ }
+ 
+-fn maybe_trigger_checkpoint(handle: &RepoHandle, _head_seq: u64) {
++pub(crate) fn maybe_trigger_checkpoint(handle: &RepoHandle) {
+     // Opportunistic: the writer that crossed a trigger folds the log. The
+     // `maintain` role covers repos nobody pushes to (age trigger).
+     let due = crate::checkpoint::checkpoint_due(&handle.manifest.read(), &handle.cfg.wal);
+@@ -971,6 +971,9 @@ fn maybe_trigger_checkpoint(handle: &RepoHandle, _head_seq: u64) {
+                 Ok(cp) => {
+                     tracing::info!(repo = %arc.id, seq = cp.seq, %trigger, "auto checkpoint written");
+                 }
++                Err(e @ WalError::EventsUnpublished { .. }) => {
++                    tracing::debug!(repo = %arc.id, %trigger, "auto checkpoint: {e}");
++                }
+                 Err(e) => {
+                     tracing::warn!(repo = %arc.id, %trigger, "auto checkpoint failed: {e}");
+                 }

@@ -35,10 +35,9 @@ secret_key_env = "TARTAN_S3_SECRET_KEY"
 force_path_style = true
 
 [wal]
-# A push that finds the last checkpoint over an hour old folds the log at once, about a second
-# later, often before the 2 s events sweep has published it. The bridge then skips the folded
-# entries and the forge never hears of the push (the repository's main, config and projects
-# stay where they were). Only checkpoint by entry count and log size, which a push rarely crosses.
+# Checkpoint by entry count and log size only: by age, most pushes to a quiet repository would
+# write one. dev/walgit.patch makes every checkpoint wait until the events of the entries it
+# folds are delivered; without it, the forge never hears of a push that is folded first.
 checkpoint_interval = "0s"
 
 [cache]
