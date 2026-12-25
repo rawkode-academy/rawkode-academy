@@ -56,8 +56,16 @@
             # The CNCF distribution `registry` binary (REGISTRY_BIN).
             distribution
           ] ++ lib.optionals stdenv.isLinux [
-            # The reference screens and the app run in the same local browser in CI.
-            chromium
+            # The slim pilot image has no system fonts. Chromium needs a fallback
+            # even while the web fonts are loading, before the first page can render.
+            (writeShellScriptBin "chromium" ''
+              export FONTCONFIG_FILE=${makeFontsConf {
+                fontDirectories = [ dejavu_fonts liberation_ttf ];
+                impureFontDirectories = [];
+                includes = [];
+              }}
+              exec ${chromium}/bin/chromium "$@"
+            '')
           ];
 
           shellHook = ''
