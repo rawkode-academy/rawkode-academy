@@ -21,21 +21,24 @@ const GIT_HOST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Serves the actor runtime's metrics at `/metrics` and those of the Git host at `git_host` at
 /// `/git-host/metrics`, on `listen` until `shutdown`.
-pub async fn serve(listen: SocketAddr, git_host: &str, shutdown: CancellationToken) -> Result<()> {
+pub async fn serve(
+    listen: SocketAddr,
+    git_host: &str,
+    shutdown: CancellationToken,
+) -> Result<tokio::task::JoinHandle<()>> {
     let router = router(git_host)?;
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("bind TARTAN_METRICS_LISTEN {listen}"))?;
     tracing::info!(%listen, "serving the forge's Prometheus metrics");
-    tokio::spawn(async move {
+    Ok(tokio::spawn(async move {
         let served = axum::serve(listener, router)
             .with_graceful_shutdown(shutdown.cancelled_owned())
             .await;
         if let Err(error) = served {
             tracing::error!(%error, "the metrics listener stopped");
         }
-    });
-    Ok(())
+    }))
 }
 
 fn router(git_host: &str) -> Result<Router> {

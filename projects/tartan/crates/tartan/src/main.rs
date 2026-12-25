@@ -32,6 +32,8 @@
 //! | `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL` | optional OpenTelemetry service identity and OTLP exporter configuration |
 //! | `TARTAN_LOG_FORMAT` | optional log format (`pretty` or `json`) |
 
+mod supervisor;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -66,7 +68,14 @@ async fn main() -> Result<()> {
     )?;
 
     tartan_telemetry::observe_process();
+    let mut tasks = supervisor::Background::default();
+    let result = run(&mut tasks).await;
+    tasks.finish().await;
+    telemetry.shutdown();
+    result
+}
 
+async fn run(tasks: &mut supervisor::Background) -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     tartan::settings::refuse_arguments(&args).map_err(refuse)?;
     // The CUE evaluator reads CUE_REGISTRY once, from the environment the process starts with,
@@ -118,7 +127,7 @@ async fn main() -> Result<()> {
         "{}",
         settings::participation_mode_line(&deployment.participants)
     );
-    let owner_log = log_owners(&resolver, &deployment);
+    tasks.abort_on_stop(log_owners(&resolver, &deployment));
 
     let listen: SocketAddr = env_or("TARTAN_LISTEN", "127.0.0.1:8080")
         .parse()
@@ -188,11 +197,11 @@ async fn main() -> Result<()> {
             clock.clone(),
         )
         .map_err(|error| refuse(format!("telemetry.identity: {error:#}")))?;
-        tokio::spawn(tartan::telemetry_auth::keep_signed_in(
+        tasks.abort_on_stop(tokio::spawn(tartan::telemetry_auth::keep_signed_in(
             source,
             auth.audience.clone(),
             clock.clone(),
-        ));
+        )));
     }
     let ci_runtime = tartan::ci_runtime::build_ci_runtime(
         &forge_id,
@@ -251,26 +260,17 @@ async fn main() -> Result<()> {
             .pool_name(&serve_config.pool_name),
     );
 
-    let shutdown = CancellationToken::new();
+    let shutdown = tasks.shutdown.clone();
     if let Some(listen) = std::env::var("TARTAN_METRICS_LISTEN")
         .ok()
         .filter(|value| !value.is_empty())
     {
         let listen = listen.parse().context("TARTAN_METRICS_LISTEN")?;
-        tartan::prometheus::serve(listen, &required("TARTAN_GIT_HOST_URL")?, shutdown.clone())
-            .await?;
+        tasks.track(
+            tartan::prometheus::serve(listen, &required("TARTAN_GIT_HOST_URL")?, shutdown.clone())
+                .await?,
+        );
     }
-    let mut actor_registry = Registry::new();
-    register_actors(&mut actor_registry);
-    let actors = tokio::spawn({
-        let shutdown = shutdown.clone();
-        async move {
-            actor_registry
-                .serve_with_config(serve_config, shutdown)
-                .await
-        }
-    });
-
     let state = GatewayState {
         client: client.clone(),
         access: Arc::new({
@@ -333,77 +333,84 @@ async fn main() -> Result<()> {
         }
     };
 
-    // An org-based forge becomes a tree before the gateway serves anything (design D5).
-    let migrated = migrate(&client).await?;
-    if migrated.groups > 0 {
-        tracing::info!(
-            groups = migrated.groups,
-            repos = migrated.repos,
-            "migrated orgs to groups"
-        );
+    for task in [orphan_sweeper, jetstream_task].into_iter().flatten() {
+        tasks.track(task);
     }
-
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("bind {listen}"))?;
-    tracing::info!(%listen, public_url = settings.public_url.origin(), "tartan gateway listening");
-
-    // The registry serves what it already holds while the sync copies what is missing.
-    // Repositories apply their configurations once the sync has finished.
-    let sync_task = tartan_telemetry::spawn_instrumented({
+    let mut actor_registry = Registry::new();
+    register_actors(&mut actor_registry);
+    let actors = tokio::spawn({
         let shutdown = shutdown.clone();
         async move {
-            let targets = SyncTargets {
-                registry: &registry,
-                client: &client,
-                extensions: &extensions,
-            };
-            let report = targets.sync_with_cancel(&deployment, &shutdown).await;
-            for problem in report.unreachable.iter().chain(&report.mismatched) {
-                tracing::warn!(module = %problem.module, reason = %problem.reason, "module not synced");
-            }
-            for problem in &report.refused {
-                tracing::warn!(module = %problem.module, reason = %problem.reason, "package not available");
-            }
+            actor_registry
+                .serve_with_config(serve_config, shutdown)
+                .await
+                .context("actor host")
+        }
+    });
+    let drain = CancellationToken::new();
+    let gateway_stop = drain.clone();
+    let start = async {
+        // An org-based forge becomes a tree before the gateway serves anything (design D5).
+        let migrated = migrate(&client).await?;
+        if migrated.groups > 0 {
             tracing::info!(
-                copied = ?report.copied,
-                unchanged = ?report.unchanged,
-                registered = ?report.registered,
-                "modules synced"
+                groups = migrated.groups,
+                repos = migrated.repos,
+                "migrated orgs to groups"
             );
         }
-    });
 
-    let webhooks = tartan::spawn_mcp_webhooks(state.clone(), shutdown.clone());
-    let gateway = axum::serve(
-        listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown({
-        let shutdown = shutdown.clone();
-        async move {
-            shutdown_signal().await;
-            tracing::info!("shutdown signal received; draining gateway and background tasks");
-            shutdown.cancel();
+        let listener = tokio::net::TcpListener::bind(listen)
+            .await
+            .with_context(|| format!("bind {listen}"))?;
+        tracing::info!(%listen, public_url = settings.public_url.origin(), "tartan gateway listening");
+
+        // The registry serves what it already holds while the sync copies what is missing.
+        // Repositories apply their configurations once the sync has finished.
+        let sync_task = tartan_telemetry::spawn_instrumented({
+            let shutdown = shutdown.clone();
+            async move {
+                let targets = SyncTargets {
+                    registry: &registry,
+                    client: &client,
+                    extensions: &extensions,
+                };
+                let report = targets.sync_with_cancel(&deployment, &shutdown).await;
+                for problem in report.unreachable.iter().chain(&report.mismatched) {
+                    tracing::warn!(module = %problem.module, reason = %problem.reason, "module not synced");
+                }
+                for problem in &report.refused {
+                    tracing::warn!(module = %problem.module, reason = %problem.reason, "package not available");
+                }
+                tracing::info!(
+                    copied = ?report.copied,
+                    unchanged = ?report.unchanged,
+                    registered = ?report.registered,
+                    "modules synced"
+                );
+            }
+        });
+        tasks.track(sync_task);
+
+        if let Some(webhooks) = tartan::spawn_mcp_webhooks(state.clone(), shutdown.clone()) {
+            tasks.track(webhooks);
         }
-    });
-
-    gateway.await.context("gateway")?;
-    shutdown.cancel();
-    owner_log.abort();
-    if let Some(webhooks) = webhooks {
-        let _ = webhooks.await;
-    }
-    if let Some(jetstream) = jetstream_task {
-        let _ = jetstream.await;
-    }
-    let _ = sync_task.await;
-    if let Some(sweeper) = orphan_sweeper {
-        let _ = sweeper.await;
-    }
-    actors.await.context("actor host task")??;
-    telemetry.shutdown();
-    Ok(())
+        let gateway = axum::serve(
+            listener,
+            router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(gateway_stop.cancelled_owned());
+        Ok(async move { gateway.await.context("gateway") })
+    };
+    supervisor::serve(
+        actors,
+        start,
+        shutdown_signal(),
+        drain,
+        shutdown.clone(),
+        supervisor::GRACE,
+    )
+    .await
 }
 
 /// Waits for `SIGINT` (Ctrl-C) or `SIGTERM` (container/Fly stop signal).
