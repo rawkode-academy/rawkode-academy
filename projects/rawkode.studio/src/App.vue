@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import GuestAlerts from "./components/GuestAlerts.vue";
+import GuestControls from "./components/GuestControls.vue";
 import PeopleRail from "./components/PeopleRail.vue";
 import RealtimeKitRoom from "./components/RealtimeKitRoom.vue";
 import SceneSwitcher from "./components/SceneSwitcher.vue";
 import StudioCanvas from "./components/StudioCanvas.vue";
 import StudioWidgets from "./components/StudioWidgets.vue";
+import { findGuestForSource, getRemovedSourceIds } from "./guests/guestSources";
+import { useGuestControl } from "./guests/useGuestControl";
 import { selectProgrammeAudioStreams } from "./audio/programmeAudioSources";
 import { getRequiredProgrammeAudioSourceIds } from "./live/takeoverReadiness";
 import { useStudioMachine } from "./studio/useStudioMachine";
@@ -102,6 +106,23 @@ const roomRole = computed(() => {
 const hasProductionControls = computed(() =>
   roomRole.value === "producer" || roomRole.value === "program",
 );
+const guestControl = hasProductionControls.value && props.sessionId
+  ? useGuestControl(props.sessionId)
+  : undefined;
+const guests = computed(() => guestControl?.state.value.guests ?? []);
+const removedSourceIds = computed(() => getRemovedSourceIds(
+  [...state.value.sources, ...roomMediaSources.value.values()],
+  guests.value,
+  guestControl?.removedUserIds.value ?? new Set(),
+));
+const removableSourceIds = computed(() => new Set(
+  [...roomMediaSources.value.values()]
+    .filter((source) =>
+      !removedSourceIds.value.has(source.id) &&
+      findGuestForSource(source, guests.value)?.canRemove === true
+    )
+    .map((source) => source.id),
+));
 const roomSubtitle = computed(() =>
   [
     props.roomRole,
@@ -219,12 +240,37 @@ function moveScene(sceneId: string, direction: "up" | "down"): void {
 }
 
 function setSourceAdmission(sourceId: string, admitted: boolean, previewedStream?: MediaStream, previewedTrack?: MediaStreamTrack): void {
-  if (admitted && !isSynchronized.value) return;
+  if (admitted && (!isSynchronized.value || removedSourceIds.value.has(sourceId))) return;
   const source = state.value.sources.find((candidate) => candidate.id === sourceId);
   if (admitted && source && isRealtimeKitScreenSource(source) &&
       !canChangeScreenAdmission(source, false, mediaStreams.value.get(sourceId), previewedStream, previewedTrack)) return;
   send({ type: "source.admission.set", sourceId, admitted });
 }
+
+function confirmGuestRemoval(sourceId: string): void {
+  const source = roomMediaSources.value.get(sourceId);
+  const guest = source && findGuestForSource(source, guests.value);
+  if (guest && guestControl) guestControl.confirming.value = guest;
+}
+
+// A removed guest leaves the programme at once, whatever RealtimeKit does, and
+// can't be put back on by another producer or an older saved state.
+watch(
+  () => state.value.onStageSourceIds.filter((sourceId) => removedSourceIds.value.has(sourceId)),
+  (sourceIds) => {
+    for (const sourceId of sourceIds) setSourceAdmission(sourceId, false);
+  },
+  { flush: "sync" },
+);
+
+// Someone new in the room may be missing from the last list.
+watch(
+  () => [...roomMediaSources.value.values()]
+    .flatMap((source) => source.settings?.realtimeKitPersonIds ?? [])
+    .sort()
+    .join(),
+  () => void guestControl?.refresh(),
+);
 
 function handleProductionShortcut(event: KeyboardEvent): void {
   if (
@@ -1026,12 +1072,18 @@ function updateWidgetMaxHeight(): void {
       v-if="hasProductionControls && isSynchronized"
       :audio-controls="programmeAudioControls"
       :on-stage-source-ids="state.onStageSourceIds"
+      :removable-source-ids="removableSourceIds"
+      :removed-source-ids="removedSourceIds"
       :sources="sourcesForUi"
       @audio-gain-change="setProgrammeAudioSourceGain"
       @audio-mute-change="setProgrammeAudioSourceMuted"
       @connect-source="retryLocalCapture"
+      @remove-guest="confirmGuestRemoval"
       @source-admission-change="setSourceAdmission"
-    />
+    >
+      <template v-if="guestControl" #alerts><GuestAlerts :control="guestControl" /></template>
+      <GuestControls v-if="guestControl" :control="guestControl" />
+    </PeopleRail>
 
     <section
       v-if="hasProductionControls && isSynchronized"

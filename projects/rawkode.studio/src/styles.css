@@ -998,6 +998,90 @@ textarea:focus-visible {
   background: rgba(255, 255, 255, 0.04);
 }
 
+.guest-controls,
+.guest-control-panel {
+  display: grid;
+  gap: 8px;
+}
+
+.people-rail .guest-controls {
+  margin-block: 8px;
+}
+
+.person-remove {
+  grid-column: 1 / -1;
+}
+
+.guest-control-panel {
+  padding: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #aebdc5;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.guest-control-panel.is-warning {
+  border-color: rgba(255, 128, 108, 0.45);
+  background: rgba(255, 128, 108, 0.09);
+}
+
+.guest-control-panel h3,
+.guest-control-panel p {
+  margin: 0;
+}
+
+.guest-control-panel h3,
+.guest-control-panel strong {
+  color: #f5fbff;
+  font-size: 13px;
+}
+
+.guest-control-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.guest-control-row > span {
+  display: grid;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.guest-control-row > button {
+  flex: none;
+}
+
+.guest-control-panel .guest-control-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.guest-control-panel .guest-control-option input {
+  flex: none;
+  width: 16px;
+  min-height: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  accent-color: #39d5c5;
+}
+
+.guest-control-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.session-guests {
+  display: grid;
+  gap: 12px;
+}
+
 .person-avatar {
   display: grid;
   width: 38px;

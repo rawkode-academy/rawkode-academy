@@ -7,6 +7,10 @@ const props = defineProps<{
   audioControls?: Record<string, Pick<ProgrammeAudioSourceState, "gain" | "muted">>;
   /** Sources explicitly admitted by the producer. Omission is deliberately backstage. */
   onStageSourceIds?: string[];
+  /** Guests the producer may put out of the session. */
+  removableSourceIds?: ReadonlySet<string>;
+  /** Removed guests who are still visible in the room. They stay backstage. */
+  removedSourceIds?: ReadonlySet<string>;
   sources: StudioSource[];
 }>();
 
@@ -14,6 +18,7 @@ const emit = defineEmits<{
   "audio-gain-change": [sourceId: string, gain: number];
   "audio-mute-change": [sourceId: string, muted: boolean];
   "connect-source": [sourceId: string];
+  "remove-guest": [sourceId: string];
   "source-admission-change": [sourceId: string, admitted: boolean];
 }>();
 
@@ -92,6 +97,7 @@ function setAudioGain(sourceId: string, event: Event): void {
       <div class="panel-heading">
         <h2>People</h2>
       </div>
+      <slot name="alerts" />
       <div class="people-list">
         <article v-for="source in peopleSources" :key="source.id" class="person-row">
           <span class="person-avatar" :style="{ background: source.color ?? '#39d5c5' }">
@@ -112,12 +118,22 @@ function setAudioGain(sourceId: string, event: Event): void {
             <button
               class="ghost-button mini"
               type="button"
+              :disabled="removedSourceIds?.has(source.id) && !isOnStage(source.id)"
               :aria-label="`${isOnStage(source.id) ? 'Remove' : 'Add'} ${getPersonLabel(source)} ${isOnStage(source.id) ? 'from' : 'to'} stage`"
               @click="emit('source-admission-change', source.id, !isOnStage(source.id))"
             >
               {{ isOnStage(source.id) ? "Remove from stage" : "Add to stage" }}
             </button>
           </div>
+          <button
+            v-if="removableSourceIds?.has(source.id)"
+            class="ghost-button mini person-remove"
+            type="button"
+            :aria-label="`Remove ${getPersonLabel(source)} from this session`"
+            @click="emit('remove-guest', source.id)"
+          >
+            Remove from session
+          </button>
           <button
             v-if="canConnect(source)"
             class="ghost-button mini"
@@ -158,6 +174,7 @@ function setAudioGain(sourceId: string, event: Event): void {
           </div>
         </article>
       </div>
+      <slot />
     </section>
   </aside>
 </template>

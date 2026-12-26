@@ -1,0 +1,31 @@
+---
+import ContributorLocalRecording from "./ContributorLocalRecording.vue";
+
+interface Props {
+	roomId: string | null;
+	sessionId: string;
+	title: string;
+}
+
+const { roomId, sessionId, title } = Astro.props;
+---
+
+<section class="role-panel">
+	<p class="eyebrow">{title}</p>
+	<h1>You were removed from this session</h1>
+	<p>
+		You can't rejoin unless a producer lets you back in. Anything you recorded
+		locally is still in this browser.
+	</p>
+	<a class="button" href="/">Back to Studio</a>
+</section>
+{
+	roomId ? (
+		<ContributorLocalRecording
+			client:only="vue"
+			participantId={roomId}
+			recoveryOnly
+			sessionId={sessionId}
+		/>
+	) : null
+}

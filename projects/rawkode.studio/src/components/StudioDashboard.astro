@@ -192,6 +192,7 @@ function eventState(event: StudioEventSummary): string {
 													<input name="sessionId" type="hidden" value={session.id} />
 													<button class="button" type="submit">Guest invite</button>
 												</form>
+												<a class="button" href={`/studio/${session.id}/guests`}>Guests and invites</a>
 												{session.streamStatus !== "live" && session.streamStatus !== "starting" ? (
 													<form method="POST" action={actions.endSession}>
 														<input name="sessionId" type="hidden" value={session.id} />
@@ -277,6 +278,7 @@ function eventState(event: StudioEventSummary): string {
 																			<input name="sessionId" type="hidden" value={session.id} />
 																			<button class="button" type="submit">Guest invite</button>
 																		</form>
+																		<a class="button" href={`/studio/${session.id}/guests`}>Guests and invites</a>
 																		<form method="POST" action={actions.endSession} data-end-session>
 																			<input name="sessionId" type="hidden" value={session.id} />
 																			<button class="button" type="submit">End session</button>

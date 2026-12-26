@@ -12,6 +12,8 @@ import {
 const props = defineProps<{
   mediaStream?: MediaStream | null;
   participantId: string;
+  /** Offers saved recordings without starting new ones. */
+  recoveryOnly?: boolean;
   sessionId: string;
 }>();
 
@@ -171,7 +173,7 @@ onBeforeUnmount(() => {
         it is never uploaded or added to the programme recording.
       </p>
     </div>
-    <div class="contributor-local-recording-actions">
+    <div v-if="!recoveryOnly || recording" class="contributor-local-recording-actions">
       <button
         v-if="!recording"
         class="secondary-button compact"

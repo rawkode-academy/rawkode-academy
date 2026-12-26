@@ -29,6 +29,7 @@ export interface RealtimeKitConfig {
 export type RealtimeKitProviderOperation =
 	| "add-participant"
 	| "create-meeting"
+	| "delete-participant"
 	| "disable-meeting"
 	| "kick-all"
 	| "list-participants"
@@ -448,6 +449,30 @@ export async function refreshRealtimeKitParticipantToken(
 		participantId: input.realtimeKitParticipantId,
 		token: response.value.token,
 	};
+}
+
+/**
+ * Puts a participant out of the meeting and cancels every token they hold.
+ * Someone who is already gone counts as deleted.
+ */
+export async function deleteRealtimeKitParticipant(
+	config: RealtimeKitConfig,
+	input: {
+		meetingId: string;
+		realtimeKitParticipantId: string;
+	},
+): Promise<void> {
+	try {
+		await realtimeKitFetchOptional<unknown>(
+			config,
+			"delete-participant",
+			`/meetings/${encodeURIComponent(input.meetingId)}/participants/${encodeURIComponent(input.realtimeKitParticipantId)}`,
+			{ method: "DELETE" },
+		);
+	} catch (error) {
+		if (error instanceof RealtimeKitProviderError && error.httpStatus === 404) return;
+		throw error;
+	}
 }
 
 function shouldFetchNextParticipantPage(input: {

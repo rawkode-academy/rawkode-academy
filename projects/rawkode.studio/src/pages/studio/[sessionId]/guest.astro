@@ -1,6 +1,9 @@
 ---
 import App from "../../../App.vue";
+import RemovedGuest from "../../../components/RemovedGuest.astro";
 import StudioLayout from "../../../layouts/StudioLayout.astro";
+import { getStudioGuestStanding } from "../../../server/guest-access";
+import { getStudioGuestAccess } from "../../../server/guest-control";
 import {
 	getStudioSession,
 	resolveStudioInvite,
@@ -24,7 +27,9 @@ const resolvedInvite = inviteToken
 	: null;
 const canManage = await userCanManageStudioSession(env, session, Astro.locals.user);
 const canJoinAsEventParticipant = userCanJoinStudioSessionAsGuest(session, Astro.locals.user);
-if (!canManage && !canJoinAsEventParticipant && resolvedInvite?.session.id !== session.id) {
+const access = await getStudioGuestAccess(env, Astro.locals.user, session.id);
+const standing = await getStudioGuestStanding(env, session.id, Astro.locals.user);
+if (standing.state === "none" && !canManage && !canJoinAsEventParticipant && resolvedInvite?.session.id !== session.id) {
 	return new Response("Guest invite token is required", { status: 403 });
 }
 const providerStatus = session.realtimeKitMeetingId ? "RealtimeKit ready" : "Meeting pending";
@@ -33,8 +38,11 @@ const providerStatus = session.realtimeKitMeetingId ? "RealtimeKit ready" : "Mee
 <StudioLayout
 	title={`Guest ${session.title} | Rawkode Studio`}
 	active="guest"
-	bodyClass="studio-canvas-page"
+	bodyClass={access.removed ? "" : "studio-canvas-page"}
 >
+	{access.removed ? (
+		<RemovedGuest roomId={access.roomId} sessionId={session.id} title={session.title} />
+	) : (
 	<section
 		class="studio-canvas-shell"
 		aria-label="Guest studio room"
@@ -54,4 +62,5 @@ const providerStatus = session.realtimeKitMeetingId ? "RealtimeKit ready" : "Mee
 			streamStatus={session.streamStatus}
 		/>
 	</section>
+	)}
 </StudioLayout>

@@ -301,6 +301,7 @@ function createCameraSource(
     roles: getSourceRoles(role),
     settings: {
       realtimeKitParticipantId: participant.id ?? getRealtimeKitParticipantIdentity(participant),
+      realtimeKitPersonIds: getPersonIds(participant),
       realtimeKitRole: role,
       realtimeKitSource: "camera",
       runtimeSource: "realtimekit",
@@ -324,6 +325,7 @@ function createScreenSource(
     label: `${participantName} screen`,
     settings: {
       realtimeKitParticipantId: participant.id ?? getRealtimeKitParticipantIdentity(participant),
+      realtimeKitPersonIds: getPersonIds(participant),
       realtimeKitRole: role,
       realtimeKitSource: "screen",
       realtimeKitScreenProducerId: producer.producerId,
@@ -331,6 +333,12 @@ function createScreenSource(
       runtimeSource: "realtimekit",
     },
   };
+}
+
+/** Stable across this person's tabs, unlike the peer ID. */
+function getPersonIds(participant: RealtimeKitParticipant): string[] {
+  return [participant.customParticipantId, participant.userId]
+    .filter((id): id is string => Boolean(id));
 }
 
 function getSourceRoles(

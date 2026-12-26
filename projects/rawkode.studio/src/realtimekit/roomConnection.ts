@@ -1,6 +1,6 @@
 import type { RealtimeKitParticipantRole } from "./participantSources";
 
-export type RealtimeKitRoomPhase = "closed" | "opening" | "setup" | "joined" | "unavailable";
+export type RealtimeKitRoomPhase = "closed" | "opening" | "setup" | "joined" | "removed" | "unavailable";
 
 export interface RealtimeKitRoomStatus {
   instructions: string;
@@ -32,6 +32,11 @@ export function getRealtimeKitRoomStatus(
       return {
         label: "Joined contributor room",
         instructions: "Your room connection is active. The producer still controls whether a source is on air.",
+      };
+    case "removed":
+      return {
+        label: "Removed from this session",
+        instructions: "You can't rejoin unless a producer lets you back in. Your local recordings are still in this browser.",
       };
     case "unavailable":
       return {

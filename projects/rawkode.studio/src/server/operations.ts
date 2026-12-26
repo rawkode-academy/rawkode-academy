@@ -14,10 +14,15 @@ import {
 	type StudioContentPerson,
 } from "./content";
 import {
+	getStudioGuestStanding,
+	saveStudioGuestProviderRemoval,
+} from "./guest-access";
+import {
 	addRealtimeKitParticipant,
 	createLegacyRealtimeKitCustomParticipantId,
 	createRealtimeKitCustomParticipantId,
 	createRealtimeKitMeeting,
+	deleteRealtimeKitParticipant,
 	endRealtimeKitSession,
 	findRealtimeKitParticipantByCustomId,
 	getRealtimeKitConfig,
@@ -93,6 +98,8 @@ export class StudioOperationError extends Error {
 		| "bad-request"
 		| "content-unavailable"
 		| "content-stream-active"
+		| "guest-removed"
+		| "invite-closed"
 		| "not-found"
 		| "provider-failed"
 		| "provider-not-configured"
@@ -237,7 +244,7 @@ async function loadRealtimeKitConfig(
 	}
 }
 
-async function requireConfiguredRealtimeKit(env: StudioEnv) {
+export async function requireConfiguredRealtimeKit(env: StudioEnv) {
 	const config = await loadRealtimeKitConfig(env);
 	if (!config) {
 		throw new StudioOperationError(
@@ -321,7 +328,7 @@ function requirePersistentRecordingsBucket(env: StudioEnv): R2Bucket {
 	return requireRecordingsBucket(env);
 }
 
-function requireStudioDb(env: StudioEnv) {
+export function requireStudioDb(env: StudioEnv) {
 	if (!env.STUDIO_DB) {
 		throw new StudioOperationError(
 			"storage-not-configured",
@@ -673,7 +680,7 @@ async function issueRealtimeKitParticipantToken(
 	return participant;
 }
 
-async function requireSessionManager(
+export async function requireSessionManager(
 	env: StudioEnv,
 	user: StudioUser,
 	sessionId: string,
@@ -1225,6 +1232,34 @@ export async function endStudioSession(
 	};
 }
 
+function guestRemovedError(): StudioOperationError {
+	return new StudioOperationError(
+		"guest-removed",
+		"You were removed from this session.",
+		403,
+	);
+}
+
+async function deleteIssuedGuest(
+	env: StudioEnv,
+	config: RealtimeKitConfig,
+	input: {
+		meetingId: string;
+		realtimeKitParticipantId: string;
+		sessionId: string;
+		userId: string;
+	},
+): Promise<void> {
+	let removed = true;
+	try {
+		await deleteRealtimeKitParticipant(config, input);
+	} catch {
+		// The token is withheld either way. Producers see that a retry is needed.
+		removed = false;
+	}
+	await saveStudioGuestProviderRemoval(env, { ...input, removed });
+}
+
 export async function issueStudioParticipantToken(
 	env: StudioEnv,
 	user: StudioUser,
@@ -1242,7 +1277,11 @@ export async function issueStudioParticipantToken(
 	const canManage = await userCanManageStudioSession(env, session, user);
 	if (input.role === "guest") {
 		if (!canManage) {
-			if (!input.inviteToken) {
+			const standing = await getStudioGuestStanding(env, session.id, user);
+			if (standing.state === "removed") throw guestRemovedError();
+			if (standing.state === "readmitted") {
+				// A guest who was let back in needs no invite.
+			} else if (!input.inviteToken) {
 				if (!userCanJoinStudioSessionAsGuest(session, user)) {
 					throw new StudioOperationError(
 						"unauthorized",
@@ -1307,6 +1346,19 @@ export async function issueStudioParticipantToken(
 		sessionId: session.id,
 		user,
 	});
+	if (input.role === "guest" && !canManage) {
+		// They may have been removed while RealtimeKit was answering.
+		const standing = await getStudioGuestStanding(env, session.id, user);
+		if (standing.state === "removed") {
+			await deleteIssuedGuest(env, config, {
+				meetingId: session.realtimeKitMeetingId,
+				realtimeKitParticipantId: participant.participantId,
+				sessionId: session.id,
+				userId: standing.userId,
+			});
+			throw guestRemovedError();
+		}
+	}
 	return {
 		...participant,
 		meetingId: session.realtimeKitMeetingId,

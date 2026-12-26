@@ -257,11 +257,12 @@ function createStudioDbMock(options: StudioDbMockOptions = {}) {
 							const userId = String(params[1] ?? "");
 							return inviteRows.find((row) =>
 								row.token_hash === tokenHash &&
-								!row.revoked_at &&
-								row.expires_at > Math.floor(Date.now() / 1000) &&
 								(
-									row.max_uses === 0 ||
-									row.used_count < row.max_uses ||
+									(
+										!row.revoked_at &&
+										row.expires_at > Math.floor(Date.now() / 1000) &&
+										(row.max_uses === 0 || row.used_count < row.max_uses)
+									) ||
 									redemptionRows.some((redemption) =>
 										redemption.token_hash === row.token_hash &&
 										redemption.user_id === userId
@@ -5555,6 +5556,7 @@ describe("Studio operations", () => {
 			"Rawkode Academy",
 			"https://example.com/rawkode.png",
 			"participant-1",
+			"github:rawkode",
 		]);
 	});
 

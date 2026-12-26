@@ -438,6 +438,13 @@ export function userIsListedOnStudioSession(
 	);
 }
 
+export function userIsListedAsStudioHost(
+	session: StudioSessionRecord,
+	user: StudioUser,
+): boolean {
+	return session.hosts.some((person) => personMatchesUser(person, user));
+}
+
 export function isStudioSessionActive(session: StudioSessionSummary): boolean {
 	return Boolean(session.realtimeKitMeetingId) && session.status !== "complete";
 }
@@ -2128,9 +2135,10 @@ export async function upsertStudioParticipant(
 				name,
 				image_url,
 				realtimekit_participant_id,
+				account_id,
 				joined_at
 			)
-			VALUES (?, ?, ?, ?, ?, ?, ?, unixepoch())
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, unixepoch())
 			ON CONFLICT(session_id, user_id, role) DO UPDATE SET
 				github_handle = excluded.github_handle,
 				name = excluded.name,
@@ -2139,6 +2147,7 @@ export async function upsertStudioParticipant(
 					excluded.realtimekit_participant_id,
 					studio_participants.realtimekit_participant_id
 				),
+				account_id = excluded.account_id,
 				joined_at = excluded.joined_at`,
 		)
 		.bind(
@@ -2152,6 +2161,7 @@ export async function upsertStudioParticipant(
 				"Studio participant",
 			input.person?.avatarUrl ?? input.user.image,
 			input.realtimeKitParticipantId ?? null,
+			input.user.id,
 		)
 		.run();
 }
@@ -2288,11 +2298,13 @@ export async function resolveStudioInvite(
 			        revoked_at
 			   FROM studio_invites
 			  WHERE token_hash = ?
-			    AND revoked_at IS NULL
-			    AND expires_at > unixepoch()
 			    AND (
-			      max_uses = 0
-			      OR used_count < max_uses
+			      (
+			        revoked_at IS NULL
+			        AND expires_at > unixepoch()
+			        AND (max_uses = 0 OR used_count < max_uses)
+			      )
+			      -- Closing an invite doesn't throw out the people it let in.
 			      OR EXISTS (
 			          SELECT 1
 			            FROM studio_invite_redemptions

@@ -73,20 +73,21 @@ async function flush() {
   await nextTick();
 }
 
-function mount(onMedia: (payload: MediaPayload) => void) {
+function mount(onMedia: (payload: MediaPayload) => void, role = "producer") {
   const root = node("root");
   const component = {
     ...RealtimeKitRoom,
     render(this: { $: { setupState: Record<string, unknown> } }) {
-      return h("button", { onClick: this.$.setupState.toggleRoom });
+      const { selfParticipantId, state, toggleRoom } = this.$.setupState;
+      return h("button", { onClick: toggleRoom, "data-id": selfParticipantId, "data-state": state });
     },
   };
   const app = renderer.createApp(component, {
-    sessionId: "session", role: "producer", providerReady: true, onMediaStreamsChange: onMedia,
+    sessionId: "session", role, providerReady: true, onMediaStreamsChange: onMedia,
   });
   app.provide(ssrContextKey, { modules: new Set() });
   app.mount(root);
-  return { app, click: () => (root.children[0].props.onClick as () => void)() };
+  return { app, click: () => (root.children[0].props.onClick as () => void)(), props: () => root.children[0].props };
 }
 
 let windowEvents: Emitter;
@@ -511,5 +512,39 @@ describe("RealtimeKit room authority lifecycle", () => {
     expect(events.at(-1)!.streams.has(screenId)).toBe(false);
     room.app.unmount();
     expect([...eventsOnTrack.listeners.values()].every((listeners) => listeners.size === 0)).toBe(true);
+  });
+
+  it.each([
+    ["removed", true, "removed", 1],
+    ["disconnected", false, "open", 0],
+  ])("asks Studio why a guest's room closed: %s", async (_name, removed, state, leaves) => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(
+      url.startsWith("/api/studio/guest-access") ? { removed } : { token: "token" },
+    ))));
+    const meeting = fakeMeeting();
+    mocks.init.mockResolvedValue(meeting);
+    const room = mount(() => {}, "guest");
+    room.click();
+    await flush();
+    meeting.self.emit("roomLeft", { state: "disconnected" });
+    await flush();
+
+    // Their local recordings are stored under this ID.
+    expect(room.props()).toMatchObject({ "data-id": "local", "data-state": state });
+    expect(meeting.leave).toHaveBeenCalledTimes(leaves);
+    room.app.unmount();
+  });
+
+  it("shows a removed guest who asks for access again that they were removed", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(
+      JSON.stringify({ code: "guest-removed", error: "You were removed from this session." }),
+      { status: 403 },
+    )));
+    const room = mount(() => {}, "guest");
+    room.click();
+    await flush();
+    expect(room.props()["data-state"]).toBe("removed");
+    expect(mocks.init).not.toHaveBeenCalled();
+    room.app.unmount();
   });
 });

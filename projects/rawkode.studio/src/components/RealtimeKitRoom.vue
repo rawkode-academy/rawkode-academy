@@ -18,7 +18,7 @@ import {
 } from "../realtimekit/roomConnection";
 import type { StudioSource } from "../types";
 
-type RoomState = "idle" | "open" | "opening" | "unavailable";
+type RoomState = "idle" | "open" | "opening" | "removed" | "unavailable";
 type RealtimeKitMeeting = Awaited<ReturnType<typeof RealtimeKitClient.init>>;
 type RealtimeKitMeetingElement = HTMLElement & {
   meeting?: RealtimeKitMeeting;
@@ -68,6 +68,7 @@ let roomStreamCache = new Map<string, { tracks: MediaStreamTrack[]; stream: Medi
 const buttonLabel = computed(() => {
   if (state.value === "opening") return "Opening device check";
   if (state.value === "open") return "Close room";
+  if (state.value === "removed") return "Try to rejoin";
   return "Open device check";
 });
 const roomStateLabel = computed(() => {
@@ -76,6 +77,7 @@ const roomStateLabel = computed(() => {
 const roomPhase = computed<RealtimeKitRoomPhase>(() => {
   if (state.value === "opening") return "opening";
   if (state.value === "open") return roomJoined.value ? "joined" : "setup";
+  if (state.value === "removed") return "removed";
   if (state.value === "unavailable") return "unavailable";
   return "closed";
 });
@@ -130,9 +132,43 @@ async function openRoom(): Promise<void> {
     if (operationGeneration !== roomOperationGeneration) {
       return;
     }
+    if (error instanceof RemovedFromSessionError) {
+      leaveAsRemoved();
+      return;
+    }
     state.value = "unavailable";
     errorMessage.value = error instanceof Error ? error.message : "Unable to open room";
     await closeRoom(false);
+  }
+}
+
+class RemovedFromSessionError extends Error {}
+
+/** Keeps the participant ID, which the guest's local recordings belong to. */
+function leaveAsRemoved(): void {
+  const participantId = selfParticipantId.value;
+  state.value = "removed";
+  errorMessage.value = "";
+  void closeRoom(false);
+  selfParticipantId.value = participantId;
+}
+
+/**
+ * RealtimeKit doesn't say why a room closed, so ask Studio. A guest who only
+ * lost their connection stays where they are.
+ */
+async function checkRemoval(currentMeeting: RealtimeKitMeeting): Promise<void> {
+  if (props.role !== "guest") return;
+  try {
+    const response = await fetch(
+      `/api/studio/guest-access?sessionId=${encodeURIComponent(props.sessionId)}`,
+    );
+    const body = (await response.json()) as { removed?: boolean };
+    if (response.ok && body.removed === true && meeting.value === currentMeeting) {
+      leaveAsRemoved();
+    }
+  } catch {
+    // Offline. Rejoining asks Studio again.
   }
 }
 
@@ -181,10 +217,12 @@ async function issueParticipantToken(): Promise<string> {
     }),
   });
   const body = (await response.json().catch(() => null)) as {
+    code?: string;
     error?: string;
     token?: string;
   } | null;
 
+  if (body?.code === "guest-removed") throw new RemovedFromSessionError();
   if (!response.ok || !body?.token) {
     throw new Error(body?.error ?? `Participant token failed with ${response.status}`);
   }
@@ -260,6 +298,7 @@ function watchRoomMedia(nextMeeting: RealtimeKitMeeting): void {
     if (meeting.value === nextMeeting) {
       roomJoined.value = false;
       selfMediaStream.value = null;
+      void checkRemoval(nextMeeting);
     }
     syncMedia([], false);
   };
@@ -279,6 +318,7 @@ function watchRoomMedia(nextMeeting: RealtimeKitMeeting): void {
     if (meeting.value === nextMeeting) {
       roomJoined.value = false;
       selfMediaStream.value = null;
+      void checkRemoval(nextMeeting);
     }
     syncMedia([], false);
   };
@@ -535,9 +575,10 @@ onBeforeUnmount(() => {
       <rtk-meeting ref="meetingElement" mode="fill" show-setup-screen="true" />
     </div>
     <ContributorLocalRecording
-      v-if="state === 'open' && selfParticipantId"
+      v-if="(state === 'open' || state === 'removed') && selfParticipantId"
       :media-stream="selfMediaStream"
       :participant-id="selfParticipantId"
+      :recovery-only="state === 'removed'"
       :session-id="sessionId"
     />
   </div>
