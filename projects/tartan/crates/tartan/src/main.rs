@@ -40,9 +40,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
 use object_store::prefix::PrefixStore;
+use object_store::{ClientOptions, ObjectStore};
 use rivetkit::client::{Client, ClientConfig};
 use rivetkit::{Registry, ServeConfig};
 use tartan::branch_updates::GitBranchUpdater;
@@ -145,6 +145,7 @@ async fn run(tasks: &mut supervisor::Background) -> Result<()> {
     ));
     let s3_endpoint = required("TARTAN_S3_ENDPOINT")?;
     let object_store = AmazonS3Builder::new()
+        .with_client_options(store_client_options(STORE_SILENCE))
         .with_endpoint(&s3_endpoint)
         .with_allow_http(allow_http_endpoint(&s3_endpoint))
         .with_bucket_name(required("TARTAN_S3_BUCKET")?)
@@ -498,6 +499,17 @@ fn build_local_secrets(
     Ok(secrets)
 }
 
+/// How long the object store may go without answering, or without sending more of an answer.
+const STORE_SILENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Limits silence, not the whole answer: a large blob is read only as fast as its client takes
+/// it, which can be minutes.
+fn store_client_options(silence: std::time::Duration) -> ClientOptions {
+    ClientOptions::new()
+        .with_timeout_disabled()
+        .with_read_timeout(silence)
+}
+
 /// Only allow plain HTTP to S3 when the configured endpoint explicitly uses the `http://` scheme.
 fn allow_http_endpoint(endpoint: &str) -> bool {
     reqwest::Url::parse(endpoint.trim()).is_ok_and(|url| url.scheme() == "http")
@@ -641,6 +653,72 @@ mod tests {
             "the lookup is still waiting on the directory"
         );
         logging.abort();
+    }
+
+    /// A store whose object `name` arrives in five pieces, 100 ms apart, and then ends or stalls.
+    async fn slow_store(stalls: bool) -> impl ObjectStore {
+        use axum::body::{Body, Bytes};
+        use futures_util::StreamExt as _;
+
+        let object = move || async move {
+            let pieces = futures_util::stream::iter(0..5).then(|_| async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Ok::<_, std::io::Error>(Bytes::from_static(b"piece"))
+            });
+            let rest = futures_util::stream::pending();
+            let body = if stalls {
+                Body::from_stream(pieces.chain(rest))
+            } else {
+                Body::from_stream(pieces)
+            };
+            let size = if stalls { "30" } else { "25" };
+            (
+                [
+                    ("content-length", size),
+                    ("etag", "\"one\""),
+                    ("last-modified", "Sat, 26 Dec 2026 12:00:00 GMT"),
+                ],
+                body,
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let routes = axum::Router::new().fallback(axum::routing::get(object));
+        tokio::spawn(async move { axum::serve(listener, routes).await });
+        AmazonS3Builder::new()
+            .with_client_options(store_client_options(Duration::from_millis(300)))
+            .with_endpoint(format!("http://{address}"))
+            .with_allow_http(true)
+            .with_bucket_name("forge")
+            .with_access_key_id("id")
+            .with_secret_access_key("secret")
+            .with_retry(object_store::RetryConfig {
+                max_retries: 0,
+                ..object_store::RetryConfig::default()
+            })
+            .build()
+            .expect("a store")
+    }
+
+    #[tokio::test]
+    async fn a_slow_answer_from_the_store_is_read_to_its_end() {
+        use object_store::ObjectStoreExt as _;
+
+        let object = slow_store(false).await.get(&"blob".into()).await;
+        let read = object.expect("an answer").bytes().await.expect("all of it");
+        assert_eq!(read.len(), 25);
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_the_store_that_stalls_is_given_up() {
+        use object_store::ObjectStoreExt as _;
+
+        let object = slow_store(true).await.get(&"blob".into()).await;
+        let read =
+            tokio::time::timeout(Duration::from_secs(10), object.expect("an answer").bytes());
+        assert!(read.await.expect("no endless wait").is_err());
     }
 
     #[test]
