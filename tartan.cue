@@ -79,7 +79,7 @@ extensions: "delivery.tartan.rawkode.academy": {
 // administer the forge may still push, so that a mistake here can be fixed. Fast-forward is for
 // catching up with commits that were merged on GitHub.
 extensions: "pulls.tartan.rawkode.academy": {
-	version: "0.5.2"
+	version: "0.6.0"
 	settings: {
 		protected: ["main"]
 		strategies: ["rebase", "squash", "fast_forward"]
