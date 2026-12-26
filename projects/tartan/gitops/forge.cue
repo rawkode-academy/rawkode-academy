@@ -66,6 +66,7 @@ modules: [
 	"tartan.rawkode.academy/pulls@v0.5.0",
 	"tartan.rawkode.academy/pulls@v0.5.1",
 	"tartan.rawkode.academy/pulls@v0.5.2",
+	"tartan.rawkode.academy/pulls@v0.6.0",
 	"tartan.rawkode.academy/releases@v0.1.0",
 	"tartan.rawkode.academy/releases@v0.1.1",
 	"tartan.rawkode.academy/releases@v0.2.0",
