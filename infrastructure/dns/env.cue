@@ -49,6 +49,9 @@ tasks: dernTest: schema.#Task & {
 ci: pipelines: check: {
 	providers: ["tartan"]
 	when: {
+		// Tartan only adds pull refs to an explicit branch or tag.
+		// With manual alone the resolved push ref list would be empty.
+		branch:      ["main"]
 		pullRequest: true
 		manual:      true
 	}

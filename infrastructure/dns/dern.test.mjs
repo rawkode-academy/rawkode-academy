@@ -63,3 +63,24 @@ test('no certificate grants no access, and only reviewed certificates are associ
     assert.throws(() => evaluate(configuration(invalid)))
   }
 })
+
+test('the credential-free Tartan check declares branch and approved pull triggers', () => {
+  const check = evaluate('ci.pipelines.check')
+  assert.deepEqual(check.providers, ['tartan'])
+  // Without an explicit branch, manual + pullRequest produces an empty
+  // ciRefs entry in Tartan and no commit can schedule this check.
+  assert.deepEqual(check.when.branch, ['main'])
+  assert.equal(check.when.pullRequest, true)
+  assert.equal(check.when.manual, true)
+  assert.ok(!('environment' in check))
+  assert.equal(check.tasks.length, 1)
+  const [task] = check.tasks
+  const original = evaluate('tasks.dernTest')
+  assert.equal(task.cuenvRef.name, 'checkAssociations')
+  assert.equal(task.command, original.command)
+  assert.deepEqual(task.args, original.args)
+  assert.equal(Object.keys(task.env ?? {}).length, 0)
+  assert.equal((task.dependsOn ?? []).length, 0)
+  assert.equal((task.labels ?? []).length, 0)
+  assert.ok(task.inputs.includes('**'))
+})
