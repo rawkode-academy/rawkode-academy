@@ -26,6 +26,8 @@ Blobs are stored once in the object store, whichever image they were pushed to. 
 
 A manifest is accepted when the image holds every blob it names (an index: every manifest it names). Manifests may be at most 4 MiB and blobs at most 10 GiB. The registry accepts OCI and Docker v2 image manifests and indexes, including artifacts with an `artifactType` and a `subject`.
 
+A layer of more than 8 MiB is read from the object store in several pieces at once, because a store such as R2 limits how fast one request gets its data. All downloads together hold at most 256 MiB of pieces that aren't sent yet. When that is used up, a download goes on with one request at a time, at the store's speed.
+
 Uploads may be sent in one request or in chunks. Upload sessions live in the gateway's memory, so a restart forgets them and clients start the upload again; a session left for an hour is dropped. When storing a blob fails, the client can send the request that completes it again: a blob sent whole starts over, and one sent in chunks keeps what arrived.
 
 Tags can be moved by pushing again, unless the image has a [release tag](/environments/#release-tags): then only CI tags it, and any other push of a tag answers 403 `DENIED`. Deleting tags and manifests, the referrers API, retention and garbage collection are not available yet.

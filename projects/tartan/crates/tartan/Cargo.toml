@@ -59,7 +59,7 @@ zstd = { version = "0.13", default-features = false }
 ssh-key = { version = "0.6.7", default-features = false, features = ["ed25519", "std"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 tokio-tungstenite.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
@@ -77,6 +77,8 @@ tartan-devnet.workspace = true
 # Reads what the forge measured.
 opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
+# Tests with a clock they move themselves.
+tokio = { workspace = true, features = ["test-util"] }
 # Calls a router without a listener.
 tower.workspace = true
 chrono.workspace = true

@@ -26,6 +26,7 @@ mod account_routes;
 mod activity_routes;
 mod api_error;
 pub mod auth;
+mod blob_stream;
 pub mod branch_updates;
 pub mod ci_oidc;
 mod ci_routes;

@@ -46,6 +46,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::GatewayState;
+use crate::blob_stream::{self, ReadAhead};
 
 /// The media type of a manifest that does not name its own.
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -72,6 +73,8 @@ pub struct RegistryStore {
     index: Arc<Mutex<ManifestIndexes>>,
     /// Image blob uploads in progress, by session id.
     pub(crate) uploads: crate::registry_images::Uploads,
+    /// The room downloads of large blobs share.
+    read_ahead: ReadAhead,
 }
 
 /// [`ManifestIndex`]es by repository name and tag.
@@ -116,6 +119,7 @@ impl RegistryStore {
             listed: Arc::default(),
             index: Arc::default(),
             uploads: crate::registry_images::Uploads::default(),
+            read_ahead: ReadAhead::default(),
         }
     }
 
@@ -729,6 +733,10 @@ pub(crate) async fn blob_response(
         return Ok((StatusCode::OK, headers, Body::empty()).into_response());
     }
     let path = RegistryStore::blob_path(digest).ok_or_else(unknown)?;
+    if size > blob_stream::PIECE {
+        let stream = blob_stream::stream(registry.store.clone(), path, size, &registry.read_ahead);
+        return Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response());
+    }
     let stream = match registry.store.get(&path).await {
         Ok(result) => result.into_stream(),
         Err(object_store::Error::NotFound { .. }) => return Err(unknown()),
