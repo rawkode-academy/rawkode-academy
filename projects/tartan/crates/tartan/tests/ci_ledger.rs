@@ -1697,6 +1697,23 @@ async fn test_repositories_take_turns(env: &CiTestEnv) {
     release("b").await;
     assert!(ask("holder", "d").await);
     release("d").await;
+
+    limit(3).await;
+    for attempt in ["e", "f"] {
+        assert!(ask("long", attempt).await);
+    }
+    assert!(ask("short", "g").await);
+    assert!(!ask("long", "h").await);
+    env.clock.advance(Duration::from_secs(1));
+    assert!(!ask("short", "i").await);
+    release("g").await;
+    assert!(!ask("long", "h").await, "it has two builds running");
+    assert!(ask("short", "i").await, "though it has waited less");
+    release("e").await;
+    assert!(ask("long", "h").await, "nobody else waits");
+    for attempt in ["f", "h", "i"] {
+        release(attempt).await;
+    }
     limit(2).await;
 }
 

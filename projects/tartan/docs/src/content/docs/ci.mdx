@@ -40,7 +40,7 @@ Exit code `0` alone never greens a check. Every zero-exit attempt must produce a
 | `cancelled` | Attempt was cancelled explicitly, by a rerun, or by admissions drain |
 | `infra_error` | Runner backend failure (lost instance, expired dispatch lease, or no machine for two hours) |
 
-When all slots are taken, a repository's ledger asks for one every 5 seconds while it has builds queued. A free slot goes to the repository that has waited longest since it was last given one, so a repository with many builds takes turns with the others. Within a repository the oldest build starts first. The slot stays free for up to 30 seconds for a repository that has stopped asking, such as when its queued builds were cancelled, and then goes to the next in line.
+When all slots are taken, a repository's ledger asks for one every 5 seconds while it has builds queued. A free slot goes to the waiting repository with the fewest builds running, and among those to the one that has waited longest since it was last given one. So a repository with many or long builds leaves room for the others, and uses every slot only while nobody else waits. Within a repository the oldest build starts first. The slot stays free for up to 30 seconds for a repository that has stopped asking, such as when its queued builds were cancelled, and then goes to the next in line.
 
 When the runner backend has no machine to give, such as when other work has used up the account's limit, the attempt isn't failed. It goes back to the queue, shows why it waits, and gives its slot back. The ledger asks for a machine again every 30 seconds. If it gets none at all for two hours, the attempt ends as `infra_error`. Cancelling the run or pushing again ends the wait as for any queued run.
 

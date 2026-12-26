@@ -154,7 +154,8 @@ impl Action for SetCiAdmissions {
 }
 
 /// Acquires an expirable forge-wide concurrency slot for a CI attempt. A free slot goes to the
-/// repository that has waited longest since it was last given one.
+/// waiting repository with the fewest slots in use, and among those to the one that has waited
+/// longest since it was last given one.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AcquireCiSlot {
     /// Immutable repository actor id.
@@ -354,7 +355,8 @@ impl CiControl {
 
     /// Puts `repo_id` in the line for a slot, if it isn't there, and answers whether one of the
     /// `free` slots is its turn. Without a line, a ledger that ends a build and starts its next in
-    /// one reconcile would always take its own slot back.
+    /// one reconcile would always take its own slot back. Slots in use count first: by the wait
+    /// alone, a repository with long builds ends up with nearly every slot.
     async fn is_next(
         tx: &rivetkit::SqliteTransaction,
         repo_id: &str,
@@ -376,10 +378,17 @@ impl CiControl {
         .await?;
         let ahead = tx
             .execute(
-                "SELECT COUNT(*) FROM ci_slot_waiters other
-                 JOIN ci_slot_waiters me ON me.repo_id = ?1
+                "WITH line AS (
+                     SELECT repo_id, since_ms, asked_at_ms,
+                            (SELECT COUNT(*) FROM ci_lease_slots slot
+                             WHERE slot.repo_id = waiter.repo_id) AS in_use
+                     FROM ci_slot_waiters waiter
+                 )
+                 SELECT COUNT(*) FROM line other
+                 JOIN line me ON me.repo_id = ?1
                  WHERE other.asked_at_ms > ?2
-                   AND (other.since_ms, other.repo_id) < (me.since_ms, me.repo_id)",
+                   AND (other.in_use, other.since_ms, other.repo_id)
+                     < (me.in_use, me.since_ms, me.repo_id)",
                 Some(vec![
                     param_text(repo_id),
                     param_integer(now.saturating_sub(WAITER_KEEPS_SLOT_MS)),
