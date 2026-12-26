@@ -88,7 +88,8 @@ module_files() {
 
 modules() {
 	start_registry
-	in_shell bash -euo pipefail -c 'rustup target add wasm32-unknown-unknown; "$1" "$2"' - \
+	# rustup reads the version from Tartan's rust-toolchain.toml, and the machine has no default.
+	in_shell bash -euo pipefail -c 'cd "$1"; rustup target add wasm32-unknown-unknown; "$2" "$3"' - "$tartan" \
 		"$tartan/scripts/publish-modules.sh" "$local_registry/modules"
 
 	# Each version is published once, so the live registry keeps what it has. This says whether a

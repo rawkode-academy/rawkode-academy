@@ -22,8 +22,9 @@ ci: pipelines: rehearsal: {
 		branch: ["ci/tartan-release"]
 		manual: true
 	}
-	// One after another: each compiles Rust, and the machine has 8 GB.
-	tasks: [_t.modules, _t.image, _t.tt, _t.gitops]
+	// The last of a chain: each compiles Rust, and the machine has 8 GB. Listing the others here too
+	// would run them again after a failure.
+	tasks: [_t.gitops]
 }
 
 // The commit of the Academy monorepo whose infrastructure providers the forge's image knows. Move it
@@ -62,6 +63,6 @@ tasks: {
 	gitops: _step & {
 		description: "Pack the cluster's settings with the image's digest, and read them back"
 		args: ["release.sh", "gitops"]
-		dependsOn: [_t.image]
+		dependsOn: [_t.tt]
 	}
 }
