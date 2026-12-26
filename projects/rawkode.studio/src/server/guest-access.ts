@@ -3,7 +3,7 @@ import { getStudioUserGithubHandle, getStudioUserId } from "./studio";
 
 export type StudioInviteState = "cancelled" | "expired" | "open" | "used-up";
 
-export interface StudioInviteUse {
+interface StudioInviteUse {
 	githubHandle: string | null;
 	name: string | null;
 	redeemedAt: number;
