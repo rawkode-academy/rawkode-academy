@@ -15,14 +15,16 @@
 //!
 //! Upload sessions live in this gateway's memory: a restart forgets them and clients start the
 //! upload again. A small upload is buffered; past [`BUFFER_MAX`] it streams to the object store
-//! as a multipart upload under `registry/uploads/<id>` and is copied to its digest's path when
-//! it completes. Either way the gateway hashes as it goes and never holds a large blob.
+//! as a multipart upload. A blob sent whole, in the request that names its digest, streams
+//! straight to its digest's path. One sent in chunks streams to `registry/uploads/<id>` and is
+//! copied when it completes, because its digest comes last. Either way the gateway hashes as it
+//! goes and never holds a large blob. A completion that failed in the store can be sent again.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -56,6 +58,11 @@ const UPLOAD_TTL: Duration = Duration::from_secs(60 * 60);
 const MAX_UPLOAD_SESSIONS: usize = 256;
 /// Multipart parts uploaded at once per session.
 const PART_CONCURRENCY: usize = 4;
+/// Uploads up to this size are copied to their digest's path by the store itself. It answers only
+/// when the copy is done, R2 copies about 12 MB a second, and a request gets 30 seconds.
+const STORE_COPY_MAX: u64 = 64 * 1024 * 1024;
+/// The parts a larger upload is copied in.
+const COPY_PART: u64 = 8 * 1024 * 1024;
 
 /// One request to an image resource.
 pub(crate) struct Request {
@@ -665,8 +672,12 @@ async fn put_manifest(
 enum Sink {
     /// Buffered in memory.
     Buffer(Vec<u8>),
-    /// Streaming to `registry/uploads/<id>`.
+    /// Streaming to the upload's path.
     Multipart(WriteMultipart),
+    /// Whole at the upload's path.
+    Stored,
+    /// Aborted, or the store lost it.
+    Lost,
 }
 
 /// A blob upload in progress.
@@ -676,10 +687,13 @@ pub(crate) struct Upload {
     /// The account that started it.
     pusher: String,
     started: Instant,
+    /// Where a large upload streams to: `registry/uploads/<id>`, or its digest's path.
     path: Path,
     hasher: Sha256,
     size: u64,
     sink: Sink,
+    /// Whether some of it came before the request that names its digest.
+    chunked: bool,
 }
 
 /// Error writing a chunk into an [`Upload`].
@@ -689,6 +703,19 @@ enum UploadWriteError {
 }
 
 impl Upload {
+    fn new(image: &str, pusher: &str, id: &str) -> Self {
+        Self {
+            image: image.to_owned(),
+            pusher: pusher.to_owned(),
+            started: Instant::now(),
+            path: Path::from(format!("registry/uploads/{id}")),
+            hasher: Sha256::new(),
+            size: 0,
+            sink: Sink::Buffer(Vec::new()),
+            chunked: false,
+        }
+    }
+
     /// Adds `chunk` to the upload.
     async fn write(
         &mut self,
@@ -724,8 +751,12 @@ impl Upload {
                 .with_context(|| format!("write {}", self.path))
                 .map_err(UploadWriteError::Store)?;
             writer.write(&chunk);
+            return Ok(());
         }
-        Ok(())
+        Err(UploadWriteError::Store(anyhow!(
+            "{} takes no more content",
+            self.path
+        )))
     }
 
     /// The digest of what was written so far.
@@ -733,14 +764,40 @@ impl Upload {
         format!("sha256:{}", hex::encode(self.hasher.clone().finalize()))
     }
 
+    /// Adds `body`, the rest of blob `digest`, and stores the blob. After a failure in the store
+    /// the same request can be sent again, unless the upload is [`Sink::Lost`].
+    async fn finish(
+        &mut self,
+        store: &Arc<dyn ObjectStore>,
+        digest: &str,
+        body: Body,
+    ) -> Result<(), RegistryError> {
+        if !self.chunked {
+            // The request holds the whole blob, so one sent again starts over.
+            self.abort(store).await;
+            self.path = RegistryStore::blob_path(digest).context("a sha256 digest")?;
+            self.hasher = Sha256::new();
+            self.size = 0;
+            self.sink = Sink::Buffer(Vec::new());
+        }
+        // A request sent again finds its content already here.
+        if self.digest() != digest
+            && let Err(error) = write_body(store, self, body).await
+        {
+            self.abort(store).await;
+            return Err(error);
+        }
+        self.complete(store, digest).await
+    }
+
     /// Stores the upload as blob `digest`, which it must have.
     async fn complete(
-        self,
+        &mut self,
         store: &Arc<dyn ObjectStore>,
         digest: &str,
     ) -> Result<(), RegistryError> {
         if self.digest() != digest {
-            self.abort().await;
+            self.abort(store).await;
             return Err(RegistryError::new(
                 StatusCode::BAD_REQUEST,
                 "DIGEST_INVALID",
@@ -748,38 +805,97 @@ impl Upload {
             ));
         }
         let target = RegistryStore::blob_path(digest).context("a sha256 digest")?;
-        match self.sink {
-            Sink::Buffer(buffer) => {
-                store
-                    .put(&target, PutPayload::from(buffer))
-                    .await
-                    .with_context(|| format!("store {target}"))?;
-            }
+        if let Sink::Buffer(buffer) = &self.sink {
+            store
+                .put(&target, PutPayload::from(buffer.clone()))
+                .await
+                .with_context(|| format!("store {target}"))?;
+            return Ok(());
+        }
+        match std::mem::replace(&mut self.sink, Sink::Lost) {
             Sink::Multipart(writer) => {
                 writer
                     .finish()
                     .await
                     .with_context(|| format!("finish {}", self.path))?;
-                store
-                    .copy(&self.path, &target)
-                    .await
-                    .with_context(|| format!("copy {} to {target}", self.path))?;
-                if let Err(error) = store.delete(&self.path).await {
-                    tracing::warn!(path = %self.path, error = %error, "could not delete a finished upload");
-                }
+                self.sink = Sink::Stored;
+            }
+            Sink::Stored => self.sink = Sink::Stored,
+            Sink::Buffer(_) | Sink::Lost => {
+                return Err(anyhow!("the store lost {}", self.path).into());
+            }
+        }
+        if self.path != target {
+            copy_object(store, &self.path, &target, self.size)
+                .await
+                .with_context(|| format!("copy {} to {target}", self.path))?;
+            let copied = std::mem::replace(&mut self.path, target);
+            if let Err(error) = store.delete(&copied).await {
+                tracing::warn!(path = %copied, error = %error, "could not delete a finished upload");
             }
         }
         Ok(())
     }
 
-    /// Drops what the upload stored.
-    async fn abort(self) {
-        if let Sink::Multipart(writer) = self.sink
-            && let Err(error) = writer.abort().await
-        {
+    /// Whether its last request can be sent again after it failed.
+    fn can_retry(&self) -> bool {
+        !self.chunked || !matches!(self.sink, Sink::Lost)
+    }
+
+    /// Drops what the upload stored, except a finished blob.
+    async fn abort(&mut self, store: &Arc<dyn ObjectStore>) {
+        let dropped = match std::mem::replace(&mut self.sink, Sink::Lost) {
+            Sink::Multipart(writer) => writer.abort().await,
+            Sink::Stored if self.path.as_ref().starts_with("registry/uploads/") => {
+                store.delete(&self.path).await
+            }
+            Sink::Buffer(_) | Sink::Stored | Sink::Lost => Ok(()),
+        };
+        if let Err(error) = dropped {
             tracing::warn!(path = %self.path, error = %error, "could not abort an upload");
         }
     }
+}
+
+/// Copies the `size` bytes at `from` to `to`. A large object goes through the gateway in parts,
+/// each a short request of its own.
+async fn copy_object(
+    store: &Arc<dyn ObjectStore>,
+    from: &Path,
+    to: &Path,
+    size: u64,
+) -> Result<()> {
+    if size <= STORE_COPY_MAX {
+        store.copy(from, to).await?;
+        return Ok(());
+    }
+    let mut writer = WriteMultipart::new_with_chunk_size(
+        store.put_multipart(to).await?,
+        usize::try_from(COPY_PART)?,
+    );
+    let mut parts = futures_util::stream::iter((0..size).step_by(usize::try_from(COPY_PART)?))
+        .map(|start| store.get_range(from, start..(start + COPY_PART).min(size)))
+        .buffered(PART_CONCURRENCY);
+    while let Some(part) = parts.next().await {
+        let ready = match part {
+            Ok(part) => writer
+                .wait_for_capacity(PART_CONCURRENCY)
+                .await
+                .map(|()| part),
+            Err(error) => Err(error),
+        };
+        match ready {
+            Ok(part) => writer.put(part),
+            Err(error) => {
+                if let Err(abort) = writer.abort().await {
+                    tracing::warn!(path = %to, error = %abort, "could not abort a copy");
+                }
+                return Err(error.into());
+            }
+        }
+    }
+    writer.finish().await?;
+    Ok(())
 }
 
 /// One upload session; `None` once it is completed or cancelled.
@@ -835,20 +951,17 @@ impl Uploads {
     }
 
     /// Opens a session for `image`, aborting expired sessions and refusing new ones past capacity.
-    async fn open(&self, image: &str, pusher: &str) -> Result<(String, Session), RegistryError> {
+    async fn open(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        image: &str,
+        pusher: &str,
+    ) -> Result<(String, Session), RegistryError> {
         let mut bytes = [0_u8; 16];
         getrandom::fill(&mut bytes)
             .map_err(|error| anyhow::anyhow!("could not generate upload session id: {error}"))?;
         let id = hex::encode(bytes);
-        let upload = Upload {
-            image: image.to_owned(),
-            pusher: pusher.to_owned(),
-            started: Instant::now(),
-            path: Path::from(format!("registry/uploads/{id}")),
-            hasher: Sha256::new(),
-            size: 0,
-            sink: Sink::Buffer(Vec::new()),
-        };
+        let upload = Upload::new(image, pusher, &id);
         let session = Arc::new(tokio::sync::Mutex::new(Some(upload)));
         let (expired, inserted) = {
             let mut sessions = self.lock();
@@ -860,8 +973,8 @@ impl Uploads {
                 (expired, true)
             }
         };
-        for stale in expired {
-            stale.abort().await;
+        for mut stale in expired {
+            stale.abort(store).await;
         }
         if !inserted {
             return Err(RegistryError::new(
@@ -967,7 +1080,11 @@ async fn start_upload(
         }
     }
     let store = state.registry.objects();
-    let (id, session) = state.registry.uploads.open(&image.full, &pusher).await?;
+    let (id, session) = state
+        .registry
+        .uploads
+        .open(&store, &image.full, &pusher)
+        .await?;
     if let Some(digest) = request.query.get("digest").cloned() {
         if let Err(error) = check_digest(&digest) {
             state.registry.uploads.remove(&id);
@@ -979,11 +1096,7 @@ async fn start_upload(
             .await
             .take()
             .ok_or_else(|| upload_unknown(&id))?;
-        if let Err(error) = write_body(&store, &mut upload, request.body).await {
-            upload.abort().await;
-            return Err(error);
-        }
-        upload.complete(&store, &digest).await?;
+        upload.finish(&store, &digest, request.body).await?;
         record_blob(state, &image, &digest).await?;
         return Ok(blob_created(&image.full, &digest));
     }
@@ -1048,10 +1161,11 @@ async fn continue_upload(
                     return Ok(response);
                 }
             }
+            upload.chunked = true;
             if let Err(error) = write_body(&store, upload, request.body).await {
                 state.registry.uploads.remove(id);
-                if let Some(upload) = guard.take() {
-                    upload.abort().await;
+                if let Some(mut upload) = guard.take() {
+                    upload.abort(&store).await;
                 }
                 return Err(error);
             }
@@ -1066,20 +1180,23 @@ async fn continue_upload(
                 )
             })?;
             check_digest(&digest)?;
-            state.registry.uploads.remove(id);
-            let mut upload = guard.take().ok_or_else(|| upload_unknown(id))?;
-            if let Err(error) = write_body(&store, &mut upload, request.body).await {
-                upload.abort().await;
+            if let Err(error) = upload.finish(&store, &digest, request.body).await {
+                // The session stays for a client that sends the request again.
+                if !upload.can_retry() {
+                    state.registry.uploads.remove(id);
+                    *guard = None;
+                }
                 return Err(error);
             }
-            upload.complete(&store, &digest).await?;
             record_blob(state, image, &digest).await?;
+            state.registry.uploads.remove(id);
+            *guard = None;
             Ok(blob_created(&image.full, &digest))
         }
         Method::DELETE => {
             state.registry.uploads.remove(id);
-            if let Some(upload) = guard.take() {
-                upload.abort().await;
+            if let Some(mut upload) = guard.take() {
+                upload.abort(&store).await;
             }
             Ok(StatusCode::NO_CONTENT.into_response())
         }
@@ -1093,20 +1210,14 @@ async fn continue_upload(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use object_store::memory::InMemory;
 
     use super::*;
 
     fn upload(id: &str) -> Upload {
-        Upload {
-            image: "acme/api".into(),
-            pusher: "acct_a".into(),
-            started: Instant::now(),
-            path: Path::from(format!("registry/uploads/{id}")),
-            hasher: Sha256::new(),
-            size: 0,
-            sink: Sink::Buffer(Vec::new()),
-        }
+        Upload::new("acme/api", "acct_a", id)
     }
 
     #[tokio::test]
@@ -1163,6 +1274,201 @@ mod tests {
         );
     }
 
+    /// A store like R2 behind a client with a deadline: it can't copy an object over
+    /// [`STORE_COPY_MAX`] in one request, and answers no more than `reads` ranges.
+    #[derive(Debug)]
+    struct SlowCopies {
+        inner: InMemory,
+        copies: AtomicUsize,
+        reads: AtomicUsize,
+    }
+
+    impl SlowCopies {
+        fn new(copies: usize, reads: usize) -> Arc<Self> {
+            Arc::new(Self {
+                inner: InMemory::new(),
+                copies: AtomicUsize::new(copies),
+                reads: AtomicUsize::new(reads),
+            })
+        }
+
+        fn spend(left: &AtomicUsize) -> object_store::Result<()> {
+            left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .map(drop)
+                .map_err(|_| object_store::Error::Generic {
+                    store: "SlowCopies",
+                    source: "operation timed out".into(),
+                })
+        }
+    }
+
+    impl std::fmt::Display for SlowCopies {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "SlowCopies({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for SlowCopies {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if options.range.is_some() {
+                Self::spend(&self.reads)?;
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures_util::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            if self.inner.head(from).await?.size > STORE_COPY_MAX {
+                return Self::spend(&AtomicUsize::new(0));
+            }
+            Self::spend(&self.copies)?;
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// Content of `mib` MiB whose parts all differ.
+    fn content(mib: usize) -> Bytes {
+        (0..mib * 1024 * 1024 / 8)
+            .flat_map(|n| (n as u64).to_le_bytes())
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    async fn stored(store: &Arc<dyn ObjectStore>, digest: &str) -> Option<Bytes> {
+        let path = RegistryStore::blob_path(digest).expect("path");
+        store.get(&path).await.ok()?.bytes().await.ok()
+    }
+
+    async fn leftovers(store: &Arc<dyn ObjectStore>) -> usize {
+        store
+            .list(Some(&Path::from("registry/uploads")))
+            .count()
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_large_upload_in_chunks_is_copied_in_parts_and_a_failed_copy_can_be_repeated() {
+        let slow = SlowCopies::new(0, 3);
+        let store: Arc<dyn ObjectStore> = slow.clone();
+        let whole = content(67);
+        let digest = digest_of(&whole);
+        let mut up = upload("large");
+        up.chunked = true;
+        write_body(&store, &mut up, Body::from(whole.clone()))
+            .await
+            .expect("chunk");
+        up.finish(&store, &digest, Body::empty())
+            .await
+            .expect_err("the store stops answering during the copy");
+        assert!(up.can_retry());
+        assert!(stored(&store, &digest).await.is_none(), "half a blob");
+
+        slow.reads.store(usize::MAX, Ordering::SeqCst);
+        up.finish(&store, &digest, Body::empty())
+            .await
+            .expect("the same request again");
+        assert!(stored(&store, &digest).await.expect("stored") == whole);
+        assert_eq!(leftovers(&store).await, 0);
+        up.finish(&store, &digest, Body::empty())
+            .await
+            .expect("and once more, now that it is stored");
+        assert!(stored(&store, &digest).await.expect("stored") == whole);
+    }
+
+    #[tokio::test]
+    async fn a_last_chunk_sent_again_is_not_added_twice() {
+        let slow = SlowCopies::new(0, 0);
+        let store: Arc<dyn ObjectStore> = slow.clone();
+        let whole = content(12);
+        let digest = digest_of(&whole);
+        let mut up = upload("last");
+        up.chunked = true;
+        write_body(&store, &mut up, Body::from(whole.slice(..9 << 20)))
+            .await
+            .expect("chunk");
+        let last = whole.slice(9 << 20..);
+        up.finish(&store, &digest, Body::from(last.clone()))
+            .await
+            .expect_err("the copy fails");
+        assert!(up.can_retry());
+        slow.copies.store(1, Ordering::SeqCst);
+        up.finish(&store, &digest, Body::from(last))
+            .await
+            .expect("the same request again");
+        assert!(stored(&store, &digest).await.expect("stored") == whole);
+        assert_eq!(leftovers(&store).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_blob_sent_whole_needs_no_copy_and_starts_over_when_sent_again() {
+        let store: Arc<dyn ObjectStore> = SlowCopies::new(0, 0);
+        let whole = content(20);
+        let digest = digest_of(&whole);
+        let mut up = upload("whole");
+        let broken = futures_util::stream::iter([
+            Ok(whole.slice(..15 << 20)),
+            Err(std::io::Error::other("connection reset")),
+        ]);
+        up.finish(&store, &digest, Body::from_stream(broken))
+            .await
+            .expect_err("the connection breaks");
+        assert!(up.can_retry());
+        assert!(stored(&store, &digest).await.is_none(), "half a blob");
+        up.finish(&store, &digest, Body::from(whole.clone()))
+            .await
+            .expect("the same request again");
+        assert!(stored(&store, &digest).await.expect("stored") == whole);
+        assert_eq!(leftovers(&store).await, 0);
+    }
+
     #[tokio::test]
     async fn an_upload_with_another_digest_is_refused() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -1172,7 +1478,9 @@ mod tests {
             .ok()
             .expect("write");
         let wrong = digest_of(b"y");
+        up.chunked = true;
         assert!(up.complete(&store, &wrong).await.is_err());
+        assert!(!up.can_retry());
         let path = RegistryStore::blob_path(&wrong).expect("path");
         assert!(store.head(&path).await.is_err());
     }
@@ -1234,20 +1542,30 @@ mod tests {
 
     #[tokio::test]
     async fn sessions_are_kept_until_they_expire_and_capped() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let uploads = Uploads::with_max_sessions(2);
-        let (id1, _) = uploads.open("acme/api", "acct_a").await.expect("open 1");
-        let (id2, _) = uploads.open("acme/api", "acct_a").await.expect("open 2");
+        let (id1, _) = uploads
+            .open(&store, "acme/api", "acct_a")
+            .await
+            .expect("open 1");
+        let (id2, _) = uploads
+            .open(&store, "acme/api", "acct_a")
+            .await
+            .expect("open 2");
         assert!(uploads.get(&id1).is_some());
         assert!(uploads.get(&id2).is_some());
         let err = uploads
-            .open("acme/api", "acct_a")
+            .open(&store, "acme/api", "acct_a")
             .await
             .err()
             .expect("3rd session refused");
         assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
         uploads.remove(&id1);
         assert!(uploads.get(&id1).is_none());
-        let (id3, _) = uploads.open("acme/api", "acct_a").await.expect("open 3");
+        let (id3, _) = uploads
+            .open(&store, "acme/api", "acct_a")
+            .await
+            .expect("open 3");
         assert!(uploads.get(&id3).is_some());
     }
 

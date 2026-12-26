@@ -26,7 +26,7 @@ Blobs are stored once in the object store, whichever image they were pushed to. 
 
 A manifest is accepted when the image holds every blob it names (an index: every manifest it names). Manifests may be at most 4 MiB and blobs at most 10 GiB. The registry accepts OCI and Docker v2 image manifests and indexes, including artifacts with an `artifactType` and a `subject`.
 
-Uploads may be sent in one request or in chunks. Upload sessions live in the gateway's memory, so a restart forgets them and clients start the upload again; a session left for an hour is dropped.
+Uploads may be sent in one request or in chunks. Upload sessions live in the gateway's memory, so a restart forgets them and clients start the upload again; a session left for an hour is dropped. When storing a blob fails, the client can send the request that completes it again: a blob sent whole starts over, and one sent in chunks keeps what arrived.
 
 Tags can be moved by pushing again. Deleting tags and manifests, the referrers API, retention and garbage collection are not available yet.
 
