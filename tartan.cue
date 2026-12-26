@@ -71,7 +71,7 @@ projects: extensions: "issues.tartan.rawkode.academy": issues
 
 // Delivery follows the Issues installed here and the Reviews in approvals.cue.
 extensions: "delivery.tartan.rawkode.academy": {
-	version: "0.1.0"
+	version: "0.1.3"
 	settings: {}
 }
 
@@ -90,7 +90,7 @@ extensions: "pulls.tartan.rawkode.academy": {
 
 // A pull request that touches a project's specifications opens on the specification.
 extensions: "openspec.tartan.rawkode.academy": {
-	version: "0.3.0"
+	version: "0.4.0"
 	settings: {}
 }
 
