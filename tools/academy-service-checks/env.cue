@@ -111,18 +111,20 @@ ci: pipelines: check: {
 // Require the two source tasks to remain shell commands. A change to their
 // argument shape must fail validation instead of silently dropping a step.
 _services: [string]: {
-	project: string
-	root:    string
-	test:    {command: "sh", args: ["-c", string]}
-	bundle:  {command: "sh", args: ["-c", =~"^bun x cf deploy -m (read-model|write-model|http) --dry-run(\\nbun x cf deploy -m (read-model|write-model|http) --dry-run)*$"]}
+	// Require a generated migration config except for the two stateless services.
+	database: *"migrate" | "none"
+	project:  string
+	root:     string
+	test:     {command: "sh", args: ["-c", string]}
+	bundle:   {command: "sh", args: ["-c", =~"^bun x cf deploy -m (read-model|write-model|http) --dry-run(\\nbun x cf deploy -m (read-model|write-model|http) --dry-run)*$"]}
 }
 _services: {
-	"content":                     {root: "projects/rawkode.academy/content", project: content.name, test: content.tasks.ciTest, bundle: content.tasks.ciDryRun}
+	"content":                     {database: "none", root: "projects/rawkode.academy/content", project: content.name, test: content.tasks.ciTest, bundle: content.tasks.ciDryRun}
 	"game-achievements":           {root: "projects/rawkode.academy/games/secrets-of-kubernetes/achievements", project: game_achievements.name, test: game_achievements.tasks.ciTest, bundle: game_achievements.tasks.ciDryRun}
 	"game-leaderboard":            {root: "projects/rawkode.academy/games/secrets-of-kubernetes/leaderboard", project: game_leaderboard.name, test: game_leaderboard.tasks.ciTest, bundle: game_leaderboard.tasks.ciDryRun}
 	"game-player-learned-phrases": {root: "projects/rawkode.academy/games/secrets-of-kubernetes/player-learned-phrases", project: game_player_learned_phrases.name, test: game_player_learned_phrases.tasks.ciTest, bundle: game_player_learned_phrases.tasks.ciDryRun}
 	"game-player-stats":           {root: "projects/rawkode.academy/games/secrets-of-kubernetes/player-stats", project: game_player_stats.name, test: game_player_stats.tasks.ciTest, bundle: game_player_stats.tasks.ciDryRun}
-	"game-share-cards":            {root: "projects/rawkode.academy/games/secrets-of-kubernetes/share-cards", project: game_share_cards.name, test: game_share_cards.tasks.ciTest, bundle: game_share_cards.tasks.ciDryRun}
+	"game-share-cards":            {database: "none", root: "projects/rawkode.academy/games/secrets-of-kubernetes/share-cards", project: game_share_cards.name, test: game_share_cards.tasks.ciTest, bundle: game_share_cards.tasks.ciDryRun}
 	"achievements":                {root: "projects/rawkode.academy/platform/achievements", project: achievements.name, test: achievements.tasks.ciTest, bundle: achievements.tasks.ciDryRun}
 	"adrs":                        {root: "projects/rawkode.academy/platform/adrs", project: adrs.name, test: adrs.tasks.ciTest, bundle: adrs.tasks.ciDryRun}
 	"brackets":                    {root: "projects/rawkode.academy/platform/brackets", project: brackets.name, test: brackets.tasks.ciTest, bundle: brackets.tasks.ciDryRun}
@@ -184,6 +186,7 @@ tasks: {
 				(
 					\(service.test.args[1])
 				)
+				bun "$(git rev-parse --show-toplevel)/tools/academy-service-checks/migrations.ts" \(service.database)
 				\(strings.Replace(service.bundle.args[1], "bun x cf", "./node_modules/.bin/cf", -1))
 				"""]
 			inputs: [schema.#ModuleFiles & {

@@ -43,6 +43,30 @@ When adding a service, import its project and add its name to the pipeline
 and the appropriate service or Worker map. The full-selection test compares the map against the
 actual service definitions.
 
+## Local D1 rehearsal
+
+For services with a generated D1 migration config, the check runs Wrangler
+against a fresh local database before bundling. It copies only the SQL and
+the required local settings into an empty directory, without any database
+IDs, CLI credentials or existing state. The runner checks the ordered
+migration history and SQLite integrity, then discards the directory.
+The 29 generated platform services and four game services own migrations.
+Content and game share cards must have neither a migration config nor a
+migration directory. A new service defaults to requiring a database.
+
+To investigate a failure locally, use the same locked workspace install
+as the check. After code generation, change into the service directory
+and run the following command.
+
+```sh
+bun "$(git rev-parse --show-toplevel)/tools/academy-service-checks/migrations.ts" migrate
+```
+
+A passing check shows that the migrations can create a fresh local schema.
+Existing data, the online migration, restoring a backup and rolling back
+a release require separate evidence before the deployments in #235 and
+#236 can replace their GitHub workflows.
+
 ## Cutover
 
 Keep all existing generated checks while validating this pipeline on the
