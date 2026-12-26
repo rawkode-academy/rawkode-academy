@@ -1,0 +1,16 @@
+evidence	target	trigger	ref	attempt	state	exit	completedUTC
+applications/dern:run_01manywwsp96mdz4gp52mavevz@a69af3bd06f18562979f01ded480752215351287	dern/advisories	schedule	refs/heads/main	att_01manywwspw2g16rw74zs6s547	passed	0	2026-12-25T06:44:21.280Z
+applications/dern:run_01mamg65zkyvfpqw5wfemtn65z@6ff91dcae1372d0a9c7814262b58c533ba86a07b	dern/android	push	refs/heads/feat/play-release	att_01mamg65zn94xp4zewkmkgeswg	passed	0	2026-12-24T17:21:25.811Z
+applications/dern:run_01mamg6604fdc92de8sa5gb4qm@6ff91dcae1372d0a9c7814262b58c533ba86a07b	dern/desktop	push	refs/heads/feat/play-release	att_01mamg66051453akpw98ygj7ak	passed	0	2026-12-24T17:18:05.957Z
+applications/dern:run_01mamg660j3b5anvwch4nmy6mz@6ff91dcae1372d0a9c7814262b58c533ba86a07b	dern/devnet	push	refs/heads/feat/play-release	att_01mamg660ksvqd9a0rfxgavcqm	passed	0	2026-12-24T17:21:24.684Z
+applications/dern:run_01mamg660xs4hcvg2zgf297an8@6ff91dcae1372d0a9c7814262b58c533ba86a07b	dern/extension	push	refs/heads/feat/play-release	att_01mamg660y8j6ge52w5h8rm0ft	passed	0	2026-12-24T17:17:37.514Z
+applications/dern:run_01mamg66174pp8hkay35hr3y8c@6ff91dcae1372d0a9c7814262b58c533ba86a07b	dern/fuzz	push	refs/heads/feat/play-release	att_01mamg6619z9p8srb8ysdscv34	passed	0	2026-12-24T17:49:11.404Z
+applications/dern:run_01mamg661pcfy27rk6ctbfar64@6ff91dcae1372d0a9c7814262b58c533ba86a07b	dern/gpui	push	refs/heads/feat/play-release	att_01mamg661q078vwerdx473xngh	passed	0	2026-12-24T17:27:08.758Z
+applications/dern:run_01mamg6620mvypttvtk2f0b3gs@6ff91dcae1372d0a9c7814262b58c533ba86a07b	dern/packages	push	refs/heads/feat/play-release	att_01mamg6622ygvr4n9crscrj720	passed	0	2026-12-24T17:31:05.910Z
+applications/dern:run_01manhd8pvbawabty5db01vgjm@a69af3bd06f18562979f01ded480752215351287	dern/play-release	manual	refs/heads/main	att_01manhd8pvzbz7t8841ppf61sd	passed	0	2026-12-25T03:07:41.935Z
+applications/dern:run_01maqw2wtk3zgqe6dshp4v09hd@4234764068a32ac4e46e4cc29ca2ab19803d08a3	dern/play-release	manual	refs/heads/main	att_01maqw2wtkhrvjdgqsmm2fbzsp	passed	0	2026-12-26T00:58:39.076Z
+applications/dern:run_01mamg662dwb9we4b4hr5tpsqj@6ff91dcae1372d0a9c7814262b58c533ba86a07b	dern/test	push	refs/heads/feat/play-release	att_01mamg662ev638tvdm7111fe6z	passed	0	2026-12-24T17:40:37.846Z
+applications/sough:run_01manywx707qv0fjav6h1gdppp@c76f8fa84387286f319c72d771362ee3fc90a24b	sough/advisories	schedule	refs/heads/main	att_01manywx701481ddgsem66tnnx	passed	0	2026-12-25T06:44:35.215Z
+applications/sough:run_01mamg4db1zkwwqj0p5fc75f2r@c76f8fa84387286f319c72d771362ee3fc90a24b	sough/android	push	refs/heads/main	att_01mamg4db4evgdgrzxegsf4n57	passed	0	2026-12-24T17:19:24.706Z
+applications/sough:run_01maqhmgp8cxw3ndrvng3vv6kp@c76f8fa84387286f319c72d771362ee3fc90a24b	sough/play-release	manual	refs/heads/main	att_01maqhmgp8jy251xmv5tbgjpvq	passed	0	2026-12-25T21:40:23.978Z
+applications/sough:run_01mamg4dbwh4vw6xxf2x25210y@c76f8fa84387286f319c72d771362ee3fc90a24b	sough/test	push	refs/heads/main	att_01mamg4dbz0560dg34zt2znanj	passed	0	2026-12-24T17:09:57.110Z

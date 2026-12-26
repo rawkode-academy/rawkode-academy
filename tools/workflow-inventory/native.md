@@ -6,6 +6,16 @@ the head, event, attempt, selected tasks and exit codes. The first runs were on 
 runner instance.
 These are check results only. Existing GitHub deployments stay in place.
 
+[The attempt table](native.tsv) records the successful runs cited directly
+in the inventory and five follow-up runs. For each, match the Builds run
+and task views by attempt ID. Require an assigned runner, a completed run
+and attempt, both passed, and exit code zero. Record only selected workload
+tasks with a passing state, exit code zero and complete evidence. Leave
+out checkout, cuenv, setup and the two gaps described below. The table
+contains no runtime inputs, machine IDs, login material or log output.
+A recorded `latest` is the configuration of that run. It cannot establish
+which digest was pulled. A digest alone cannot prove a fresh download.
+
 ## Standalone Workers
 
 #245 landed at `95d2397861cf1f380ad69ac9687a496c6cd7539a`. In these three
@@ -83,7 +93,61 @@ native record from a local result. The repeat below covers both services.
 | videos | 17 | 1 | passed |
 | watch-history | no suite | 2 | passed |
 
-## Repeat at the head of #244
+## Pilot pin after #188
+
+The [mirror release](https://github.com/rawkode-academy/rawkode-academy/actions/runs/51893159056)
+at `18fbd3dc4cd7048f9cebb899d87c67d2b8c8cc7d` published the following
+artifacts. The verified Flux bundle contains this runner pin.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Flux | `c0feee2662efcbb5cfecc92c67527d88c5c42c95fb1e99dea8b8075779670f9e` |
+| Pilot | `e35ff9e0e5d575d4fbb739f70952bfb66fb8e672727049c55bb472b0c3ce368e` |
+| Linux AMD64 | `c9151f076d8c5f20be84a977b2de8dcea9b64d8d899b26b1af035801fb75c4fb` |
+
+An anonymous pull verified 13 layers totalling 3,417,221,864 bytes.
+The bootstrap, cache helper and cuenv binaries matched the previous
+pilot byte for byte. Tartan recorded this new digest and cuenv 0.94.0
+on the following branch push at `b60b6b4a6bd0e64a664dce70a43489959f795798`.
+Each attempt had a runner assigned, executed its tasks and exited zero.
+
+| Check | Run | Attempt |
+| --- | --- | --- |
+| Knip | run_01mar9a7gb9bgnxtxh225mpaks | att_01mar9a7gcnmz457b9h5m40baz |
+| YouTube Control | run_01mar9a7hmkz84fw3rcyan2k77 | att_01mar9a7hngbhevz0ten25s906 |
+| YouTube Sync | run_01mar9a7j3v0ff0224bkxdyfbn | att_01mar9a7j5aca38t8gwsa3ttkr |
+| Tools MCP | run_01mar9a7jd03dct4zk0jw0dy4s | att_01mar9a7jhpjhj16q3t40vphfb |
+| Academy service checks | run_01mar9a7ey9e4kmc0eaf38wcx9 | att_01mar9a7f212j7zh1w230cht1e |
+
+All 42 Academy service tasks passed after checkout, cuenv and workspace
+setup. Their individual logs report 372 passing tests and 43 complete
+dry runs. This proves that a mirror-built runner pin is in use. The
+attempt records do not establish whether the image was cached. Still
+require an independent build, a cold Namespace pull with registry and
+blob egress evidence, and an off-forge recovery and rollback drill.
+
+The sixth run on the same head and digest failed. In `tartan/test`
+run `run_01mar9a7k086sm3qf66vcps5x3`, attempt
+`att_01mar9a7k1ycgs9xv9e7d3pya7`, Rust, extensions and docs passed.
+The design system browser suite in `web` reported 51 passes and one
+failure at `keyboard.spec.ts:142`. Playwright reported that the forced
+click was outside the viewport. The change touched only OpenSpec files.
+The other five successes do not establish a green branch.
+
+## Rechecks on 26 December 2026
+
+- At `2f9376bb52ee42c7916611727608a8c97ba5e9ef` on #299,
+  `run_01mar32cveffp1szaf313n3pmk` ran 42 service checks, including
+  65 migrations on 33 fresh local D1 databases. Existing data, production
+  migrations and rollback still require separate verification.
+- At `9ca97d9c91dc45ed6c7cd3db4ec69e18afa846b4` on #301, Builds
+  recorded the pinned pilot above. The three standalone tasks and all
+  42 Academy tasks passed. The task logs for
+  `run_01marbfn53r3sxmf5nc32z2amt` confirm 372 tests and 43 dry runs.
+  All four were branch pushes. Neither these nor the earlier main runs
+  prove approval and isolation of a pull from a different repository.
+
+## Earlier branch run on #244
 
 Tartan received a push to `ci/tartan-pilot` at
 `eeeb57ea88826b577f042e96f463d689726074ac`. A shared input selected
@@ -102,6 +166,45 @@ The three standalone tasks reported zero failures. All 35 service tasks
 passed, with 22 test summaries and 41 completed Wrangler dry runs.
 `people` reported seven tests and one bundle. `people-biographies`
 reported six tests and one bundle. Both task exits were successful.
+
+## Seven more Workers on #260
+
+The branch push to `ci/academy-worker-checks` at
+`1cbe0b8c49a80162ec00f8edb9c0cc862e60c3f9` ran
+`academy-service-checks / check` in
+`run_01maqrpmdr1490bjc7n2xphfq4`, attempt
+`att_01maqrpme3vw6h8z7qj5er2f9v`. All 42 selected tasks passed.
+Across the whole job, 24 Bun summaries account for 277 tests and
+four Vitest summaries add 95 more, for 372 tests. The initial
+count of 277 omitted Vitest. There were 43 completed Wrangler dry
+runs. The table lists only the seven added tasks.
+
+| Task | Passing tests | Other checks |
+| --- | ---: | --- |
+| collaboration-publisher | 9 Bun | TypeScript |
+| email-service | no suite | Worker dry run |
+| image-service | 16 Vitest | Astro build |
+| notifications | 13 Vitest | TypeScript |
+| studio-recording-ingest | 37 Vitest | TypeScript and Worker dry run |
+| video-thumbnails | 29 Vitest | TypeScript |
+| video-updates | 15 Bun | TypeScript |
+
+Tartan merged #260 at `0dd0571b8e60fadb8bee76443521b435a8292402`.
+The corresponding main run `run_01maqsan4ew17sv851drda12m0` was
+superseded in the queue without an assigned instance. It provides
+no execution evidence. The branch ran without remote migrations or
+a production environment. Video Processing still needs a separate
+container build. This run predates the local D1 rehearsals.
+
+## Full main run after #260
+
+A later push to `main` at `9881a10accfa58be96cdf6b45a55e29a1138831a`
+ran `academy-service-checks/check` on the installed runner. Run
+`run_01maqvcw87barhxv0h8jnz8e6m`, attempt `att_01maqvcwad694h1rx7d21mbrrd`,
+passed checkout, cuenv, the workspace and all 42 service tasks. The
+individual task logs confirm 372 tests and 43 completed dry runs.
+The aggregate cuenv log repeats task output and is excluded from the
+counts. No credentialed deploy or D1 migration ran in this attempt.
 
 ## Before removal
 

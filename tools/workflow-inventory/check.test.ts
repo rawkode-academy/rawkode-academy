@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { audit, describe, parse } from "./check";
+import { audit, describe, matchesTriggers, parse, parseMoved, parseNative } from "./check";
 
 const inventory = readFileSync(join(import.meta.dir, "inventory.tsv"), "utf8");
 const rows = parse(inventory);
@@ -32,6 +32,7 @@ test("keeps schedules, matrices, OIDC and artifact names", () => {
 	expect(row("tartan-container.yml").runner.split(",")).toEqual([
 		"macos-15", "ubuntu-22.04", "ubuntu-22.04-arm", "ubuntu-24.04", "ubuntu-24.04-arm",
 	]);
+	expect(row("tartan-container.yml").dependencies.split(",")).toContain("needs=pilot");
 	expect(row("infrastructure-dns-infrastructure-plan.yml").credentials).toContain("OIDC");
 	expect(row("rawkode-academy-mobile.yml").artifacts).toBe("academy-design-previews,rawkode-academy-debug-apk");
 });
@@ -54,7 +55,7 @@ test("a local rehearsal or a status change is insufficient to retire a workflow"
 	const removed = { ...original, removal: "removed", PR: "123", blocker: "-" };
 	expect(audit([{ ...removed, evidence: "local-235" }], new Map())).toHaveLength(1);
 	const recorded = { ...removed, evidence: "run_example@" + "a".repeat(40) };
-	expect(audit([recorded], new Map())).toEqual([]);
+	expect(audit([recorded], new Map())).toHaveLength(1);
 	expect(audit([recorded], new Map([[filename, source]]))).toHaveLength(1);
 });
 
@@ -67,12 +68,14 @@ test("distinguishes a schedule list from an event object", () => {
 });
 
 test("a workflow whose project moved needs a run in its new repository", () => {
-	const run = "run_example@" + "a".repeat(40);
-	const moved = { ...original, removal: "moved", PR: "123", blocker: "-", target: "example/test" };
-	expect(audit([{ ...moved, evidence: "applications/example:" + run }], new Map())).toEqual([]);
+	const run = rows.find(row => row.workflow === "dern-default.yml")!.evidence.split(",")[0].split(":")[1];
+	const moved = { ...original, removal: "moved", project: "dern", PR: "123", blocker: "-", target: "dern/test" };
+	expect(audit([{ ...moved, evidence: "applications/dern:" + run }], new Map())).toEqual([]);
 	expect(audit([{ ...moved, evidence: run }], new Map())).toHaveLength(1);
-	expect(audit([{ ...moved, evidence: "applications/example" }], new Map())).toHaveLength(1);
-	expect(audit([{ ...moved, removal: "removed", evidence: "applications/example:" + run }], new Map())).toHaveLength(1);
+	expect(audit([{ ...moved, evidence: "applications/dern" }], new Map())).toHaveLength(1);
+	expect(audit([{ ...moved, removal: "removed", evidence: "applications/dern:" + run }], new Map())).toHaveLength(1);
+	expect(audit([{ ...moved, PR: "0", evidence: "applications/dern:" + run }], new Map())).toHaveLength(1);
+	expect(audit([{ ...moved, evidence: "applications/dern:" + run.split("@")[0] + "@" + "a".repeat(40) }], new Map())).toHaveLength(1);
 });
 
 test("an accepted loss needs a note in the README and no target", () => {
@@ -83,4 +86,127 @@ test("an accepted loss needs a note in the README and no target", () => {
 	expect(audit([{ ...lost, target: "example/test" }], new Map(), readme)).toHaveLength(1);
 	expect(audit([{ ...lost, PR: "-" }], new Map(), readme)).toHaveLength(1);
 	expect(audit([lost], new Map([[filename, source]]), readme)).toHaveLength(1);
+	expect(audit([lost], new Map(), readme.replace("example.yml", "another.yml"))).toHaveLength(1);
+});
+
+test("every unrecognised removal status fails closed", () => {
+	for (const removal of ["other", "toString", "constructor", "__proto__"]) {
+		const row = { ...original, removal, PR: "255", blocker: "-", evidence: "-" };
+		expect(audit([row], new Map())).toEqual([filename + " needs reviewed removal evidence"]);
+	}
+});
+
+test("the evidence for a moved check belongs to its actual repository", () => {
+	const dern = rows.find(row => row.workflow === "dern-playrelease.yml")!;
+	const sough = rows.find(row => row.workflow === "sough-playrelease.yml")!;
+	expect(audit([dern, sough], new Map())).toEqual([]);
+	for (const evidence of [sough.evidence, dern.evidence + "," + sough.evidence]) {
+		expect(audit([{ ...dern, evidence }], new Map())).toHaveLength(1);
+	}
+});
+
+test("each pipeline of a moved check needs a distinct run", () => {
+	const row = rows.find(row => row.workflow === "dern-pullrequest.yml")!;
+	const first = row.evidence.split(",")[0];
+	expect(audit([row], new Map())).toEqual([]);
+	expect(audit([{ ...row, evidence: first }], new Map())).toHaveLength(1);
+	expect(audit([{ ...row, evidence: Array(4).fill(first).join(",") }], new Map())).toHaveLength(1);
+	const android = rows.find(row => row.workflow === "dern-android.yml")!;
+	expect(audit([{ ...row, evidence: row.evidence.replace(first, android.evidence) }], new Map())).toHaveLength(1);
+});
+
+test("the moved records cover only cited, completed, distinct successes", () => {
+	const tsv = readFileSync(join(import.meta.dir, "moved.tsv"), "utf8");
+	const cited = rows.filter(row => row.removal === "moved").flatMap(row => row.evidence.split(","));
+	expect(new Set(parseMoved(tsv).keys())).toEqual(new Set(cited));
+	const [header, first, second] = tsv.split("\n");
+	const sample = [header, first].join("\n");
+	const other = second.split("\t");
+	for (const [index, value] of [
+		[4, ""], [5, "passed_no_work"], [5, "failed"], [6, "1"], [7, "pending"],
+	] as const) {
+		const fields = first.split("\t");
+		fields[index] = value;
+		expect(() => parseMoved(header + "\n" + fields.join("\t"))).toThrow("moved attempt");
+	}
+	expect(() => parseMoved(sample + "\n" + first)).toThrow("duplicate");
+	other[4] = first.split("\t")[4];
+	expect(() => parseMoved(sample + "\n" + other.join("\t"))).toThrow("duplicate");
+});
+
+test("native evidence belongs to the exact commit, pipeline and selected task", () => {
+	const service = rows.find(row => row.workflow === "rawkode-academy-platform-shows-pullrequest.yml")!;
+	const [main, branch] = service.evidence.split(",");
+	const removed = { ...service, PR: "123", blocker: "-", removal: "removed", trigger: "push(main)", evidence: main };
+	expect(audit([removed], new Map())).toEqual([]);
+	for (const replacement of [
+		{ trigger: service.trigger }, // A main push cannot prove a pull check.
+		{ trigger: service.trigger, evidence: branch }, // Neither can a branch prove a fork.
+		{ trigger: "push(dern-v*)", evidence: branch },
+		{ trigger: "unrecognised", evidence: branch },
+		{ target: service.target + "," + service.target },
+		{ trigger: service.trigger, evidence: branch, target: "academy-service-checks/check" },
+		{ evidence: branch + "," + branch },
+		{ evidence: branch.split("@")[0] + "@" + main.split("@")[1] },
+		{ evidence: rows.find(row => row.workflow === "rawkode-tools-mcp-checks.yml")!.evidence },
+		{ evidence: main + "," + branch, target: "academy-service-checks/check (people)" },
+		{ target: "academy-service-checks/check (missing)" },
+		{ target: "academy-service-checks/other (shows)" },
+		{ trigger: "pull_request,workflow_dispatch" },
+		{ trigger: "cron 17 5 * * *" },
+		{ trigger: "push(main)", evidence: branch },
+	]) expect(audit([{ ...removed, ...replacement }], new Map())).toHaveLength(1);
+});
+
+test("both origins, main, schedule, approved checks, release tag and dispatch are distinct", () => {
+	const main = { trigger: "push", ref: "refs/heads/main" };
+	const branch = { trigger: "push", ref: "refs/heads/topic" };
+	const fork = { trigger: "push", ref: "refs/pulls/7/checks" };
+	const tag = { trigger: "push", ref: "refs/tags/dern-v1.2.3" };
+	const manual = { ...main, trigger: "manual" };
+	const scheduled = { ...main, trigger: "schedule" };
+	const release = "push(dern-v*),workflow_dispatch";
+	expect(matchesTriggers(release, [tag, manual])).toBe(true);
+	expect(matchesTriggers(release, [branch, main, manual])).toBe(false);
+	const pull = "pull_request(main|20 path filters),push(main|20 path filters),workflow_dispatch(engine)";
+	const accepted = [branch, fork, main, manual];
+	expect(matchesTriggers(pull, accepted)).toBe(true);
+	for (const run of accepted) expect(matchesTriggers(pull, accepted.filter(r => r !== run))).toBe(false);
+	expect(matchesTriggers(pull, [branch, { ...fork, ref: "refs/pulls/7/head" }, main, manual])).toBe(false);
+	const monitor = "cron 17 5 * * *,workflow_dispatch";
+	expect(matchesTriggers(monitor, [scheduled, manual])).toBe(true);
+	expect(matchesTriggers(monitor, [manual, main])).toBe(false);
+	expect(matchesTriggers(monitor, [scheduled, main])).toBe(false);
+	for (const row of rows)
+		expect(matchesTriggers(row.trigger, [...accepted, scheduled, tag])).toBe(true);
+});
+
+test("every recorded native check cites successful work on the named task", () => {
+	const tsv = readFileSync(join(import.meta.dir, "native.tsv"), "utf8");
+	const records = parseNative(tsv);
+	const checks = rows.filter(row => row.evidence.startsWith("run_"));
+	for (const row of checks) {
+		for (const evidence of row.evidence.split(",")) {
+			const run = records.get(evidence);
+			const [target, task] = row.target.split(" (");
+			expect(run?.target).toBe(target);
+			if (task) expect(run?.tasks.has(task.slice(0, -1))).toBe(true);
+			else expect(run?.tasks.size).toBeGreaterThan(0);
+		}
+	}
+	const [header, first, second] = tsv.split("\n");
+	for (const [index, value] of [
+		[0, "run_missing_sha"], [0, "run_example@" + "a".repeat(40)],
+		[1, ""], [2, "unknown"], [3, "main"], [4, ""], [4, "att_unknown"],
+		[5, "passed_no_work"], [5, "failed"], [6, "1"], [7, "pending"],
+		[8, "unidentified"], [8, "registry/runner@sha256:short"], [9, "unknown"],
+		[10, ""], [10, "standalone,standalone"], [10, "tartan:checkout"], [10, "workspace"],
+	] as const) {
+		const fields = first.split("\t");
+		fields[index] = value;
+		expect(() => parseNative(header + "\n" + fields.join("\t"))).toThrow("native attempt");
+	}
+	const other = second.split("\t");
+	other[4] = first.split("\t")[4];
+	expect(() => parseNative([header, first, other.join("\t")].join("\n"))).toThrow("duplicate");
 });

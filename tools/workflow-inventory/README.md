@@ -64,12 +64,25 @@ Telemetry summaries are maintenance. Neither is a deployment.
   based on #235. The draft reports 29 services, 35 Worker bundles and local
   migrations. Its first main run would select all 29. Eleven other platform
   services have separate tasks. Neither draft migrates the pull request checks.
+  In cuenv dry runs at this head, neither group selected its sample service
+  (`share-cards` or `shows`) for changes to the service's workflow, package
+  manifest, parent `env.cue` or Academy `env.cue`. A change to the service's
+  own `env.cue` selected only that service. Preserve the four rich-text
+  consumers too. Manual runs selected all five and all 29 services.
+  Keep the single-service operation isolated from the
+  deployed baseline for the whole group. Prove safe first-run selection
+  and rollback independently before activating either group.
 - `module-226` refers to #226 at `b12f0f36b93202d9e955aa3d47f24c7c32cad93a`.
   Its rehearsal identified two missing historical modules, Cuenv Build 0.4.0
   and Pulls 0.2.0. Recover original bytes or resolve provenance before a real
-  handoff. #188 works on runner pins and observing test selection under #162.
-  Never use test selection to skip a deployment. #167 enables a different
-  repository, cuenv/monorepo.
+  handoff. #167 enables a different repository, cuenv/monorepo.
+- `pin-188` records the reviewed changes in
+  `18fbd3dc4cd7048f9cebb899d87c67d2b8c8cc7d`. Integration and e2e now
+  list the Rust formatter settings and Tartan UI schema for push and pull
+  requests. The mirror GitOps job waits for the pilot job and resolves
+  `ci-pilot:latest` to a digest for the deployment. That dependency alone
+  proves neither a new pilot build nor a cold pull. The comparison under
+  #162 is for tests only. Never use it to skip a deployment.
 - `collection-51812440213` records the [25 December collection failure](https://github.com/rawkode-academy/rawkode-academy/actions/runs/51812440213/job/160180346858).
   Setup passed but the key was empty and all 20 requests returned HTTP 429.
   No performance measurement resulted. Verify a protected credential and
@@ -83,15 +96,40 @@ Telemetry summaries are maintenance. Neither is a deployment.
 
 ## Applied native checks
 
-See [the main runs for #245 and #248 and the repeat on #244](native.md)
-for 38 retained checks. The repeat provides complete results for two
-services whose first attempts had incomplete task logs. Each
+See [the check evidence](native.md) for 45 retained workflows.
+The main runs for #245 and #248 covered 38. A repeat on #244 filled
+two gaps in those task logs. The seven additional checks from #260
+ran on its exact branch head. The first main attempt was superseded.
+A later main push at `9881a10` ran all 42 service tasks. Each
 `run_id@sha` documents only the trigger in that attempt. Read the blocker
 and removal fields before claiming parity.
 
+At `697a33f246cdff71e99496128aee35a56309cc65` on 26 December,
+the applied configuration and project discovery matched main. There were
+83 projects and 22 native pipelines across 14 projects, including manual
+pipelines. No builds were active at the time of observation. These counts
+do not establish which workloads have been deployed.
+
+Of the 147 retained files, only `tartan-container.yml` changed since
+`18fbd3dc4cd7048f9cebb899d87c67d2b8c8cc7d`. In #226
+(`a622d16`), the module job now checks first-party pins with anonymous
+access after publishing and before GitOps. Its triggers, job dependencies
+and permissions are unchanged. Retain the workflow during the standalone
+Tartan handoff.
+
+- `release-276` records `tartan-release/rehearsal` on
+  `c959d31e770d72fc62b7fd1843afc748cf84c09b`. All four tasks in
+  `run_01maqxhdhfjaebmfsw2ec9w2ns` passed on attempt
+  `att_01maqxhdhhgywb94nrxe8fvk16`. The Linux AMD64 forge and CLI
+  manifests, configurations and layers verified independently in #240.
+  The quarantined GitOps bundle reused the existing pilot. Only one of
+  14 rebuilt module pairs matched the published bytes. This leaves the
+  new runner, module provenance, other architectures, recovery and
+  production rollout unproven.
+
 ## Rehearsal evidence
 
-These drafts target the baseline. Each local pilot test used `cuenv ci` with
+Each local pilot test used `cuenv ci` with
 an explicit Tartan context and a clean checkout at the recorded revision.
 The pilot filesystem came from the verified Linux amd64 image selected by
 `sha256:80855af96ff873122bbcff67696c1a2fbccca09616f5c86e194f1060f4d74020`.
@@ -99,10 +137,24 @@ It was flattened locally with cached CUE schemas. Live HTTP checks used
 the Cloud computer’s proxy and CA. These results cannot certify a fresh
 Namespace VM, a deployed release, an incident transition or a schedule.
 
+- `local-264` covers two DNS association tests on
+  `b513fe5aa07146ec76681b3bb14cede7357c23c6`. At
+  `9881a10accfa58be96cdf6b45a55e29a1138831a`, Tartan listed the
+  check but returned an empty `ciRefs.check` for `infrastructure-dns`.
+  Its manual start had no matching branch or approved pull ref.
+  With `pullRequest` and `manual` enabled, declare `branch: ["main"]`
+  as well. Check for `refs/heads/**`, `refs/heads/main` and
+  `refs/pulls/*/checks` in the applied project map. Confirm an actual
+  task on an affected head before using it as migration evidence.
+  The [mirror's DNS run](https://github.com/rawkode-academy/rawkode-academy/actions/runs/51868341355/job/160359220706)
+  reported no infrastructure changes. It did not run the Tartan check.
 - `local-239` refers to #239 at `891d145a48d7690241535e4e536d769968829dd5`.
   The fixture pipeline exercised 11 CWV tests. A missing PageSpeed key
   reports collection failure and 0/20, separate from a measured regression.
   A real approved key and a complete scheduled run are still required.
+  At `3ecfa01e6648336f5dc873e76d0f181112338ea8` all 12 tests passed,
+  including the dedicated PageSpeed host. The credential, egress and
+  complete scheduled measurement are still outstanding.
 - `local-240` refers to #240 at `442bff6cba849a92eea49dbccb2e1dd595a00402`.
   The local drill restored the baseline with no remote and tree
   `c6f28508ac59f990f87e6b9342018b60520b3cc3`. It verified both Linux
@@ -112,6 +164,15 @@ Namespace VM, a deployed release, an incident transition or a schedule.
   verified at its immutable digest, pulled on a fresh VM and identified in
   an executed attempt. Exercise disaster recovery on an isolated cluster
   with the forge unavailable before changing the live runner or Flux source.
+  The follow-up at `783551f45ba9d241472ebe06ecb00fff2b1363f1` exercised
+  the old pilot's bootstrap offline. The public catalog at #188 yielded 67
+  of 69 packages. All 201 descriptors matched their digests. In a Linux
+  namespace with only loopback, CUE mirrored them into an empty registry.
+  All 237 tag, digest and blob checks matched. Fresh consumers evaluated
+  62 extension IDs and versions, two type packages and three cuenv schemas.
+  Nine public repository settings matched. Both gaps failed to mirror.
+  No guest code ran. Review private, rollback and backup pins and require
+  original release provenance before changing either historical entry.
 - `local-241` refers to #241 at `baf7f7eb413574d1a69f218478659bf1f6e360d0`.
   Fixture checks and live updates, sync and analytics passed. The separate
   reconciliation task reported three persistent discrepancies on 25 December
@@ -143,19 +204,31 @@ applies and Tartan publication.
    bundle while Tartan is unavailable. Confirm registry egress and a fresh
    Namespace attempt pulling the replacement pilot by digest on a cold VM.
    Publication and cached runs cannot establish this.
-4. Keep the row, set the actual target and PR numbers, list successful
-   `run_id@full_sha` pairs separated by commas, clear the blocker to `-`
-   and set removal to `removed`. The audit checks record presence and syntax.
-   Humans verify the referenced evidence and any protected approvals. Re-run
-   sync and the audit in a clean checkout and then recheck canonical main.
+4. Record the successful native attempts in [native.tsv](native.tsv).
+   Keep the original row, set the actual target and PR numbers and list
+   the corresponding `run_id@full_sha` pairs separated by commas. For a
+   shared check, include the exact task in parentheses after the pipeline.
+   Only after review, clear the blocker to `-` and set removal to `removed`.
+   The audit matches the recorded project, pipeline, task and source revision.
+   A pull check needs both a topic branch and an approved proposal under
+   `refs/pulls/*/checks`. A raw proposal head does not prove approval.
+   The audit also checks for a schedule, manual start, release tag or main
+   push where applicable. Humans verify the exact
+   event, path and input coverage, identity, platform, recovery, approvals
+   and results in the original records. Re-run sync and the audit in a
+   clean checkout and then recheck canonical main.
 
 Two other ways out exist, for a project that leaves this repository:
 
 - `moved` lists runs as `group/repository:run_id@full_sha`, from the
-  repository the project lives in now. They say that the check works there.
-  They certify no commit of this repository, which no longer has the project.
+  repository the project lives in now. Record each distinct successful
+  attempt in [moved.tsv](moved.tsv). The audit matches every cited run
+  to its revision and target. A run may cover more than one former
+  workflow, but only one pipeline. It certifies no commit here.
 - `loss-accepted` has no target. Its evidence names a note below, with what
-  is no longer tested or built, who accepted that, and when.
+  is no longer tested or built, who accepted that, and when. Begin the
+  bullet with the evidence name in backticks and the phrase
+  `covers workflow.yml.` using the exact filename.
 
 ## Projects that moved
 
@@ -166,6 +239,11 @@ from the workflows here. Google Play releases start by hand in Builds, on
 main only and always to internal testing: a push no longer releases, and
 there is no choice of track or status. Sough's Android check no longer keeps
 the debug APK and test results.
+
+The [26 December follow-up](moved.md) records the attempts behind the
+14 moved rows, the latest Play runs and the remaining gaps. The three
+accepted losses remain separate. No monorepo workflow has yet been
+retired on proof of an equivalent native run here.
 
 ## Accepted losses
 

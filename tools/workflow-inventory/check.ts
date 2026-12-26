@@ -101,19 +101,113 @@ export function parse(tsv: string): Row[] {
 	});
 }
 
-const run = "run_[a-z0-9]+@[a-f0-9]{40}";
-const list = (item: string) => new RegExp(`^${item}(,${item})*$`);
+const attemptColumns = "evidence\ttarget\ttrigger\tref\tattempt\tstate\texit\tcompletedUTC";
+// The Tartan ledger uses lower-case ULIDs for both runs and attempts.
+const ulid = "[0-7][0-9a-hjkmnp-tv-z]{25}";
+const attemptPattern = new RegExp("^att_" + ulid + "$");
+type Attempt = { target: string; trigger: string; ref: string; tasks: Set<string> };
+
+// The same attempt can cover multiple former workflows, but one run only
+// belongs to one project, pipeline and revision. Keep the evidence outside
+// the inventory so the row can be checked against each recorded attempt.
+function parseAttempts(tsv: string, scope: "native" | "moved") {
+	const [header, ...lines] = tsv.trimEnd().split("\n");
+	const local = scope === "native";
+	const columns = local ? attemptColumns + "\trunner\tcuenv\ttasks" : attemptColumns;
+	if (header !== columns) throw new Error("Unexpected " + scope + " attempt columns");
+	const repository = local ? "" : "[a-z0-9-]+/[a-z0-9-]+:";
+	const evidencePattern = new RegExp("^" + repository + "run_" + ulid + "@[a-f0-9]{40}$");
+	const attempts = new Set<string>();
+	const runs = new Set<string>();
+	const records = new Map<string, Attempt>();
+	for (const line of lines) {
+		const fields = line.split("\t");
+		const [evidence, target, trigger, ref, attempt, state, exit, completed, runner, cuenv, selected] = fields;
+		const id = evidence.split("@")[0];
+		const tasks = selected?.split(",") ?? [];
+		if (fields.length !== (local ? 11 : 8) || !evidencePattern.test(evidence)
+			|| !/^[a-z0-9-]+\/[a-zA-Z0-9_-]+$/.test(target) || !/^(push|manual|schedule)$/.test(trigger)
+			|| !/^refs\/[^\s]+$/.test(ref) || !attemptPattern.test(attempt)
+			|| state !== "passed" || exit !== "0" || !Number.isFinite(Date.parse(completed))
+			|| new Date(completed).toISOString() !== completed
+			|| runs.has(id) || attempts.has(attempt))
+			throw new Error("Invalid or duplicate " + scope + " attempt");
+		if (local && (!/^[a-z0-9._/-]+(:[a-zA-Z0-9._-]+|@sha256:[0-9a-f]{64})$/.test(runner)
+			|| !/^\d+\.\d+\.\d+$/.test(cuenv) || !tasks.length || new Set(tasks).size !== tasks.length
+			|| tasks.some(name => name === "workspace" || !/^[a-zA-Z0-9_-]+$/.test(name))))
+			throw new Error("Invalid native attempt metadata");
+		runs.add(id);
+		attempts.add(attempt);
+		records.set(evidence, { target, trigger, ref, tasks: new Set(tasks) });
+	}
+	return records;
+}
+
+export const parseMoved = (tsv: string) => parseAttempts(tsv, "moved");
+export const parseNative = (tsv: string) => parseAttempts(tsv, "native");
+const attempts = parseMoved(readFileSync(join(import.meta.dir, "moved.tsv"), "utf8"));
+const native = parseNative(readFileSync(join(import.meta.dir, "native.tsv"), "utf8"));
+
+function moved(row: Row) {
+	const targets = new Set(row.target.split(","));
+	const records = row.evidence.split(",");
+	const covered = new Set(records.map(entry => attempts.get(entry)?.target));
+	return new Set(records).size === records.length && targets.size === covered.size
+		&& [...targets].every(target => target.startsWith(row.project + "/") && covered.has(target));
+}
+
+// Check the event classes represented by the inventory. Inspect inputs, path
+// filters, real pull lifecycle, schedule and permission boundaries separately.
+export function matchesTriggers(events: string, runs: Pick<Attempt, "trigger" | "ref">[]) {
+	const pushes = runs.filter(run => run.trigger === "push").map(run => run.ref);
+	return events.split(",").every(event => {
+		if (/^workflow_dispatch(\(.+\))?$/.test(event)) return runs.some(run => run.trigger === "manual");
+		if (event.startsWith("cron ")) return runs.some(run => run.trigger === "schedule");
+		if (/^pull_request(\(.+\))?$/.test(event)) {
+			const branch = pushes.some(ref => ref.startsWith("refs/heads/") && ref !== "refs/heads/main");
+			const proposal = pushes.some(ref => /^refs\/pulls\/[^/]+\/checks$/.test(ref));
+			return branch && proposal;
+		}
+		if (/^push\(main(\|\d+ path filters)?\)$/.test(event)) return pushes.includes("refs/heads/main");
+		if (event === "push(dern-v*)") return pushes.some(ref => /^refs\/tags\/dern-v[^/]+$/.test(ref));
+		return false;
+	});
+}
+
+function recorded(row: Row) {
+	const evidence = row.evidence.split(",");
+	if (new Set(evidence).size !== evidence.length) return false;
+	const runs: Attempt[] = [];
+	for (const key of evidence) {
+		const run = native.get(key);
+		if (!run) return false;
+		runs.push(run);
+	}
+	const used = new Set<Attempt>();
+	const targets = row.target.split(",");
+	if (new Set(targets).size !== targets.length) return false;
+	for (const target of targets) {
+		const match = /^([^ ]+)(?: \(([a-zA-Z0-9_-]+)\))?$/.exec(target);
+		if (!match) return false;
+		const [, pipeline, task] = match;
+		const relevant = runs.filter(run => run.target === pipeline && (task ? run.tasks.has(task)
+			: run.tasks.size === 1 && pipeline.startsWith(row.project + "/")));
+		if (!relevant.length) return false;
+		for (const run of relevant) used.add(run);
+	}
+	return used.size === runs.length && (row.removal !== "removed" || matchesTriggers(row.trigger, runs));
+}
 
 // How a workflow may leave. Each needs its pull request, and a reader still
 // has to open the runs and the note: this only checks that they are recorded.
 const removals: Record<string, (row: Row, readme: string) => boolean> = {
 	// Replaced here: native runs of this repository.
-	removed: row => row.target !== "-" && list(run).test(row.evidence),
+	removed: recorded,
 	// Its project left: runs in the repository that has it now.
-	moved: row => row.target !== "-" && list(`[a-z0-9-]+/[a-z0-9-]+:${run}`).test(row.evidence),
+	moved,
 	// Nothing replaces it, and the owner said so in a note in the README.
 	"loss-accepted": (row, readme) => row.target === "-" && /^loss-[a-z0-9-]+$/.test(row.evidence)
-		&& readme.includes("\n- `" + row.evidence + "` "),
+		&& readme.includes("\n- `" + row.evidence + "` covers " + row.workflow + "."),
 };
 
 export function audit(rows: Row[], files: Map<string, string>, readme = "") {
@@ -125,11 +219,14 @@ export function audit(rows: Row[], files: Map<string, string>, readme = "") {
 	for (const row of rows) {
 		const source = files.get(row.workflow);
 		if (source === undefined) {
-			if (row.blocker !== "-" || !/^\d+(,\d+)*$/.test(row.PR) || !removals[row.removal]?.(row, readme))
+			if (row.blocker !== "-" || !/^[1-9]\d*(,[1-9]\d*)*$/.test(row.PR)
+				|| !Object.hasOwn(removals, row.removal) || !removals[row.removal](row, readme))
 				errors.push(row.workflow + " needs reviewed removal evidence");
 			continue;
 		}
 		if (row.removal !== "retained") errors.push(row.workflow + " is still present");
+		else if (row.evidence.startsWith("run_") && !recorded(row))
+			errors.push(row.workflow + " cites a different or incomplete native check");
 		for (const [key, value] of Object.entries(describe(source))) {
 			if (row[key as keyof Row] !== value) errors.push(row.workflow + " changed " + key);
 		}
