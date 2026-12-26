@@ -1,8 +1,10 @@
 import { flushPromises, mount } from "@vue/test-utils";
 import { afterEach, expect, test, vi } from "vitest";
+import { ref } from "vue";
 import { ApiError } from "../../../lib/api.ts";
 import { client, registry } from "../../../lib/client.ts";
 import { settleUntil } from "../../../test-utils.ts";
+import { pageSide } from "../../../lib/layout.ts";
 import { resetSessions } from "../../../lib/review-draft.ts";
 import UiRenderer from "../UiRenderer.vue";
 import { fakeContext, renderDoc, router } from "./context.ts";
@@ -186,6 +188,22 @@ test("answers and comments are gathered from the specification and sent with the
 	expect(localStorage.length).toBe(0);
 	expect(w.find("textarea").exists()).toBe(false);
 	panel.unmount();
+});
+
+test("on a phone the page leads to the review on its other side", async () => {
+	const side = ref<"main" | "work">("main");
+	const panel = renderDoc(REVIEW, fakeContext(), { [pageSide as symbol]: side });
+	await vi.dynamicImportSettled();
+	await flushPromises();
+	// The other side is hidden, and what is inside it too.
+	expect(panel.find("[data-review-bar]").exists()).toBe(false);
+	const lead = document.body.querySelector<HTMLButtonElement>("[data-review-bar] button")!;
+	expect(lead.textContent).toBe("Review and approve");
+	lead.click();
+	await flushPromises();
+	expect(side.value).toBe("work");
+	panel.unmount();
+	expect(document.body.querySelector("[data-review-bar]")).toBeNull();
 });
 
 test("a draft outlives the page and a review that failed", async () => {

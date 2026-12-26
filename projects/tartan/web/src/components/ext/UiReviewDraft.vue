@@ -3,8 +3,9 @@
  * A `reviewDraft`: what the viewer is writing about a pull request, gathered from the page, and
  * the buttons that send it. While it is on the page, a specification takes answers and comments.
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { css } from "styled-system/css";
+import { pageSide } from "../../lib/layout.ts";
 import { unscope } from "../../lib/paths.ts";
 import { clearDraft, outdated, outgoing, reviewSession, takeSuggestions, unanswered, wantsChanges } from "../../lib/review-draft.ts";
 import type { NodeOf, UiAction } from "../../lib/tartan-ui.ts";
@@ -56,7 +57,8 @@ const send = async (which: string, action: UiAction, extra: Record<string, unkno
 	}
 };
 
-// On a phone the panel comes after the whole specification: a bar at the bottom leads to it.
+// On a phone the panel is on the page's Work side: a bar above the switch between the sides leads
+// to it. The Work side is hidden while the page is read, so the bar goes to the body.
 const panel = ref<HTMLElement | null>(null);
 const inView = ref(false);
 let observer: IntersectionObserver | undefined;
@@ -66,7 +68,12 @@ onMounted(() => {
 	observer.observe(panel.value);
 });
 onBeforeUnmount(() => observer?.disconnect());
-const finish = () => panel.value?.scrollIntoView({ block: "center", behavior: "smooth" });
+const side = inject(pageSide, null);
+const finish = async () => {
+	if (side) side.value = "work";
+	await nextTick();
+	panel.value?.scrollIntoView({ block: "center", behavior: "smooth" });
+};
 
 const styles = {
 	root: css({ display: "grid", gap: "3", gridTemplateColumns: "minmax(0, 1fr)", scrollMarginY: "20" }),
@@ -76,14 +83,15 @@ const styles = {
 		display: { base: "flex", lg: "none" },
 		position: "fixed",
 		insetX: "0",
-		bottom: "0",
+		// The height of the switch between Page and Work.
+		bottom: "calc(70px + env(safe-area-inset-bottom))",
 		zIndex: "sticky",
 		alignItems: "center",
 		justifyContent: "space-between",
 		gap: "3",
 		px: "4",
 		pt: "3",
-		pb: "calc(0.75rem + env(safe-area-inset-bottom))",
+		pb: "3",
 		bg: "bg.surface",
 		borderTopWidth: "1px",
 		borderColor: "border.default",
@@ -120,9 +128,11 @@ const styles = {
 			</Button>
 		</div>
 		<p v-if="props.node.noApprove" :class="styles.muted">{{ props.node.noApprove }}</p>
-		<div v-if="!inView" :class="styles.bar" data-review-bar>
-			<span>{{ summary || "Your review" }}</span>
-			<Button size="sm" variant="solid" @click="finish">Finish review</Button>
-		</div>
+		<Teleport to="body">
+			<div v-if="!inView" :class="styles.bar" data-review-bar>
+				<span>{{ summary || "Your review" }}</span>
+				<Button size="sm" variant="solid" @click="finish">{{ canApprove ? "Review and approve" : "Finish review" }}</Button>
+			</div>
+		</Teleport>
 	</div>
 </template>

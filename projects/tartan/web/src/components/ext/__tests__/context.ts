@@ -59,9 +59,9 @@ export const router = () =>
 	});
 
 /** Mounts a document (or a node, as a document's root) with `ctx`. */
-export const renderDoc = (doc: UiDocument | UiNode, ctx: UiContext = fakeContext()) =>
+export const renderDoc = (doc: UiDocument | UiNode, ctx: UiContext = fakeContext(), provide: Record<symbol, unknown> = {}) =>
 	mount(UiRenderer, {
 		props: { doc: "v" in doc ? doc : { v: 2, root: doc }, ctx },
-		global: { plugins: [router()] },
+		global: { plugins: [router()], provide },
 		attachTo: document.body,
 	});
