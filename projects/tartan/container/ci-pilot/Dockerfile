@@ -194,8 +194,10 @@ COPY --from=buildkit --chown=root:root --chmod=0755 \
 	/usr/bin/buildctl /usr/bin/buildctl-daemonless.sh /usr/bin/buildkitd \
 	/usr/bin/buildkit-runc /usr/bin/rootlesskit /usr/local/bin/
 
+# The Nix store belongs to the runner, as explained below. Give it its owner here: a later
+# `chown -R` writes every file into another layer, which is 1.5 GB more for each build to fetch.
+COPY --from=nix-closure --chown=runner:runner /nix /nix
 # Pre-baked read-only caches (strictly separate from /workspace/src and never shared across VMs).
-COPY --from=nix-closure --chown=root:root /nix /nix
 COPY --from=npm-cache --chown=root:root /opt/tartan-cache/npm /opt/tartan-cache/npm
 COPY --from=cue-gen --chown=root:root /opt/tartan-cache/cue-gen /opt/tartan-cache/cue-gen
 COPY --from=cue-gen --chown=root:root /opt/tartan-cache/providers /opt/tartan-cache/providers
@@ -208,10 +210,11 @@ COPY --from=cue-gen --chown=root:root /opt/tartan-cache/providers /opt/tartan-ca
 # the global registry from channels.nixos.org, which a job can't reach, and fails.
 # `build-dir` keeps builds on the machine's disk. Nix would use /tmp, which is a 4 GB tmpfs on a
 # Namespace machine: a larger build fills it, or takes the memory the compilers need.
-RUN mkdir -p /etc/nix /nix/var/nix/builds \
+RUN mkdir -p /etc/nix \
+	&& install -d -o runner -g runner /nix /nix/var/nix/builds \
 	&& printf 'experimental-features = nix-command flakes\nsandbox = false\nbuild-users-group =\nflake-registry =\nbuild-dir = /nix/var/nix/builds\n' > /etc/nix/nix.conf \
 	&& chmod 0644 /etc/nix/nix.conf \
-	&& chown -R runner:runner /nix \
+	&& test -z "$(find /nix \( ! -user runner -o ! -group runner \) -print -quit)" \
 	&& chmod -R a-w /opt/tartan-cache/npm /opt/tartan-cache/cue-gen
 
 ENV PATH="/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin" \
