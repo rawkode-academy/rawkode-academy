@@ -22,12 +22,12 @@ import {
 	createLegacyRealtimeKitCustomParticipantId,
 	createRealtimeKitCustomParticipantId,
 	createRealtimeKitMeeting,
-	deleteRealtimeKitParticipant,
 	endRealtimeKitSession,
 	findRealtimeKitParticipantByCustomId,
 	getRealtimeKitConfig,
 	RealtimeKitProviderError,
 	refreshRealtimeKitParticipantToken,
+	removeRealtimeKitParticipant,
 	type RealtimeKitConfig,
 	type RealtimeKitParticipantToken,
 	type RealtimeKitRole,
@@ -1252,7 +1252,7 @@ async function deleteIssuedGuest(
 ): Promise<void> {
 	let removed = true;
 	try {
-		await deleteRealtimeKitParticipant(config, input);
+		await removeRealtimeKitParticipant(config, input);
 	} catch {
 		// The token is withheld either way. Producers see that a retry is needed.
 		removed = false;

@@ -18,6 +18,7 @@ This is an operator runbook for the current MVP. “Implemented” below means p
 - [x] GitHub-backed `rawkode.academy` identity and a development-only identity header.
 - [x] Content-backed and ad-hoc Studio sessions with test/prod stream intent.
 - [x] RealtimeKit host, producer, guest, and program presets with guest invites and durable participant identities for token refresh/rejoin.
+- [x] Managers can see and cancel invites, remove a guest until they let them back in, and send guests private written messages. Guests can't answer: RealtimeKit's presets can't let them write to a producer without letting them write to each other.
 - [x] Producer compositor with persisted, revision-checked control state.
 - [x] Separate Preview and Programme monitors, explicit Take, basic scene rundown editing, and producer-controlled backstage/on-stage sources. Explicit departure revokes a reappearing durable source ID, and a synchronous frame fence prevents an older asynchronous render from returning a backstage source to Programme. Live browser rehearsal remains required.
 - [x] Guest RealtimeKit screen video can be previewed, admitted, and selected for Programme. Each publication has a separate admission; guest screen audio is not included. The provider identity and multi-browser rehearsal gate below remains open.
@@ -36,11 +37,11 @@ This is an operator runbook for the current MVP. “Implemented” below means p
 | Role | Entry point | What it does | Production controls |
 | --- | --- | --- | --- |
 | Configured operator | `/` | Creates sessions and can manage every session. Handles are set by `STUDIO_OPERATOR_GITHUB_HANDLES`; the default is `rawkode`. | Can open the producer route. |
-| Session creator/manager | Dashboard session links | A creator, configured operator, or recorded `host`, `producer`, or `program` participant is a session manager. | Can issue invites, end the session, read/write control state, stream, and record. |
+| Session creator/manager | Dashboard session links | A creator, configured operator, or recorded `host`, `producer`, or `program` participant is a session manager. | Can issue and cancel invites, remove guests, end the session, read/write control state, stream, and record. |
 | Host | `/studio/{sessionId}/host` | RealtimeKit green room for camera, microphone, contributors, and an optional personal local recording. | The Host UI does not expose programme switching, live publishing, or programme recording. |
 | Producer | `/studio/{sessionId}/producer` | Programme compositor, scene/overlay control, Stream publishing, recording, and handoff status. | Yes. This is the normal live operator role. |
 | Program | RealtimeKit participant API/preset | Reserved programme participant preset. There is no dedicated Program navigation route in the MVP. | The Vue console supports the role when embedded, but normal operation uses Producer. |
-| Guest | `/guest/{inviteToken}` then the guest room | RealtimeKit green room and optional personal local recording. A content-listed guest can join directly; anyone else needs a valid, unexpired invite. | No programme controls. |
+| Guest | `/guest/{inviteToken}` then the guest room | RealtimeKit green room and optional personal local recording. A content-listed guest can join directly; anyone else needs an open invite, which keeps working for people it already let in. Removed guests are refused until a manager lets them back in. | No programme controls. |
 
 The current authorization boundary is “session manager”, not strict separation between host/producer/program managers. A manager who knows the producer URL can open it. Treat role labels as room/UI responsibilities, not a security boundary.
 
@@ -278,7 +279,7 @@ It checks:
 6. Presence of all three Secrets Store entries without reading their values.
 7. The actual deployed Worker’s KV, D1, R2, Queue, and Secrets Store bindings.
 8. Notification queue visibility.
-9. A RealtimeKit app containing all four required preset names.
+9. A RealtimeKit app containing all four required preset names. The guest preset must turn off sending in both public and private chat, and keep receiving in private chat. The host and producer presets must be able to send private chat.
 10. Cloudflare Stream live-input read authorization.
 
 The production `CLOUDFLARE_API_TOKEN` therefore needs read access for Workers, KV, D1, R2, Queues, RealtimeKit, and Stream. Runtime RealtimeKit and Stream tokens remain separate Secrets Store values.
@@ -314,7 +315,7 @@ Complete this in order. Stop if any required check fails.
 3. Keep only one recording Producer active for a content video. Recording renews its server lease every 30 seconds and loses ownership after 120 seconds without a successful heartbeat; another prod session for the same video receives a controlled conflict. Different videos may record concurrently.
 4. Confirm sufficient browser storage and disk space. Recording uses IndexedDB as a durable backup before R2 completion.
 5. Assign one primary Producer and one takeover operator with an out-of-band voice/text channel.
-6. Join every host/guest, verify names and roles, keep new sources backstage, preview and explicitly admit each source, check programme audio, and rehearse mute, return-to-backstage, leave/rejoin, guest and producer-local screen sharing, transition, and Take changes. Guest screen audio is not included. Require no backstage picture, stale frame, or sound in Programme.
+6. Join every host/guest, verify names and roles, keep new sources backstage, preview and explicitly admit each source, check programme audio, and rehearse mute, return-to-backstage, leave/rejoin, guest and producer-local screen sharing, transition, and Take changes. Remove a guest who is on air with two tabs open, check that both leave, that a reload and the old link are refused, and that letting them back in starts them backstage. Message each guest and check that the others don't get it. Guest screen audio is not included. Require no backstage picture, stale frame, or sound in Programme.
 7. Open the session’s Recordings page in a separate tab for handoff observation; do not use it as the active producer tab.
 
 ## Rehearsals

@@ -16,12 +16,12 @@
 
 ## 3. Private messages
 
-- [ ] 3.1 Try private chat with the guest and producer presets, and settle whether guests can answer without writing to each other
-- [ ] 3.2 Messages on the producer and guest pages, with a clear failure when the guest isn't in the room
-- [ ] 3.3 Tests: other guests don't get the message, and it is in neither the programme nor the recording
+- [x] 3.1 Try private chat with the guest and producer presets, and settle whether guests can answer without writing to each other
+- [x] 3.2 Messages on the producer and guest pages, with a clear failure when the guest isn't in the room
+- [x] 3.3 Tests: other guests don't get the message, and it is in neither the programme nor the recording
 
 ## 4. Prove it
 
 - [ ] 4.1 Rehearse in a test session with two guests: remove one while on air, reload, use the old link, let them back in, message each
-- [ ] 4.2 Update `README.md` and `docs/platform-capabilities.md`
+- [x] 4.2 Update `README.md` and `docs/platform-capabilities.md`
 - [ ] 4.3 Run `cuenv task check` and `cuenv task test`

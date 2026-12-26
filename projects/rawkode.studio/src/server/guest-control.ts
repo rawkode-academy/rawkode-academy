@@ -21,8 +21,8 @@ import {
 import {
 	createLegacyRealtimeKitCustomParticipantId,
 	createRealtimeKitCustomParticipantId,
-	deleteRealtimeKitParticipant,
 	findRealtimeKitParticipantByCustomId,
+	removeRealtimeKitParticipant,
 } from "./realtimekit";
 import {
 	getStudioSession,
@@ -261,7 +261,7 @@ async function deleteGuestFromRoom(
 	try {
 		const config = await requireConfiguredRealtimeKit(env);
 		if (guest.realtimeKitParticipantId) {
-			await deleteRealtimeKitParticipant(config, {
+			await removeRealtimeKitParticipant(config, {
 				meetingId,
 				realtimeKitParticipantId: guest.realtimeKitParticipantId,
 			});
@@ -274,7 +274,7 @@ async function deleteGuestFromRoom(
 				meetingId,
 			});
 			if (participant) {
-				await deleteRealtimeKitParticipant(config, {
+				await removeRealtimeKitParticipant(config, {
 					meetingId,
 					realtimeKitParticipantId: participant.participantId,
 				});

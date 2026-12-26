@@ -21,6 +21,8 @@ import type { StudioSource } from "../types";
 type RoomState = "idle" | "open" | "opening" | "removed" | "unavailable";
 type RealtimeKitMeeting = Awaited<ReturnType<typeof RealtimeKitClient.init>>;
 type RealtimeKitMeetingElement = HTMLElement & {
+  config?: unknown;
+  loadConfigFromPreset?: boolean;
   meeting?: RealtimeKitMeeting;
 };
 
@@ -32,6 +34,8 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
+  /** The open room, for messaging the people in it. */
+  "meeting-change": [meeting: RealtimeKitMeeting | null];
   "media-streams-change": [payload: {
     authoritative: boolean;
     departedSourceIds?: string[];
@@ -49,6 +53,7 @@ const roomJoined = ref(false);
 const selfMediaStream = ref<MediaStream | null>(null);
 const selfParticipantId = ref("");
 let roomOperationGeneration = 0;
+const removalCheckIntervalMs = 15_000;
 const roomMediaEvents = [
   "participantJoined",
   "participantsUpdate",
@@ -64,6 +69,8 @@ let previousRoomSnapshot: {
   streams: RealtimeKitParticipantSourceMapping["streams"];
 } | undefined;
 let roomStreamCache = new Map<string, { tracks: MediaStreamTrack[]; stream: MediaStream }>();
+
+watch(meeting, (currentMeeting) => emit("meeting-change", currentMeeting), { flush: "sync" });
 
 const buttonLabel = computed(() => {
   if (state.value === "opening") return "Opening device check";
@@ -110,6 +117,7 @@ async function openRoom(): Promise<void> {
 
   try {
     await registerRealtimeKitElements();
+    await silenceMessageSounds();
     const token = await issueParticipantToken();
     const nextMeeting = await RealtimeKitClient.init({
       authToken: token,
@@ -230,6 +238,20 @@ async function issueParticipantToken(): Promise<string> {
   return body.token;
 }
 
+/** A guest on speakers would send the sound of a private message into the show. */
+async function silenceMessageSounds(): Promise<void> {
+  const element = meetingElement.value as RealtimeKitMeetingElement | null;
+  if (!element || element.loadConfigFromPreset === false) return;
+  const { createDefaultConfig } = await import("@cloudflare/realtimekit-ui");
+  const config = createDefaultConfig();
+  config.config = {
+    ...config.config,
+    notification_sounds: { ...config.config?.notification_sounds, chat: false },
+  };
+  element.loadConfigFromPreset = false;
+  element.config = config;
+}
+
 async function registerRealtimeKitElements(): Promise<void> {
   if (!window.customElements.get("rtk-meeting")) {
     await defineCustomElements(window);
@@ -303,6 +325,10 @@ function watchRoomMedia(nextMeeting: RealtimeKitMeeting): void {
     syncMedia([], false);
   };
   const handleParticipantLeft = (participant: RealtimeKitParticipant) => {
+    // Another tab of this guest was put out, so this one may have to go too.
+    if (participant.userId && participant.userId === nextMeeting.self.userId) {
+      void checkRemoval(nextMeeting);
+    }
     // Revoke before a peer can reappear in a coalesced map snapshot.
     const sourceIds = getRealtimeKitParticipantSourceIds(participant);
     if (sourceIds.length > 0 && participant.id) {
@@ -401,6 +427,9 @@ function watchRoomMedia(nextMeeting: RealtimeKitMeeting): void {
   // Producer-list changes are not guaranteed to emit a participant-map event.
   const resnapshotTimer = setInterval(() => syncMedia(), 500);
   removeRoomMediaListeners.push(() => clearInterval(resnapshotTimer));
+  // Leaves a room that RealtimeKit failed to put this guest out of.
+  const removalTimer = setInterval(() => void checkRemoval(nextMeeting), removalCheckIntervalMs);
+  removeRoomMediaListeners.push(() => clearInterval(removalTimer));
 }
 
 /** Uses RealtimeKit Self's documented audioTrack/videoTrack getters. */

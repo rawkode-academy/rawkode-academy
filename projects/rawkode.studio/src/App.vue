@@ -3,12 +3,14 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vu
 import GuestAlerts from "./components/GuestAlerts.vue";
 import GuestControls from "./components/GuestControls.vue";
 import PeopleRail from "./components/PeopleRail.vue";
+import PrivateMessages from "./components/PrivateMessages.vue";
 import RealtimeKitRoom from "./components/RealtimeKitRoom.vue";
 import SceneSwitcher from "./components/SceneSwitcher.vue";
 import StudioCanvas from "./components/StudioCanvas.vue";
 import StudioWidgets from "./components/StudioWidgets.vue";
 import { findGuestForSource, getRemovedSourceIds } from "./guests/guestSources";
 import { useGuestControl } from "./guests/useGuestControl";
+import type { MessagingMeeting } from "./guests/privateMessages";
 import { selectProgrammeAudioStreams } from "./audio/programmeAudioSources";
 import { getRequiredProgrammeAudioSourceIds } from "./live/takeoverReadiness";
 import { useStudioMachine } from "./studio/useStudioMachine";
@@ -109,6 +111,7 @@ const hasProductionControls = computed(() =>
 const guestControl = hasProductionControls.value && props.sessionId
   ? useGuestControl(props.sessionId)
   : undefined;
+const roomMeeting = shallowRef<MessagingMeeting | null>(null);
 const guests = computed(() => guestControl?.state.value.guests ?? []);
 const removedSourceIds = computed(() => getRemovedSourceIds(
   [...state.value.sources, ...roomMediaSources.value.values()],
@@ -1065,6 +1068,7 @@ function updateWidgetMaxHeight(): void {
         :role="roomRole"
         :session-id="props.sessionId"
         @media-streams-change="syncRoomMediaStreams"
+        @meeting-change="roomMeeting = $event"
       />
     </header>
 
@@ -1082,6 +1086,7 @@ function updateWidgetMaxHeight(): void {
       @source-admission-change="setSourceAdmission"
     >
       <template v-if="guestControl" #alerts><GuestAlerts :control="guestControl" /></template>
+      <PrivateMessages can-send :meeting="roomMeeting" />
       <GuestControls v-if="guestControl" :control="guestControl" />
     </PeopleRail>
 
@@ -1197,7 +1202,9 @@ function updateWidgetMaxHeight(): void {
           :role="roomRole"
           :session-id="props.sessionId"
           @media-streams-change="syncRoomMediaStreams"
+          @meeting-change="roomMeeting = $event"
         />
+        <PrivateMessages :can-send="false" :meeting="roomMeeting" />
       </div>
     </section>
 

@@ -1077,6 +1077,55 @@ textarea:focus-visible {
   gap: 6px;
 }
 
+.people-rail .private-messages {
+  margin-top: 8px;
+}
+
+.private-message-form {
+  display: grid;
+  gap: 6px;
+}
+
+.private-message-form select,
+.private-message-form textarea {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  background: rgba(7, 9, 13, 0.94);
+  color: #edf4f8;
+  font: inherit;
+  resize: vertical;
+}
+
+.private-message-form .private-message-error {
+  color: #ffb4a4;
+}
+
+.private-message-list {
+  display: grid;
+  gap: 6px;
+  max-height: 200px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.private-message-list li {
+  display: grid;
+  overflow-wrap: anywhere;
+}
+
+.private-message-list span {
+  color: #f5fbff;
+  white-space: pre-wrap;
+}
+
+.green-room-panel .private-message-list span {
+  font-size: 16px;
+}
+
 .session-guests {
   display: grid;
   gap: 12px;

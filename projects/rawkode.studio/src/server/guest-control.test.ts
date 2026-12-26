@@ -32,8 +32,11 @@ const otherGuest = person("other-guest");
 
 class RealtimeKit {
 	participants = new Map<string, { customId: string; id: string }>();
+	/** Open tabs by participant. As in a real room, a deletion closes only one. */
+	connections = new Map<string, number>();
 	deleted: string[] = [];
 	failDeletes = false;
+	failKicks = false;
 	afterToken: (() => Promise<void>) | undefined;
 	private nextId = 1;
 
@@ -46,6 +49,15 @@ class RealtimeKit {
 			if (this.failDeletes) return this.answer(null, 500);
 			if (!this.participants.delete(id)) return this.answer(null, 404);
 			this.deleted.push(id);
+			this.connections.set(id, Math.max((this.connections.get(id) ?? 0) - 1, 0));
+			return this.answer({});
+		}
+		if (method === "POST" && url.pathname.endsWith("/active-session/kick")) {
+			if (this.failKicks) return this.answer(null, 500);
+			const body = JSON.parse(String(init?.body)) as { participant_ids: string[] };
+			const present = body.participant_ids.filter((entry) => this.connections.get(entry));
+			if (present.length === 0) return this.answer(null, 404);
+			for (const entry of present) this.connections.set(entry, 0);
 			return this.answer({});
 		}
 		if (method === "POST" && url.pathname.endsWith("/token") && id) {
@@ -257,6 +269,32 @@ describe("Removing guests", () => {
 			removed: true,
 			roomId: expect.stringMatching(/^studio:guest:v1:/),
 		});
+	});
+
+	it("closes every tab they joined from", async () => {
+		const open = await invite(5);
+		const { participantId } = await join(guest, open.token);
+		room.connections.set(participantId, 2);
+
+		await removeStudioGuest(env, manager, { sessionId, userId: "guest" });
+		expect(room.connections.get(participantId)).toBe(0);
+	});
+
+	it("cancels their access but asks for a retry when only the kick fails", async () => {
+		const open = await invite(5);
+		const { participantId } = await join(guest, open.token);
+		room.connections.set(participantId, 2);
+		room.failKicks = true;
+
+		await expect(removeStudioGuest(env, manager, { sessionId, userId: "guest" }))
+			.resolves.toEqual({ providerRemoved: false });
+		expect(room.participants.size).toBe(0);
+		expect(room.connections.get(participantId)).toBe(1);
+
+		room.failKicks = false;
+		await expect(removeStudioGuest(env, manager, { sessionId, userId: "guest" }))
+			.resolves.toEqual({ providerRemoved: true });
+		expect(room.connections.get(participantId)).toBe(0);
 	});
 
 	it("covers guests listed on the video, and only this session", async () => {

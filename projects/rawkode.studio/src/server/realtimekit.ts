@@ -32,6 +32,7 @@ export type RealtimeKitProviderOperation =
 	| "delete-participant"
 	| "disable-meeting"
 	| "kick-all"
+	| "kick-participant"
 	| "list-participants"
 	| "refresh-participant-token";
 
@@ -453,22 +454,41 @@ export async function refreshRealtimeKitParticipantToken(
 
 /**
  * Puts a participant out of the meeting and cancels every token they hold.
- * Someone who is already gone counts as deleted.
+ * Someone who is already gone counts as removed.
+ *
+ * Deleting alone closes one of their connections and leaves their other tabs in
+ * the room, so kick them first, which closes all of them.
  */
-export async function deleteRealtimeKitParticipant(
+export async function removeRealtimeKitParticipant(
 	config: RealtimeKitConfig,
 	input: {
 		meetingId: string;
 		realtimeKitParticipantId: string;
 	},
 ): Promise<void> {
+	const meetingPath = `/meetings/${encodeURIComponent(input.meetingId)}`;
+	const kick = await ignoreMissing(realtimeKitFetchOptional<unknown>(
+		config,
+		"kick-participant",
+		`${meetingPath}/active-session/kick`,
+		{
+			method: "POST",
+			body: JSON.stringify({ participant_ids: [input.realtimeKitParticipantId] }),
+		},
+	)).then(() => null, (error: unknown) => ({ error }));
+	// Cancel their tokens even when the kick failed.
+	await ignoreMissing(realtimeKitFetchOptional<unknown>(
+		config,
+		"delete-participant",
+		`${meetingPath}/participants/${encodeURIComponent(input.realtimeKitParticipantId)}`,
+		{ method: "DELETE" },
+	));
+	if (kick) throw kick.error;
+}
+
+async function ignoreMissing(request: Promise<unknown>): Promise<void> {
 	try {
-		await realtimeKitFetchOptional<unknown>(
-			config,
-			"delete-participant",
-			`/meetings/${encodeURIComponent(input.meetingId)}/participants/${encodeURIComponent(input.realtimeKitParticipantId)}`,
-			{ method: "DELETE" },
-		);
+		await request;
 	} catch (error) {
 		if (error instanceof RealtimeKitProviderError && error.httpStatus === 404) return;
 		throw error;
