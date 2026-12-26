@@ -178,6 +178,11 @@ force_path_style = true
 dir = "{cache}"
 max_bytes = "1GiB"
 
+[wal]
+# Exercise checkpoints during this suite's ordered ref updates and cold clone.
+snapshot_every_entries = 2
+checkpoint_interval = "0s"
+
 [events]
 webhook_url = "http://127.0.0.1:{gateway_port}/-/hooks/git-host"
 webhook_secret = "{WEBHOOK_SECRET}"

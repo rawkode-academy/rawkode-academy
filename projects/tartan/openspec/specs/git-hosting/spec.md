@@ -45,6 +45,18 @@ The forge SHALL accept walgit's ref events only with a valid `X-Walgit-Signature
 - **WHEN** the same batch arrives twice
 - **THEN** each `push.accepted` and `ref.updated` is recorded once, in walgit's order
 
+#### Scenario: A checkpoint races with webhook delivery
+- **GIVEN** all checkpoint writers use the configured Walgit webhook
+- **WHEN** a checkpoint is due before the bridge has saved the delivery position for a push
+- **THEN** the push remains readable, including after failed delivery or before the first acknowledgement
+- **AND** after successful delivery the bridge saves its position and the checkpoint can proceed without a further push
+
+#### Scenario: Two bridges overlap during failover
+- **GIVEN** another bridge has saved a newer delivery position
+- **WHEN** a sweep reads that position with an older manifest or finishes an earlier delivery
+- **THEN** the older sweep leaves the newer position and its storage version intact
+- **AND** a sweep that finds the cursor ahead reports zero lag and sends no webhook
+
 ### Requirement: The forge reads pushed objects
 The forge SHALL read the raw commit and tag objects a ref update introduced from the Git host over smart HTTP with the Git host token, and SHALL queue each update for signature checking in the same transaction that records its `ref.updated`, so no update is skipped across restarts.
 

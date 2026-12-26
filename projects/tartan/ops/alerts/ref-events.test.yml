@@ -1,0 +1,47 @@
+rule_files:
+  - ref-events.rules.yml
+evaluation_interval: 30s
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'events_bridge_gap_total{job="walgit",instance="host-a",repo="t/r"}'
+        values: '_ _ 1+0x12 2+0x12 0+0x10'
+      - series: 'events_bridge_gap_total{job="other",instance="host-b",repo="t/r"}'
+        values: '0+1x40'
+      - series: 'events_bridge_lag_entries{job="walgit",instance="host-a",repo="t/r"}'
+        values: '0 1+0x6 0+0x32'
+      - series: 'events_bridge_lag_entries{job="walgit",instance="host-a",repo="t/q"}'
+        values: '0 1 0+0x37'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: TartanGitEventGap
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: TartanGitEventGap
+        exp_alerts: &gap
+          - exp_labels: {severity: critical, service: tartan, instance: host-a, repo: t/r}
+            exp_annotations:
+              summary: 'Walgit skipped history for t/r'
+              description: 'Check the bridge gap range on host-a. Compare Git refs, Tartan ref events, PR heads and CI runs before landing changes.'
+      - eval_time: 14m
+        alertname: TartanGitEventGap
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: TartanGitEventGap
+        exp_alerts: *gap
+      - eval_time: 28m
+        alertname: TartanGitEventGap
+        exp_alerts: []
+      - eval_time: 5m30s
+        alertname: TartanGitEventBacklog
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: TartanGitEventBacklog
+        exp_alerts:
+          - exp_labels: {severity: warning, service: tartan, instance: host-a, repo: t/r}
+            exp_annotations:
+              summary: 'Walgit delivery is behind for t/r'
+              description: 'Inspect webhook responses and cursor writes on host-a. Restore delivery before forcing a checkpoint.'
+      - eval_time: 8m
+        alertname: TartanGitEventBacklog
+        exp_alerts: []

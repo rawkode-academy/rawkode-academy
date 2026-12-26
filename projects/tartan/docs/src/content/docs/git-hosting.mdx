@@ -46,6 +46,16 @@ Without bucket notifications, walgit's event bridge wakes on its sweep (`events.
 
 walgit folds a repository's log into a checkpoint every 256 entries, or when the log passes 8 MB. The event bridge reads the log, so a checkpoint waits until every entry it would fold has been delivered to the forge, and the bridge writes it then. While the forge doesn't answer, the log grows and no event is lost. `dev/walgit.patch` adds this too: before it, the push that reached the limit was usually folded before the bridge read it, and the forge never heard of it.
 
+Upgrade every process that can checkpoint the store, including separate maintainers
+and the CLI. Configure the same store prefix and `events.webhook_url` on each.
+An older writer or a writer without a webhook can still fold unpublished entries.
+Only the events role delivers batches.
+
+During failover, a sweep can see a delivery cursor ahead of its own view of the
+log. It leaves that cursor in place and reports zero lag. If two bridges deliver
+at once, the version check on the cursor protects the winner. Tartan deduplicates
+repeated deliveries.
+
 ### A push the forge never heard of
 
 The branch on the Git host is ahead of what the forge shows: the push is missing from the repository's activity, its pull request still has the old commit, and no build started. Give a late event ten minutes first. `git ls-remote` shows the branch's real commit; `push.accepted` events carry walgit's `host_seq`, and a missing number just before the next push is the lost one (walgit's own maintenance also uses numbers, so a gap alone proves nothing).
@@ -53,7 +63,24 @@ The branch on the Git host is ahead of what the forge shows: the push is missing
 - Push another commit to the branch. The forge then sees the branch's current commit, with the missed one in its history, and starts builds, mirrors and pull request updates from there. Pushing the same commit again changes nothing.
 - For `main`, the MCP tool `refresh_repository` applies the configuration and projects at once. It starts no builds.
 
-walgit counts every skipped entry in `events_bridge_gap_total{repo}` and logs `entries folded into a checkpoint before they were published`. Any increase means events were lost. `walgit_checkpoints_total{outcome="deferred"}` counts checkpoints that waited; with a rising `events_bridge_lag_entries{repo}`, deliveries to the forge are failing.
+walgit counts every skipped entry in `events_bridge_gap_total{repo}` and logs `entries folded into a checkpoint before they were published`. An increase means the bridge skipped history. Check the affected range for ref changes. `walgit_checkpoints_total{outcome="deferred"}` counts checkpoints that waited; with a rising `events_bridge_lag_entries{repo}`, deliveries to the forge are failing.
+
+### Ref event alerts
+
+Scrape `/git-host/metrics` on the gateway with the job name `walgit`. Load
+`ops/alerts/ref-events.rules.yml` in Prometheus and route both alerts. To check
+the rules locally, run `promtool test rules ref-events.test.yml` in `ops/alerts`.
+
+- **TartanGitEventBacklog** fires after five minutes of positive lag. Check the
+  bridge, webhook responses and cursor writes. Restore delivery and let the next
+  sweep retry. Watch lag return to zero. A long outage increases log size and
+  cold start time. Avoid forcing a checkpoint or editing the cursor.
+- **TartanGitEventGap** also fires on the first nonzero observation. Inspect
+  the warning for the repository and the first and last missing sequences.
+  Compare refs, `ref.updated` events, pull request heads and required checks.
+  A later push can update the head but cannot recreate missing history.
+  Reconcile affected extensions from verified records, preserving sequence,
+  ref and authenticated pusher. Never fabricate a webhook from a branch tip.
 
 ## Browsing code
 

@@ -528,18 +528,51 @@ index a069202..c07c738 100644
 +        "{receive:?}"
 +    );
 +}
+diff --git a/crates/walgit-config/src/lib.rs b/crates/walgit-config/src/lib.rs
+index e3cdaf1..9ee6ccb 100644
+--- a/crates/walgit-config/src/lib.rs
++++ b/crates/walgit-config/src/lib.rs
+@@ -622,8 +622,8 @@ pub enum ObjectFormat {
+ }
+
+ /// Events (`docs/EVENTS.md`): the bridge (`Role::Events`) tails every repo's
+-/// WAL from a durable cursor and publishes `ref` events to the webhook. Only the
+-/// bridge reads this section; nothing on the push path does.
++/// WAL from a durable cursor and publishes `ref` events to the webhook. A
++/// configured webhook also protects unpublished entries on checkpoint writers.
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ #[serde(deny_unknown_fields, default)]
+ pub struct EventsConfig {
 diff --git a/crates/walgit-server/src/bridge.rs b/crates/walgit-server/src/bridge.rs
-index 349ff18..06d9c66 100644
+index 349ff18..38e7848 100644
 --- a/crates/walgit-server/src/bridge.rs
 +++ b/crates/walgit-server/src/bridge.rs
+@@ -1,13 +1,13 @@
+ //! The events bridge (`Role::Events`, `docs/EVENTS.md`): the WAL → your webhook.
+ //! The only producer of events.
+ //!
+-//! `catch_up(repo)`: read the durable cursor `events/cursor.json` (last seq
+-//! published), the fresh manifest, and the log entries `(cursor, head_seq]`;
++//! `catch_up(repo)`: read the fresh manifest, the durable cursor
++//! `events/cursor.json` and the log entries `(cursor, head_seq]`;
+ //! convert to `ref` events; deliver to every sink; CAS the cursor to
+ //! `head_seq`. A sink failure leaves the cursor where it was, so the next
+ //! wake-up retries the same range — at-least-once, never a gap, and
+-//! `head_seq - cursor` is the lag. An event is published iff its entry is
+-//! durable; nothing on the push path knows events exist.
++//! lag is zero when another host passed our view of the head. Pushes
++//! never wait for the webhook.
+ //!
+ //! Wake-ups, both idempotent (they only ever call `catch_up`):
+ //! * `POST /_events/notify` with a bucket notification that names a finalized
 @@ -27,17 +27,10 @@ use anyhow::Context;
  use chrono::Utc;
  use walgit_git::RepoId;
  use walgit_store::{ObjectStoreExt, PutMode, StoreError};
 +use walgit_wal::events_cursor::{EventsCursor, KEY as CURSOR_KEY};
- 
+
  use crate::events::{self, RefEvent, Sink};
- 
+
 -const CURSOR_KEY: &str = "events/cursor.json";
 -
 -#[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -551,37 +584,68 @@ index 349ff18..06d9c66 100644
  /// What one `catch_up` did.
  #[derive(Debug, Clone, Default, serde::Serialize)]
  pub struct CatchUp {
-@@ -112,7 +105,8 @@ impl Bridge {
- 
-         let (cursor, version) = match store.get_bytes(CURSOR_KEY).await? {
-             Some((meta, bytes)) => {
+@@ -110,13 +103,10 @@ impl Bridge {
+         let readable_from = manifest.min_seq.saturating_sub(1);
+         let store = handle.store();
+
+-        let (cursor, version) = match store.get_bytes(CURSOR_KEY).await? {
+-            Some((meta, bytes)) => {
 -                let c: Cursor = serde_json::from_slice(&bytes).context("events/cursor.json")?;
-+                let c: EventsCursor =
-+                    serde_json::from_slice(&bytes).context("events/cursor.json")?;
-                 (Some(c.published_seq), Some(meta.version))
-             }
-             None => (None, None),
-@@ -148,7 +142,7 @@ impl Bridge {
+-                (Some(c.published_seq), Some(meta.version))
+-            }
+-            None => (None, None),
+-        };
++        let (cursor, version) = EventsCursor::load(store)
++            .await?
++            .map(|(c, version)| (c.published_seq, version))
++            .unzip();
+         let mut from = cursor.unwrap_or(readable_from);
+         let mut gap = None;
+         if from < readable_from {
+@@ -128,7 +118,7 @@ impl Bridge {
+             from = readable_from;
          }
- 
-         if cursor != Some(head) {
+         metrics::gauge!("events_bridge_lag_entries", "repo" => id.to_string())
+-            .set((head - from) as f64);
++            .set(head.saturating_sub(from) as f64);
+         let mut report = CatchUp {
+             repo: id.to_string(),
+             from_seq: from,
+@@ -147,8 +137,11 @@ impl Bridge {
+             report.emitted = batch.len();
+         }
+
+-        if cursor != Some(head) {
 -            let body = serde_json::to_vec(&Cursor {
++        // The cursor GET may see a competing bridge that has already
++        // passed our manifest. CAS alone would accept that newer version
++        // and rewind it. Still create a missing cursor for an empty repo.
++        if cursor.is_none_or(|published| published < head) {
 +            let body = serde_json::to_vec(&EventsCursor {
                  published_seq: head,
                  updated_at: Utc::now().to_rfc3339(),
              })?;
-@@ -167,6 +161,11 @@ impl Bridge {
-             }
-         }
-         metrics::gauge!("events_bridge_lag_entries", "repo" => id.to_string()).set(0.0);
-+        if head > from {
-+            // The writer that crossed a trigger deferred its checkpoint until
-+            // these entries were published.
-+            handle.trigger_checkpoint_if_due();
-+        }
-         if report.emitted > 0 {
-             tracing::info!(repo = %id, from = from, head = head, emitted = report.emitted,
-                 "events bridge: published");
+@@ -157,7 +150,7 @@ impl Bridge {
+                 None => PutMode::Create,
+             };
+             match store.put_bytes(CURSOR_KEY, body, mode).await {
+-                Ok(_) => {}
++                Ok(_) => handle.trigger_checkpoint_if_due(),
+                 // Another bridge instance advanced it: our emission was a
+                 // duplicate (dedup key), theirs stands.
+                 Err(StoreError::PreconditionFailed { .. }) => {
+@@ -174,9 +167,8 @@ impl Bridge {
+         Ok(report)
+     }
+
+-    /// Every repo (a `list` + one conditional manifest GET each): the backstop
+-    /// behind the notifications, and the health check — finding work here
+-    /// means they are not flowing.
++    /// Every repo (a `list` plus manifest and cursor GETs on each). The backstop
++    /// checks for work that was missed by notifications.
+     pub async fn sweep(&self) {
+         let repos = match self.registry.list().await {
+             Ok(r) => r,
 diff --git a/crates/walgit-server/src/maintain.rs b/crates/walgit-server/src/maintain.rs
 index 2684657..dddcadd 100644
 --- a/crates/walgit-server/src/maintain.rs
@@ -595,10 +659,28 @@ index 2684657..dddcadd 100644
          return Ok(Unit::Checkpoint(trigger.to_string()));
      }
 diff --git a/crates/walgit-server/tests/events.rs b/crates/walgit-server/tests/events.rs
-index dbc9898..f0599e7 100644
+index dbc9898..8f9e364 100644
 --- a/crates/walgit-server/tests/events.rs
 +++ b/crates/walgit-server/tests/events.rs
-@@ -261,3 +261,104 @@ async fn bridge_sink_failure_keeps_the_cursor() -> TestResult {
+@@ -32,12 +32,16 @@ async fn webhook() -> (String, Captured) {
+             }
+         }),
+     );
++    (serve_webhook(app).await, captured)
++}
++
++async fn serve_webhook(app: axum::Router) -> String {
+     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+     let addr = listener.local_addr().unwrap();
+     tokio::spawn(async move {
+         axum::serve(listener, app).await.ok();
+     });
+-    (format!("http://{addr}/events"), captured)
++    format!("http://{addr}/events")
+ }
+
+ fn bridge_cfg(url: &str, sweep: Duration) -> impl FnOnce(&mut walgit_config::Config) + '_ {
+@@ -261,3 +265,202 @@ async fn bridge_sink_failure_keeps_the_cursor() -> TestResult {
      assert_eq!(resp.status(), 503, "non-2xx so Pub/Sub redelivers");
      Ok(())
  }
@@ -703,6 +785,363 @@ index dbc9898..f0599e7 100644
 +    assert_eq!(handle.read_log(1, None).await?.len(), 1);
 +    Ok(())
 +}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn stale_sweep_does_not_rewind_a_newer_cursor() -> TestResult {
++    use walgit_store::{ObjectStoreExt, PutMode};
++    use walgit_wal::events_cursor::{EventsCursor, KEY};
++
++    let (url, captured) = webhook().await;
++    let server = Server::start_with_tweak(bridge_cfg(&url, Duration::ZERO)).await?;
++    server.put_repo("t", "r").await?;
++    let id = walgit_git::RepoId::new("t", "r")?;
++    let handle = server.state.registry.open(&id).await?;
++    let cursor = EventsCursor {
++        published_seq: 1,
++        updated_at: "2026-12-25T00:00:00Z".into(),
++    };
++    let bridge = server.state.bridge.as_ref().expect("bridge enabled");
++    assert_eq!(bridge.catch_up(&id).await?.emitted, 0);
++    let (initial, version) = EventsCursor::load(handle.store())
++        .await?
++        .expect("initial cursor");
++    assert_eq!(initial.published_seq, 0);
++    bridge.catch_up(&id).await?;
++    // The equal sweep did not rewrite the cursor. Model a competing
++    // bridge advancing it beyond our manifest before our next GET.
++    let before = handle
++        .store()
++        .put_bytes(KEY, serde_json::to_vec(&cursor)?, PutMode::Update(version))
++        .await?;
++    let report = bridge.catch_up(&id).await?;
++    assert_eq!(
++        (report.from_seq, report.head_seq, report.emitted),
++        (1, 0, 0)
++    );
++    assert_eq!(report.gap, None);
++    assert!(captured.lock().unwrap().is_empty());
++    let (after, version) = EventsCursor::load(handle.store()).await?.expect("cursor");
++    assert_eq!(before.version, version);
++    assert_eq!(after.published_seq, cursor.published_seq);
++    assert_eq!(after.updated_at, cursor.updated_at);
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn competing_delivery_preserves_the_winning_cursor() -> TestResult {
++    use tokio::sync::Notify;
++    use walgit_server::bridge::Bridge;
++    use walgit_wal::events_cursor::EventsCursor;
++
++    let (url, captured) = webhook().await;
++    let server = Server::start_with_tweak(bridge_cfg(&url, Duration::ZERO)).await?;
++    let fast = server.state.bridge.as_ref().expect("bridge enabled");
++    server.put_repo("t", "r").await?;
++    let id = walgit_git::RepoId::new("t", "r")?;
++    let handle = server.state.registry.open(&id).await?;
++    fast.catch_up(&id).await?;
++
++    // Hold one delivery open while a second bridge acknowledges both pushes.
++    let received = Arc::new(Notify::new());
++    let release = Arc::new(Notify::new());
++    let blocked = axum::routing::post({
++        let received = received.clone();
++        let release = release.clone();
++        move || {
++            let release = release.clone();
++            received.notify_one();
++            async move { release.notified().await }
++        }
++    });
++    let mut cfg = (*server.state.cfg).clone();
++    cfg.events.webhook_url =
++        Some(serve_webhook(axum::Router::new().route("/events", blocked)).await);
++    let slow = Bridge::new(&cfg, server.state.registry.clone()).expect("second bridge");
++    let src = TestRepo::synthetic(1, 1)?;
++    git_in(&src, &["commit", "--allow-empty", "-m", "one"])?;
++    git_in(&src, &["branch", "-M", "main"])?;
++    git_in(
++        &src,
++        &["remote", "add", "origin", &server.repo_url("t", "r")],
++    )?;
++    git_in(&src, &["push", "-u", "origin", "main"])?;
++    let winner = async {
++        tokio::time::timeout(Duration::from_secs(8), received.notified()).await?;
++        git_in(&src, &["commit", "--allow-empty", "-m", "two"])?;
++        git_in(&src, &["push"])?;
++        let result = fast.catch_up(&id).await?;
++        assert_eq!((result.head_seq, result.emitted), (2, 2));
++        let (_, version) = EventsCursor::load(handle.store()).await?.expect("winner");
++        release.notify_one();
++        Ok::<_, anyhow::Error>(version)
++    };
++    let (late, version) = tokio::try_join!(slow.catch_up(&id), winner)?;
++    assert_eq!((late.head_seq, late.emitted), (1, 1));
++    let (cursor, current) = EventsCursor::load(handle.store()).await?.expect("cursor");
++    assert_eq!((cursor.published_seq, current), (2, version));
++    assert_eq!(fast.catch_up(&id).await?.emitted, 0);
++    assert_eq!(captured.lock().unwrap().len(), 2);
++    Ok(())
++}
+diff --git a/crates/walgit-server/tests/sim.rs b/crates/walgit-server/tests/sim.rs
+index 7998424..a49e347 100644
+--- a/crates/walgit-server/tests/sim.rs
++++ b/crates/walgit-server/tests/sim.rs
+@@ -1477,6 +1477,90 @@ async fn liveness_frozen_task_owner_does_not_wedge_readiness() -> Result<()> {
+     Ok(())
+ }
+
++/// An evicted read handle and an idle publisher must both release their
++/// repository once their callers and pending operations have finished.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn eviction_releases_the_last_repository_owner() -> Result<()> {
++    for publish in [false, true] {
++        let mut c = Cluster::new(58, 1).await?;
++        let idx = c.add_instance("idle", &|cfg| {
++            cfg.cache.max_bytes = walgit_config::ByteSize::b(64 * 1024);
++            cfg.cache.evict_idle_after = Duration::ZERO;
++        });
++        let inst = &c.instances[idx];
++        let handle = inst.open(&c.id).await?;
++        if publish {
++            let mut p = Pusher::new(0);
++            ensure!(p.push_once(inst, &c.id, Duration::from_secs(10)).await?);
++        }
++        // Drive eviction without growing the pack or using a timer.
++        std::fs::write(handle.local().path().join("pressure"), vec![0; 65_537])?;
++        let weak = Arc::downgrade(&handle);
++        drop(handle);
++        ensure!(inst.registry.evict_idle().await?.evicted == 1);
++        tokio::time::timeout(Duration::from_secs(2), async {
++            while weak.upgrade().is_some() {
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .with_context(|| format!("eviction retained the repository (published={publish})"))?;
++        let reopened = inst.open(&c.id).await?;
++        drop(reopened.sync_refs().await?);
++        ensure!(reopened.manifest().head_seq == u64::from(publish));
++    }
++    Ok(())
++}
++
++/// A cancelled waiter must neither strand the publish count nor allow a
++/// queued or in-flight write to lose its repository.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn cancelled_publisher_releases_the_repository_after_commit() -> Result<()> {
++    let mut c = Cluster::new(59, 1).await?;
++    let idx = c.add_instance("publishing", &|cfg| {
++        cfg.cache.max_bytes = walgit_config::ByteSize::b(64 * 1024);
++        cfg.cache.evict_idle_after = Duration::ZERO;
++    });
++    let inst = &c.instances[idx];
++    let handle = inst.open(&c.id).await?;
++    std::fs::write(handle.local().path().join("pressure"), vec![0; 65_537])?;
++    let weak = Arc::downgrade(&handle);
++    let gate = inst.link.gate_next("put", "manifest.pb");
++    let mut p = Pusher::new(0);
++    let limit = Duration::from_secs(10);
++    tokio::time::timeout(limit, async {
++        tokio::select! {
++            result = p.push_once(inst, &c.id, limit) => bail!("push finished before gate: {result:?}"),
++            () = gate.entered() => Ok(()),
++        }
++    }).await??;
++    drop(handle);
++    let during = inst.registry.evict_idle().await;
++    gate.release();
++    ensure!(
++        during?.evicted == 0,
++        "evicted a repository during publication"
++    );
++    tokio::time::timeout(limit, async {
++        loop {
++            if inst.registry.evict_idle().await?.evicted == 1 {
++                break;
++            }
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++        while weak.upgrade().is_some() {
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++        Ok::<_, anyhow::Error>(())
++    })
++    .await
++    .context("publisher retained the repository after its last request")??;
++    let reopened = inst.open(&c.id).await?;
++    drop(reopened.sync_refs().await?);
++    ensure!(reopened.manifest().head_seq == 1);
++    Ok(())
++}
++
+ /// A request `ReadGuard` is the pin that promises packs remain on disk. Even a
+ /// leaked guard must make eviction skip the repo; after it drops, eviction may
+ /// reclaim the cache.
+@@ -1603,6 +1687,79 @@ async fn healthy_request_round_trip_budgets() -> Result<()> {
+     Ok(())
+ }
+
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn checkpoint_respects_durable_reader_with_one_parallel_get() -> Result<()> {
++    use walgit_store::PutMode;
++    use walgit_wal::{
++        WalError,
++        events_cursor::{EventsCursor, KEY},
++    };
++
++    let mut c = Cluster::new(522, 1).await?;
++    let writer = c.add_instance("retained", &|cfg| {
++        cfg.events.webhook_url = Some("http://127.0.0.1:1/events".to_owned());
++    });
++    let inst = &c.instances[writer];
++    let h = inst.open(&c.id).await?;
++    let mut p = Pusher::new(0);
++    let requests = || inst.link.stats().ops.load(Ordering::Relaxed);
++    let before = requests();
++    ensure!(p.push_once(inst, &c.id, Duration::from_secs(10)).await?);
++    let push = requests() - before;
++    ensure!(push <= 5, "retention added push I/O: {push}");
++    let before = requests();
++    ensure!(matches!(
++        h.write_checkpoint().await,
++        Err(WalError::EventsUnpublished {
++            head: 1,
++            published: 0
++        })
++    ));
++    let deferred = requests() - before;
++    ensure!(deferred <= 2, "deferred fold did extra work: {deferred}");
++    let store = h.store();
++    let key = KEY;
++    let meta = store.put_bytes(key, b"{".to_vec(), PutMode::Create).await?;
++    ensure!(matches!(
++        h.write_checkpoint().await,
++        Err(WalError::Corrupt(_))
++    ));
++    ensure!(h.manifest().checkpoint.is_none());
++    let cursor = EventsCursor {
++        published_seq: 1,
++        updated_at: "2026-12-25T00:00:00Z".into(),
++    };
++    store
++        .put_bytes(
++            key,
++            serde_json::to_vec(&cursor)?,
++            PutMode::Update(meta.version),
++        )
++        .await?;
++    let before = requests();
++    ensure!(h.write_checkpoint().await?.seq == 1);
++    let folded = requests() - before;
++    ensure!(folded <= 5, "retained checkpoint exceeded budget: {folded}");
++    eprintln!("retained WAL request counts: push={push}, deferred={deferred}, checkpoint={folded}");
++
++    // A push on another host after maintenance planned the fold must not
++    // let a stale preflight decision discard the second entry.
++    ensure!(!h.events_unpublished().await?);
++    ensure!(
++        p.push_once(&c.instances[0], &c.id, Duration::from_secs(10))
++            .await?
++    );
++    ensure!(matches!(
++        h.write_checkpoint().await,
++        Err(WalError::EventsUnpublished {
++            head: 2,
++            published: 1
++        })
++    ));
++    ensure!(h.read_log(2, Some(2)).await?.len() == 1);
++    Ok(())
++}
++
+ // ---------------------------------------------------------------------------
+ // Checkpoint writer crashes between its PUTs and the manifest CAS
+ // ---------------------------------------------------------------------------
+@@ -2148,12 +2305,79 @@ fn push_blobby(p: &mut Pusher, kb: usize, rng: &mut Lcg) -> String {
+     p.work.commit(p.n + 1, &format!("p{}", p.idx))
+ }
+
++/// Hold the first download in the store. Dropping a request must not
++/// drop the task, reporter or lock of a worker that still owns that I/O.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn cancelled_waiter_leaves_the_pack_worker_in_charge() -> Result<()> {
++    let mut c = Cluster::new(57, 1).await?;
++    let mut p = Pusher::new(0);
++    let limit = Duration::from_secs(10);
++    ensure!(p.push_once(&c.instances[0], &c.id, limit).await?);
++    let cold = c.add_instance("reader", &|cfg| {
++        cfg.cache.max_bytes = walgit_config::ByteSize::b(64 * 1024);
++        cfg.cache.evict_idle_after = Duration::ZERO;
++    });
++    let reader = &c.instances[cold];
++    let handle = reader.open(&c.id).await?;
++    let tasks = handle.tasks();
++    let repo = c.id.to_string();
++    // Put the cache above budget while leaving room for the tiny live pack.
++    std::fs::write(handle.local().path().join("pressure"), vec![0; 65_537])?;
++    let gate = reader.link.gate_next("get", ".pack");
++    let caller = tokio::spawn({
++        let handle = handle.clone();
++        async move { handle.sync().await.map(drop) }
++    });
++    tokio::time::timeout(limit, gate.entered()).await?;
++    let materializing = || {
++        tasks
++            .running(&repo)
++            .into_iter()
++            .filter(|t| t.kind == "materialize")
++            .map(|t| t.id)
++            .collect::<Vec<_>>()
++    };
++    let before = materializing();
++    caller.abort();
++    let cancelled = caller.await;
++    let after = materializing();
++    let eviction = reader.registry.evict_idle().await;
++    gate.release();
++    ensure!(eviction?.evicted == 0, "evicted an active installation");
++    ensure!(cancelled.is_err_and(|err| err.is_cancelled()));
++    ensure!(
++        before.len() == 1 && before == after,
++        "pack task lost its owner: {before:?} -> {after:?}"
++    );
++    drop(tokio::time::timeout(limit, handle.sync()).await??);
++    ensure!(handle.packs_ready());
++    let records: Vec<_> = tasks
++        .recent(&repo)
++        .into_iter()
++        .filter(|t| t.kind == "materialize")
++        .collect();
++    let [record] = records.as_slice() else {
++        bail!("expected exactly one pack installation, got {records:?}");
++    };
++    ensure!(
++        before.contains(&record.id) && record.ok == Some(true),
++        "{record:?}"
++    );
++    let task = tasks
++        .get(&record.id)
++        .context("materialize task disappeared")?;
++    let (replay, _, outcome) = task.attach();
++    ensure!(!replay.is_empty() && matches!(outcome, Some(Ok(_))));
++    check_truth(&c, &[p]).await?;
++    Ok(())
++}
++
+ /// Task locks are **per instance and in memory** (`Tasks::running`, released by the handle's
+ /// RAII drop; cross-instance exclusivity is the GCS lease, not this registry), so "two
+-/// instances" reduces to many concurrent callers on one instance plus a crash of whoever
+-/// owns the materialize task. Asserted under randomized link faults: never more than one
+-/// `materialize` running for the repo; an aborted owner releases the lock at once (the next
+-/// caller starts its own task — nothing blocks forever); a late joiner's `attach()` replays
++/// instances" reduces to concurrent callers on one instance plus a cancelled waiter.
++/// The bulk worker keeps its task and lock until the work ends, even if the first caller
++/// leaves. Under randomized link faults at most one `materialize` runs for the repo.
++/// Errors release the lock for a new attempt. A late joiner's `attach()` replays
+ /// the story so far and sees the outcome; downloads are not multiplied by the callers.
+ #[allow(clippy::many_single_char_names)]
+ async fn run_task_ownership(seed: u64) -> Result<()> {
 diff --git a/crates/walgit-store/Cargo.toml b/crates/walgit-store/Cargo.toml
 index fe39646..34ee435 100644
 --- a/crates/walgit-store/Cargo.toml
@@ -1265,7 +1704,7 @@ index d788cc2..e23627d 100644
 +    }
  }
 diff --git a/crates/walgit-wal/src/checkpoint.rs b/crates/walgit-wal/src/checkpoint.rs
-index 5834c20..d833c0c 100644
+index 5834c20..faeecdf 100644
 --- a/crates/walgit-wal/src/checkpoint.rs
 +++ b/crates/walgit-wal/src/checkpoint.rs
 @@ -103,6 +103,9 @@ pub(crate) async fn write_checkpoint_impl(handle: &RepoHandle) -> Result<Checkpo
@@ -1278,13 +1717,27 @@ index 5834c20..d833c0c 100644
      } else {
          span.record("outcome", "error");
          metrics::counter!("walgit_checkpoints_total", "outcome" => "error").increment(1);
-@@ -137,6 +140,17 @@ async fn write_checkpoint_inner(handle: &RepoHandle) -> Result<CheckpointRef, Wa
+@@ -115,7 +118,12 @@ async fn write_checkpoint_inner(handle: &RepoHandle) -> Result<CheckpointRef, Wa
+     let max_retries = handle.cfg.wal.cas_max_retries;
+
+     // Sync to get current state (refs only; packs are taken from the manifest).
+-    let view = handle.publication_view().await?;
++    // A cursor can only advance. An older read may defer this attempt,
++    // but a concurrent push cannot raise the fold past the captured head.
++    let (view, limit) = tokio::try_join!(
++        handle.publication_view(),
++        crate::events_cursor::fold_limit(handle)
++    )?;
+     let manifest = &view.manifest;
+
+     // If checkpoint already at head, return it (idempotent)
+@@ -137,6 +145,17 @@ async fn write_checkpoint_inner(handle: &RepoHandle) -> Result<CheckpointRef, Wa
          ));
      }
- 
+
 +    // Only entries up to `seq` are folded below, so a push that lands after
 +    // this read keeps its entry in the log.
-+    if let Some(published) = crate::events_cursor::fold_limit(handle, manifest).await?
++    if let Some(published) = limit
 +        && published < seq
 +    {
 +        return Err(WalError::EventsUnpublished {
@@ -1313,17 +1766,16 @@ index aa4bb9b..701211d 100644
      #[error("commit outcome unknown: {0}")]
 diff --git a/crates/walgit-wal/src/events_cursor.rs b/crates/walgit-wal/src/events_cursor.rs
 new file mode 100644
-index 0000000..bd8ec95
+index 0000000..2362d99
 --- /dev/null
 +++ b/crates/walgit-wal/src/events_cursor.rs
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,42 @@
 +//! The events bridge's durable cursor (`docs/EVENTS.md`): the last log entry
 +//! whose ref events the webhook has acknowledged. The bridge writes it; a
 +//! checkpoint reads it, because folding an entry the bridge has not published
 +//! would lose its events.
 +
-+use walgit_proto::v1::Manifest;
-+use walgit_store::ObjectStoreExt;
++use walgit_store::{ObjectStoreExt, Prefixed, Version};
 +
 +use crate::error::WalError;
 +use crate::handle::RepoHandle;
@@ -1336,41 +1788,349 @@ index 0000000..bd8ec95
 +    pub updated_at: String,
 +}
 +
-+/// The newest entry a checkpoint may fold. `None` = no limit: no webhook is
-+/// configured, so nothing waits for the log. Without a cursor the bridge starts
-+/// at the oldest readable entry, so everything still in the log is unpublished.
-+pub(crate) async fn fold_limit(
-+    handle: &RepoHandle,
-+    manifest: &Manifest,
-+) -> Result<Option<u64>, WalError> {
++impl EventsCursor {
++    /// Return position and version from the same GET. A later write must
++    /// match this version, even when another host races with delivery.
++    pub async fn load(store: &Prefixed) -> Result<Option<(Self, Version)>, WalError> {
++        let Some((meta, bytes)) = store.get_bytes(KEY).await? else {
++            return Ok(None);
++        };
++        let cursor =
++            serde_json::from_slice(&bytes).map_err(|e| WalError::Corrupt(format!("{KEY}: {e}")))?;
++        Ok(Some((cursor, meta.version)))
++    }
++}
++
++/// No webhook imposes no limit. Until its first acknowledgement, a
++/// configured bridge requires every entry still in the log.
++pub(crate) async fn fold_limit(handle: &RepoHandle) -> Result<Option<u64>, WalError> {
 +    if handle.cfg.events.webhook_url.is_none() {
 +        return Ok(None);
 +    }
-+    let published = match handle.store.get_bytes(KEY).await? {
-+        Some((_, bytes)) => {
-+            serde_json::from_slice::<EventsCursor>(&bytes)
-+                .map_err(|e| WalError::Corrupt(format!("{KEY}: {e}")))?
-+                .published_seq
-+        }
-+        None => manifest.min_seq.saturating_sub(1),
-+    };
++    let published = EventsCursor::load(&handle.store)
++        .await?
++        .map_or(0, |(cursor, _)| cursor.published_seq);
 +    Ok(Some(published))
 +}
 diff --git a/crates/walgit-wal/src/handle.rs b/crates/walgit-wal/src/handle.rs
-index 85b262b..3e3f61f 100644
+index 85b262b..756f7da 100644
 --- a/crates/walgit-wal/src/handle.rs
 +++ b/crates/walgit-wal/src/handle.rs
-@@ -1212,6 +1212,21 @@ impl RepoHandle {
+@@ -2,13 +2,13 @@
+
+ use std::collections::HashMap;
+ use std::sync::{
+-    Arc,
++    Arc, Weak,
+     atomic::{AtomicUsize, Ordering},
+ };
+ use std::time::Instant;
+
+ use parking_lot::{Mutex as PLMutex, RwLock as PLRwLock};
+-use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, mpsc};
++use tokio::sync::{Mutex as TokioMutex, OwnedMutexGuard, RwLock as TokioRwLock, mpsc};
+ use tracing::Instrument;
+ use walgit_git::{LocalRepo, RepoId};
+ use walgit_proto::v1::Manifest;
+@@ -16,11 +16,11 @@ use walgit_store::{Prefixed, Version};
+
+ use crate::error::WalError;
+ use crate::progress::{ProgressRx, ProgressTx, Reporter};
+-use crate::publish::{PublishRequest, PublishResult};
++use crate::publish::{PendingPublish, PublishRequest, PublishResult};
+ use crate::remote::{BlockCache, RemotePacks};
+ use crate::state::RepoState;
+ use crate::sync::{PackPlan, SyncLevel};
+-use crate::tasks::{Begin, Tasks};
++use crate::tasks::{Begin, TaskHandle, Tasks};
+ use walgit_proto::v1::PackRef;
+
+ pub(crate) fn instance_id() -> String {
+@@ -38,6 +38,16 @@ pub struct CheckpointTimes {
+     pub as_of: Option<std::time::SystemTime>,
+ }
+
++/// Only a pack worker holding the repository's installation lock may set
++/// this slot. Restore the repository reporter on every exit, including unwind.
++struct ActiveReporter<'a>(&'a PLMutex<Option<Reporter>>);
++
++impl Drop for ActiveReporter<'_> {
++    fn drop(&mut self) {
++        *self.0.lock() = None;
++    }
++}
++
+ pub struct RepoHandle {
+     pub(crate) id: RepoId,
+     pub(crate) local: LocalRepo,
+@@ -53,7 +63,7 @@ pub struct RepoHandle {
+     /// *without* `sync_mutex`/`rw.write`, so a refs-level request is never
+     /// stuck behind a multi-GB materialization (only removals take the write
+     /// lock, briefly).
+-    pub(crate) pack_mutex: TokioMutex<()>,
++    pub(crate) pack_mutex: Arc<TokioMutex<()>>,
+
+     // Current manifest (last known). Short critical sections, no await.
+     pub(crate) manifest: PLRwLock<Arc<Manifest>>,
+@@ -68,13 +78,12 @@ pub struct RepoHandle {
+     // Eviction tracking.
+     pub(crate) last_access: PLMutex<Instant>,
+
+-    // Self-referential Arc for spawning the publisher task.
+-    pub(crate) self_arc: std::sync::OnceLock<Arc<RepoHandle>>,
++    // Background work may keep a handle alive only for its own lifetime.
++    pub(crate) owner: Weak<Self>,
+     // Single-flight publisher channel.
+     pub(crate) publish_tx: PLMutex<Option<mpsc::UnboundedSender<PublishRequest>>>,
+-    // Number of callers currently waiting for a publish response. Used by
+-    // the publisher to distinguish a lone push from a concurrent batch.
+-    pub(crate) publish_waiters: AtomicUsize,
++    // Count admitted requests through processing, including cancelled waiters.
++    pub(crate) pending_publications: AtomicUsize,
+     // Single-flight background pack prefetch after a refs-level sync.
+     pub(crate) prefetch_inflight: std::sync::atomic::AtomicBool,
+     /// Time of the oldest *live* log entry (the segment holding `min_seq`) this
+@@ -142,24 +151,24 @@ impl RepoHandle {
+         state: RepoState,
+         tasks: Arc<Tasks>,
+         blocks: Arc<BlockCache>,
+-    ) -> Self {
++    ) -> Arc<Self> {
+         let (progress, _) = tokio::sync::broadcast::channel(1024);
+-        RepoHandle {
++        Arc::new_cyclic(|owner| Self {
+             id,
+             local,
+             store,
+             cfg,
+             rw: Arc::new(TokioRwLock::new(())),
+             sync_mutex: TokioMutex::new(()),
+-            pack_mutex: TokioMutex::new(()),
++            pack_mutex: Arc::new(TokioMutex::new(())),
+             manifest: PLRwLock::new(Arc::new(manifest)),
+             manifest_version: PLMutex::new(version),
+             state: PLMutex::new(state),
+             last_freshness: PLMutex::new(None),
+             last_access: PLMutex::new(Instant::now()),
+-            self_arc: std::sync::OnceLock::new(),
++            owner: owner.clone(),
+             publish_tx: PLMutex::new(None),
+-            publish_waiters: AtomicUsize::new(0),
++            pending_publications: AtomicUsize::new(0),
+             prefetch_inflight: std::sync::atomic::AtomicBool::new(false),
+             first_entry_time: parking_lot::Mutex::new(None),
+             checkpoint_times: parking_lot::Mutex::new(None),
+@@ -173,7 +182,7 @@ impl RepoHandle {
+             active_reporter: PLMutex::new(None),
+             blocks,
+             remote: PLMutex::new(None),
+-        }
++        })
+     }
+
+     /// Live progress of everything happening to this repo on this instance.
+@@ -191,6 +200,11 @@ impl RepoHandle {
+             .unwrap_or_else(|| Reporter::for_repo(self.progress.clone()))
+     }
+
++    fn report_during(&self, task: &TaskHandle) -> ActiveReporter<'_> {
++        *self.active_reporter.lock() = Some(task.reporter());
++        ActiveReporter(&self.active_reporter)
++    }
++
+     pub fn tasks(&self) -> &Arc<Tasks> {
+         &self.tasks
+     }
+@@ -342,10 +356,6 @@ impl RepoHandle {
+         }
+     }
+
+-    pub(crate) fn set_self_arc(&self, arc: Arc<RepoHandle>) {
+-        let _ = self.self_arc.set(arc);
+-    }
+-
+     // ---- public API ----
+
+     pub fn id(&self) -> &RepoId {
+@@ -496,7 +506,7 @@ impl RepoHandle {
+         if self.history_install_inflight.swap(true, Ordering::AcqRel) {
+             return;
+         }
+-        let Some(arc) = self.self_arc.get().cloned() else {
++        let Some(arc) = self.owner.upgrade() else {
+             self.history_install_inflight
+                 .store(false, Ordering::Release);
+             return;
+@@ -517,16 +527,14 @@ impl RepoHandle {
+                     Begin::Started(t) => Some(t),
+                     Begin::AlreadyRunning(_) => None,
+                 };
+-                if let Some(t) = &task {
+-                    *arc.active_reporter.lock() = Some(t.reporter());
+-                }
++                let reporting = task.as_ref().map(|t| arc.report_during(t));
+                 let arc2 = arc.clone();
+                 let r = crate::sync::on_bulk_runtime(async move {
+                     crate::sync::reconcile_packs_inner(&arc2, &manifest, SyncLevel::Serve, true)
+                         .await
+                 })
+                 .await;
+-                *arc.active_reporter.lock() = None;
++                drop(reporting);
+                 if let Some(t) = task {
+                     match &r {
+                         Ok(()) => {
+@@ -574,7 +582,7 @@ impl RepoHandle {
+         if self.prefetch_inflight.swap(true, Ordering::AcqRel) {
+             return;
+         }
+-        let Some(arc) = self.self_arc.get().cloned() else {
++        let Some(arc) = self.owner.upgrade() else {
+             self.prefetch_inflight.store(false, Ordering::Release);
+             return;
+         };
+@@ -658,12 +666,12 @@ impl RepoHandle {
+             return Ok(());
+         }
+         // A second caller of a running materialize waits here: the task join, measured.
+-        let _pack_guard = crate::lockwait::timed(
++        let guard = crate::lockwait::timed(
+             "pack_mutex",
+             &self.id,
+             self.cfg.telemetry.lock_wait_warn,
+-            || self.pack_mutex.try_lock().ok(),
+-            self.pack_mutex.lock(),
++            || self.pack_mutex.clone().try_lock_owned().ok(),
++            self.pack_mutex.clone().lock_owned(),
+         )
+         .await;
+         if self.level_satisfied(level) {
+@@ -671,43 +679,40 @@ impl RepoHandle {
+         }
+         let manifest = self.manifest();
+         self.check_fits(&manifest, level)?;
+-        let task = match self.begin_task("materialize", HashMap::new()) {
+-            Begin::Started(t) => {
+-                *self.active_reporter.lock() = Some(t.reporter());
+-                Some(t)
+-            }
+-            Begin::AlreadyRunning(_) => None, // cannot happen: pack_mutex is held
+-        };
+-        // The whole materialization runs on the bulk runtime (own threads):
+-        // nothing in it can stall this runtime's request workers.
+-        let arc = self.self_arc.get().cloned();
+-        let res = if let Some(arc) = arc {
+-            let m = manifest.clone();
+-            let task_span = task.as_ref().map(super::tasks::TaskHandle::span);
+-            crate::sync::on_bulk_runtime(async move {
+-                let work = async {
+-                    crate::sync::reconcile_packs(&arc, &m, level).await?;
+-                    arc.local.refresh_async().await?;
+-                    Ok::<(), WalError>(())
+-                };
+-                match task_span {
+-                    Some(sp) => work.instrument(sp).await,
+-                    None => work.await,
+-                }
+-            })
++        // A queued request can still cancel. After dispatch only the bulk
++        // worker can finish the installation and release the lock. Dropping
++        // the oneshot receiver does not stop work on the other runtime.
++        if let Some(arc) = self.owner.upgrade() {
++            crate::sync::on_bulk_runtime(
++                async move { arc.materialize(guard, manifest, level).await },
++            )
+             .await
+         } else {
+-            let res = async {
+-                crate::sync::reconcile_packs(self, &manifest, level).await?;
+-                self.local.refresh_async().await?;
+-                Ok::<(), WalError>(())
+-            };
+-            match &task {
+-                Some(t) => res.instrument(t.span()).await,
+-                None => res.await,
+-            }
++            self.materialize(guard, manifest, level).await
++        }
++    }
++
++    async fn materialize(
++        &self,
++        _guard: OwnedMutexGuard<()>,
++        manifest: Arc<Manifest>,
++        level: SyncLevel,
++    ) -> Result<(), WalError> {
++        let task = match self.begin_task("materialize", HashMap::new()) {
++            Begin::Started(t) => Some(t),
++            Begin::AlreadyRunning(_) => None,
+         };
+-        *self.active_reporter.lock() = None;
++        let reporting = task.as_ref().map(|t| self.report_during(t));
++        let work = async {
++            crate::sync::reconcile_packs(self, &manifest, level).await?;
++            self.local.refresh_async().await?;
++            Ok::<(), WalError>(())
++        };
++        let res = match &task {
++            Some(t) => work.instrument(t.span()).await,
++            None => work.await,
++        };
++        drop(reporting);
+         if let Some(t) = task {
+             match &res {
+                 Ok(()) => {
+@@ -1023,10 +1028,13 @@ impl RepoHandle {
+                 "a push pack requires a nonempty ref transaction".into(),
+             ));
+         }
+-        let sender = self.get_or_init_publisher()?;
+-        self.publish_waiters.fetch_add(1, Ordering::Relaxed);
++        let owner = self
++            .owner
++            .upgrade()
++            .ok_or_else(|| WalError::Corrupt("publisher lost its repository".into()))?;
+         let (tx, rx) = tokio::sync::oneshot::channel();
+         let request = PublishRequest {
++            pending: PendingPublish::new(owner),
+             pack,
+             txn,
+             meta,
+@@ -1035,16 +1043,11 @@ impl RepoHandle {
+             response: tx,
+         };
+
+-        if sender.send(request).is_err() {
+-            self.publish_waiters.fetch_sub(1, Ordering::Relaxed);
+-            return Err(WalError::Corrupt("publisher channel closed".into()));
+-        }
+-
+-        let result = rx
+-            .await
+-            .map_err(|_| WalError::Corrupt("publisher dropped response".into()))?;
+-        self.publish_waiters.fetch_sub(1, Ordering::Relaxed);
+-        result
++        self.get_or_init_publisher()
++            .send(request)
++            .map_err(|_| WalError::Corrupt("publisher channel closed".into()))?;
++        rx.await
++            .map_err(|_| WalError::Corrupt("publisher dropped response".into()))?
+     }
+     /// Publish a ref-only update (no pack).
+     pub async fn publish_ref_update(
+@@ -1212,6 +1215,23 @@ impl RepoHandle {
          crate::checkpoint::write_checkpoint_impl(self).await
      }
- 
+
 +    /// Whether a checkpoint at the current head would drop log entries the
 +    /// events bridge has not published (see [`WalError::EventsUnpublished`]).
 +    pub async fn events_unpublished(&self) -> Result<bool, WalError> {
 +        let manifest = self.manifest();
-+        Ok(crate::events_cursor::fold_limit(self, &manifest)
++        Ok(crate::events_cursor::fold_limit(self)
 +            .await?
-+            .is_some_and(|published| published < manifest.head_seq))
++            .is_some_and(|published| {
++                published.max(manifest.min_seq.saturating_sub(1)) < manifest.head_seq
++            }))
 +    }
 +
 +    /// Start a checkpoint in the background if one is due: the events bridge
@@ -1382,6 +2142,94 @@ index 85b262b..3e3f61f 100644
      /// Attach side-files (rev/bitmap/commit-graph) to a published pack and
      /// advertise them in the manifest (CAS). See `publish::annotate_pack_impl`.
      pub async fn annotate_pack(
+@@ -1489,27 +1509,20 @@ impl RepoHandle {
+         *self.last_freshness.lock() = Some(Instant::now());
+     }
+
+-    fn get_or_init_publisher(&self) -> Result<mpsc::UnboundedSender<PublishRequest>, WalError> {
++    fn get_or_init_publisher(&self) -> mpsc::UnboundedSender<PublishRequest> {
+         let mut guard = self.publish_tx.lock();
+         if let Some(tx) = &*guard {
+             // A publisher task that died (panic mid-batch) leaves a sender to
+             // a dropped receiver; respawn instead of failing every push on
+             // this instance forever.
+             if !tx.is_closed() {
+-                return Ok(tx.clone());
++                return tx.clone();
+             }
+             tracing::warn!(repo = %self.id, "publisher task is gone; respawning");
+         }
+         let (tx, rx) = mpsc::unbounded_channel();
+-        let arc = self
+-            .self_arc
+-            .get()
+-            .ok_or_else(|| {
+-                WalError::Corrupt("publisher repository reference not initialized".into())
+-            })?
+-            .clone();
+-        tokio::spawn(crate::publish::publisher_task(arc, rx));
++        tokio::spawn(crate::publish::publisher_task(rx));
+         *guard = Some(tx.clone());
+-        Ok(tx)
++        tx
+     }
+ }
+diff --git a/crates/walgit-wal/src/registry.rs b/crates/walgit-wal/src/registry.rs
+index 9fc0147..f9cb42d 100644
+--- a/crates/walgit-wal/src/registry.rs
++++ b/crates/walgit-wal/src/registry.rs
+@@ -133,9 +133,6 @@ impl Registry {
+             self.blocks.clone(),
+         );
+
+-        let handle = Arc::new(handle);
+-        handle.set_self_arc(handle.clone());
+-
+         // The manifest GET above is already fresh. Apply that exact value
+         // directly instead of issuing a second manifest GET merely to learn
+         // what we already hold. Cold open remains one manifest round, followed
+@@ -260,8 +257,6 @@ impl Registry {
+                     self.tasks.clone(),
+                     self.blocks.clone(),
+                 );
+-                let handle = Arc::new(handle);
+-                handle.set_self_arc(handle.clone());
+
+                 self.repos.insert(id.clone(), handle.clone());
+                 self.invalidate_listing();
+@@ -435,17 +430,27 @@ impl Registry {
+             if total_bytes <= max_bytes {
+                 break;
+             }
+-            // Hold both gates through removal. `sync_mutex` excludes a sync
+-            // beginning between the idle snapshot and removal; `rw.write`
+-            // excludes leaked/long-lived request ReadGuards. The old code only
+-            // probed sync_mutex and immediately dropped it, so it could delete
+-            // packs underneath an active reader.
++            // A bulk worker can outlive the request, after refs sync has
++            // released sync_mutex and before the caller has a ReadGuard.
++            // Keep all three gates through removal without waiting on I/O.
+             let Ok(_sync) = handle.sync_mutex.try_lock() else {
+                 continue;
+             };
++            let Ok(_packs) = handle.pack_mutex.try_lock() else {
++                continue;
++            };
+             let Ok(_write) = handle.rw.try_write() else {
+                 continue;
+             };
++            // A publisher can be waiting for a store operation between
++            // lock acquisitions even after its caller disconnected.
++            if handle
++                .pending_publications
++                .load(std::sync::atomic::Ordering::Acquire)
++                != 0
++            {
++                continue;
++            }
+             let path = handle.local.path().to_path_buf();
+             let bytes = dir_size(&path);
+             self.repos.remove(id);
 diff --git a/crates/walgit-wal/src/lib.rs b/crates/walgit-wal/src/lib.rs
 index 1ff0a98..2e67372 100644
 --- a/crates/walgit-wal/src/lib.rs
@@ -1395,28 +2243,111 @@ index 1ff0a98..2e67372 100644
  mod index_cache;
  pub mod lockwait;
 diff --git a/crates/walgit-wal/src/publish.rs b/crates/walgit-wal/src/publish.rs
-index 07a23bd..4ff339d 100644
+index 07a23bd..afb754d 100644
 --- a/crates/walgit-wal/src/publish.rs
 +++ b/crates/walgit-wal/src/publish.rs
-@@ -897,7 +897,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
+@@ -56,8 +56,26 @@ pub struct PublishResult {
+     pub per_ref: Vec<(String, Result<(), RefError>)>,
+ }
+
++/// An admitted request pins the repository through processing. Closing the
++/// channel, failing a batch or losing the caller cannot strand the counter.
++pub(crate) struct PendingPublish(Arc<RepoHandle>);
++
++impl PendingPublish {
++    pub(crate) fn new(handle: Arc<RepoHandle>) -> Self {
++        handle.pending_publications.fetch_add(1, Ordering::AcqRel);
++        Self(handle)
++    }
++}
++
++impl Drop for PendingPublish {
++    fn drop(&mut self) {
++        self.0.pending_publications.fetch_sub(1, Ordering::Release);
++    }
++}
++
+ /// Request sent to the single-flight publisher.
+ pub(crate) struct PublishRequest {
++    pub(crate) pending: PendingPublish,
+     pub(crate) pack: Option<IngestedPack>,
+     pub(crate) txn: RefTransaction,
+     pub(crate) meta: HashMap<String, String>,
+@@ -439,16 +457,13 @@ fn build_log_entry_at(
+
+ // ---- publisher task ----
+
+-/// The single-flight publisher task. Runs until all senders are dropped.
+-pub(crate) async fn publisher_task(
+-    handle: Arc<RepoHandle>,
+-    mut rx: mpsc::UnboundedReceiver<PublishRequest>,
+-) {
+-    let batch_window = handle.cfg.wal.batch_window;
+-    let max_batch = handle.cfg.wal.max_batch;
+-
+-    loop {
+-        let Some(first) = rx.recv().await else { break };
++/// An idle publisher owns only its receiver. The repository owns the sender
++/// and closes the channel when the last caller and operation release it.
++pub(crate) async fn publisher_task(mut rx: mpsc::UnboundedReceiver<PublishRequest>) {
++    while let Some(first) = rx.recv().await {
++        let handle = first.pending.0.clone();
++        let batch_window = handle.cfg.wal.batch_window;
++        let max_batch = handle.cfg.wal.max_batch;
+
+         let mut batch = Vec::with_capacity(max_batch.min(64));
+         batch.push(first);
+@@ -458,7 +473,7 @@ pub(crate) async fn publisher_task(
+         // still waiting to enqueue, wait briefly for concurrent pushes.
+         if batch.len() < max_batch {
+             let first_queued = rx.try_recv().ok();
+-            let concurrent = handle.publish_waiters.load(Ordering::Relaxed) > 1;
++            let concurrent = handle.pending_publications.load(Ordering::Relaxed) > 1;
+             if first_queued.is_some() || concurrent {
+                 if let Some(r) = first_queued {
+                     batch.push(r);
+@@ -490,8 +505,6 @@ pub(crate) async fn publisher_task(
+             tracing::error!("publisher batch failed: {e}");
+         }
+     }
+-
+-    *handle.publish_tx.lock() = None;
+ }
+
+ /// Per-request verification result.
+@@ -863,7 +876,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
+             // Fold the pushed packs' commits into the local commit-graph
+             // chain (cheap, incremental; off the client's critical path).
+             if !new_packs.is_empty()
+-                && let Some(arc) = handle.self_arc.get().cloned()
++                && let Some(arc) = handle.owner.upgrade()
+             {
+                 let packs = new_packs.clone();
+                 tokio::spawn(async move {
+@@ -897,7 +910,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
              }
- 
+
              // Maybe trigger checkpoint
 -            maybe_trigger_checkpoint(handle, last_seq);
 +            maybe_trigger_checkpoint(handle);
- 
+
              span.record("seq", last_seq);
              span.record("cas_retries", attempts);
-@@ -959,7 +959,7 @@ fn finish_with_error_msg(
+@@ -959,18 +972,21 @@ fn finish_with_error_msg(
      Err(err)
  }
- 
+
 -fn maybe_trigger_checkpoint(handle: &RepoHandle, _head_seq: u64) {
 +pub(crate) fn maybe_trigger_checkpoint(handle: &RepoHandle) {
      // Opportunistic: the writer that crossed a trigger folds the log. The
      // `maintain` role covers repos nobody pushes to (age trigger).
      let due = crate::checkpoint::checkpoint_due(&handle.manifest.read(), &handle.cfg.wal);
-@@ -971,6 +971,9 @@ fn maybe_trigger_checkpoint(handle: &RepoHandle, _head_seq: u64) {
+     if let Some(trigger) = due
+-        && let Some(arc) = handle.self_arc.get().cloned()
++        && let Some(arc) = handle.owner.upgrade()
+     {
+         tokio::spawn(async move {
+             match crate::checkpoint::write_checkpoint_impl(&arc).await {
                  Ok(cp) => {
                      tracing::info!(repo = %arc.id, seq = cp.seq, %trigger, "auto checkpoint written");
                  }
@@ -1426,3 +2357,168 @@ index 07a23bd..4ff339d 100644
                  Err(e) => {
                      tracing::warn!(repo = %arc.id, %trigger, "auto checkpoint failed: {e}");
                  }
+diff --git a/AGENTS.md b/AGENTS.md
+index 8fc7d20..6bbbf83 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -487,6 +487,22 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
+   and candidate external-boundary proof remain separate obligations; local loose objects and retired
+   download membership cannot justify retirement. See the cost and remaining-evidence rows in the linked docs.
+
++- **D50 (2026-12-25). Protect the acknowledged log cursor during checkpoints.** A configured
++  webhook pins retention on every writer. Check the delivery cursor alongside manifest freshness
++  before folding entries. Only the bridge delivers events and advances the cursor (D32). Read the
++  position and version together. A host with an older manifest must never move the cursor back.
++  Pushes never wait on a consumer.
++
++- **D51 (2026-12-25). Pack workers own their installation.** After dispatch to the bulk runtime,
++  the worker holds the per-repository lock and task through local refresh. Cancelling the initiating
++  request only drops its receiver. Idle eviction must acquire the pack lock, sync lock and write
++  guard together before removing a local copy.
++
++- **D52 (2026-12-25). Release idle repository state.** The registry and active operations
++  own repository handles. A handle references itself weakly. A publication pins the handle
++  while waiting or running and releases it on every exit. Idle workers own only a channel
++  receiver so eviction can release the local state and close the publisher.
++
+ ## 5. Working rules
+
+ - **No backwards compatibility (pre-1.0, banner at top):** change the shape and delete the old one in the same
+diff --git a/docs/CONTRACT.md b/docs/CONTRACT.md
+index 2aa7302..bf0a596 100644
+--- a/docs/CONTRACT.md
++++ b/docs/CONTRACT.md
+@@ -202,8 +202,13 @@ impl RepoHandle {
+   /// COMPACT entry: new pack (already local, e.g. from LocalRepo::repack) superseding `supersedes`.
+   pub async fn publish_compact(&self, new_pack: PackInfo, supersedes: Vec<gix_hash::ObjectId>, tier: u32)
+       -> Result<u64, WalError>;
++  /// Would a checkpoint fold entries still waiting for the webhook?
++  pub async fn events_unpublished(&self) -> Result<bool, WalError>;
++  /// Schedule a checkpoint if one is due.
++  pub fn trigger_checkpoint_if_due(&self);
+   /// Write checkpoint at current head (refs snapshot + pack set), then CAS manifest (checkpoint=, min_seq=,
+-  /// log_segments trimmed). Idempotent.
++  /// log_segments trimmed). Idempotent. Rechecks the reader bound against the captured manifest.
++  /// EventsUnpublished defers a fold past the acknowledged cursor.
+   pub async fn write_checkpoint(&self) -> Result<CheckpointRef, WalError>;
+   /// Read log entries [from_seq, to_seq] from the store (provenance/rewind tooling).
+   pub async fn read_log(&self, from_seq: u64, to_seq: Option<u64>) -> Result<Vec<LogEntry>, WalError>;
+diff --git a/docs/EVENTS.md b/docs/EVENTS.md
+index 6ca6b97..9629996 100644
+--- a/docs/EVENTS.md
++++ b/docs/EVENTS.md
+@@ -8,9 +8,8 @@ and `tests/events.rs` are its executable form (same discipline as `docs/POLICY.m
+
+ **Events are produced from the WAL by one small service — the bridge (`Role::Events`) — never by the push
+ path.** It tails each repo's log from a durable per-repo cursor, converts committed entries, POSTs them to your
+-webhook, advances the cursor. So an event is delivered iff its entry is durable, a crash can't lose one, the lag is
+-`head_seq − cursor`, and no writer — any serving host, a push broker, the CLI, an import — contains event code:
+-every writer is covered because the WAL is what is read.
++webhook and advances the cursor. The bridge reads durable entries from every writer. Only the
++bridge delivers events. Checkpoint writers check the cursor to keep undelivered entries readable.
+
+ Invariants:
+
+@@ -18,10 +17,14 @@ Invariants:
+    milliseconds to receive-pack; it adds lag, which is a metric.
+ 2. No no-op events. `old == new` (and `0→0`) emits nothing.
+ 3. No lost events: the cursor advances only after the webhook answered 2xx. Duplicates are possible
+-   (at-least-once) and carry a deterministic dedup key. What *can* happen is a **gap when the bridge lags behind
+-   log retention** (entries folded into a checkpoint before they were read): counted (`events_bridge_gap_total`)
+-   and warned, never silently repaired — consumers backfill from the WAL.
+-4. One producer, one instance.
++   (at-least-once) and carry a deterministic dedup key. With a webhook configured, every
++   checkpoint checks the durable reader position before folding entries. The bridge schedules a
++   due checkpoint after saving its cursor. A missing or unreadable cursor preserves the log.
++   A gap left by an older binary or a host outside this policy still increments `events_bridge_gap_total`.
++4. Run one producer per store. During failover the old and new bridges can overlap.
++   A sweep reads its manifest before the cursor. If the cursor has already reached or passed
++   that head, lag is zero and the sweep leaves the cursor untouched. A newer acknowledgement
++   during delivery wins through a conditional write. Duplicate deliveries keep their dedup key.
+
+ Only `ref` events exist. Not events: push denials and auth failures (metrics + logs), LFS, compaction/checkpoints
+ (already WAL entries), repo/policy admin (no consumer; the HTTP request log has the principal).
+@@ -70,9 +73,12 @@ Answer 2xx to acknowledge; anything else (or a timeout, 10 s) leaves the cursor
+ retries the same range on the next wake-up. A consumer therefore sees at-least-once delivery of whole batches.
+ Verify the signature with a constant-time compare before parsing.
+
+-**Backfill contract (normative for consumers):** on any gap, read the WAL log from your last known seq
+-(`walgit wal ls`) and treat each PUSH / REF_UPDATE entry's ref transaction as the missed events. The webhook is
+-a latency optimization over polling the log; correctness never depends on it.
++**Retention and recovery.** Configure the webhook URL on every checkpoint writer, including
++separate maintainers and CLI instances. Only the events role sends deliveries. Upgrade all writers
++before relying on retention. A prolonged outage increases log size and cold start work. Restore
++delivery and check the cursor before forcing maintenance. A historical gap can require an
++authoritative backup of the old log. The current manifest may already have dropped the entries.
++Reconcile consumers against current refs and preserve original identities when replaying verified history.
+
+ ## The bridge
+
+@@ -80,12 +86,12 @@ a latency optimization over polling the log; correctness never depends on it.
+ writers (any host, broker, CLI, import) ── manifest.pb CAS ──► bucket ──► notification ──► POST /_events/notify
+    (no event code)                                                                               │
+                                                                                                  ▼
+-                 the events host (roles=["events"], one instance):            catch_up(repo): cursor → manifest
++                 the events host (roles=["events"], one instance):            catch_up(repo): manifest → cursor
+                  + sweep every events.sweep_interval (backstop + health check)  → log (cursor, head] → ref events
+                                                                                → webhook → CAS cursor → log line
+ ```
+
+-`catch_up(repo)` = read `repos/<o>/<r>/events/cursor.json` → fresh manifest → log entries `(cursor, head_seq]` →
++`catch_up(repo)` = fresh manifest → read `repos/<o>/<r>/events/cursor.json` → log entries `(cursor, head_seq]` →
+ `ref` events → webhook → CAS the cursor to `head_seq`. A webhook error leaves the cursor; the next wake-up replays
+ the same range. A cold cursor starts at the oldest readable seq (`min_seq − 1`: everything still in the manifest's
+ log window is published once; pre-seed the cursor to skip history). Every published event is also one structured
+@@ -99,7 +105,7 @@ Wake-ups (both idempotent; they only ever call `catch_up`):
+   `s3.object.key`; MinIO, rustfs and Ceph emit the same shape), or your own glue's `{"key": "repos/o/r/manifest.pb"}`
+   / `{"repo": "o/r"}`. Everything else is acked and ignored; a webhook failure answers 503 so the notifier
+   redelivers. Authenticated like every route (`require_read`): give the notifier a token.
+-- The sweep (`events.sweep_interval`, default 5 min): `list` + one conditional manifest GET per repo. Not needed
++- The sweep (`events.sweep_interval`, default 5 min): `list` plus a conditional manifest GET and a cursor GET per repo. Not needed
+   for correctness; it is the backstop *and the health check* — a sweep that publishes anything means
+   notifications are not flowing (`events_bridge_sweep_found_total`, warn). With no notifier at all, set the
+   sweep to the latency you can live with.
+@@ -118,4 +124,4 @@ sweep_interval = "5m"
+ 1. Verify `X-Walgit-Signature` (if you set a secret), then parse the array.
+ 2. Dedup on `(repo, _walgit.seq, ref_name)` (or on `X-Walgit-Delivery` per batch).
+ 3. Order by `_walgit.seq` within a repo; do not assume order across repos.
+-4. On a gap alert from the bridge, backfill from `walgit wal ls <repo> --from <seq>`.
++4. On a gap alert, check what the manifest still retains and follow the recovery guidance above.
+diff --git a/docs/ROUNDTRIPS.md b/docs/ROUNDTRIPS.md
+index 447af90..df0a211 100644
+--- a/docs/ROUNDTRIPS.md
++++ b/docs/ROUNDTRIPS.md
+@@ -49,6 +49,7 @@ right shape. This document is the thinking tool; apply it to every protocol chan
+ | Native URI selection | existing fetch sync → exact coverage snapshot GET | normally +1 GET, shared maximum 3 attempts across all groups; current manifest/ref view capture adds no GET; optional index trailers are local bounded reads | `packfile_uri.rs::select`, `snapshots.rs::fetch_view` |
+ | Static pack/index GET | manifest revalidation → object HEAD → body/range GET | 3 warm requests; conditional 304/HEAD omits the body GET; cold registry open may add its normal snapshot/tail reads; no pack materialization or LIST | `packfile_uri.rs::get`, `static_object.rs` |
+ | Checkpoint | 1 cond GET (freshness) → refs PUT ∥ checkpoint PUT → manifest CAS | 3 rounds, 4 requests (was 6/6 until 2026-08-22: a bundle-list GET before the checkpoint PUT and a log GET for provenance times sat in the chain; times now come from the writer's own applied state, `bundle_key` is no longer looked up) | `checkpoint.rs` |
++| Checkpoint with a configured webhook | freshness and cursor GET in parallel → refs and metadata PUT in parallel → manifest CAS | 3 rounds and 5 requests. A reader behind the head costs only the first round. Maintenance may also read the cursor once to choose a unit. The bridge schedules a due fold after advancing the cursor. | `checkpoint.rs`, `bridge.rs` |
+ | Validated remote index admission | warm valid index: 0 store requests; absent/corrupt index: index GET (HEAD first only for old descriptors with unknown size), at most four indexes downloading concurrently | unchanged healthy store depth; corruption now triggers repair instead of admitting bad evidence. Checksums, lock, mmap and cleanup are local work; no LIST. Per-index checksum CPU cost occurs when constructing a new remote inventory, not per object lookup. | `index_cache.rs`, `remote.rs` |
+ | Final replacement evidence | coherent refs-level manifest capture → verified current index mappings → conservation/current-tip scan → existing log claim/CAS | warm indexes add 0 store requests; cold/bad evidence adds index GETs (HEAD only for unknown sizes), four concurrent downloads. O(refs) local capture and streaming index-union scan per CAS attempt; no pack download or LIST. This cost is not zero-read or constant-time seal certification. | `classification.rs`, `closure.rs`, `index_cache.rs` |
+ | Lost CAS response resolution | fresh manifest GET; only if the exact segment descriptor is listed, GET and compare the claimed log bytes | normally +1 GET on this failure path compared with key/sequence-only resolution; no added successful-push requests. Missing/folded evidence remains unknown. Per-attempt nonce and actual frame sizes are computed locally. | `publish.rs::cas_landed` |
+@@ -61,7 +62,9 @@ right shape. This document is the thinking tool; apply it to every protocol chan
+ | Orphan log slot (failure path only) | +1 fresh manifest GET, +HEAD per probe, +Create at next seq | — | `publish.rs::claim_log_slot` |
+
+ `healthy_request_round_trip_budgets` in `crates/walgit-server/tests/sim.rs` pins the healthy MemoryStore
+-counts at push **5**, warm refs **1**, cold refs with one tail segment **2**, and checkpoint **4**. Cold open used to spend an
++counts at push **5**, warm refs **1**, cold refs with one tail segment **2**, and checkpoint **4**.
++`checkpoint_respects_durable_reader_with_one_parallel_get` covers a configured reader at push **5**,
++deferred checkpoint **2** and completed checkpoint **5**. Cold open used to spend an
+ extra unconditional manifest GET (3 requests, 3 sequential rounds); it now applies the manifest it already
+ fetched directly (2 requests, 2 rounds). `claim_log_slot`, `cas_landed`, and `put_immutable_create` add probes
+ only after Create/CAS failure, so the measured happy-path counts remain unchanged.
+@@ -70,6 +73,14 @@ Keep this table current; when you change a protocol, update the row and put the
+ commit message. The sim harness can enforce it: `FaultStore::stats().ops` counts exact store requests per
+ link, so a scenario can assert "a push on a healthy link is ≤ N requests" as a regression test.
+
++Cancellation during pack installation changes ownership only. Waiting callers still join one
++worker per repository. The worker retains its lock through refresh and eviction skips that
++repository. This adds no bucket requests or sequential rounds to sync or eviction.
++
++Queued publications pin the local handle through completion. The publisher uses the
++request's handle without reopening the repository. This adds no storage requests or rounds.
++Idle publishers stop when the last sender drops.
++
+ ## 3. Rules of thumb
+ - **Depth before count.** Two PUTs in parallel cost one round trip; the same two in sequence cost two.
+   `tokio::join!` independent writes; never `await` uploads one after the other.

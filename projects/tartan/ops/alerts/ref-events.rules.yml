@@ -1,0 +1,29 @@
+# Scrape the Tartan gateway at /git-host/metrics with job="walgit".
+groups:
+  - name: tartan-ref-events
+    interval: 30s
+    rules:
+      - alert: TartanGitEventGap
+        # The first gap may create the counter with an already nonzero value.
+        expr: |
+          max by (instance, repo) (
+            (increase(events_bridge_gap_total{job="walgit"}[10m]) > 0)
+            or
+            ((events_bridge_gap_total{job="walgit"} > 0)
+              unless events_bridge_gap_total{job="walgit"} offset 10m)
+          )
+        labels:
+          severity: critical
+          service: tartan
+        annotations:
+          summary: 'Walgit skipped history for {{ $labels.repo }}'
+          description: 'Check the bridge gap range on {{ $labels.instance }}. Compare Git refs, Tartan ref events, PR heads and CI runs before landing changes.'
+      - alert: TartanGitEventBacklog
+        expr: max by (instance, repo) (events_bridge_lag_entries{job="walgit"}) > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: tartan
+        annotations:
+          summary: 'Walgit delivery is behind for {{ $labels.repo }}'
+          description: 'Inspect webhook responses and cursor writes on {{ $labels.instance }}. Restore delivery before forcing a checkpoint.'
