@@ -130,6 +130,7 @@ ci: {
 		"01maprnx9wcrxx6rd30cc1zzp8", // applications/slog
 		"01majcpwtsrhf418f7x8rmf48k", // atproto/alteran
 		"01majcs7b93qrseyq5z4p77ksa", // kubernetes/kubectl-ditto
+		"01marzzawcvsqxgfnvg8kacy47", // tartan/monorepo
 	]
 	// projects/tartan/container/ci-pilot/Dockerfile, built and published by the "ci pilot image" job
 	// of .github/workflows/tartan-container.yml whenever its inputs change. A release puts the image's
