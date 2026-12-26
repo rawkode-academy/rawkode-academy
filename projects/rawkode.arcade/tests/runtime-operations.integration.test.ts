@@ -262,7 +262,6 @@ describe("audience shard retry and cross-shard aggregation", () => {
 				}),
 			});
 
-		expect((await submit(first, "0", "viewer-0", "reaction-0")).status).toBe(202);
 		const unguarded = await first.fetch(
 			"https://audience-shard.internal/_internal/testing/fail-next-flush",
 			{ method: "POST" },
@@ -277,19 +276,19 @@ describe("audience shard retry and cross-shard aggregation", () => {
 		);
 		expect(failure.status).toBe(200);
 
-		await runDurableObjectAlarm(first);
+		// Arm the failure before submission schedules the first alarm.
+		expect((await submit(first, "0", "viewer-0", "reaction-0")).status).toBe(202);
+		expect(await runDurableObjectAlarm(first)).toBe(true);
 		expect((await hostState(stub)).state.audience.reactions).toEqual({});
-		await runDurableObjectAlarm(first);
-		expect((await hostState(stub)).state.audience.reactions).toEqual({
-			"ship-it": 1,
-		});
+		// The retry is scheduled 10 ms later. Forcing another alarm can
+		// race the real callback. Require the shard to recover on its own.
+		const reactions = async () => (await hostState(stub)).state.audience.reactions;
+		await expect.poll(reactions, { interval: 25, timeout: 2_000 }).toEqual({ "ship-it": 1 });
 
 		expect((await submit(second, "1", "viewer-1", "reaction-1")).status).toBe(202);
 		expect((await submit(second, "1", "viewer-2", "reaction-2")).status).toBe(202);
 		await runDurableObjectAlarm(second);
-		expect((await hostState(stub)).state.audience.reactions).toEqual({
-			"ship-it": 3,
-		});
+		await expect.poll(reactions, { interval: 25, timeout: 2_000 }).toEqual({ "ship-it": 3 });
 	});
 
 	it("reports audience connections on their server-selected shards and removes them on close", async () => {

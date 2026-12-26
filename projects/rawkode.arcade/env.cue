@@ -1,6 +1,10 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+import (
+	"list"
+
+	"github.com/cuenv/cuenv/schema"
+)
 
 schema.#Project
 
@@ -11,6 +15,11 @@ group:       "Sites"
 let _t = tasks
 
 ci: pipelines: {
+	check: {
+		providers: ["tartan"]
+		when:      {branch: ["main"], pullRequest: true, manual: true}
+		tasks:     [_t.validateLinux]
+	}
 	default: {
 		when: {branch: ["main"], defaultBranch: true, manual: true}
 		// Hold deployment until the Studio and viewer rollout is coordinated.
@@ -35,6 +44,39 @@ env: {
 }
 
 tasks: {
+	validateLinux: schema.#Task & {
+		description: "Validate Arcade and exercise the built site with locked Chromium on Linux"
+		hermetic:    false
+		command:     "bash"
+		env: {
+			CI:                       "true"
+			ASTRO_TELEMETRY_DISABLED: "1"
+			WRANGLER_SEND_METRICS:    "false"
+		}
+		args: ["-euo", "pipefail", "-c", """
+			cd "$(git rev-parse --show-toplevel)"
+			cuenv sync codegen -A >/dev/null
+			bun install --frozen-lockfile --ignore-scripts --filter=rawkodeacademy --filter=./packages/live-viewer --filter=./projects/rawkode.arcade
+			cd projects/rawkode.arcade
+			bun run validate:build
+			# Playwright's --with-deps tries to modify the host as root.
+			browsers="$(nix build --no-write-lock-file --no-link --print-out-paths .#ci-browsers)"
+			test -r "$browsers/fonts.conf"
+			export PLAYWRIGHT_BROWSERS_PATH="$browsers" FONTCONFIG_FILE="$browsers/fonts.conf"
+			bun run test:e2e
+			"""]
+		inputs: list.Concat([_t.validate.inputs, [
+			"ci-browsers.nix",
+			schema.#ModuleFiles & {
+				paths: [
+					"env.cue", "projects/env.cue", "cue.mod/**", "package.json",
+					"flakes/bun/**", "flakes/node/**",
+					".github/workflows/rawkode-arcade-default.yml",
+					".github/workflows/rawkode-arcade-pullrequest.yml",
+				]
+			},
+		]])
+	}
 	check: schema.#Task & {
 		hermetic: false
 		command:  "bun"

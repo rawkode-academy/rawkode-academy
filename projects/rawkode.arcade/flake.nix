@@ -30,6 +30,11 @@
       ];
     in
     {
+      # Only the unprivileged Linux CI job needs the browser binaries.
+      packages.x86_64-linux.ci-browsers = import ./ci-browsers.nix {
+        pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      };
+
       devShells = forAllSystems (
         system:
         let

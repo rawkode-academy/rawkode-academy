@@ -137,7 +137,11 @@ async function joinViaUi(
 	},
 ): Promise<void> {
 	await page.goto("/join");
-	await page.getByTestId("display-name").fill(input.name);
+	// The server-rendered input accepts text before Vue listens for it.
+	// Astro removes ssr from this island once the form is hydrated.
+	const displayName = page.locator("astro-island:not([ssr])").getByTestId("display-name");
+	await displayName.fill(input.name);
+	await expect(displayName).toHaveValue(input.name);
 	await page.getByTestId("room-code-input").fill(input.code);
 	if (input.teamId) {
 		await page.getByRole("radio", { name: /Contestant/ }).check();

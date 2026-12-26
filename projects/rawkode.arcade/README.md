@@ -181,6 +181,30 @@ Cloudflare Workers pool. Bun covers pure game/content tests; the Workers pool
 executes storage and realtime acceptance against production modules and bindings.
 Contract adapters and skipped acceptance cases fail the release gate.
 
+## Tartan validation
+
+The Linux `rawkode-arcade/check` pipeline runs the same design, Astro,
+TypeScript, unit, Workers and browser checks as the two existing Arcade
+workflows. It does not deploy. It uses the locked workspace install without
+lifecycle scripts, builds once and tests that build with a disposable local
+Worker. The join test waits for Vue to hydrate the form before entering the
+display name. The static input can accept text that hydration then clears.
+
+Run `cuenv sync -A` from the repository root, then verify the pipeline
+contract with `bun test projects/rawkode.arcade/tests/ci-validation.test.ts`.
+On Linux x86-64, use `cuenv ci --path projects/rawkode.arcade --pipeline check --all`.
+The Tartan task takes Chromium, FFmpeg and fonts from the project's
+Nix flake. When changing Playwright, match its browser revisions and
+check the fixed hashes against the Nix sources. A missing binary must fail
+the build without modifying the runner or requesting administrator access.
+
+Keep both GitHub validations until a fresh Namespace run has fetched
+all dependencies with the existing egress rules and completed all browser
+scenarios. Verify the exact main, branch, approved pull and manual attempts,
+an unrelated change, a failed test and recovery. Preserve the coordinated
+Studio and viewer deployment hold. Reverting this check needs no service
+or data change.
+
 ## Data and deployment
 
 Create separate D1, R2, and Durable Object resources for preview and production.
