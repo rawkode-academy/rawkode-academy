@@ -217,3 +217,49 @@ tasks: {
 	}
 
 }
+
+// The commit of the Academy monorepo whose infrastructure providers the runner's image knows. Move
+// it with the one in tools/tartan-release/env.cue when cuenv.lock gets another provider or version.
+_monorepoCommit: "7cf10931db1ba6b5e33189602e01d7afda7f7ca5"
+
+// A manual candidate for the runner, separate from the forge image. No
+// production environment or GitHub credentials. A build can only promote
+// the attempt revision, and no running forge follows this tag.
+ci: pipelines: {
+	pilotcheck: {
+		providers: ["tartan"]
+		when: manual: true
+		tasks: [_t.pilotCheck]
+	}
+	pilot: {
+		providers:   ["tartan"]
+		environment: "pilot-build"
+		when: manual: true
+		tasks: [_t.pilotImage]
+	}
+}
+
+tasks: {
+	pilotCheck: schema.#Task & {
+		description: "Check the pilot input boundary and BuildKit invocation without pushing"
+		command:     "bash"
+		args:        ["container/ci-pilot/candidate.test.sh"]
+	}
+	pilotImage: schema.#Task & {
+		description: "Build a revision-tagged pilot in this attempt's registry quarantine"
+		hermetic:    false
+		env: {
+			DOCKER_CONFIG: cuenvPassthrough:          true
+			TARTAN_CI_IMAGE_PREFIX: cuenvPassthrough: true
+			TARTAN_CI_REVISION: cuenvPassthrough:     true
+			TARTAN_MONOREPO_COMMIT: _monorepoCommit
+		}
+		command: "bash"
+		args:    ["container/ci-pilot/candidate.sh"]
+		inputs: [
+			"container/ci-pilot/**", "env.cue", "flake.nix", "flake.lock",
+			"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "crates/**",
+			"docs/package.json", "docs/package-lock.json",
+		]
+	}
+}

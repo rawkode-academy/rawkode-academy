@@ -10,8 +10,9 @@
 #     -t ghcr.io/rawkode-academy/tartan/ci-pilot:latest \
 #     .
 #
-# CI does this: the "ci pilot image" job of .github/workflows/tartan-container.yml publishes it from
-# main whenever its inputs change, and `ci.runner_image` in gitops/forge.cue names the tag.
+# The manual Tartan pilot pipeline builds a candidate in its own quarantine.
+# The mirror still publishes the active image until a cold pull and recovery
+# have both been verified. Both callers must select linux/amd64.
 
 ARG DEBIAN_RELEASE=trixie
 # Matches projects/tartan/rust-toolchain.toml.
@@ -25,8 +26,22 @@ ARG CUENV_DOWNLOAD_URL=""
 # Rootless BuildKit for image tasks (see "Images from CI" in docs/ci.mdx). Change both together.
 ARG BUILDKIT_IMAGE=docker.io/moby/buildkit:v0.35.2-rootless@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585
 
+# All four apt stages must work with the VM's HTTPS-only egress.
+# Debian slim has no CA bundle. Bootstrap it from the same digest-pinned
+# BuildKit image we already ship. Keep the Debian archive signature checks.
+# apt looks for hashed certificates in a folder unless it is told of the file.
+FROM ${BUILDKIT_IMAGE} AS buildkit
+FROM docker.io/library/debian:${DEBIAN_RELEASE}-slim AS debian-https
+ARG TARGETARCH
+COPY --from=buildkit /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+RUN test "$TARGETARCH" = amd64 \
+	&& sed -i 's|^URIs: http://deb.debian.org/|URIs: https://deb.debian.org/|' /etc/apt/sources.list.d/debian.sources \
+	&& grep -q '^URIs: https://deb.debian.org/' /etc/apt/sources.list.d/debian.sources \
+	&& ! grep -q '^URIs: http://' /etc/apt/sources.list.d/debian.sources \
+	&& echo 'Acquire::https::CaInfo "/etc/ssl/certs/ca-certificates.crt";' > /etc/apt/apt.conf.d/99https-ca
+
 # ---- Stage 1: Build tartan-attempt-bootstrap (zero unsafe) -------------------------------------
-FROM --platform=linux/amd64 docker.io/library/rust:${RUST_VERSION}-${DEBIAN_RELEASE} AS bootstrap-builder
+FROM docker.io/library/rust:${RUST_VERSION}-${DEBIAN_RELEASE} AS bootstrap-builder
 WORKDIR /src/projects/tartan
 COPY projects/tartan/Cargo.toml projects/tartan/Cargo.lock projects/tartan/rust-toolchain.toml ./
 COPY projects/tartan/crates/ ./crates/
@@ -40,7 +55,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 		target/release/tartan-cache-credential /out/tartan-cache-credential
 
 # ---- Stage 2: Download and SHA-256-verify pinned cuenv binary ----------------------------------
-FROM --platform=linux/amd64 docker.io/library/debian:${DEBIAN_RELEASE}-slim AS cuenv-fetch
+FROM debian-https AS cuenv-fetch
 ARG CUENV_VERSION
 ARG CUENV_SHA256_AMD64
 ARG CUENV_DOWNLOAD_URL
@@ -65,7 +80,7 @@ RUN set -eu; \
 	/out/cuenv --version
 
 # ---- Stage 3: Pre-bake read-only offline npm cache for projects/tartan/docs --------------------
-FROM --platform=linux/amd64 docker.io/library/node:${NODE_VERSION}-${DEBIAN_RELEASE}-slim AS npm-cache
+FROM docker.io/library/node:${NODE_VERSION}-${DEBIAN_RELEASE}-slim AS npm-cache
 WORKDIR /tmp/docs
 COPY projects/tartan/docs/package.json projects/tartan/docs/package-lock.json ./
 RUN mkdir -p /opt/tartan-cache/npm \
@@ -74,7 +89,7 @@ RUN mkdir -p /opt/tartan-cache/npm \
 	&& chmod -R a-w,a+rX /opt/tartan-cache/npm
 
 # ---- Stage 4: Pre-bake Nix closure for projects/tartan/flake.nix ---------------------------------
-FROM --platform=linux/amd64 docker.io/nixos/nix:${NIX_VERSION} AS nix-closure
+FROM docker.io/nixos/nix:${NIX_VERSION} AS nix-closure
 WORKDIR /tmp/flake
 COPY projects/tartan/flake.nix projects/tartan/flake.lock ./
 RUN nix --extra-experimental-features "nix-command flakes" \
@@ -82,34 +97,45 @@ RUN nix --extra-experimental-features "nix-command flakes" \
 	&& nix --extra-experimental-features "nix-command flakes" \
 		develop --no-write-lock-file . --command sh -c 'node --version && npm --version && git --version && cue version'
 
+# ---- The Academy monorepo's provider lock --------------------------------------------------------
+# A build context named `monorepo` takes this stage's place. candidate.sh gives one with the files of
+# a named commit, so Tartan can build this image from a repository of its own.
+FROM scratch AS monorepo
+COPY cue.mod/module.cue ./cue.mod/
+COPY cuenv.lock env.cue ./
+
 # ---- Stage 5: Pre-bake locked cue.mod/gen ------------------------------------------------------
 # Gitignored Terraform provider CUE schemas from root cuenv.lock (M0 finding), so pristine
 # restricted-egress checkouts pass `cuenv ci` with `checkout.require_clean: true`. This runs on
 # Debian, not the nixos/nix image: the cuenv release binary links the system glibc loader
 # (/lib64/ld-linux-x86-64.so.2), which nixos/nix does not have (exit 127).
-FROM --platform=linux/amd64 docker.io/library/debian:${DEBIAN_RELEASE}-slim AS cue-gen
+FROM debian-https AS cue-gen
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends ca-certificates git \
 	&& rm -rf /var/lib/apt/lists/*
 COPY --from=cuenv-fetch /out/cuenv /usr/local/bin/cuenv
 WORKDIR /tmp/monorepo
-COPY cue.mod/ ./cue.mod/
-COPY cuenv.lock env.cue ./
-RUN mkdir -p /opt/tartan-cache/cue-gen \
+COPY --from=monorepo / ./
+# Full sync also validates the pinned provider archives and executables.
+# Give it an isolated public cache. Never copy the builder's home, credentials,
+# state, CLI configuration or a previous attempt's working directory.
+ENV TF_PLUGIN_CACHE_DIR=/opt/tartan-cache/providers
+RUN mkdir -p /opt/tartan-cache/cue-gen "$TF_PLUGIN_CACHE_DIR" \
 	&& cuenv sync infrastructure \
-	&& if [ -d cue.mod/gen ]; then cp -a cue.mod/gen/. /opt/tartan-cache/cue-gen/; fi \
-	&& chmod -R a-w,a+rX /opt/tartan-cache/cue-gen
+	&& test -d cue.mod/gen/registry.terraform.io \
+	&& test -d "$TF_PLUGIN_CACHE_DIR/registry.terraform.io" \
+	&& cp -a cue.mod/gen/. /opt/tartan-cache/cue-gen/ \
+	&& chmod -R a-w,a+rX /opt/tartan-cache/cue-gen "$TF_PLUGIN_CACHE_DIR"
+# A partial cache must fail the image build, before any restricted pull.
+RUN --network=none cuenv sync infrastructure --check
 
-# ---- Stage 6: Rootless BuildKit binaries (static) ---------------------------------------------
-FROM --platform=linux/amd64 ${BUILDKIT_IMAGE} AS buildkit
-
-# ---- Stage 6b: Portable newuidmap/newgidmap for runners on a bare VM ----------------------------
+# ---- Stage 6: Portable newuidmap/newgidmap for runners on a bare VM ----------------------------
 # Rootless BuildKit maps the runner's /etc/subuid range with setuid newuidmap/newgidmap. A runner
 # on a Namespace VM (`runner: "vm"`) gets the image's files copied onto a minimal BusyBox system
 # without them, so they ship here with their own glibc: the loader and every library they link sit
 # in /opt/tartan-uidmap/lib, named by absolute interpreter and RPATH (setuid ignores
 # LD_LIBRARY_PATH), all root-owned and outside the runner-owned Nix store.
-FROM --platform=linux/amd64 docker.io/library/debian:${DEBIAN_RELEASE}-slim AS uidmap
+FROM debian-https AS uidmap
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends uidmap patchelf \
 	&& rm -rf /var/lib/apt/lists/*
@@ -128,7 +154,7 @@ RUN set -eu; \
 	env -i "$out/bin/newuidmap" 2>&1 | grep -q usage
 
 # ---- Stage 7: Ephemeral pilot runner runtime ---------------------------------------------------
-FROM --platform=linux/amd64 docker.io/library/debian:${DEBIAN_RELEASE}-slim AS runtime
+FROM debian-https AS runtime
 ARG CUENV_VERSION
 LABEL org.opencontainers.image.title="Tartan CI Pilot Runner" \
 	org.opencontainers.image.description="Digest-pinnable ephemeral CI runner image for Tartan on Namespace Compute" \
@@ -172,6 +198,7 @@ COPY --from=buildkit --chown=root:root --chmod=0755 \
 COPY --from=nix-closure --chown=root:root /nix /nix
 COPY --from=npm-cache --chown=root:root /opt/tartan-cache/npm /opt/tartan-cache/npm
 COPY --from=cue-gen --chown=root:root /opt/tartan-cache/cue-gen /opt/tartan-cache/cue-gen
+COPY --from=cue-gen --chown=root:root /opt/tartan-cache/providers /opt/tartan-cache/providers
 
 # Single-user Nix owned by the runner (UID 1000), no `nix-daemon`. The store must be writable:
 # `hooks.onEnter.nix` runs `nix print-dev-env` on a flake inside the checkout's git tree, and Nix

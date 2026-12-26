@@ -134,6 +134,9 @@ extensions: "environments.tartan.rawkode.academy": {
 			"archive.ubuntu.com",
 			"security.ubuntu.com",
 		]
+		// Only the main-only pilot build fetches locked provider schemas.
+		// No production, infrastructure or Infisical grants.
+		"pilot-build": hosts: ["registry.terraform.io", "releases.hashicorp.com"]
 		infrastructure: hosts: _infrastructureHosts
 		"infrastructure-plan": {
 			branches: ["*"]
