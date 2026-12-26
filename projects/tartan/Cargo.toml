@@ -42,7 +42,7 @@ tracing = "0.1"
 tracing-opentelemetry = "0.29"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 opentelemetry = "0.28"
-opentelemetry_sdk = { version = "0.28", features = ["rt-tokio"] }
+opentelemetry_sdk = { version = "0.32", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.28", default-features = false, features = ["http-proto", "http-json", "reqwest-blocking-client", "grpc-tonic", "trace", "metrics"] }
 opentelemetry-http = "0.28"
 opentelemetry-semantic-conventions = "0.28"
