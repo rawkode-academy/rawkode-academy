@@ -37,9 +37,9 @@ import (
 //   infrastructure writes BASIN_SQL_TOKEN into, which its plan refreshes.
 // - github-actions, the identity deploys on main log in as, in the
 //   `production` GitHub environment. It reads project secrets only.
-// - sough-release, dern-release and slog-release, the identities those apps'
-//   releases log in as, from their own repositories on Tartan. Each reads its
-//   app's folder and no other.
+// - sough-release, dern-release, slog-release and tartan-release, the
+//   identities those apps' releases log in as, from their own repositories on
+//   Tartan. Each reads its app's folder and no other.
 //
 // Every other pull request job gets no identity and no secrets. Only main can
 // enter the `infrastructure` environment. Tartan's main takes pull requests
@@ -125,11 +125,15 @@ _tartan: {
 	jwks:   "\(issuer)/-/oidc/jwks.json"
 	// The repository's id, which survives a rename and is never used again.
 	repositoryId: "01m9rnqh7xpjn7v7rm8d6a8tsp"
-	// Apps with a repository of their own, by their name in _projectSecretPaths.
+	// Apps with a repository of their own, and the folder each one's release reads.
 	apps: {
-		sough: {title: "Sough", repositoryId: "01mam6v8q8zcw14sj4xg6ewd9k"}
-		dern: {title: "Dern", repositoryId: "01mam6vqbmsrwrbhzed2yszshz"}
-		slog: {title: "Slog", repositoryId: "01maprnx9wcrxx6rd30cc1zzp8"}
+		sough: {title: "Sough", repositoryId: "01mam6v8q8zcw14sj4xg6ewd9k", folder: _projectSecretPaths.sough}
+		dern: {title: "Dern", repositoryId: "01mam6vqbmsrwrbhzed2yszshz", folder: _projectSecretPaths.dern}
+		slog: {title: "Slog", repositoryId: "01maprnx9wcrxx6rd30cc1zzp8", folder: _projectSecretPaths.slog}
+		// The token that publishes to ghcr.io, set by hand because only GitHub's website makes one.
+		// Not in _projectSecretPaths, so this repository's own deploys can't read it, and not in
+		// the forge's folder, so a release can't read the forge's keys.
+		tartan: {title: "Tartan", repositoryId: "01marzzawcvsqxgfnvg8kacy47", folder: "/projects/tartan-release"}
 	}
 	// cuenv asks for a token meant for the Infisical API it logs in to.
 	audience: "https://app.infisical.com"
@@ -311,7 +315,7 @@ infrastructure: {
 						action: ["describeSecret", "readValue"]
 						conditions: json.Marshal({
 							environment: "$eq": _infisical.environment
-							secretPath: "$eq":  _projectSecretPaths[app]
+							secretPath: "$eq":  about.folder
 						})
 					}]
 				}
@@ -611,6 +615,14 @@ infrastructure: {
 				environment_slug: _infisical.environment
 				folder_path:      "/projects"
 				name:             "tartan"
+			}
+		}
+		tartan_release_folder: infisical_secret_folder.#Resource & {
+			configuration: {
+				project_id:       _infisical.projectId
+				environment_slug: _infisical.environment
+				folder_path:      "/projects"
+				name:             "tartan-release"
 			}
 		}
 		dern_folder: infisical_secret_folder.#Resource & {
