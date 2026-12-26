@@ -75,7 +75,9 @@ impl Extension for Environments {
             return Err(Error::not_found(format!("gate {point}")));
         }
         Ok(match store::gate(&input)? {
-            Answer::Start(hosts) => Decision::allow("").hosts(hosts),
+            Answer::Start(clearance) => Decision::allow("")
+                .hosts(clearance.hosts)
+                .release_tags(clearance.tags),
             Answer::Wait(reason) => Decision::advise(reason),
             Answer::Never(reason) => Decision::veto(reason),
         }

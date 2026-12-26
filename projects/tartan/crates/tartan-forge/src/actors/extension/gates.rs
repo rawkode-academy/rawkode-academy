@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::actors::{CallerSpan, trace_actor_rpc};
+use crate::ci::registry::ReleaseTag;
 use crate::ref_gates::{GateRefs, GateReply};
 use crate::run_gates::{GateRun, GateSelect, RunGateReply, RunNeed};
 use std::collections::BTreeMap;
@@ -85,6 +86,7 @@ impl Handler<GateRun> for Extension {
             Ok(match decision.verdict {
                 Verdict::Allow => RunGateReply::Allow {
                     hosts: run_hosts(&decision.annotations)?,
+                    tags: run_tags(&decision.annotations)?,
                 },
                 Verdict::Advise => RunGateReply::Hold(one_line(&decision.message)),
                 Verdict::Veto => RunGateReply::Refuse(one_line(&decision.message)),
@@ -179,6 +181,26 @@ fn run_hosts(annotations: &str) -> Result<BTreeSet<String>> {
     Ok(hosts)
 }
 
+/// The release tags in the `annotations` of a decision that lets a run start:
+/// `{"tags": [{"image": "gitops", "tag": "release"}]}`.
+fn run_tags(annotations: &str) -> Result<BTreeSet<ReleaseTag>> {
+    let annotations: Value = serde_json::from_str(annotations)?;
+    let Some(tags) = annotations.get("tags") else {
+        return Ok(BTreeSet::new());
+    };
+    let tags: BTreeSet<ReleaseTag> = serde_json::from_value(tags.clone())?;
+    if tags.len() > MAX_RUN_TAGS {
+        bail!("a run may move at most {MAX_RUN_TAGS} release tags");
+    }
+    if let Some(bad) = tags.iter().find(|tag| !tag.is_valid()) {
+        bail!("{:?} can't be a release tag of {:?}", bad.tag, bad.image);
+    }
+    Ok(tags)
+}
+
+/// The most release tags one run may move.
+const MAX_RUN_TAGS: usize = 10;
+
 /// The most hosts one run may reach besides those every run may.
 const MAX_RUN_HOSTS: usize = 50;
 
@@ -233,6 +255,21 @@ mod tests {
         assert!(run_needs(&answer(&"x".repeat(5000))).is_err());
         assert!(run_needs("[]").expect("none").is_empty());
         assert!(run_needs(r#"{"runs": {"run_1": {"answer": "maybe"}}}"#).is_err());
+    }
+
+    #[test]
+    fn a_run_moves_the_tags_it_is_given() {
+        let tags = run_tags(r#"{"hosts": [], "tags": [{"image": "gitops", "tag": "release"}]}"#)
+            .expect("a tag");
+        assert_eq!(tags.first().expect("one").image, "gitops");
+        assert!(run_tags("[]").expect("none").is_empty());
+        for bad in [
+            json!({"tags": [{"image": "gitops", "tag": "a".repeat(40)}]}),
+            json!({"tags": [{"image": "ci/att_1/gitops", "tag": "release"}]}),
+            json!({"tags": [{"image": "gitops"}]}),
+        ] {
+            assert!(run_tags(&bad.to_string()).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The settings, and what the forge says about runs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use tartan_ext::serde_json::{self, Value};
@@ -15,6 +15,19 @@ pub struct Environment {
     pub approval: bool,
     #[serde(default)]
     pub hosts: Vec<String>,
+    /// Release tags, by the tag's name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, ReleaseTag>,
+}
+
+/// What a release tag follows: an image of one pipeline.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseTag {
+    pub project: String,
+    pub pipeline: String,
+    /// Relative to the repository's path.
+    pub image: String,
 }
 
 fn main_only() -> Vec<String> {
@@ -39,12 +52,21 @@ impl Environment {
 /// The environments in `config`, or why they can't be read. One that can't be read stops every
 /// run, so a mistake never opens an environment.
 pub fn configured(config: &Value) -> Result<BTreeMap<String, Environment>, String> {
-    match config.get("environments") {
-        None | Some(Value::Null) => Ok(BTreeMap::new()),
+    let environments: BTreeMap<String, Environment> = match config.get("environments") {
+        None | Some(Value::Null) => return Ok(BTreeMap::new()),
         Some(environments) => {
-            serde_json::from_value(environments.clone()).map_err(|error| error.to_string())
+            serde_json::from_value(environments.clone()).map_err(|error| error.to_string())?
+        }
+    };
+    let mut seen = BTreeSet::new();
+    for environment in environments.values() {
+        for (tag, rule) in &environment.tags {
+            if !seen.insert((&rule.image, tag)) {
+                return Err(format!("two rules move the tag {tag} of {}", rule.image));
+            }
         }
     }
+    Ok(environments)
 }
 
 /// `main` for `refs/heads/main`.
@@ -82,10 +104,18 @@ pub struct Verdict {
     pub at_ms: i64,
 }
 
+/// What a run gets from its environment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Clearance {
+    pub hosts: Vec<String>,
+    /// The images whose tags it moves, each with the tag.
+    pub tags: Vec<(String, String)>,
+}
+
 /// What `ci.start` answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
-    Start(Vec<String>),
+    Start(Clearance),
     Wait(String),
     Never(String),
 }
@@ -129,7 +159,18 @@ pub fn decide(
             ahead.sha.chars().take(7).collect::<String>()
         ));
     }
-    Answer::Start(environment.hosts.clone())
+    let moves = |rule: &ReleaseTag| {
+        rule.project == start.run.project && rule.pipeline == start.run.pipeline
+    };
+    Answer::Start(Clearance {
+        hosts: environment.hosts.clone(),
+        tags: environment
+            .tags
+            .iter()
+            .filter(|(_, rule)| moves(rule))
+            .map(|(tag, rule)| (rule.image.clone(), tag.clone()))
+            .collect(),
+    })
 }
 
 /// The parts of `ci.run.updated` this keeps.
@@ -268,7 +309,10 @@ mod tests {
                 &start("production", "refs/heads/main", &[]),
                 None
             ),
-            Answer::Start(vec!["api.example.com".into()])
+            Answer::Start(Clearance {
+                hosts: vec!["api.example.com".into()],
+                tags: vec![],
+            })
         );
     }
 
@@ -286,7 +330,7 @@ mod tests {
         ));
         assert_eq!(
             decide(&environments(), &start, Some(&verdict(true))),
-            Answer::Start(vec![])
+            Answer::Start(Clearance::default())
         );
         assert!(matches!(
             decide(&environments(), &start, Some(&verdict(false))),
@@ -308,6 +352,36 @@ mod tests {
             Answer::Wait("waits for aaaaaaa to finish in production".into())
         );
         assert!(matches!(of(&[("att_1", "api")]), Answer::Start(_)));
+    }
+
+    #[test]
+    fn only_the_named_pipeline_moves_a_release_tag() {
+        let rule =
+            |project: &str| json!({"project": project, "pipeline": "deploy", "image": "gitops"});
+        let tags = |project: &str| {
+            let environments = configured(&json!({"environments": {
+                "production": {"tags": {"release": rule(project)}},
+            }}))
+            .unwrap();
+            match decide(
+                &environments,
+                &start("production", "refs/heads/main", &[]),
+                None,
+            ) {
+                Answer::Start(clearance) => clearance.tags,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(tags("web"), [("gitops".to_owned(), "release".to_owned())]);
+        assert!(tags("api").is_empty());
+        let twice = configured(&json!({"environments": {
+            "production": {"tags": {"release": rule("web")}},
+            "staging": {"tags": {"release": rule("api"), "next": rule("api")}},
+        }}));
+        assert_eq!(
+            twice.unwrap_err(),
+            "two rules move the tag release of gitops"
+        );
     }
 
     #[test]

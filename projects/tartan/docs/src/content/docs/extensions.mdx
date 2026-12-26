@@ -239,7 +239,7 @@ For `ci.start`, the forge asks before it starts a run whose pipeline names an `e
 
 | Verdict | Does |
 | --- | --- |
-| `allow` | The run starts, if every gate allows it. `annotations` may be `{"hosts": ["api.example.com"]}`, up to 50 hosts the run may reach besides those every run may |
+| `allow` | The run starts, if every gate allows it. `annotations` may be `{"hosts": ["api.example.com"]}`, up to 50 hosts the run may reach besides those every run may. They may also have `"tags": [{"image": "deploy/settings", "tag": "release"}]`, up to 10 [release tags](/environments/#release-tags) the run moves once it passed on the default branch |
 | `advise` | The run waits, showing the message, and the forge asks again |
 | `veto` | The run is cancelled with the message |
 

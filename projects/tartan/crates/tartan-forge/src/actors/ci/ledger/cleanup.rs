@@ -2,6 +2,16 @@
 //! registry calls occur inside the transaction that records the work.
 
 use super::*;
+use crate::actors::oci::{MoveReleaseTag, MoveReleaseTagReply};
+use crate::ci::registry::{IMAGES_ANNOTATION, listed_images};
+
+/// What an attempt that passed releases.
+struct Release {
+    tags: BTreeSet<ReleaseTag>,
+    /// Its place among the attempts that passed with a release tag.
+    order: i64,
+    run_id: String,
+}
 
 impl CiLedger {
     pub(super) async fn try_promote_pending(
@@ -11,7 +21,8 @@ impl CiLedger {
         head_sha: &str,
     ) {
         match self.promote_images(ctx, attempt_id, head_sha).await {
-            Ok(()) => {
+            Ok(note) => {
+                self.note_release(ctx, attempt_id, note).await;
                 let _ = ctx
                     .sql()
                     .execute(
@@ -27,6 +38,11 @@ impl CiLedger {
                     error = %error,
                     "could not promote the attempt's images; queued in ci_pending_promotions for retry"
                 );
+                if !matches!(self.release_of(ctx, attempt_id).await, Ok(None)) {
+                    let note = "The release tag has not moved yet: its images could not be stored";
+                    self.note_release(ctx, attempt_id, Some(note.to_owned()))
+                        .await;
+                }
                 let _ = ctx
                     .sql()
                     .execute(
@@ -46,13 +62,14 @@ impl CiLedger {
     /// Promotes each image the attempt pushed under its quarantine name, tagged with the head
     /// commit and annotated with it as its revision, to the same name without the
     /// `ci/<attempt_id>` prefix. Runs only after the attempt passed and its check was updated,
-    /// so a stale or failed attempt never reaches a real tag.
+    /// so a stale or failed attempt never reaches a real tag. Then moves the attempt's release
+    /// tags, and says why one can't move.
     async fn promote_images(
         &self,
         ctx: &Ctx<Self>,
         attempt_id: &str,
         head_sha: &str,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let client = ctx.client()?;
         let repo = repo_handle(&client, &self.repo_id, self.pool(ctx))?;
         let quarantine = crate::ci::registry::quarantine_name(attempt_id);
@@ -62,6 +79,7 @@ impl CiLedger {
                 tag: head_sha.to_owned(),
             })
             .await?;
+        let mut promoted = BTreeMap::new();
         for (name, digest) in tagged {
             let Some(target) = crate::ci::registry::promoted_name(attempt_id, &name) else {
                 continue;
@@ -83,15 +101,114 @@ impl CiLedger {
             }
             repo.send(PromoteOciImage {
                 from: name,
-                to: target,
+                to: target.clone(),
                 tag: head_sha.to_owned(),
-                digest,
-                annotations,
+                digest: digest.clone(),
+                annotations: annotations.clone(),
                 pusher: format!("ci:{attempt_id}"),
             })
             .await?;
+            promoted.insert(target, (digest, annotations));
         }
-        Ok(())
+        let Some(release) = self.release_of(ctx, attempt_id).await? else {
+            return Ok(None);
+        };
+        let mut notes = Vec::new();
+        for tag in release.tags {
+            let label = format!("{}:{}", tag.image, tag.tag);
+            let Some((digest, annotations)) = promoted.get(&tag.image) else {
+                notes.push(format!(
+                    "{label} did not move: the run pushed no such image"
+                ));
+                continue;
+            };
+            let Some(images) = annotations.get(IMAGES_ANNOTATION) else {
+                notes.push(format!(
+                    "{label} did not move: the image has no annotation {IMAGES_ANNOTATION}"
+                ));
+                continue;
+            };
+            let Some(images) = listed_images(images) else {
+                notes.push(format!(
+                    "{label} did not move: {IMAGES_ANNOTATION} must list images as name@sha256:…"
+                ));
+                continue;
+            };
+            let moved = repo
+                .send(MoveReleaseTag {
+                    release: tag,
+                    digest: digest.clone(),
+                    images,
+                    order: release.order,
+                    run_id: release.run_id.clone(),
+                    attempt_id: attempt_id.to_owned(),
+                })
+                .await?;
+            match moved {
+                MoveReleaseTagReply::Moved { .. } => {}
+                MoveReleaseTagReply::Missing(missing) => notes.push(format!(
+                    "{label} did not move: the registry does not hold {}",
+                    missing.join(", ")
+                )),
+                MoveReleaseTagReply::Late => {
+                    notes.push(format!("{label} did not move: a later release has it"));
+                }
+            }
+        }
+        Ok((!notes.is_empty()).then(|| notes.join(". ")))
+    }
+
+    /// The release tags of an attempt that passed, `None` when it has none.
+    async fn release_of(&self, ctx: &Ctx<Self>, attempt_id: &str) -> Result<Option<Release>> {
+        let rows = ctx
+            .sql()
+            .query(
+                "SELECT release_tags, release_order, run_id FROM ci_attempts
+                 WHERE attempt_id = ? AND release_tags IS NOT NULL AND release_order IS NOT NULL",
+                Some(vec![param_text(attempt_id)]),
+            )
+            .await?;
+        rows.rows
+            .first()
+            .map(|row| {
+                Ok(Release {
+                    tags: serde_json::from_str(&text(row, 0)?)?,
+                    order: integer(row, 1)?,
+                    run_id: text(row, 2)?,
+                })
+            })
+            .transpose()
+    }
+
+    /// Shows on the attempt why a release tag didn't move, or no longer does.
+    async fn note_release(&self, ctx: &Ctx<Self>, attempt_id: &str, note: Option<String>) {
+        let source = self.source();
+        let attempt = attempt_id.to_owned();
+        let noted = crate::sql::run_tx(ctx.sql(), "note_release", move |tx| async move {
+            let changed = tx
+                .execute(
+                    "UPDATE ci_attempts SET release_note = ?1, updated_at_ms = ?2
+                     WHERE attempt_id = ?3 AND release_note IS NOT ?1 RETURNING run_id",
+                    Some(vec![
+                        param_optional_text(note.clone()),
+                        param_integer(now_ms()),
+                        param_text(attempt.as_str()),
+                    ]),
+                )
+                .await?;
+            if let Some(row) = changed.rows.first() {
+                Self::append_run_snapshot(&tx, &source, &text(row, 0)?).await?;
+            }
+            Ok(!changed.rows.is_empty())
+        })
+        .await;
+        match noted {
+            Ok(true) => self.outbox.flush_later(ctx, SubscriberSource::Forge),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%attempt_id, %error, "could not say what became of a release tag");
+            }
+        }
     }
 
     pub(super) async fn finish_cleanup(

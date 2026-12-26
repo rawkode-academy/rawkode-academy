@@ -46,7 +46,7 @@ ci: {
 const RULES: &str = r#"package tartan
 
 extensions: "environments.tartan.rawkode.academy": {
-	version: "0.2.0"
+	version: "0.3.0"
 	settings: environments: {
 		production: hosts: ["api.example.com"]
 		guarded: approval: true

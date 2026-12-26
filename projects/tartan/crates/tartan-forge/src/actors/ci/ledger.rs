@@ -35,6 +35,7 @@ use crate::branch_updates::{PROPOSALS, is_approved_proposal};
 use crate::ci::backend::{
     BackendError, CreateInstanceRequest, ExitDiagnostics, InstancePhase, RunnerBackend,
 };
+use crate::ci::registry::ReleaseTag;
 use crate::ci::report::{AttemptOutcome, ExpectedReportContext, MAX_REPORT_BYTES, classify_exit};
 use crate::clients::{ci_control_handle, repo_handle};
 use crate::event_log::{
@@ -1161,9 +1162,18 @@ impl Actor for CiLedger {
             add_column(ctx.sql(), "ci_runs", column, "TEXT").await?;
         }
         add_column(ctx.sql(), "ci_attempts", "asked_until_ms", "INTEGER").await?;
-        for column in ["environment", "extra_hosts", "requested_by"] {
+        // An attempt's release tags, what it is to say about them, and its place among the attempts
+        // that passed with one.
+        for column in [
+            "environment",
+            "extra_hosts",
+            "requested_by",
+            "release_tags",
+            "release_note",
+        ] {
             add_column(ctx.sql(), "ci_attempts", column, "TEXT").await?;
         }
+        add_column(ctx.sql(), "ci_attempts", "release_order", "INTEGER").await?;
         add_column(
             ctx.sql(),
             "ci_attempts",
@@ -1260,6 +1270,8 @@ impl ActiveAttemptRow {
 struct Clearance {
     environment: Option<String>,
     hosts: BTreeSet<String>,
+    /// The tags it moves once it passed.
+    tags: BTreeSet<ReleaseTag>,
 }
 
 /// Whether a queued attempt may start now.
@@ -1392,7 +1404,10 @@ impl CiLedger {
             .execute(
                 "SELECT attempt_id, run_id, repo_id, attempt_number, state,
                         lease_expires_at_ms, instance_id, exit_code, report_object_key,
-                        report_sha256, summary, failure_reason, dispatched_at_ms,
+                        report_sha256,
+                        CASE WHEN release_note IS NULL THEN summary
+                             ELSE COALESCE(summary || '. ', '') || release_note END,
+                        failure_reason, dispatched_at_ms,
                         completed_at_ms, created_at_ms, updated_at_ms, environment, requested_by
                  FROM ci_attempts WHERE run_id = ? ORDER BY attempt_number DESC",
                 Some(vec![param_text(run_id)]),
@@ -3327,9 +3342,14 @@ impl CiLedger {
         };
         let answer = ask_run_gates(&ctx.client()?, &repo, &start).await;
         Ok(match answer {
-            Ok(RunGateReply::Allow { hosts }) => Cleared::Yes(Clearance {
+            Ok(RunGateReply::Allow { hosts, mut tags }) => Cleared::Yes(Clearance {
                 environment: Some(start.environment),
                 hosts,
+                // Whatever else may use the environment, only the default branch is released.
+                tags: {
+                    tags.retain(|_| attempt.ref_name == CONFIG_BRANCH);
+                    tags
+                },
             }),
             Ok(RunGateReply::Hold(reason)) => Cleared::Waits(reason),
             Ok(RunGateReply::Refuse(reason)) => Cleared::Never(reason),
@@ -3681,7 +3701,7 @@ mod persistence {
                         "UPDATE ci_attempts
                              SET state = 'dispatching', lease_expires_at_ms = ?,
                                  dispatched_at_ms = ?, updated_at_ms = ?, environment = ?,
-                                 extra_hosts = ?, summary = NULL
+                                 extra_hosts = ?, release_tags = ?, summary = NULL
                              WHERE attempt_id = ? AND state = 'queued' AND lease_token = ?",
                         Some(vec![
                             param_integer(lease_expires_at_ms),
@@ -3691,6 +3711,10 @@ mod persistence {
                             param_optional_text(
                                 (!clearance.hosts.is_empty())
                                     .then(|| json!(clearance.hosts).to_string()),
+                            ),
+                            param_optional_text(
+                                (!clearance.tags.is_empty())
+                                    .then(|| json!(clearance.tags).to_string()),
                             ),
                             param_text(attempt.attempt_id.as_str()),
                             param_text(attempt.lease_token.as_str()),

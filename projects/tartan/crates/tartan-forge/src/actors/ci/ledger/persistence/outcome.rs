@@ -60,7 +60,7 @@ impl CiLedger {
 
         #[cfg(any(test, feature = "test-utils"))]
         let fault_ctx = ctx.clone();
-        let (attempt_updated, check_was_updated) =
+        let (attempt_updated, check_was_updated, promotes) =
             crate::sql::run_tx(ctx.sql(), "commit_attempt_outcome", move |tx| async move {
                 let now = now_ms();
                     let updated_attempt = tx
@@ -90,7 +90,7 @@ impl CiLedger {
                         )
                         .await?;
                     if updated_attempt.changes != 1 {
-                        return Ok((false, false));
+                        return Ok((false, false, false));
                     }
 
                     // A failed insert must roll back the terminal state and
@@ -190,8 +190,22 @@ impl CiLedger {
                         )
                         .await?;
 
-                    if check_updated.changes == 1 {
-                        if state_str == "passed" && trusted {
+                    // A release isn't lost when a newer commit arrived while it ran, and running
+                    // an earlier one again goes back to it.
+                    let releases = state_str == "passed"
+                        && tx
+                            .execute(
+                                "UPDATE ci_attempts SET release_order =
+                                   (SELECT COALESCE(MAX(release_order), 0) + 1 FROM ci_attempts)
+                                 WHERE attempt_id = ? AND release_tags IS NOT NULL",
+                                Some(vec![param_text(attempt.attempt_id.as_str())]),
+                            )
+                            .await?
+                            .changes
+                            == 1;
+                    let current = check_updated.changes == 1;
+                    let promotes = state_str == "passed" && trusted && (current || releases);
+                    if promotes {
                             // Durability outbox: record pending image promotion in the same
                             // transaction so crashes or transient Repo errors never strand
                             // a passed build's quarantined images.
@@ -206,7 +220,8 @@ impl CiLedger {
                                 ]),
                             )
                             .await?;
-                        }
+                    }
+                    if current {
                         append(
                             &tx,
                             &source,
@@ -227,9 +242,8 @@ impl CiLedger {
                             }),
                         )
                         .await?;
-                        return Ok((true, true));
                     }
-                Ok((true, false))
+                Ok((true, current, promotes))
             })
             .await?;
 
@@ -244,7 +258,7 @@ impl CiLedger {
         }
 
         self.outbox.flush_later(ctx, SubscriberSource::Forge);
-        if check_was_updated && outcome_state == "passed" && trusted {
+        if promotes {
             self.try_promote_pending(ctx, &attempt_id_for_promo, &head_sha_for_promo)
                 .await;
         }

@@ -26,7 +26,7 @@ Then add the rules to the repository's own `tartan.cue`. They cover every projec
 package tartan
 
 extensions: "environments.tartan.rawkode.academy": {
-	version: "0.2.0"
+	version: "0.3.0"
 	settings: environments: {
 		production: hosts: ["api.cloudflare.com"]
 		infrastructure: approval: true
@@ -40,6 +40,7 @@ extensions: "environments.tartan.rawkode.academy": {
 | `branches` | `["main"]` | The branches whose runs may use the environment. An entry is a branch, or the start of some followed by `*`. Tags and commits from other repositories never may |
 | `approval` | `false` | Whether a person has to approve each run first |
 | `hosts` | none | The hosts its runs may reach besides those every run may: full domain names, or `*.` and one |
+| `tags` | none | [Release tags](#release-tags), by name |
 
 Both the rules and the pipeline's `environment` are read from the default branch. A branch can't give itself an environment by changing either.
 
@@ -66,6 +67,34 @@ cuenv deploys only what changed. For a push to the default branch, the forge cho
 So a commit that reverts a deploy which is still running, or which stopped halfway, deploys again.
 
 Scheduled runs, [manual starts](/cuenv-build/#schedules-and-manual-starts) and **Run again** deploy everything.
+
+## Release tags
+
+A cluster that follows this forge's [registry](/images/) needs one tag that always means "the current release". A passed run's images get only their commit as a tag, and commits have no order. A release tag follows the image of one pipeline:
+
+```cue
+settings: environments: production: tags: release: {
+	project:  "tartan"
+	pipeline: "release"
+	image:    "deploy/settings"
+}
+```
+
+When a run of that pipeline passes on the default branch, Tartan stores all its images and then points `<repository>/deploy/settings:release` at the one it made. `image` is the part after the repository's path. Other pipelines in the environment move nothing, and neither does a run that fails, is cancelled or finds nothing to do.
+
+The image has to say which images of the same repository it uses, in its annotation `academy.rawkode.tartan.images`:
+
+```text
+deploy/forge@sha256:…,deploy/runner@sha256:…
+```
+
+The tag moves only once the repository holds each of them. An image that an earlier release published counts. When the tag can't move, the run's summary says why. Images in other registries don't belong in the list.
+
+- **Only CI tags that image.** Once a run has moved a release tag, a push to any tag of that image is refused, from an owner too. This stays so when you remove the rule. A passed run of any pipeline still tags the image with its commit.
+- **A newer push doesn't stop a release.** Its run waits until the release has ended.
+- **A late retry never goes back.** If storing one release fails and a later one passes, the tag stays with the later one.
+
+To go back, [run the earlier release again](#roll-back). The tag moves to what that run makes. If a rebuild wouldn't give the same images, let the release copy what it published under its commit into its [quarantine](/ci/#images-from-ci) instead of building it.
 
 ## The Environments tab
 

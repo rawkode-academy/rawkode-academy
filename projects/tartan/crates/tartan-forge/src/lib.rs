@@ -83,8 +83,9 @@ pub use crate::actors::issue_keys::IssueOwners;
 #[cfg(feature = "legacy-org-seed")]
 pub use crate::actors::legacy::LegacySeed;
 pub use crate::actors::oci::{
-    ListOciTagged, ListOciTags, OCI_TAGS_MAX, OciBlobQuery, PromoteOciImage, PromoteOciImageReply,
-    PutOciManifest, PutOciManifestReply, RecordOciBlob, ResolveOciManifest,
+    ListOciTagged, ListOciTags, MoveReleaseTag, MoveReleaseTagReply, OCI_TAGS_MAX, OciBlobQuery,
+    PromoteOciImage, PromoteOciImageReply, PutOciManifest, PutOciManifestReply, RecordOciBlob,
+    ResolveOciManifest,
 };
 pub use crate::actors::projects::{ListProjects, ProjectInfo, ProjectQuery};
 pub use crate::actors::repo::{

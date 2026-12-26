@@ -9,7 +9,7 @@ use crate::model::{self, Attempt, Environment, short_ref};
 use crate::store::{self, Listed};
 
 const EXAMPLE: &str = r#"extensions: "environments.tartan.rawkode.academy": {
-	version: "0.2.0"
+	version: "0.3.0"
 	settings: environments: production: hosts: ["api.cloudflare.com"]
 }"#;
 
@@ -71,6 +71,16 @@ fn rules(environment: &Environment) -> Vec<Value> {
         facts.push((
             "Also reaches".to_owned(),
             ui::mono(environment.hosts.join(", ")),
+        ));
+    }
+    for (tag, rule) in &environment.tags {
+        facts.push((
+            "Release tag".to_owned(),
+            ui::row(vec![
+                ui::mono(format!("{}:{tag}", rule.image)),
+                ui::text_toned("follows", Tone::Muted),
+                ui::text(format!("{} / {}", rule.project, rule.pipeline)),
+            ]),
         ));
     }
     vec![ui::kv(facts)]

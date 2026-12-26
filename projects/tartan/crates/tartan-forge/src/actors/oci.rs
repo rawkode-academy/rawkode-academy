@@ -21,16 +21,18 @@ use sha2::{Digest, Sha256};
 
 use crate::actors::repo::Repo;
 use crate::actors::{CallerSpan, trace_actor_rpc};
+use crate::ci::registry::ReleaseTag;
 use crate::event_log::append;
 use crate::outbox::SubscriberSource;
 use crate::services::services;
-use crate::sql::{now_ms, param_integer, param_optional_text, param_text, text};
+use crate::sql::{integer, now_ms, param_integer, param_optional_text, param_text, text};
 
 /// The most manifests a single promoted image index may transitively reference.
 const MAX_PROMOTED_MANIFESTS: usize = 256;
 
 /// `oci_blobs` holds the blobs pushed or mounted under an image, `oci_manifests` its manifests
-/// and `oci_tags` what each of its tags points at.
+/// and `oci_tags` what each of its tags points at. `oci_release_tags` holds the tags that CI
+/// moved, with the attempt that did. Only CI tags an image that has one.
 pub(crate) const OCI_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS oci_blobs (
         name TEXT NOT NULL,
@@ -55,6 +57,13 @@ pub(crate) const OCI_SCHEMA: &str = "
         digest TEXT NOT NULL,
         pushed_by TEXT NOT NULL,
         updated_at INTEGER NOT NULL,
+        PRIMARY KEY (name, tag)
+    );
+    CREATE TABLE IF NOT EXISTS oci_release_tags (
+        name TEXT NOT NULL,
+        tag TEXT NOT NULL,
+        release_order INTEGER NOT NULL,
+        attempt_id TEXT NOT NULL,
         PRIMARY KEY (name, tag)
     );
 ";
@@ -196,6 +205,45 @@ impl Action for PromoteOciImage {
     const NAME: &'static str = "promoteOciImage";
 }
 
+/// Points a release tag at an image that the attempt promoted, once the repository holds every
+/// image that one uses.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MoveReleaseTag {
+    /// The image and its tag.
+    pub release: ReleaseTag,
+    /// The manifest digest to point it at.
+    pub digest: String,
+    /// The images it uses, as name relative to the repository's path and digest.
+    pub images: Vec<(String, String)>,
+    /// The attempt's place among those that passed with a release tag. A tag never moves for one
+    /// before the last that moved it.
+    pub order: i64,
+    /// The run.
+    pub run_id: String,
+    /// The attempt.
+    pub attempt_id: String,
+}
+
+impl Action for MoveReleaseTag {
+    type Output = MoveReleaseTagReply;
+
+    const NAME: &'static str = "moveReleaseTag";
+}
+
+/// What [`MoveReleaseTag`] did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MoveReleaseTagReply {
+    /// The tag points at the digest; `previous` is what it pointed at before.
+    Moved {
+        /// The tag's previous digest.
+        previous: Option<String>,
+    },
+    /// The repository doesn't hold these images, so nothing changed.
+    Missing(Vec<String>),
+    /// An attempt that passed later moved the tag already, so nothing changed.
+    Late,
+}
+
 /// What [`PromoteOciImage`] did.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PromoteOciImageReply {
@@ -218,6 +266,8 @@ pub enum PutOciManifestReply {
     },
     /// The image does not hold these blobs or manifests, so nothing was recorded.
     Missing(Vec<String>),
+    /// The image has a release tag, so only CI may tag it, and nothing was recorded.
+    Protected,
 }
 
 /// The image's full name: the repository's path, and the sub-name after it.
@@ -326,6 +376,17 @@ impl Handler<PutOciManifest> for Repo {
             let source = self.source();
             let (reply, appended) =
                 crate::sql::run_tx(ctx.sql(), "put_oci_manifest", move |tx| async move {
+                    if action.tag.is_some() {
+                        let released = tx
+                            .execute(
+                                "SELECT 1 FROM oci_release_tags WHERE name = ? LIMIT 1",
+                                Some(vec![param_text(action.name.as_str())]),
+                            )
+                            .await?;
+                        if !released.rows.is_empty() {
+                            return Ok((PutOciManifestReply::Protected, false));
+                        }
+                    }
                     let mut missing = Vec::new();
                     for (digest, table) in action
                         .blobs
@@ -725,6 +786,112 @@ impl Handler<PromoteOciImage> for Repo {
             };
             tartan_telemetry::metrics().record_oci_request("promote", outcome);
             result
+        })
+        .await
+    }
+}
+
+impl Handler<MoveReleaseTag> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: MoveReleaseTag,
+    ) -> Result<MoveReleaseTagReply> {
+        let caller = CallerSpan::of(&ctx);
+        trace_actor_rpc(caller, "repo", MoveReleaseTag::NAME, async move {
+            let path = self.node(&ctx).await?.path.to_string();
+            let source = self.source();
+            let (reply, appended) =
+                crate::sql::run_tx(ctx.sql(), "move_release_tag", move |tx| async move {
+                    let ReleaseTag { image: name, tag } = &action.release;
+                    let tagged = || vec![param_text(name.as_str()), param_text(tag.as_str())];
+                    let last = tx
+                        .execute(
+                            "SELECT release_order FROM oci_release_tags WHERE name = ? AND tag = ?",
+                            Some(tagged()),
+                        )
+                        .await?;
+                    let last = last.rows.first().map(|row| integer(row, 0)).transpose()?;
+                    if last.is_some_and(|last| last > action.order) {
+                        return Ok((MoveReleaseTagReply::Late, false));
+                    }
+                    let mut missing = Vec::new();
+                    let itself = (name.clone(), action.digest.clone());
+                    for (image, digest) in action.images.iter().chain([&itself]) {
+                        let held = tx
+                            .execute(
+                                "SELECT 1 FROM oci_manifests WHERE name = ? AND digest = ?",
+                                Some(vec![
+                                    param_text(image.as_str()),
+                                    param_text(digest.as_str()),
+                                ]),
+                            )
+                            .await?;
+                        if held.rows.is_empty() {
+                            missing.push(format!("{}@{digest}", full_name(&path, image)));
+                        }
+                    }
+                    if !missing.is_empty() {
+                        return Ok((MoveReleaseTagReply::Missing(missing), false));
+                    }
+                    tx.execute(
+                        "INSERT INTO oci_release_tags (name, tag, release_order, attempt_id)
+                         VALUES (?, ?, ?, ?)
+                         ON CONFLICT (name, tag) DO UPDATE SET
+                           release_order = excluded.release_order,
+                           attempt_id = excluded.attempt_id",
+                        Some(vec![
+                            param_text(name.as_str()),
+                            param_text(tag.as_str()),
+                            param_integer(action.order),
+                            param_text(action.attempt_id.as_str()),
+                        ]),
+                    )
+                    .await?;
+                    let before = tx
+                        .execute(
+                            "SELECT digest FROM oci_tags WHERE name = ? AND tag = ?",
+                            Some(tagged()),
+                        )
+                        .await?;
+                    let previous = before.rows.first().map(|row| text(row, 0)).transpose()?;
+                    if previous.as_deref() == Some(action.digest.as_str()) {
+                        return Ok((MoveReleaseTagReply::Moved { previous }, false));
+                    }
+                    let pusher = format!("ci:{}", action.attempt_id);
+                    tx.execute(
+                        "INSERT INTO oci_tags (name, tag, digest, pushed_by, updated_at)
+                         VALUES (?, ?, ?, ?, ?)
+                         ON CONFLICT (name, tag) DO UPDATE SET digest = excluded.digest,
+                           pushed_by = excluded.pushed_by,
+                           updated_at = excluded.updated_at",
+                        Some(vec![
+                            param_text(name.as_str()),
+                            param_text(tag.as_str()),
+                            param_text(action.digest.as_str()),
+                            param_text(pusher.as_str()),
+                            param_integer(now_ms()),
+                        ]),
+                    )
+                    .await?;
+                    let data = json!({
+                        "image": full_name(&path, name),
+                        "name": name,
+                        "tag": tag,
+                        "digest": action.digest,
+                        "previous": previous,
+                        "pusher": pusher,
+                        "run_id": action.run_id,
+                        "attempt_id": action.attempt_id,
+                    });
+                    append(&tx, &source, "registry.tag.updated", data).await?;
+                    Ok((MoveReleaseTagReply::Moved { previous }, true))
+                })
+                .await?;
+            if appended {
+                self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+            }
+            Ok(reply)
         })
         .await
     }

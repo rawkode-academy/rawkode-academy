@@ -22,6 +22,7 @@ pub struct Decision {
 	annotations: Vec<Annotation>,
 	full_scan: bool,
 	hosts: Option<Vec<String>>,
+	tags: Vec<serde_json::Value>,
 	runs: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
@@ -63,6 +64,7 @@ impl Decision {
 			annotations: Vec::new(),
 			full_scan: false,
 			hosts: None,
+			tags: Vec::new(),
 			runs: None,
 		}
 	}
@@ -87,6 +89,16 @@ impl Decision {
 	/// names or `*.` and one. Such a decision carries no line annotations.
 	pub fn hosts(mut self, hosts: impl IntoIterator<Item = String>) -> Self {
 		self.hosts = Some(hosts.into_iter().collect());
+		self
+	}
+	/// For `ci.start`, with [`Decision::hosts`]: the tags, each as an image relative to the
+	/// repository's path and a tag, that the run moves to its images once it passed on the default
+	/// branch.
+	pub fn release_tags(mut self, tags: impl IntoIterator<Item = (String, String)>) -> Self {
+		let tags = tags.into_iter();
+		self.tags = tags
+			.map(|(image, tag)| json!({ "image": image, "tag": tag }))
+			.collect();
 		self
 	}
 	/// For `ci.select`: what it says about each run, by the run's id. A run it leaves out has no
@@ -129,7 +141,8 @@ impl Decision {
 			verdict: self.verdict,
 			message: cut(&self.message, MESSAGE_MAX_CHARS),
 			annotations: match (self.hosts, self.runs) {
-				(Some(hosts), _) => json!({ "hosts": hosts }),
+				(Some(hosts), _) if self.tags.is_empty() => json!({ "hosts": hosts }),
+				(Some(hosts), _) => json!({ "hosts": hosts, "tags": self.tags }),
 				(None, Some(runs)) => json!({ "runs": runs }),
 				(None, None) => serde_json::Value::Array(annotations),
 			}
@@ -160,6 +173,19 @@ mod tests {
 	fn a_run_takes_its_hosts_along() {
 		let built = Decision::allow("").hosts(["api.example.com".to_owned()]).build();
 		assert_eq!(built.annotations, r#"{"hosts":["api.example.com"]}"#);
+	}
+
+	#[test]
+	fn a_release_takes_its_tags_along() {
+		let built = Decision::allow("")
+			.hosts([])
+			.release_tags([("gitops".to_owned(), "release".to_owned())])
+			.build();
+		let parsed: serde_json::Value = serde_json::from_str(&built.annotations).unwrap();
+		assert_eq!(
+			parsed,
+			json!({ "hosts": [], "tags": [{ "image": "gitops", "tag": "release" }] })
+		);
 	}
 
 	#[test]

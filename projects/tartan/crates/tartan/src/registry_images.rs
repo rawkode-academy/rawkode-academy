@@ -644,6 +644,12 @@ async fn put_manifest(
             pusher: pusher.to_owned(),
         })
         .await?;
+    if reply == PutOciManifestReply::Protected {
+        return Err(RegistryError::denied(format!(
+            "{} has a release tag, so only CI may tag it",
+            image.full
+        )));
+    }
     if let PutOciManifestReply::Missing(missing) = reply {
         return Err(RegistryError::new(
             StatusCode::BAD_REQUEST,

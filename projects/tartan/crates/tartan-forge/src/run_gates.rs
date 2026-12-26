@@ -17,6 +17,7 @@ use serde_json::Value;
 use tartan_extensions::GatePoint;
 
 use crate::PlanRef;
+use crate::ci::registry::ReleaseTag;
 use crate::clients::extension_handle;
 use crate::ref_gates::{GatedRepo, gates_at};
 
@@ -70,6 +71,9 @@ pub enum RunGateReply {
     Allow {
         /// What it may reach besides what every run may.
         hosts: BTreeSet<String>,
+        /// The tags that follow its images, which it moves once it passed.
+        #[serde(default)]
+        tags: BTreeSet<ReleaseTag>,
     },
     /// It has to wait, for the reason given. The forge asks again.
     Hold(String),
@@ -97,6 +101,7 @@ pub async fn ask_run_gates(
         )));
     }
     let mut allowed = BTreeSet::new();
+    let mut moved = BTreeSet::new();
     let mut held = None;
     for gate in gates {
         let answer = extension_handle(client, &gate.installation_id, repo.pool.clone())?
@@ -106,7 +111,10 @@ pub async fn ask_run_gates(
             })
             .await;
         match answer {
-            Ok(RunGateReply::Allow { hosts }) => allowed.extend(hosts),
+            Ok(RunGateReply::Allow { hosts, tags }) => {
+                allowed.extend(hosts);
+                moved.extend(tags);
+            }
             Ok(RunGateReply::Hold(message)) => held = Some(message),
             Ok(refused @ RunGateReply::Refuse(_)) => return Ok(refused),
             Err(error) => {
@@ -115,7 +123,13 @@ pub async fn ask_run_gates(
             }
         }
     }
-    Ok(held.map_or(RunGateReply::Allow { hosts: allowed }, RunGateReply::Hold))
+    Ok(held.map_or(
+        RunGateReply::Allow {
+            hosts: allowed,
+            tags: moved,
+        },
+        RunGateReply::Hold,
+    ))
 }
 
 /// A push's runs that have not joined the queue yet.

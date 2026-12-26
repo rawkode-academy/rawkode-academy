@@ -7,6 +7,7 @@
 //! the head commit, to the same name without the `ci/<attempt_id>` prefix. Nothing the workload
 //! does reaches a real tag by itself.
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Prefix of every registry grant, so the gateway can tell one from other credentials.
@@ -14,6 +15,72 @@ pub const GRANT_PREFIX: &str = "tartan_ci_";
 
 /// The annotation an image must carry, set to the head commit, to be promoted.
 pub const REVISION_ANNOTATION: &str = "org.opencontainers.image.revision";
+
+/// The annotation an image needs before a release tag may point at it: the images of the same
+/// repository it uses, as `name@sha256:…` separated by commas.
+pub const IMAGES_ANNOTATION: &str = "academy.rawkode.tartan.images";
+
+/// A tag that follows an image of one pipeline, such as `release`. The environment of an attempt
+/// decides whether it has any, and the attempt moves them once it passed.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseTag {
+    /// The image, relative to the repository's path.
+    pub image: String,
+    /// The tag.
+    pub tag: String,
+}
+
+impl ReleaseTag {
+    /// Whether it is a tag the registry takes that is no commit's hash, on an image outside the
+    /// quarantine.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let mut chars = self.tag.bytes();
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        chars.next().is_some_and(word)
+            && self.tag.len() <= 128
+            && chars.all(|b| word(b) || b == b'.' || b == b'-')
+            && !is_commit(&self.tag)
+            && is_image_name(&self.image)
+    }
+}
+
+/// Whether `tag` is a commit's full hash, which passed attempts tag their images with.
+fn is_commit(tag: &str) -> bool {
+    matches!(tag.len(), 40 | 64) && tag.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `name` can be an image outside the quarantine: `""`, the repository's own, or segments
+/// in lower case.
+fn is_image_name(name: &str) -> bool {
+    name.is_empty()
+        || (name.len() <= 200
+            && !is_quarantine(name)
+            && name.split('/').all(|segment| {
+                let word = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+                segment.bytes().next().is_some_and(word)
+                    && segment.bytes().last().is_some_and(word)
+                    && segment
+                        .bytes()
+                        .all(|b| word(b) || matches!(b, b'.' | b'_' | b'-'))
+            }))
+}
+
+/// The images an [`IMAGES_ANNOTATION`] lists, as name and digest, or `None` when it can't be read.
+#[must_use]
+pub fn listed_images(annotation: &str) -> Option<Vec<(String, String)>> {
+    annotation
+        .split(',')
+        .map(|entry| {
+            let (name, digest) = entry.trim().split_once('@')?;
+            let hex = digest.strip_prefix("sha256:")?;
+            let hash =
+                hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            (hash && is_image_name(name)).then(|| (name.to_owned(), digest.to_owned()))
+        })
+        .collect()
+}
 
 /// The image name, relative to the repository's path, an attempt pushes under.
 #[must_use]
@@ -218,6 +285,47 @@ mod tests {
             quarantine_prefix("https://h/acme/../api.git", ATTEMPT),
             None
         );
+    }
+
+    #[test]
+    fn a_release_tag_is_no_commit_and_no_quarantined_image() {
+        let valid = |image: &str, tag: &str| {
+            ReleaseTag {
+                image: image.to_owned(),
+                tag: tag.to_owned(),
+            }
+            .is_valid()
+        };
+        assert!(valid("tartan-release/gitops", "release"));
+        assert!(valid("", "stable_1.0-rc"));
+        for tag in ["", ".x", "a b", "a/b", &"a".repeat(40), &"0".repeat(64)] {
+            assert!(!valid("gitops", tag), "{tag:?}");
+        }
+        for image in ["ci", "ci/att_1/x", "/x", "x/", "a//b", "X", "../x", "a@b"] {
+            assert!(!valid(image, "release"), "{image:?}");
+        }
+    }
+
+    #[test]
+    fn an_annotation_lists_images_by_digest() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        assert_eq!(
+            listed_images(&format!("forge@{digest}, tartan/ci-pilot@{digest}")),
+            Some(vec![
+                ("forge".to_owned(), digest.clone()),
+                ("tartan/ci-pilot".to_owned(), digest.clone()),
+            ])
+        );
+        for bad in [
+            String::new(),
+            "forge".to_owned(),
+            "forge:latest".to_owned(),
+            "forge@sha256:abc".to_owned(),
+            format!("forge@{digest},"),
+            format!("ci/att_1/forge@{digest}"),
+        ] {
+            assert_eq!(listed_images(&bad), None, "{bad:?}");
+        }
     }
 
     #[test]

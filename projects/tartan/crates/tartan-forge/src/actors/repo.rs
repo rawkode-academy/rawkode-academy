@@ -20,8 +20,8 @@ use crate::actors::installations::{
 };
 use crate::actors::issue_keys::IssueOwners;
 use crate::actors::oci::{
-    ListOciTagged, ListOciTags, OCI_SCHEMA, OciBlobQuery, PromoteOciImage, PutOciManifest,
-    RecordOciBlob, ResolveOciManifest,
+    ListOciTagged, ListOciTags, MoveReleaseTag, OCI_SCHEMA, OciBlobQuery, PromoteOciImage,
+    PutOciManifest, RecordOciBlob, ResolveOciManifest,
 };
 use crate::actors::projects::{self, ListProjects, PROJECTS_SCHEMA, ProjectInfo, ProjectQuery};
 use crate::actors::repo_access::{self, MirroredBranches};
@@ -311,6 +311,7 @@ crate::actors::action_set!(
         PutOciManifest,
         ListOciTagged,
         PromoteOciImage,
+        MoveReleaseTag,
         InstallationQuery,
         IssueOwners,
         ListInstallations,
