@@ -33,7 +33,7 @@ configMapGenerator:
       - TARTAN_S3_ENDPOINT=https://0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com
       - TARTAN_S3_BUCKET=rawkode-academy-tartan
       - TARTAN_S3_REGION=auto
-      - WALGIT__CACHE__MAX_BYTES=5GiB
+      - WALGIT__CACHE__MAX_BYTES=8GiB
       # The push mirrors' keys already in the bucket are unsealed, and a sealing key would refuse
       # them.
       - TARTAN_ALLOW_UNSEALED_SECRETS=1

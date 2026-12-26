@@ -311,7 +311,7 @@ If the browser cancels before a response, no timing header is available for that
 
 ## Failed Git maintenance
 
-Walgit combines packs in the background. A failing compact can leave reads and pushes working while the number of packs grows. The Tartan collector already scrapes the gateway at `/git-host/metrics` on port 9464. It forwards metrics to telemetry. It does not evaluate alert rules.
+Walgit combines packs in the background. A failing compact can leave reads and pushes working while the number of packs grows. It needs three times the size of a repository's packs in the Git cache, whose limit is `WALGIT__CACHE__MAX_BYTES` (8 GiB in the image). Over that, it refuses to compact the repository and says so in its log. The Tartan collector already scrapes the gateway at `/git-host/metrics` on port 9464. It forwards metrics to telemetry. It does not evaluate alert rules.
 
 On a Prometheus server that can reach the gateway, scrape that endpoint with job name `walgit`, a 30 second interval and a distinct instance per pod. Add `projects/tartan/ops/alerts/walgit.rules.yml` to `rule_files`, reload and route `TartanGitMaintenanceFailed` to the forge operator. It warns on the first observed nonzero failure counter or a new failure in ten minutes. A newly discovered instance with a historical failure can also warn once. Group by instance and maintenance kind. To check the rule locally, run the following from `projects/tartan`.
 

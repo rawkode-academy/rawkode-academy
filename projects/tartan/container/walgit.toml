@@ -42,7 +42,8 @@ checkpoint_interval = "0s"
 
 [cache]
 dir = "/var/lib/tartan/walgit-cache"
-max_bytes = "5GiB"
+# Repacking needs three times the size of a repository's packs. Above that, walgit refuses to repack it.
+max_bytes = "8GiB"
 
 [events]
 webhook_url = "http://127.0.0.1:8080/-/hooks/git-host"
