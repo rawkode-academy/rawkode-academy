@@ -48,3 +48,9 @@ max_bytes = "5GiB"
 webhook_url = "http://127.0.0.1:8080/-/hooks/git-host"
 # Without bucket notifications to POST /_events/notify, the sweep is what publishes ref events.
 sweep_interval = "2s"
+
+[packs]
+# Compaction searches for deltas with up to 2 GiB by default, in the container it shares with the
+# forge and with every clone. 256 MiB halves the job's peak on the Academy's monorepo (1.2 GB to
+# 0.65 GB) for the same pack size.
+segment_delta_window_memory = "256MiB"
