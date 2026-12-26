@@ -8,6 +8,9 @@ and End. The public `/api/studio/show-lineup` endpoint returns only upcoming
 production sessions and a confirmed live session with its playback URL.
 Content-backed sessions continue to appear on their Academy watch pages.
 
+What Studio promises, including known gaps, is specified in [`openspec/specs`](openspec/specs). A change to its
+behaviour starts as a change in `openspec/changes`.
+
 This is an operator runbook for the current MVP. “Implemented” below means present in this checkout; it does not mean a production dependency has passed its go-live gate.
 
 ## Shipped MVP checklist
@@ -98,7 +101,7 @@ recording this `0004` has an incompatible history: stop and reconcile that
 database deliberately rather than editing its migration ledger or applying the
 new files blindly.
 
-Canonical VOD rollout is ordered across two independently deployed Workers. First follow the recording-ingest runbook's quiesced legacy audit, migrations through `0002_event_processing_lease.sql`, verified claim seeding, deployment, and controlled marker rehearsal. Only then apply/deploy Studio and permit a content-backed prod recording. The Studio, ingest, Academy website, and Arcade default CI pipelines are temporarily validation-only: they do not apply remote migrations or deploy to production. The website and Arcade pull-request pipelines also do not publish previews. The release plan must deliberately restore or replace these gates as part of the ordered rollout; restore automatic deployment only after a failure-closed cross-service rollout coordinator is in place. Do not start a persistent recording while the older ingest consumer is active.
+Canonical VOD rollout is ordered across two independently deployed Workers. First follow the recording-ingest runbook's quiesced legacy audit, migrations through `0002_event_processing_lease.sql`, verified claim seeding, deployment, and controlled marker rehearsal. Only then apply/deploy Studio and permit a content-backed prod recording. Studio's default CI pipeline applies remote migrations and deploys to production on every push to main that touches its paths; its pull-request pipeline only validates and does a dry run. The ingest and Academy website pipelines also deploy from main, while Arcade stays validation-only. CI does not enforce the order described here, so hold a merge that depends on it until the other Worker is ready. Do not start a persistent recording while the older ingest consumer is active.
 
 Migration `0010` adds durable cancellation records for publisher attempts.
 An older Studio Worker does not consult those records, so applying the migration
