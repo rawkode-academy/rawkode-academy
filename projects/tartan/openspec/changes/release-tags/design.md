@@ -35,6 +35,8 @@ A run that carries a tag promotes whether or not it is the newest. That is safe 
 
 It needn't build anything. The release job first asks whether the registry already has settings for its commit. If so, it copies them into its quarantine, unchanged, and ends. This is part of the release job, not of Tartan.
 
+So the job trusts settings that carry its commit. That is why nobody but a run may push any tag of that image, not only the release tag. A practice release must publish its settings under another name, or a real release would hand on what was only rehearsed.
+
 It needs `builds.run`, as every rollback in an environment does. The next push to main that changes Tartan releases main again, so the bad change should be reverted too.
 
 ### D7 Why the job can't do it itself

@@ -9,7 +9,7 @@
 - [ ] 2.2 Promote an attempt that carries a tag also when a newer commit has arrived
 - [ ] 2.3 Move the tag after the images: check the annotation and the images it lists, one write, one event, the reason on the run when it can't
 - [ ] 2.4 Drop an earlier move when a later attempt passes
-- [ ] 2.5 The registry refuses other pushes to a release tag
+- [ ] 2.5 The registry refuses other pushes to an image that has a release tag
 
 ## 3. Tests
 
@@ -18,7 +18,7 @@
 ## 4. Release job (tartan/monorepo, separate)
 
 - [ ] 4.1 Annotate the settings with the images they use
-- [ ] 4.2 Reuse the settings that a commit already has
+- [ ] 4.2 Reuse the settings that a commit already has, and keep a practice release's settings under another name
 
 ## 5. Docs and checks
 

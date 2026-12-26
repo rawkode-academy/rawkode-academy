@@ -16,7 +16,7 @@ The Environments extension SHALL accept, for each environment, `tags`: a tag's n
 
 ### Requirement: Only a passed run on the default branch moves a release tag
 
-The forge SHALL move a release tag only for an attempt that the environment let start with that tag, that ran a commit of this repository's default branch, and that passed. The tag that an attempt carries SHALL be fixed when it starts. Every other push to a release tag SHALL be refused once a run has moved it, also from an owner.
+The forge SHALL move a release tag only for an attempt that the environment let start with that tag, that ran a commit of this repository's default branch, and that passed. The tag that an attempt carries SHALL be fixed when it starts. Once a run has moved a release tag, every push to a tag of that image that doesn't come from a passed run SHALL be refused, also from an owner.
 
 #### Scenario: A release passes
 
@@ -32,6 +32,11 @@ The forge SHALL move a release tag only for an attempt that the environment let 
 
 - **WHEN** a person with write access pushes an image to a release tag that a run has moved
 - **THEN** the registry answers 403 `DENIED`, and the tag stays where it was
+
+#### Scenario: Somebody pushes settings for a commit
+
+- **WHEN** an owner pushes an image to another tag of that image, such as a commit's hash
+- **THEN** the registry answers 403 `DENIED`, so a later release of that commit can't pick it up
 
 #### Scenario: The environment also allows other branches
 
