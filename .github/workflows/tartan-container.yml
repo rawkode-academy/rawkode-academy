@@ -338,10 +338,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          nix develop --command bash -euo pipefail -c '
-            rustup target add wasm32-unknown-unknown
-            scripts/publish-modules.sh "$MODULES"
-          '
+          nix develop --command rustup target add wasm32-unknown-unknown
+          nix develop --command scripts/publish-modules.sh "$MODULES"
+      # Verify the evaluated deployment, including pins from earlier commits.
+      # Use the same anonymous access as a new forge before GitOps can advance.
+      - name: Verify first-party module pins
+        run: nix develop --command scripts/check-module-pins.sh gitops/forge.cue
 
   gitops:
     name: publish gitops

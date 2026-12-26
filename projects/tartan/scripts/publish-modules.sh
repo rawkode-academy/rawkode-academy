@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Publishes the first-party CUE modules a forge's deployment lists (`modules`, see Deploying):
-# tartan.rawkode.academy/types, then Issues, Kanban, OpenSpec, Decisions (adr), Reviews, Delivery and Cuenv Build with their packages inside, built by
-# scripts/build-extension.sh. Each goes to <registry>/<module path>, tagged with its version
+# Publishes the current types and first-party guest modules built by
+# scripts/build-extension.sh. A deployment can list older versions too, so run
+# check-module-pins.sh before rollout. Each goes to <registry>/<module path>, tagged with its version
 # (types: TYPES_VERSION; an extension: its tartan.json's), and a version the registry already
 # holds is left as it is, so a module version, once published, never changes.
 #
@@ -9,7 +9,7 @@
 #
 # A forge copies them from there with `sources: "tartan.rawkode.academy": "<registry>"`.
 # Credentials come from the Docker configuration, as `docker login` writes it; the check for an
-# existing version uses GITHUB_TOKEN when set. Needs what scripts/build-extension.sh needs, curl
+# existing version uses GITHUB_TOKEN for GHCR. Needs what scripts/build-extension.sh needs, curl
 # and cue (CUE_BIN).
 set -euo pipefail
 
@@ -19,38 +19,31 @@ cue="${CUE_BIN:-cue}"
 types_version="${TYPES_VERSION:-v0.2.1}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-scheme=https
 cue_registry="$registry"
 # A registry on this machine, such as one for testing, is plain HTTP.
 case "$registry" in
-localhost:* | 127.0.0.1:*) scheme=http cue_registry="$registry+insecure" ;;
+localhost:* | 127.0.0.1:*) cue_registry="$registry+insecure" ;;
 esac
 export CUE_REGISTRY="tartan.rawkode.academy=$cue_registry"
 
-# Whether the registry has version $2 of module path $1.
-published() {
-	local host="${registry%%/*}" repository="${registry#*/}/$1" auth=()
-	if [[ -n "${GITHUB_TOKEN:-}" && "$scheme" == https ]]; then
-		local token
-		token="$(curl -fsS -u "token:$GITHUB_TOKEN" \
-			"$scheme://$host/token?scope=repository:$repository:pull" | jq -r .token)"
-		auth=(-H "authorization: Bearer $token")
-	fi
-	local status
-	status="$(curl -sS -o /dev/null -w '%{http_code}' "${auth[@]}" \
-		-H 'accept: application/vnd.oci.image.manifest.v1+json' \
-		"$scheme://$host/v2/$repository/manifests/$2")"
-	[[ "$status" == 200 ]]
-}
+# shellcheck source=scripts/module-registry.sh
+source "$root/scripts/module-registry.sh"
 
 publish() {
-	local dir="$1" version="$2" path
+	local dir="$1" version="$2" path state
 	path="$(sed -n 's/^module: *"\([^"@]*\).*/\1/p' "$dir/cue.mod/module.cue")"
-	if published "$path" "$version"; then
+	state="$(module_state "$registry" "$path" "$version")" || {
+		echo "Refusing to publish $path@$version without a registry check" >&2
+		return 1
+	}
+	if [[ "$state" == present ]]; then
 		echo "$path@$version is already published"
-	else
+	elif [[ "$state" == missing ]]; then
 		(cd "$dir" && "$cue" mod publish "$version")
 		echo "$path@$version published to $registry"
+	else
+		echo "Unexpected registry result for $path@$version" >&2
+		return 1
 	fi
 }
 

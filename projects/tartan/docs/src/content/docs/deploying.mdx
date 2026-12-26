@@ -199,6 +199,68 @@ The registry serves only the module versions `modules` lists: a version it holds
 
 The forge's process must start with `CUE_REGISTRY` set to its own registry, such as `127.0.0.1:8080+insecure` or its public host. The CUE evaluator reads it once, at startup, and resolves every repository's imports through it, so a configuration that `cue export` accepts against the forge's registry is the configuration the forge applies. The forge refuses to start without it.
 
+## Checking a release
+
+Run this from `projects/tartan` with CUE, curl and jq. Use the deployment
+that will actually ship. The check reads its first-party OCI manifests with
+the same anonymous access as a fresh forge. The Tartan release job runs it
+after publishing the current packages and before publishing GitOps.
+
+```sh
+scripts/check-module-pins.sh gitops/forge.cue
+```
+
+An **unreadable** result means the registry did not give a usable answer.
+Check access, connectivity and the manifest format. The publisher stops on
+an ambiguous response. A **missing** result means the registry reported an
+unknown repository or manifest. Check that the source is correct and that
+the release has finished. A version that exists only in an older checkout
+will stay missing if every build publishes only the newest version.
+
+Keep published versions listed. Removing one disables it even on a forge with a
+retained copy. Restore a previously published version from its original
+registry artifact with its digest intact. If the artifact is lost, publish
+under a new version and migrate the affected pins. A rebuild can have a
+different digest even at the same commit.
+
+### Skipped releases
+
+A build publishes only the newest version of each extension, so a version can
+be listed that no build ever published. Nothing can use it: the forge has no
+copy, and answers 404. Remove it from `modules`. That is how Cuenv Build 0.4.0
+and Pulls 0.2.0 left the list.
+
+To publish one after all, review the exact source commit and build in a clean
+job without publication credentials.
+Use a fresh output directory and the same tools as `scripts/build-extension.sh`.
+The following commands stage candidates for two skipped releases. They
+leave the registry and the deployment unchanged.
+
+```sh
+scripts/stage-module.sh 69f7e7443e48850fe75de0535938972fb1afece3 \
+  tartan.rawkode.academy/cuenv-build@v0.4.0 ./cuenv-build-0.4.0
+scripts/stage-module.sh c8b574f48d110f801bc73e81ef4c732bb1019a65 \
+  tartan.rawkode.academy/pulls@v0.2.0 ./pulls-0.2.0
+```
+
+The script stages the guest, SDK, WIT, Rust workspace and toolchain from
+the selected commit. This includes path dependencies such as the statement
+crate used by Releases. Rust can embed source paths in the component. To
+compare builds, use fresh output names in the same absolute parent directory
+and keep the build tools, flags and dependency cache location consistent.
+The script reserves a private staging directory there for the commit and
+guest until the build finishes. A second build of the same guest and commit
+in that directory fails while the first owns it. A matching build does not
+establish the publication history of a tag.
+
+The script checks the package identity, unchanged lockfile, module path
+and Wasm component. Review the staged manifest, migrations and schema.
+Rehearse the upgrade in a disposable registry. In the authorized release
+job, recheck availability, then publish the reviewed directory to the
+configured source with `cue mod publish vX.Y.Z` using the exact tag.
+Rerun the pin check before rollout. When landing several versions together,
+stage each one before its source leaves the branch.
+
 ## Syncing modules
 
 At startup the forge copies each listed module from its source into its registry, under `registry/` in its object store, and then serves it.

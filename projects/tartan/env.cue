@@ -98,6 +98,7 @@ tasks: {
 		command:     "bash"
 		args: ["-euo", "pipefail", "-c", """
 			cargo fmt --check
+			node --test scripts/module-registry.test.mjs
 			cargo clippy --all-targets --locked -- -D warnings
 			cargo clippy --all-targets --locked --features tartan/dev-identity,tt/dev-identity -- -D warnings
 			if git grep -n dev-admin-token -- crates lexicons cue scripts ':!scripts/e2e.sh'; then

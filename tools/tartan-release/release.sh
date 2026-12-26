@@ -88,6 +88,7 @@ module_files() {
 
 modules() {
 	start_registry
+	: >"$work/new-modules"
 	# rustup reads the version from Tartan's rust-toolchain.toml, and the machine has no default.
 	in_shell bash -euo pipefail -c 'cd "$1"; rustup target add wasm32-unknown-unknown; "$2" "$3"' - "$tartan" \
 		"$tartan/scripts/publish-modules.sh" "$local_registry/modules"
@@ -102,6 +103,7 @@ modules() {
 		live_files="$(module_files "https://ghcr.io/v2/${live#ghcr.io/}/modules" "$module" "$version")"
 		if [[ -z "$live_files" ]]; then
 			new=$((new + 1)) && echo "$module@$version: not published yet"
+			echo "$module@$version" >>"$work/new-modules"
 		elif [[ "$here_files" == "$live_files" ]]; then
 			same=$((same + 1)) && echo "$module@$version: the same as the published one"
 		else
@@ -180,6 +182,16 @@ gitops() {
 	[[ "$runner_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "the runner image has no digest"
 	sed -i "s|$live/ci-pilot:latest|$live/ci-pilot@$runner_digest|" "$settings/forge.cue"
 	grep -E 'runner_image: "[^"]+@sha256:[0-9a-f]{64}"' "$settings/forge.cue" || fail "forge.cue doesn't name the runner image's digest"
+
+	# Every version that the forge lists has to be readable. Only what this run built may be new.
+	if ! in_shell "$tartan/scripts/check-module-pins.sh" "$settings/forge.cue" 2>"$work/pins.log"; then
+		cat "$work/pins.log" >&2
+		! grep '^Unreadable module' "$work/pins.log" || fail "the registry gives no clear answer"
+		local absent
+		absent="$(sed -n 's/^Missing module \([^ ]*\) on .*/\1/p' "$work/pins.log")"
+		[[ -n "$absent" ]] || fail "the check of the listed modules didn't run"
+		! grep -vxFf "$work/new-modules" <<<"$absent" || fail "forge.cue lists modules that exist nowhere"
+	fi
 
 	tool kustomize kustomize build "$settings" >"$work/rendered.yaml"
 	[[ "$(grep -cF "image: $image" "$work/rendered.yaml")" == "$(grep -cF "image: $live:latest" "$tartan/gitops/deployment.yaml")" ]] ||
