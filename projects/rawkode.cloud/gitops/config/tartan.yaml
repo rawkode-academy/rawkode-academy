@@ -1,5 +1,4 @@
-# Tartan (projects/tartan/gitops). Its own release publishes the manifests with the image to run,
-# so the cluster follows its latest release instead of a digest pinned here.
+# Stage A. The gateway follows the pinned GHCR predecessor. Only the image keeper uses 432.
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: OCIRepository
 metadata:
@@ -9,7 +8,7 @@ spec:
   interval: 1m
   url: oci://ghcr.io/rawkode-academy/tartan/gitops
   ref:
-    tag: latest
+    digest: sha256:338040effcdeb7a455901d066317bdbd821344bf6911359491404df895fd9a64
 ---
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
@@ -24,3 +23,40 @@ spec:
   sourceRef:
     kind: OCIRepository
     name: tartan
+---
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: tartan-432
+  namespace: flux-system
+spec:
+  interval: 1m
+  url: oci://code.rawkode.dev/tartan/monorepo/tartan-release/gitops
+  ref:
+    digest: sha256:1f53441a4259925dbbecfe6b1a7656ad66e3afa0e839acabbf69a62e88de94ec
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: tartan-images
+  namespace: flux-system
+spec:
+  interval: 5m
+  retryInterval: 30s
+  timeout: 10m
+  path: ./images
+  prune: true
+  wait: true
+  sourceRef: {kind: OCIRepository, name: tartan-432}
+  # The first standalone release repeats the candidate in both slots.
+  patches:
+    - patch: |
+        apiVersion: apps/v1
+        kind: DaemonSet
+        metadata: {name: tartan-images}
+        spec:
+          template:
+            spec:
+              containers:
+                - name: previous
+                  image: ghcr.io/rawkode-academy/tartan@sha256:7243a89c4be5bf4483560af1a618688db26083665add683c638fa41513b40b66
