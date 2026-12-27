@@ -11,6 +11,7 @@ This directory contains infrastructure-as-code configurations for DNS, GitHub or
 | `dns/` | cuenv infrastructure | DNS records for all domains |
 | `google-play/` | cuenv infrastructure | The Google service accounts that release apps to Google Play, which jobs on Tartan sign in as without a key; run by hand |
 | `login-check/` | Tartan pipeline | Reads a harmless test secret from Infisical as a Tartan job, to prove the login before deploys use it; started by hand from Builds |
+| `openclaw/` | cuenv infrastructure | The R2 bucket for OpenClaw's copies, its Infisical folder and secrets, and the identity the cluster reads them with; run by hand |
 | `review-drafts/` | cuenv infrastructure | The partner portal's private R2 drafts bucket (lifecycle, CORS, no public URL) and its read and write tokens, written to Infisical |
 | `warpgate/` | cuenv infrastructure | Warpgate's R2 bucket, its Infisical folder and secrets, and the identity the cluster reads them with; run by hand |
 | `website-turnstile/` | cuenv infrastructure | The Turnstile widget on the website partnership enquiry form; its site and secret keys are written to Infisical for the website |

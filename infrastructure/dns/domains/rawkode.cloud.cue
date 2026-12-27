@@ -9,7 +9,7 @@ zones: "rawkode.cloud": zone.#CloudflareRegistrar & zone.#NoEmail & {
 	// Warpgate and the apps behind it, on both nodes. Not proxied: the cluster has its own
 	// certificates.
 	a: {
-		for name in ["@", "hubble"] {
+		for name in ["@", "hubble", "openclaw"] {
 			(name): {
 				"62.210.216.250": {}
 				"62.210.216.237": {}

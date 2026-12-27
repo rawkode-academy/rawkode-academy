@@ -1,7 +1,7 @@
 ## 1. Infrastructure
 
-- [ ] 1.1 `infrastructure/openclaw`: the private bucket and a token for it alone, the Infisical folder, the key for the copies, and the cluster's right to read them
-- [ ] 1.2 DNS for `openclaw.rawkode.cloud`, on both nodes and without Cloudflare's proxy
+- [x] 1.1 `infrastructure/openclaw`: the private bucket and a token for it alone, the Infisical folder, the key for the copies, and the cluster's right to read them
+- [x] 1.2 DNS for `openclaw.rawkode.cloud`, on both nodes and without Cloudflare's proxy
 - [ ] 1.3 David applies it (step 1)
 
 ## 2. Academy
