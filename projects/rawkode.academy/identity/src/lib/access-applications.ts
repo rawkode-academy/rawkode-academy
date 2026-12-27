@@ -97,12 +97,18 @@ export const ACCESS_APPLICATIONS: AccessApplication[] = [
 			{
 				key: "admin",
 				label: "Warpgate admin",
-				description: "May manage Warpgate and open every private app.",
+				description: "May manage Warpgate and open the private apps, except OpenClaw.",
 			},
 			{
 				key: "operator",
 				label: "Operator",
-				description: "May open the private apps.",
+				description: "May open the private apps, except OpenClaw.",
+			},
+			{
+				key: "openclaw",
+				label: "OpenClaw",
+				description:
+					"May open OpenClaw, which also has its own list of people.",
 			},
 		],
 	},

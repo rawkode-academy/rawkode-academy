@@ -6,7 +6,7 @@
 
 ## 2. Academy
 
-- [ ] 2.1 The role `openclaw` for Warpgate, with a description of `admin` that no longer promises every app
+- [x] 2.1 The role `openclaw` for Warpgate, with a description of `admin` that no longer promises every app
 - [ ] 2.2 David gives himself the role (step 2)
 
 ## 3. Cluster
