@@ -63,11 +63,55 @@ ci: pipelines: {
 		when: pullRequest: true
 		tasks: [_t.check, _t.test, _t.fingerprinterDryRun]
 	}
+
+	// Secretless Tartan check: runs without production environment or Infisical
+	// credentials. Validates the flake, builds the design system, runs Astro/TS
+	// checks and tests, and dry-run bundles the fingerprinter Worker without
+	// Docker (--containers-rollout=none; Dockerfile build stays on GitHub until
+	// BuildKit parity is verified).
+	check: {
+		providers: ["tartan"]
+		when: {
+			branch:      ["main"]
+			pullRequest: true
+			manual:      true
+		}
+		tasks: [_t.standalone]
+	}
 }
 
 tasks: [string]: hermetic: false
 
 tasks: {
+	standalone: schema.#Task & {
+		description: "Validate the flake, check, test, and dry-run bundle the collab fingerprinter Worker without production credentials"
+		command:     "bash"
+		args: ["-euo", "pipefail", "-c", """
+			nix flake check --no-build --no-write-lock-file
+			# The read-only offline cache in the runner is for Tartan's docs.
+			# Use the public registry with the project's lockfile and a private cache.
+			export npm_config_offline=false
+			export npm_config_cache="${TMPDIR:-$HOME/.cache}/npm"
+			export ASTRO_TELEMETRY_DISABLED=1
+			export WRANGLER_SEND_METRICS=false
+			npm ci --workspaces=false --no-audit --no-fund >/dev/null
+			npm run design-system --workspaces=false >/dev/null
+			npm run check --workspaces=false
+			npm test --workspaces=false
+			work=$(mktemp -d)
+			trap 'rm -rf "$work"' EXIT
+			npx --no-install wrangler deploy -c fingerprinter/wrangler.jsonc --dry-run --containers-rollout=none --outdir "$work/fingerprinter"
+			test -n "$(find "$work/fingerprinter" -type f \\( -name '*.js' -o -name '*.mjs' \\) -size +0c -print -quit)"
+			"""]
+		inputs: ["**", schema.#ModuleFiles & {
+			paths: [
+				"{projects/env.cue,.github/workflows/rawkode-academy-collab-pullrequest.yml}",
+				"packages/design-system/**",
+				"env.cue", "cue.mod/**", "cuenv.lock", "flakes/node/**",
+			]
+		}]
+	}
+
 	check: schema.#Task & {
 		command: "sh"
 		args: ["-c", _npm + "npm run check --workspaces=false"]
