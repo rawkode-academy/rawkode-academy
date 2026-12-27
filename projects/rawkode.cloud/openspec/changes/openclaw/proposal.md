@@ -37,6 +37,6 @@ Nothing is built. Approving this also approves the suggested answers to the six 
 - `projects/rawkode.cloud`: a namespace with OpenClaw, a Gateway listener, an app and a role in Warpgate, one more rule in Warpgate's network policy, and the README. Releasing it restarts Warpgate, a short interruption for Hubble.
 - `infrastructure/dns`: `openclaw.rawkode.cloud`. Merging applies it.
 - `projects/rawkode.academy/identity`: a role `openclaw` for Warpgate. Merging deploys it.
-- Cost: Claude is paid by use, up to a monthly limit David sets. The bucket costs cents.
+- Cost: the model runs on David's ChatGPT subscription, within a weekly limit he sets. The bucket costs cents.
 - Memory: about 1.1 GB when idle in a trial, 1.5 GB at the start.
 - [Five steps only David can do](design.md#steps-only-david-can-do).

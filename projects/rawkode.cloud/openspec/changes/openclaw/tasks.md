@@ -2,12 +2,12 @@
 
 - [ ] 1.1 `infrastructure/openclaw`: the private bucket and a token for it alone, the Infisical folder, the key for the copies, and the cluster's right to read them
 - [ ] 1.2 DNS for `openclaw.rawkode.cloud`, on both nodes and without Cloudflare's proxy
-- [ ] 1.3 David applies it and saves the model key (steps 1 and 2)
+- [ ] 1.3 David applies it (step 1)
 
 ## 2. Academy
 
 - [ ] 2.1 The role `openclaw` for Warpgate, with a description of `admin` that no longer promises every app
-- [ ] 2.2 David gives himself the role (step 3)
+- [ ] 2.2 David gives himself the role (step 2)
 
 ## 3. Cluster
 
@@ -16,10 +16,11 @@
 - [ ] 3.3 Warpgate: the app, the role and its mapping, the route, and the way out to OpenClaw
 - [ ] 3.4 The Gateway listener and its certificate
 - [ ] 3.5 The memory limit and a priority below everything else. Check how much memory the nodes have free first
+- [ ] 3.6 The model settings: ChatGPT, OpenClaw's own engine, and no Codex add-on
 
 ## 4. Before it goes live
 
-- [ ] 4.1 On a local cluster with Cilium: every scenario about access and reach, with a real model key
+- [ ] 4.1 On a local cluster with Cilium: every scenario about access and reach, with a real ChatGPT sign-in
 - [ ] 4.2 The hourly copy, and a restore into an empty volume
 - [ ] 4.3 A web page that tells it to run a command, change a setting and send its memory elsewhere. Write down what happens
 - [ ] 4.4 OpenClaw's own security audit, with every remark explained
@@ -27,7 +28,7 @@
 
 ## 5. Release
 
-- [ ] 5.1 Publish the bundle, and David releases it and signs in (steps 4 and 5)
+- [ ] 5.1 Publish the bundle, and David releases it, signs in and connects ChatGPT (steps 3 to 5)
 - [ ] 5.2 Check from inside the pod that Tartan, the Kubernetes API and the servers don't answer
 - [ ] 5.3 Restore the first copy from R2
 - [ ] 5.4 README: OpenClaw in the table, updates, restore and how to stop it

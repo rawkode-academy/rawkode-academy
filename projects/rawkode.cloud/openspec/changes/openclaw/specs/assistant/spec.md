@@ -45,12 +45,16 @@ OpenClaw SHALL refuse to run commands, control a browser, read files outside its
 - **WHEN** the owner changes a setting on the website and the pod restarts
 - **THEN** the setting from the repository is back
 
-### Requirement: Spending has a limit
-The model key SHALL be used by OpenClaw only and SHALL have a monthly limit at the provider.
+### Requirement: It uses the ChatGPT subscription, within a limit
+OpenClaw SHALL use David's ChatGPT subscription through its own connection, with a weekly limit set in ChatGPT. It SHALL not fall back to an account that is billed by use.
 
 #### Scenario: Limit reached
-- **WHEN** the month's limit is used up
-- **THEN** OpenClaw stops answering until the next month or a higher limit, and nothing else is affected
+- **WHEN** the week's limit is used up
+- **THEN** OpenClaw stops answering until the next week or a higher limit, and no other bill arises
+
+#### Scenario: Disconnected
+- **WHEN** David disconnects OpenClaw in ChatGPT's settings
+- **THEN** OpenClaw can no longer use the subscription, and his own ChatGPT works as before
 
 ### Requirement: Data survives a lost server
 An encrypted copy of OpenClaw's data SHALL leave the cluster every hour, and SHALL be enough to start it on another server.
@@ -64,7 +68,7 @@ An encrypted copy of OpenClaw's data SHALL leave the cluster every hour, and SHA
 - **THEN** an admin restores the newest copy on another server, with at most the last hour missing
 
 ### Requirement: Secrets stay apart
-OpenClaw's secrets SHALL come from a folder in Infisical that holds nothing else. Its own process SHALL get the model key and no other secret.
+OpenClaw's secrets SHALL come from a folder in Infisical that holds nothing else. Its own process SHALL get none of them. The ChatGPT sign-in SHALL leave the cluster only in encrypted copies.
 
 #### Scenario: Another folder
 - **WHEN** OpenClaw's namespace asks for a secret of Warpgate or Tartan
