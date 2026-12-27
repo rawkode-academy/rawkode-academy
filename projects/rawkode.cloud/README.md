@@ -159,4 +159,4 @@ The job summary shows the new digest. Put it in `manifests/flux-sync.yaml`, then
 
 Don't run `cuenv -e production i apply` for it. The digest is also part of the servers' configuration, but only a new server reads it from there. Until the next apply, every plan shows that difference. Apply it before you [add a node](#add-a-node), after [reading the plan](#plan-and-apply).
 
-Tartan is the exception. [gitops/config/tartan.yaml](gitops/config/tartan.yaml) follows the latest release that `projects/tartan` publishes.
+Tartan is the exception. [gitops/config/tartan.yaml](gitops/config/tartan.yaml) follows the latest release that [tartan/monorepo](https://code.rawkode.dev/tartan/monorepo) publishes, so a Tartan release needs no new bundle.
