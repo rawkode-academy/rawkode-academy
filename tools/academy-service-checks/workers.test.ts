@@ -62,7 +62,7 @@ test("Worker tasks preserve their checks without deploy credentials or publish c
 		expect(inputs.cuenvFiles).toBe("module");
 		expect(inputs.paths).toContain(path + "/**");
 		expect(inputs.paths).toContain(
-			".github/workflows/rawkode-academy-platform-" + name + "-pullrequest.yml",
+			`{projects/rawkode.academy/platform/env.cue,.github/workflows/rawkode-academy-platform-${name}-pullrequest.yml}`,
 		);
 	}
 	const ingest = JSON.parse(

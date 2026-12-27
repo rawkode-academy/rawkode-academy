@@ -102,8 +102,9 @@ tasks: {
 			inputs: [schema.#ModuleFiles & {
 				paths: [
 					"\(worker.root)/**",
-					"\(_platform)/env.cue",
-					".github/workflows/\(worker.project)-pullrequest.yml",
+					// Each cuenv file glob must match. The parent still exists
+					// after a verified mirror workflow is retired.
+					"{\(_platform)/env.cue,.github/workflows/\(worker.project)-pullrequest.yml}",
 					for input in worker.extra {input},
 				]
 			}]

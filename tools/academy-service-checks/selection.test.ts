@@ -7,6 +7,7 @@ import {
 	cpSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
@@ -30,6 +31,19 @@ const checkout = join(temp, "checkout");
 const git = (...args: string[]) =>
 	execFileSync("git", args, { cwd: checkout, encoding: "utf8" }).trim();
 
+// cpSync with recursive: true also preserves a read-only runner cache's
+// directory modes. Create the private directories here so cleanup can unlink
+// their contents without changing permissions on the cache.
+function copyGenerated(source: string, target: string) {
+	mkdirSync(target, { recursive: true });
+	for (const entry of readdirSync(source, { withFileTypes: true })) {
+		const from = join(source, entry.name);
+		const to = join(target, entry.name);
+		if (entry.isDirectory()) copyGenerated(from, to);
+		else cpSync(from, to);
+	}
+}
+
 beforeAll(() => {
 	execFileSync("git", [
 		"clone",
@@ -40,9 +54,7 @@ beforeAll(() => {
 		checkout,
 	]);
 	git("checkout", "-q", "-b", "probe");
-	cpSync(join(root, "cue.mod/gen"), join(checkout, "cue.mod/gen"), {
-		recursive: true,
-	});
+	copyGenerated(join(root, "cue.mod/gen"), join(checkout, "cue.mod/gen"));
 }, 60_000);
 afterAll(() => rmSync(temp, { recursive: true, force: true }));
 
@@ -174,6 +186,21 @@ test("an ingest contract also selects the publisher that consumes it", () => {
 		),
 	).toEqual(["collaboration-publisher", "studio-recording-ingest"]);
 }, 130_000);
+
+test("native checks survive removal of their mirror workflows", () => {
+	const service =
+		".github/workflows/rawkode-academy-platform-shows-pullrequest.yml";
+	const worker =
+		".github/workflows/rawkode-academy-platform-video-thumbnails-pullrequest.yml";
+	expect(selected(service)).toEqual(["shows"]);
+	expect(selected(worker)).toEqual(["video-thumbnails"]);
+
+	// Only the temporary clone changes. Commit both staged deletions with
+	// an unrelated edit, then repeat that edit alone as a negative control.
+	git("rm", "-q", "--", service, worker);
+	expect(selected("README.md").sort()).toEqual(["shows", "video-thumbnails"]);
+	expect(selected("README.md")).toEqual([]);
+}, 510_000);
 
 test("a migration shared with the publisher selects both services", () => {
 	expect(

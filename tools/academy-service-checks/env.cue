@@ -192,8 +192,9 @@ tasks: {
 			inputs: [schema.#ModuleFiles & {
 				paths: [
 					"\(service.root)/**",
-					"\(path.Dir(service.root))/env.cue",
-					".github/workflows/\(service.project)-pullrequest.yml",
+					// Each cuenv file glob must match. The parent still exists
+					// after a verified mirror workflow is retired.
+					"{\(path.Dir(service.root))/env.cue,.github/workflows/\(service.project)-pullrequest.yml}",
 				]
 			}]
 		}
