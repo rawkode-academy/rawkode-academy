@@ -12,25 +12,30 @@
 ## 3. Cluster
 
 - [ ] 3.1 `gitops/config/openclaw`: the namespace, the StatefulSet with its settings and hourly copy, the secret store and the ExternalSecrets
-- [ ] 3.2 Network policy: in only from Warpgate, out only to DNS and public addresses on port 443
+- [ ] 3.2 Network policy: in only from Warpgate, out only to DNS, public addresses on port 443 and the pod for commands
 - [ ] 3.3 Warpgate: the app, the role and its mapping, the route, and the way out to OpenClaw
 - [ ] 3.4 The Gateway listener and its certificate
 - [ ] 3.5 The memory limit and a priority below everything else. Check how much memory the nodes have free first
 - [ ] 3.6 The model settings: ChatGPT, OpenClaw's own engine, and no Codex add-on
+- [ ] 3.7 The image of the pod for commands, built and tested on Tartan CI and pinned by digest
+- [ ] 3.8 The pod for commands: in only from OpenClaw, out only to DNS and public addresses on port 443, with limits for memory and disk
+- [ ] 3.9 The two assistants, and the policy that denies commands next to OpenClaw
+- [ ] 3.10 Warpgate's sign-in lasts 7 days (question B)
 
 ## 4. Before it goes live
 
 - [ ] 4.1 On a local cluster with Cilium: every scenario about access and reach, with a real ChatGPT sign-in
 - [ ] 4.2 The hourly copy, and a restore into an empty volume
-- [ ] 4.3 A web page that tells it to run a command, change a setting and send its memory elsewhere. Write down what happens
-- [ ] 4.4 OpenClaw's own security audit, with every remark explained
-- [ ] 4.5 The page through Warpgate in a browser on a computer and a phone
+- [ ] 4.3 Every scenario about commands, with a fork bomb and a full disk among them
+- [ ] 4.4 A web page that tells it to run a command next to OpenClaw, change a setting and send its memory elsewhere. Write down what happens
+- [ ] 4.5 OpenClaw's own security audit, with every remark explained
+- [ ] 4.6 The page through Warpgate in a browser on a computer and a phone
 
 ## 5. Release
 
 - [ ] 5.1 Publish the bundle, and David releases it, signs in and connects ChatGPT (steps 3 to 5)
-- [ ] 5.2 Check from inside the pod that Tartan, the Kubernetes API and the servers don't answer
+- [ ] 5.2 Check from inside both pods that Tartan, the Kubernetes API and the servers don't answer
 - [ ] 5.3 Restore the first copy from R2
-- [ ] 5.4 README: OpenClaw in the table, updates, restore and how to stop it
+- [ ] 5.4 README: OpenClaw in the table, updates, restore, how to stop it, and why commands must stay in their pod
 - [ ] 5.5 Add its version and advisories to the weekly review
-- [ ] 5.6 Write the changes for Telegram and for commands, if still wanted
+- [ ] 5.6 David signs in with the Android app

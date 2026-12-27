@@ -19,27 +19,61 @@ OpenClaw SHALL be reachable at `https://openclaw.rawkode.cloud` only through War
 - **WHEN** another pod connects to OpenClaw's port
 - **THEN** it gets no answer
 
+### Requirement: It works in the Android app
+The owner SHALL be able to chat in OpenClaw's Android app after signing in with Rawkode Academy ID through Warpgate. No path to OpenClaw SHALL skip Warpgate for the app.
+
+#### Scenario: Sign in
+- **WHEN** the owner adds `https://openclaw.rawkode.cloud` in the app and signs in on Warpgate's page
+- **THEN** the app shows their conversations and they can send a message
+
+#### Scenario: Days later
+- **WHEN** they open the app again within 7 days
+- **THEN** it connects without another sign-in
+
+#### Scenario: Phone functions
+- **WHEN** an assistant asks for the phone's camera, location or notifications
+- **THEN** it gets nothing
+
 ### Requirement: It cannot reach the cluster
-OpenClaw SHALL only connect to DNS and to public addresses on port 443. It SHALL have no Kubernetes credentials.
+OpenClaw and the pod for commands SHALL only connect to DNS and to public addresses on port 443. OpenClaw SHALL also connect to the pod for commands, on its SSH port. Neither SHALL have Kubernetes credentials.
 
 #### Scenario: Tartan
-- **WHEN** a process in OpenClaw's pod connects to a Tartan pod, or to `code.rawkode.dev`
+- **WHEN** a process in either pod connects to a Tartan pod, or to `code.rawkode.dev`
 - **THEN** it gets no answer
 
 #### Scenario: Servers
-- **WHEN** a process in OpenClaw's pod connects to the Kubernetes API, a server's address, the private network or the metadata address
+- **WHEN** a process in either pod connects to the Kubernetes API, a server's address, the private network or the metadata address
 - **THEN** it gets no answer
 
 #### Scenario: Website
 - **WHEN** the owner asks for a summary of a public web page
 - **THEN** OpenClaw reads it and answers
 
-### Requirement: It cannot run commands or change itself
-OpenClaw SHALL refuse to run commands, control a browser, read files outside its workspace, install add-ons or change its own settings, whoever asks. Its settings SHALL come from the platform bundle at each start.
+### Requirement: Commands run only in a pod without secrets
+Commands SHALL run only in a separate pod that holds no secret, no conversation and no memory. When that pod can't be used, commands SHALL fail.
 
 #### Scenario: Command
-- **WHEN** the owner, or a web page it reads, asks it to run a command
+- **WHEN** the owner asks for something that needs a command
+- **THEN** it runs in the separate pod and the owner gets the result
+
+#### Scenario: What a command can see
+- **WHEN** a command looks for the ChatGPT sign-in, the bucket's credentials, conversations or memory
+- **THEN** it finds none of them
+
+#### Scenario: Next to OpenClaw
+- **WHEN** an assistant, or a web page it reads, asks to run a command next to OpenClaw's own process
 - **THEN** nothing runs
+
+#### Scenario: Pod is down
+- **WHEN** the separate pod isn't running
+- **THEN** the command fails, and chat goes on
+
+#### Scenario: Too much
+- **WHEN** a command uses more memory or disk than the pod may have
+- **THEN** the command or the pod is stopped, and Tartan and OpenClaw keep running
+
+### Requirement: It cannot change itself
+OpenClaw SHALL refuse to control a browser, read files outside its workspace, install add-ons or change its own settings, whoever asks. Its settings SHALL come from the platform bundle at each start.
 
 #### Scenario: Changed by hand
 - **WHEN** the owner changes a setting on the website and the pod restarts
@@ -75,8 +109,8 @@ OpenClaw's secrets SHALL come from a folder in Infisical that holds nothing else
 - **THEN** it is refused
 
 ### Requirement: It gives way to everything else
-OpenClaw SHALL have a memory limit and a lower priority than the other services.
+OpenClaw and the pod for commands SHALL have a memory limit and a lower priority than the other services.
 
 #### Scenario: Memory runs short
 - **WHEN** a server has too little memory for all its pods
-- **THEN** OpenClaw is stopped before Tartan or Warpgate
+- **THEN** they are stopped before Tartan or Warpgate
