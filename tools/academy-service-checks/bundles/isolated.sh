@@ -18,7 +18,14 @@ for project in . "$@"; do
 done
 
 work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
+cleanup_bundle_home() {
+	# On a cold runner CUE extracts modules into read-only directories.
+	# Unlinking needs writable parents. Never follow links to shared caches
+	# or change the mode of a file that may be hard-linked elsewhere.
+	find -P "$work" -xdev -type d ! -perm -u+w -exec chmod u+w -- {} +
+	rm -rf -- "$work"
+}
+trap cleanup_bundle_home EXIT
 mkdir -m 700 "$work/home" "$work/config"
 # Codegen and the frozen install may use the runner's public dependency
 # caches. Keep user config, OAuth files and CLI state out of the new home.

@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+	chmodSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -138,6 +140,48 @@ test("share only package caches when isolating the runner's home", () => {
 			expect(readdirSync(cwd)).toEqual(["runner"]);
 		}
 	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("clean up read-only CUE modules without changing the task result or shared cache", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "bundle-extract-"));
+	const shared = join(cwd, "shared");
+	mkdirSync(shared, { mode: 0o500 });
+	try {
+		for (const code of [0, 19]) {
+			const result = spawnSync(
+				"bash",
+				[
+					"-euo",
+					"pipefail",
+					"-c",
+					[
+						'source "$1" "example:cf"',
+						'extract="$HOME/.cache/cue/mod/extract"',
+						'mkdir -p "$extract/example.invalid/pkg"',
+						'echo module > "$extract/example.invalid/pkg/file"',
+						'ln -s "$2" "$extract/cache"',
+						'chmod -R a-w "$extract"',
+						code ? "exit 19" : "true",
+					].join("\n"),
+					"check",
+					join(import.meta.dir, "bundles/isolated.sh"),
+					shared,
+				],
+				{
+					cwd,
+					env: { PATH: "/usr/bin:/bin", TMPDIR: cwd, HOME: cwd },
+					encoding: "utf8",
+				},
+			);
+			expect(result.stderr).toBe("");
+			expect(result.status).toBe(code);
+			expect(readdirSync(cwd)).toEqual(["shared"]);
+			expect(statSync(shared).mode & 0o777).toBe(0o500);
+		}
+	} finally {
+		chmodSync(shared, 0o700);
 		rmSync(cwd, { recursive: true, force: true });
 	}
 });
