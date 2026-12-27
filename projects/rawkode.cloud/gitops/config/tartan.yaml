@@ -1,4 +1,4 @@
-# Stage A. The gateway follows the pinned GHCR predecessor. Only the image keeper uses 432.
+# The pinned GHCR source remains available if the standalone registry stops serving.
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: OCIRepository
 metadata:
@@ -18,11 +18,34 @@ metadata:
 spec:
   interval: 5m
   retryInterval: 30s
+  timeout: 10m
   path: ./
   prune: true
   sourceRef:
     kind: OCIRepository
     name: tartan
+  healthChecks:
+    - apiVersion: apps/v1
+      kind: Deployment
+      name: tartan
+      namespace: tartan
+  # Only the gateway. The StatefulSet uses a separate engine revision in the same repository.
+  patches:
+    - patch: |
+        apiVersion: apps/v1
+        kind: Deployment
+        metadata: {name: tartan}
+        spec:
+          template:
+            spec:
+              initContainers:
+                - name: keys
+                  image: &previous ghcr.io/rawkode-academy/tartan@sha256:7243a89c4be5bf4483560af1a618688db26083665add683c638fa41513b40b66
+                - name: engine
+                  image: *previous
+              containers:
+                - name: tartan
+                  image: *previous
 ---
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: OCIRepository
