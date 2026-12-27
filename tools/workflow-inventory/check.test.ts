@@ -158,6 +158,17 @@ test("native evidence belongs to the exact commit, pipeline and selected task", 
 	]) expect(audit([{ ...removed, ...replacement }], new Map())).toHaveLength(1);
 });
 
+test("a filtered run cannot certify an unspecified task", () => {
+	const mcp = rows.find(row => row.workflow === "rawkode-tools-mcp-checks.yml")!;
+	const [main] = mcp.evidence.split(",");
+	const pipeline = "rawkode-tools-mcp/check";
+	const removed = { ...mcp, blocker: "-", removal: "removed", trigger: "push(main)", evidence: main };
+	expect(audit([{ ...removed, target: pipeline + " (standalone)" }], new Map())).toEqual([]);
+	for (const target of [pipeline, pipeline + " (deploy)", pipeline + " (workspace)"]) {
+		expect(audit([{ ...removed, target }], new Map())).toHaveLength(1);
+	}
+});
+
 test("each selected task must have its own evidence for the required event", () => {
 	const shows = rows.find(row => row.workflow === "rawkode-academy-platform-shows-pullrequest.yml")!;
 	const people = rows.find(row => row.workflow === "rawkode-academy-platform-people-pullrequest.yml")!;
@@ -217,8 +228,7 @@ test("every recorded native check cites successful work on the named task", () =
 			const run = records.get(evidence);
 			const [target, task] = row.target.split(" (");
 			expect(run?.target).toBe(target);
-			if (task) expect(run?.tasks.has(task.slice(0, -1))).toBe(true);
-			else expect(run?.tasks.size).toBeGreaterThan(0);
+			expect(run?.tasks.has(task?.slice(0, -1) ?? "")).toBe(true);
 		}
 	}
 	const [header, first, second] = tsv.split("\n");

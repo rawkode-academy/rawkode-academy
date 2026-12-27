@@ -7,7 +7,7 @@ runner instance.
 These are check results only. Existing GitHub deployments stay in place.
 
 [The attempt table](native.tsv) records the successful runs cited directly
-in the inventory and five follow-up runs. For each, match the Builds run
+in the inventory and later verification runs. For each, match the Builds run
 and task views by attempt ID. Require an assigned runner, a completed run
 and attempt, both passed, and exit code zero. Record only selected workload
 tasks with a passing state, exit code zero and complete evidence. Leave
@@ -205,6 +205,38 @@ passed checkout, cuenv, the workspace and all 42 service tasks. The
 individual task logs confirm 372 tests and 43 completed dry runs.
 The aggregate cuenv log repeats task output and is excluded from the
 counts. No credentialed deploy or D1 migration ran in this attempt.
+
+## Main and topic branches on 26 and 27 December
+
+The table links each main run to the exact commit that Tartan checked.
+Use `native.tsv` for the full SHAs, selected tasks, runner digests, branch
+attempts and completion times. All events in this section were pushes.
+
+| Scope | Main run | What passed |
+| --- | --- | --- |
+| DNS #268 | [`run_01mat7pwpq6sn5n0hemhh4ymk1`](https://code.rawkode.dev/rawkode-academy/monorepo/-/x/cuenv-build.tartan.rawkode.academy/run_01mat7pwpq6sn5n0hemhh4ymk1) at `cf7fec96` | `checkAssociations` ran after the branch and pull ref fix. |
+| Arcade #354 | [`run_01mavj4nn3e5krkjxm19rksr63`](https://code.rawkode.dev/rawkode-academy/monorepo/-/x/cuenv-build.tartan.rawkode.academy/run_01mavj4nn3e5krkjxm19rksr63) at `03149c7d` | 58 and 110 Bun checks, 116 Vitest cases in 17 suites and 16 Chromium scenarios. |
+| Services #353 | [`run_01mavjgnackvqvzqjnerr4wmx2`](https://code.rawkode.dev/rawkode-academy/monorepo/-/x/cuenv-build.tartan.rawkode.academy/run_01mavjgnackvqvzqjnerr4wmx2) at `8389cd5a` | All 42 named service tasks ran after the selector change. |
+| Leaderboard #349 | [`run_01mavjwz256kn02d4pvs9jxdr0`](https://code.rawkode.dev/rawkode-academy/monorepo/-/x/cuenv-build.tartan.rawkode.academy/run_01mavjwz256kn02d4pvs9jxdr0) at `0aedad45` | Only `leaderboard` ran, with one D1 test and two Worker dry runs. |
+| Identity #348 | [`run_01mavkb1v53pr59p2hcy7t9jr6`](https://code.rawkode.dev/rawkode-academy/monorepo/-/x/cuenv-build.tartan.rawkode.academy/run_01mavkb1v53pr59p2hcy7t9jr6) at `e5b13735` | The 42 services and `identityFlake` ran. Identity passed 26 tests and built with zero reported errors. |
+
+The three standalone checks also ran on `4a1dca75`. The main and
+topic branch attempts for DNS and Arcade each selected one task.
+Filtering a pipeline down to one task can produce the same count, so the
+inventory checks the task name on every cited attempt. The two Arcade
+workflows share `validateLinux`. An approved external pull and a manual
+run are still separate requirements. Keep Arcade deployment on hold.
+
+### Worker bundle checks after #357
+
+The first main run after #356 failed during cleanup of read-only CUE
+modules. The repair passed in branch run [`run_01mav973h7psaby83ctgmb1vsv`](https://code.rawkode.dev/rawkode-academy/monorepo/-/x/cuenv-build.tartan.rawkode.academy/run_01mav973h7psaby83ctgmb1vsv)
+and on main in [`run_01mavh6zpm7wrwz8c4s2ea50kj`](https://code.rawkode.dev/rawkode-academy/monorepo/-/x/cuenv-build.tartan.rawkode.academy/run_01mavh6zpm7wrwz8c4s2ea50kj) at `496f72db`.
+Each executed Link, Collector and Transcriptions, including three Link
+tests, 41 Collector tests and three dry runs. These two entries in
+`native.tsv` are validation records only. Do not use them to certify
+the corresponding deployment workflows. The digest on the attempt
+does not show whether the runner image was already cached.
 
 ## Before removal
 

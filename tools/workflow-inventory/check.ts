@@ -190,11 +190,12 @@ function recorded(row: Row) {
 	const targets = row.target.split(",");
 	if (new Set(targets).size !== targets.length) return false;
 	for (const target of targets) {
-		const match = /^([^ ]+)(?: \(([a-zA-Z0-9_-]+)\))?$/.exec(target);
+		// One selected task can be a filtered subset of a larger pipeline.
+		// Even a single-task run must name the work this row claims.
+		const match = /^([^ ]+) \(([a-zA-Z0-9_-]+)\)$/.exec(target);
 		if (!match) return false;
 		const [, pipeline, task] = match;
-		const relevant = runs.filter(run => run.target === pipeline && (task ? run.tasks.has(task)
-			: run.tasks.size === 1 && pipeline.startsWith(row.project + "/")));
+		const relevant = runs.filter(run => run.target === pipeline && run.tasks.has(task));
 		// A selected task may not borrow a missing event from a different task.
 		if (!relevant.length || (row.removal === "removed" && !matchesTriggers(row.trigger, relevant))) return false;
 		for (const run of relevant) used.add(run);

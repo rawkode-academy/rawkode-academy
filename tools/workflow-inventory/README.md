@@ -35,8 +35,9 @@ in a clone that has the baseline commit.
   those grants to branch or fork jobs. The exact identity policy lives in
   `infrastructure/bootstrap` and the project CUE. `artifacts` lists uploads.
   `result` covers other outputs, including changes to live services.
-- `target` is the proposed project and pipeline, with a service in parentheses
-  for a shared runner. It does not assert that a pipeline is installed.
+- `target` is the proposed project and pipeline. When citing native work,
+  name each selected task in parentheses, including a single task.
+  A proposed target alone does not establish that a pipeline is installed.
   `PR` includes related or blocking work. A dash means none recorded.
   `evidence` points to notes below until actual native execution is available.
 
@@ -96,7 +97,19 @@ Telemetry summaries are maintenance. Neither is a deployment.
 
 ## Applied native checks
 
-See [the check evidence](native.md) for 45 retained workflows.
+At `e5b1373510702c896d875dcdd9841d2ddbfaa159` on 27 December, the
+inventory links [native checks](native.md) to 49 retained workflows.
+These cover 42 services, Identity, two Arcade workflows, DNS and three
+standalone checks. All 147 workflows remain. The three additional
+Worker bundles are dry runs and have separate deployment gates.
+
+At 11:21 UTC, Tartan had applied 24 native pipelines across 15 of the
+83 discovered projects. No builds were active. At that revision three
+main pipelines executed tasks and passed. Nine reported no work. No
+production deployment was recorded for this revision.
+
+### Earlier observations
+
 The main runs for #245 and #248 covered 38. A repeat on #244 filled
 two gaps in those task logs. The seven additional checks from #260
 ran on its exact branch head. The first main attempt was superseded.
@@ -206,8 +219,10 @@ applies and Tartan publication.
    Publication and cached runs cannot establish this.
 4. Record the successful native attempts in [native.tsv](native.tsv).
    Keep the original row, set the actual target and PR numbers and list
-   the corresponding `run_id@full_sha` pairs separated by commas. For a
-   shared check, include the exact task in parentheses after the pipeline.
+   the corresponding `run_id@full_sha` pairs separated by commas. Include
+   the exact task in parentheses after each pipeline. For example,
+   `rawkode-tools-mcp/check (standalone)` identifies the check even when
+   only one task ran. A different task cannot fill its place.
    Only after review, clear the blocker to `-` and set removal to `removed`.
    The audit matches the recorded project, pipeline, task and source revision.
    A pull check needs both a topic branch and an approved proposal under
