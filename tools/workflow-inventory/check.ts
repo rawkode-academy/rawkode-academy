@@ -105,6 +105,7 @@ const attemptColumns = "evidence\ttarget\ttrigger\tref\tattempt\tstate\texit\tco
 // The Tartan ledger uses lower-case ULIDs for both runs and attempts.
 const ulid = "[0-7][0-9a-hjkmnp-tv-z]{25}";
 const attemptPattern = new RegExp("^att_" + ulid + "$");
+const setupTasks = new Set(["workspace", "siteWorkspace", "bundleWorkspace"]);
 type Attempt = { target: string; trigger: string; ref: string; tasks: Set<string> };
 
 // The same attempt can cover multiple former workflows, but one run only
@@ -134,7 +135,7 @@ function parseAttempts(tsv: string, scope: "native" | "moved") {
 			throw new Error("Invalid or duplicate " + scope + " attempt");
 		if (local && (!/^[a-z0-9._/-]+(:[a-zA-Z0-9._-]+|@sha256:[0-9a-f]{64})$/.test(runner)
 			|| !/^\d+\.\d+\.\d+$/.test(cuenv) || !tasks.length || new Set(tasks).size !== tasks.length
-			|| tasks.some(name => name === "workspace" || !/^[a-zA-Z0-9_-]+$/.test(name))))
+			|| tasks.some(name => setupTasks.has(name) || !/^[a-zA-Z0-9_-]+$/.test(name))))
 			throw new Error("Invalid native attempt metadata");
 		runs.add(id);
 		attempts.add(attempt);
@@ -160,12 +161,14 @@ function moved(row: Row) {
 // filters, real pull lifecycle, schedule and permission boundaries separately.
 export function matchesTriggers(events: string, runs: Pick<Attempt, "trigger" | "ref">[]) {
 	const pushes = runs.filter(run => run.trigger === "push").map(run => run.ref);
+	// Tartan starts schedules and manual runs at the default branch head.
+	const onMain = (trigger: string) => runs.some(run => run.trigger === trigger && run.ref === "refs/heads/main");
 	return events.split(",").every(event => {
-		if (/^workflow_dispatch(\(.+\))?$/.test(event)) return runs.some(run => run.trigger === "manual");
-		if (event.startsWith("cron ")) return runs.some(run => run.trigger === "schedule");
+		if (/^workflow_dispatch(\(.+\))?$/.test(event)) return onMain("manual");
+		if (event.startsWith("cron ")) return onMain("schedule");
 		if (/^pull_request(\(.+\))?$/.test(event)) {
-			const branch = pushes.some(ref => ref.startsWith("refs/heads/") && ref !== "refs/heads/main");
-			const proposal = pushes.some(ref => /^refs\/pulls\/[^/]+\/checks$/.test(ref));
+			const branch = pushes.some(ref => /^refs\/heads\/.+/.test(ref) && ref !== "refs/heads/main");
+			const proposal = pushes.some(ref => /^refs\/pulls\/[1-9]\d*\/checks$/.test(ref));
 			return branch && proposal;
 		}
 		if (/^push\(main(\|\d+ path filters)?\)$/.test(event)) return pushes.includes("refs/heads/main");
@@ -192,10 +195,11 @@ function recorded(row: Row) {
 		const [, pipeline, task] = match;
 		const relevant = runs.filter(run => run.target === pipeline && (task ? run.tasks.has(task)
 			: run.tasks.size === 1 && pipeline.startsWith(row.project + "/")));
-		if (!relevant.length) return false;
+		// A selected task may not borrow a missing event from a different task.
+		if (!relevant.length || (row.removal === "removed" && !matchesTriggers(row.trigger, relevant))) return false;
 		for (const run of relevant) used.add(run);
 	}
-	return used.size === runs.length && (row.removal !== "removed" || matchesTriggers(row.trigger, runs));
+	return used.size === runs.length;
 }
 
 // How a workflow may leave. Each needs its pull request, and a reader still

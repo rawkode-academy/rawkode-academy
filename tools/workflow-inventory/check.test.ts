@@ -158,6 +158,33 @@ test("native evidence belongs to the exact commit, pipeline and selected task", 
 	]) expect(audit([{ ...removed, ...replacement }], new Map())).toHaveLength(1);
 });
 
+test("each selected task must have its own evidence for the required event", () => {
+	const shows = rows.find(row => row.workflow === "rawkode-academy-platform-shows-pullrequest.yml")!;
+	const people = rows.find(row => row.workflow === "rawkode-academy-platform-people-pullrequest.yml")!;
+	const [showsMain] = shows.evidence.split(",");
+	const [peopleBranch, bothMain] = people.evidence.split(",");
+	const removed = {
+		...shows, PR: "123", blocker: "-", removal: "removed", trigger: "push(main)",
+		target: [shows.target, people.target].join(","),
+	};
+	// The first main run predates People. Its branch check cannot fill the gap.
+	expect(audit([{ ...removed, evidence: [showsMain, peopleBranch].join(",") }], new Map())).toHaveLength(1);
+	// A single run may cover both tasks when it actually selected both.
+	expect(audit([{ ...removed, evidence: bothMain }], new Map())).toEqual([]);
+});
+
+test("only real pull check refs and default-branch dispatches can satisfy their events", () => {
+	const branch = { trigger: "push", ref: "refs/heads/topic" };
+	for (const id of ["0", "01", "-1", "topic"]) {
+		const fake = { trigger: "push", ref: `refs/pulls/${id}/checks` };
+		expect(matchesTriggers("pull_request", [branch, fake])).toBe(false);
+	}
+	const fork = { trigger: "push", ref: "refs/pulls/7/checks" };
+	expect(matchesTriggers("pull_request", [{ ...branch, ref: "refs/heads/" }, fork])).toBe(false);
+	expect(matchesTriggers("workflow_dispatch", [{ ...branch, trigger: "manual" }])).toBe(false);
+	expect(matchesTriggers("cron 17 5 * * *", [{ ...branch, trigger: "schedule" }])).toBe(false);
+});
+
 test("both origins, main, schedule, approved checks, release tag and dispatch are distinct", () => {
 	const main = { trigger: "push", ref: "refs/heads/main" };
 	const branch = { trigger: "push", ref: "refs/heads/topic" };
@@ -201,6 +228,7 @@ test("every recorded native check cites successful work on the named task", () =
 		[5, "passed_no_work"], [5, "failed"], [6, "1"], [7, "pending"],
 		[8, "unidentified"], [8, "registry/runner@sha256:short"], [9, "unknown"],
 		[10, ""], [10, "standalone,standalone"], [10, "tartan:checkout"], [10, "workspace"],
+		[10, "bundleWorkspace"], [10, "siteWorkspace"],
 	] as const) {
 		const fields = first.split("\t");
 		fields[index] = value;
