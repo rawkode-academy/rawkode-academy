@@ -41,11 +41,52 @@ ci: pipelines: {
 		when: pullRequest: true
 		tasks: [_t.check, _t.test, _t.dryRun]
 	}
+
+	// Secretless Tartan check: flake check, typecheck, unit/ffmpeg tests, and
+	// Worker bundle dry-run (--containers-rollout=none because the Tartan pilot
+	// runner has no Docker daemon; container Dockerfile build stays on GitHub
+	// until BuildKit parity is verified).
+	check: {
+		providers: ["tartan"]
+		when: {
+			branch:      ["main"]
+			pullRequest: true
+			manual:      true
+		}
+		tasks: [_t.standalone]
+	}
 }
 
 tasks: [string]: hermetic: false
 
 tasks: {
+	standalone: schema.#Task & {
+		description: "Validate the flake, typecheck, test, and dry-run bundle the video-processing Worker"
+		command:     "bash"
+		args: ["-euo", "pipefail", "-c", """
+			nix flake check --no-build --no-write-lock-file
+			# The read-only offline cache in the runner is for Tartan's docs.
+			# Use the public registry with the project's lockfile and a private cache.
+			export npm_config_offline=false
+			export npm_config_cache="${TMPDIR:-$HOME/.cache}/npm"
+			export WRANGLER_SEND_METRICS=false
+			npm ci --no-audit --no-fund >/dev/null
+			npm run check
+			npm test
+			work=$(mktemp -d)
+			trap 'rm -rf "$work"' EXIT
+			npx --no-install wrangler deploy --dry-run --containers-rollout=none --outdir "$work/worker"
+			test -n "$(find "$work/worker" -type f \\( -name '*.js' -o -name '*.mjs' \\) -size +0c -print -quit)"
+			"""]
+		inputs: ["**", schema.#ModuleFiles & {
+			paths: [
+				"{projects/rawkode.academy/platform/env.cue,.github/workflows/rawkode-academy-platform-video-processing-pullrequest.yml}",
+				"projects/rawkode.academy/env.cue",
+				"env.cue", "projects/env.cue", "cue.mod/**", "cuenv.lock", "flakes/node/**",
+			]
+		}]
+	}
+
 	check: schema.#Task & {
 		command: "sh"
 		args: ["-c", _npm + "npm run check"]
