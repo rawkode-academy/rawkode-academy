@@ -85,6 +85,33 @@ bucket 'cp "tartan/git/packs/pack 1.pack" ../kept; for i in 1 2 3; do echo chang
 must_fail "differs" prove tartan
 no_note proof/tartan
 
+step "the proof pairs the newest disks only with a later bucket from their job"
+(
+	# Isolate this partial run from the good pairs above.
+	export STORE_BUCKET=partial
+	bucket 'mkdir partial'
+	must init
+	# Pin the timestamps within the previous hour so the test can cross :00.
+	run="$(date -u -d '1 hour ago' +%Y-%m-%dT%H)"
+	paths=()
+	for engine in 0 1 2; do
+		path="engine-disks/tartan-engine-$engine/${run: -2}.tar"
+		tar -C / -c test.sh | bucket "cat > tartan/$path"
+		paths+=("@tartan:$path")
+	done
+	must plakar backup -no-progress -force-timestamp "${run}:20:00Z" -tag tartan-disks -job "$run" "${paths[@]}"
+	must plakar backup -no-progress -force-timestamp "${run}:21:00Z" -tag tartan-bucket -job 2000-01-01T00 -ignore /engine-disks -ignore /move @tartan
+	must_fail "no backup of the bucket from $run" prove tartan
+	no_note proof/tartan
+	must plakar backup -no-progress -force-timestamp "${run}:22:00Z" -tag tartan-bucket -job "$run" -ignore /engine-disks -ignore /move @tartan
+	must plakar backup -no-progress -force-timestamp "${run}:23:00Z" -tag tartan-disks -job "$run" "${paths[@]}"
+	must_fail "no bucket snapshot after the disks" prove tartan
+	no_note proof/tartan
+	must plakar backup -no-progress -force-timestamp "${run}:24:00Z" -tag tartan-disks -job 2000-01-01T00 "${paths[@]}"
+	must_fail "disk snapshot outside job $run" prove tartan
+	no_note proof/tartan
+)
+
 step "an old archive doesn't count"
 archives
 bucket "rm notes/backup/tartan; touch -d '2020-01-01 00:00' tartan/engine-disks/tartan-engine-1/*.tar"

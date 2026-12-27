@@ -94,9 +94,16 @@ note() {
 	say "noted $1"
 }
 
-# newest <tag> [run]: the ID of its newest backup
-newest() {
-	on_store ls -latest -tag "$1" ${2:+-job "$2"} | awk 'NR == 1 { print $2 }'
+# Plakar 1.1.8 lists the UTC timestamp and full ID with -uuid. Its info output
+# omits the job. Only -job can confirm which run a snapshot belongs to.
+latest_tartan() {
+	local row at id
+	row="$(on_store ls -latest -uuid -tag "$1" ${2:+-job "$2"})" || return 1
+	[[ -n "$row" ]] || return 0
+	read -r at id _ <<<"$row"
+	[[ "$at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ &&
+		"$id" =~ ^[0-9a-f]{64}$ && "$row" != *$'\n'* ]] || die "unexpected snapshot listing for $1"
+	echo "$at $id"
 }
 
 tartan() {
@@ -180,12 +187,19 @@ check_week() {
 
 prove_tartan() {
 	all_listed
-	local disks bucket run archive count=0 path live copy checked=0
-	disks="$(newest tartan-disks)"
+	local disks bucket run archive count=0 path live copy checked=0 row disk_at bucket_at
+	row="$(latest_tartan tartan-disks)"
+	read -r disk_at disks <<<"$row"
 	[[ -n "$disks" ]] || die "no backup of the engines"
-	run="$(on_store info "$disks" | sed -nE 's/^Job: //p')"
-	bucket="$(newest tartan-bucket "$run")"
+	# The hourly job takes the disks first. Derive a candidate from the time,
+	# then require the exact same record under that job before pairing it.
+	run="${disk_at:0:13}"
+	[[ "$(latest_tartan tartan-disks "$run")" == "$row" ]] || die "disk snapshot outside job $run"
+	row="$(latest_tartan tartan-bucket "$run")"
+	read -r bucket_at bucket <<<"$row"
 	[[ -n "$bucket" ]] || die "no backup of the bucket from $run"
+	# A retry within the same hour can leave newer disks and an older bucket.
+	[[ "$bucket_at" > "$disk_at" ]] || die "no bucket snapshot after the disks from $run"
 	say "proving $run: $disks and $bucket"
 	check_week tartan-disks
 	check_week tartan-bucket
@@ -214,7 +228,7 @@ prove_tartan() {
 prove_warpgate() {
 	all_listed
 	local id
-	id="$(newest warpgate)"
+	id="$(on_store ls -latest -tag warpgate | awk 'NR == 1 { print $2 }')"
 	[[ -n "$id" ]] || die "no backup of Warpgate"
 	check_week warpgate
 	on_store restore -to "$work/restored" "$id" >&2
