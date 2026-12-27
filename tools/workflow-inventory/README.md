@@ -2,8 +2,8 @@
 
 [The inventory](inventory.tsv) keeps one row per original workflow. The baseline is
 Tartan main at `ea2d2ec2f3f63b0d4b411979ad153917fff3bdeb` on 25 December 2026.
-Of 164 files, 149 come from cuenv and 15 are hand-written. Dern and Sough
-have left with 17 of them, and the other 147 are retained.
+Of 164 files, 149 come from cuenv and 15 are hand-written. Dern, Sough and
+Tartan have left with 20 of them, and the other 144 are retained.
 The GitHub mirror receives main and tags. Its pull requests do not drive reviews
 on Tartan.
 
@@ -259,6 +259,14 @@ The [26 December follow-up](moved.md) records the attempts behind the
 14 moved rows, the latest Play runs and the remaining gaps. The three
 accepted losses remain separate. No monorepo workflow has yet been
 retired on proof of an equivalent native run here.
+
+[Tartan](https://code.rawkode.dev/tartan/monorepo) has its own repository
+since 26 December 2026, with its history, its release and its recovery
+tools. It has served the live forge since 27 December at 14:54 UTC. Two
+things differ from `tartan-container.yml`. A release starts by hand and
+stays in Tartan's own registry. It builds for Linux on x86 only: on
+25 December David Flanagan (@rawkode) accepted losing ARM, macOS and
+Windows. The last images and `tt` downloads from here stay on GitHub.
 
 ## Accepted losses
 

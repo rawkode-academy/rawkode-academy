@@ -14,3 +14,6 @@ applications/sough:run_01manywx707qv0fjav6h1gdppp@c76f8fa84387286f319c72d771362e
 applications/sough:run_01mamg4db1zkwwqj0p5fc75f2r@c76f8fa84387286f319c72d771362ee3fc90a24b	sough/android	push	refs/heads/main	att_01mamg4db4evgdgrzxegsf4n57	passed	0	2026-12-24T17:19:24.706Z
 applications/sough:run_01maqhmgp8cxw3ndrvng3vv6kp@c76f8fa84387286f319c72d771362ee3fc90a24b	sough/play-release	manual	refs/heads/main	att_01maqhmgp8jy251xmv5tbgjpvq	passed	0	2026-12-25T21:40:23.978Z
 applications/sough:run_01mamg4dbwh4vw6xxf2x25210y@c76f8fa84387286f319c72d771362ee3fc90a24b	sough/test	push	refs/heads/main	att_01mamg4dbz0560dg34zt2znanj	passed	0	2026-12-24T17:09:57.110Z
+tartan/monorepo:run_01mavb2qczer5pnpdf2nnb1zsa@00f9f0b7f1a3ac6139a1e4961c477299cbb22b95	tartan/release	manual	refs/heads/main	att_01mavb2qczsdc7ccdrfepp9j3c	passed	0	2026-12-27T09:17:33.834Z
+tartan/monorepo:run_01mav9k4qhck417j3p28kfpsfx@00f9f0b7f1a3ac6139a1e4961c477299cbb22b95	tartan/e2e	push	refs/heads/main	att_01mav9k4qkp4thfc4trdyeb022	passed	0	2026-12-27T08:49:00.793Z
+tartan/monorepo:run_01mav9k4r0mvwgtmjapysne60j@00f9f0b7f1a3ac6139a1e4961c477299cbb22b95	tartan/integration	push	refs/heads/main	att_01mavzzdktmweg55zbss3ccqap	passed	0	2026-12-27T15:11:43.262Z

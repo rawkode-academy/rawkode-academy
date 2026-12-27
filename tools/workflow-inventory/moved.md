@@ -16,7 +16,7 @@ no execution evidence. Keep only these fields, without logs or inputs.
 I verified 15 distinct runs across 14 rows. Some rows reuse a pipeline.
 For example, Sough runs its devnet task inside `sough/test`. The two
 advisory runs originated from the schedule. For scheduled runs the raw
-trigger kind is manual, so use the [same origin check as Builds](../../projects/tartan/extensions/cuenv-build/src/run.rs).
+trigger kind is manual, so use the [same origin check as Builds](https://code.rawkode.dev/tartan/monorepo/-/blob/main/extensions/cuenv-build/src/run.rs).
 The recorded branch pushes do not demonstrate external pull isolation.
 The audit checks consistency with this snapshot. It cannot authenticate
 the snapshot or determine whether a release reached a device.

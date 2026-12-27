@@ -1,6 +1,0 @@
-node_modules/
-dist/
-styled-system/
-test-results/
-playwright-report/
-*.tsbuildinfo

@@ -29,10 +29,6 @@ updates:
       - "/presentations/cloud-native-2.0"
       - "/presentations/cloud-native-2.0/demo/set_url"
       - "/presentations/lets-meet-cdktf-python"
-      # Tartan is outside the Bun workspace too, and #2023 bumped its
-      # package.json without the lockfile, which broke the container build.
-      - "/projects/tartan/docs"
-      - "/projects/tartan/web"
       # The other projects outside the Bun workspace that lock with npm.
       - "/projects/collab.rawkode.academy"
       - "/projects/rawkode.academy/platform/video-processing"
@@ -41,11 +37,6 @@ updates:
       - "/projects/rawkode.tools/mcp"
     schedule:
       interval: "weekly"
-    ignore:
-      # @cloudflare/nimbus-docs (Tartan docs) accepts satori ^0.63.2 only, and npm ci
-      # refuses a newer satori. Only Tartan docs uses satori here.
-      - dependency-name: "satori"
-        versions: [">=0.64.0"]
     # Ignore releases younger than three days. Security updates are exempt.
     cooldown:
       default-days: 3
