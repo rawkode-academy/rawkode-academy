@@ -7,21 +7,15 @@
 # ghcr.io/rawkode-academy/tartan/modules, each version once. Each image published from main is
 # then released to rawkode.cloud: Flux follows the gitops artifact pushed here (projects/tartan/gitops).
 
+# tartan/monorepo makes the releases now (release.cue there). Starting this workflow by hand on main
+# still publishes what this repository has to ghcr.io, but the cluster no longer follows it.
+
 name: tartan-container
 on:
   pull_request:
     paths:
       - .github/workflows/tartan-container.yml
       - projects/tartan/**
-      - cuenv.lock
-  push:
-    branches:
-      - main
-    paths:
-      - .github/workflows/tartan-container.yml
-      - projects/tartan/**
-      # Specifications change nothing that is deployed.
-      - "!projects/tartan/openspec/**"
       - cuenv.lock
   workflow_dispatch:
     inputs:
