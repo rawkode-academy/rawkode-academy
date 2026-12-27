@@ -19,7 +19,7 @@
     "workerd": "1.20261031.1"
   },
   "dependencies": {
-    "@astrojs/cloudflare": "14.4.2",
+    "@astrojs/cloudflare": "15.0.0",
     "@astrojs/vue": "7.1.7",
     "@rawkodeacademy/design-system": "file:../../packages/design-system",
     "astro": "7.5.2",
