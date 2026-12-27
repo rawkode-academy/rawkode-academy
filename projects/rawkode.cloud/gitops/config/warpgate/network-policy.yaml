@@ -1,4 +1,4 @@
-# In: only the Gateway. Out: only DNS, Academy, the bucket and Hubble. A new app needs its own rule.
+# In: only the Gateway. Out: only DNS, Academy, the bucket and the apps. A new app needs its own rule.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -40,4 +40,12 @@ spec:
       toPorts:
         - ports:
             - port: "8081"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: openclaw
+            app.kubernetes.io/name: openclaw
+      toPorts:
+        - ports:
+            - port: "18789"
               protocol: TCP

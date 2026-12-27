@@ -1,0 +1,47 @@
+{
+  // OpenClaw's settings, copied over its own at each start. What is changed on the website lasts until then.
+  gateway: {
+    mode: "local",
+    bind: "lan",
+    port: 18789,
+    publicOrigin: "https://openclaw.rawkode.cloud",
+    // On by default: a shell next to OpenClaw's own process, for an administrator in the browser.
+    terminal: { enabled: false },
+    cliAgents: { enabled: false },
+    // Warpgate signs people in and names them in a header. It is the only pod that can connect
+    // (network-policy.yaml), and pods have addresses in this range.
+    trustedProxies: ["10.244.0.0/16"],
+    auth: {
+      mode: "trusted-proxy",
+      identityScopes: { rawkode: ["operator.admin"] },
+      trustedProxy: {
+        userHeader: "x-warpgate-username",
+        requiredHeaders: ["x-forwarded-proto", "x-forwarded-host", "x-warpgate-authentication-type"],
+        // Names in Warpgate. One OpenClaw is for one person: everybody in it sees everything.
+        allowUsers: ["rawkode"],
+        deviceAutoApprove: { enabled: true },
+      },
+    },
+  },
+  discovery: { mdns: { mode: "off" } },
+  update: { checkOnStart: false },
+  plugins: { allow: ["openai", "memory-core", "web-readability"] },
+  models: {
+    providers: {
+      openai: {
+        // Never the Codex engine, which brings tools of its own for running commands.
+        agentRuntime: { id: "openclaw" },
+        baseUrl: "https://api.openai.com/v1",
+        models: [],
+      },
+    },
+  },
+  agents: { defaults: { model: { primary: "openai/gpt-6-astra" } } },
+  browser: { enabled: false },
+  tools: {
+    deny: ["group:runtime", "group:ui", "group:nodes", "mobile_ui", "skill_workshop", "gateway", "plugins", "openclaw", "message", "github_publish"],
+    fs: { workspaceOnly: true },
+    exec: { security: "deny", ask: "always" },
+    elevated: { enabled: false },
+  },
+}

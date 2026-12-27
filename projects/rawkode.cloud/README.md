@@ -7,7 +7,7 @@ A Talos Kubernetes cluster on Scaleway Elastic Metal, declared in [infrastructur
 | `kubectl` | `https://kubernetes.rawkode.cloud:6443` | Kubernetes, using Academy |
 | Talos API | NetBird | Talos certificates |
 | Websites, such as Tartan | Ports 80 and 443 of every node | Each website |
-| Private apps, such as Hubble | [Warpgate](#warpgate) at `https://rawkode.cloud` | Warpgate, using Academy |
+| Private apps, such as Hubble and [OpenClaw](#openclaw) | [Warpgate](#warpgate) at `https://rawkode.cloud` | Warpgate, using Academy |
 
 It has two nodes until a third server is available. **With two, losing either one stops the Kubernetes API.** Talos uses the first disk of each server without RAID, and the second disk holds [local volumes](#storage).
 
@@ -91,6 +91,7 @@ Names under `rawkode.cloud` are only for apps behind Warpgate, whose sign-in cov
 
 - `operator`: opens the apps
 - `admin`: also manages Warpgate
+- `openclaw`: opens [OpenClaw](#openclaw), and only that. The other two don't
 
 `kubectl` doesn't go through it. The manifests are in [gitops/config/warpgate](gitops/config/warpgate). Its bucket, secrets and Infisical identity are in [infrastructure/warpgate](../../infrastructure/warpgate), which is applied by itself and never touches a server.
 
@@ -126,6 +127,39 @@ kubectl -n warpgate exec -it warpgate-0 -c warpgate -- warpgate --skip-securing-
 ```
 
 Turn passwords off again in Warpgate's settings afterwards.
+
+## OpenClaw
+
+[OpenClaw](https://docs.openclaw.ai) is David's assistant, at `https://openclaw.rawkode.cloud` behind Warpgate. It is for one person: everybody who gets in shares its memory and can administer it. The manifests are in [gitops/config/openclaw](gitops/config/openclaw), its bucket and secrets in [infrastructure/openclaw](../../infrastructure/openclaw).
+
+- **It reads what strangers write, so treat it as if it could be tricked.** [network-policy.yaml](gitops/config/openclaw/network-policy.yaml) keeps it away from everything here. Add the public address of each new server there.
+- **Its settings** are in [openclaw.json](gitops/config/openclaw/openclaw.json). What is changed on the website lasts until the next start.
+- **To stop it**, set it to zero copies. Its data stays. To be sure, disconnect it in [ChatGPT's settings](https://chatgpt.com/settings/usage) too.
+
+```sh
+kubectl -n openclaw scale statefulset openclaw --replicas 0
+```
+
+**Connect ChatGPT**, once, and again if a restore brought back an old sign-in. The command prints an address on `localhost`. Forward its port in a second terminal before you open it:
+
+```sh
+kubectl -n openclaw exec -it openclaw-0 -c openclaw -- node openclaw.mjs models auth login --provider openai --method siwc
+kubectl -n openclaw port-forward openclaw-0 PORT
+```
+
+**Copies.** Every hour it sends an encrypted copy of its data to a private R2 bucket, which keeps the newest of each of the last 14 days and 8 weeks. `Sent a copy` in the log of the container `copies` says that it worked.
+
+**To restore one**, stop OpenClaw, run [restore.yaml](gitops/config/openclaw/restore.yaml) and start it again. It takes the newest copy unless you name one in the file, and puts the data that was there aside on the same volume. After losing a server for good, first delete what still points to it with `kubectl -n openclaw delete pod openclaw-0 --force` and `kubectl -n openclaw delete pvc data-openclaw-0`.
+
+```sh
+kubectl -n openclaw scale statefulset openclaw --replicas 0
+kubectl apply -f gitops/config/openclaw/restore.yaml
+kubectl -n openclaw logs restore -f
+kubectl -n openclaw delete pod restore
+kubectl -n openclaw scale statefulset openclaw --replicas 1
+```
+
+**To update it**, change the image in `openclaw.yaml` and `restore.yaml` to the newest `extended-stable` release. Wait for a new copy before you release it, because an older version may not read newer data.
 
 ## Storage
 

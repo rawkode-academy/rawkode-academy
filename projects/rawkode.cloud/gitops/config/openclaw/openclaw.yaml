@@ -1,0 +1,176 @@
+# OpenClaw keeps everything in one folder, on a volume that stays on one node and has no copies there.
+# So it writes a copy every hour (start.sh), which the second container encrypts and sends to a private
+# bucket (send-copies.sh). Only that one has the bucket's credentials.
+#
+# A StatefulSet never starts a second pod while the first may still be alive, so only one writes.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: openclaw
+  labels:
+    app.kubernetes.io/name: openclaw
+spec:
+  replicas: 1
+  serviceName: openclaw
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openclaw
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openclaw
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      priorityClassName: gives-way
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 60
+      initContainers:
+        # OpenClaw refuses a folder that others can write to, as the volume itself is, so it gets one inside.
+        - name: settings
+          image: &openclaw docker.io/openclaw/openclaw:2026.11.35@sha256:99129decfcf140ddd6436473cf4900e741be8abde81417b5cdef07b183483352
+          command: [sh, -c, "umask 077 && mkdir -p /volume/openclaw && cp /settings/openclaw.json /volume/openclaw/openclaw.json"]
+          securityContext: &locked
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /volume
+            - &settings
+              name: settings
+              mountPath: /settings
+              readOnly: true
+      containers:
+        - name: openclaw
+          image: *openclaw
+          command: [tini, -s, --, sh, /settings/start.sh]
+          ports:
+            - name: http
+              containerPort: 18789
+          startupProbe:
+            httpGet: &ready
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: *ready
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 6
+          securityContext: *locked
+          resources:
+            requests:
+              cpu: 100m
+              memory: 1536Mi
+            limits:
+              memory: 3Gi
+          volumeMounts:
+            - name: data
+              mountPath: /home/node/.openclaw
+              subPath: openclaw
+            - name: tmp
+              mountPath: /tmp
+            - name: cache
+              mountPath: /home/node/.cache
+            - &copies
+              name: copies
+              mountPath: /copies
+            - *settings
+        - name: copies
+          image: docker.io/rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
+          command: [sh, /scripts/send-copies.sh]
+          envFrom:
+            - configMapRef:
+                name: copies-target
+            - secretRef:
+                name: copies
+          securityContext: *locked
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - *copies
+            - name: copies-script
+              mountPath: /scripts
+              readOnly: true
+            - name: copies-tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: cache
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: copies
+          emptyDir:
+            sizeLimit: 5Gi
+        - name: copies-tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: settings
+          configMap:
+            name: openclaw
+        - name: copies-script
+          configMap:
+            name: copies
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        storageClassName: local-path
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 10Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openclaw
+  labels:
+    app.kubernetes.io/name: openclaw
+spec:
+  selector:
+    app.kubernetes.io/name: openclaw
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# Where the copies go, for rclone, and that it encrypts them. The key and the bucket's credentials are in
+# secrets.yaml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: copies-target
+data:
+  RCLONE_CONFIG: /tmp/rclone.conf
+  RCLONE_CACHE_DIR: /tmp/cache
+  RCLONE_LOG_LEVEL: ERROR
+  RCLONE_CONFIG_BUCKET_TYPE: s3
+  RCLONE_CONFIG_BUCKET_PROVIDER: Cloudflare
+  RCLONE_CONFIG_BUCKET_ENV_AUTH: "true"
+  RCLONE_CONFIG_BUCKET_ENDPOINT: https://0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com
+  # The token can't create buckets, so don't try.
+  RCLONE_CONFIG_BUCKET_NO_CHECK_BUCKET: "true"
+  RCLONE_CONFIG_COPIES_TYPE: crypt
+  RCLONE_CONFIG_COPIES_REMOTE: bucket:rawkode-cloud-openclaw
+  RCLONE_CONFIG_COPIES_FILENAME_ENCRYPTION: "off"
+  RCLONE_CONFIG_COPIES_DIRECTORY_NAME_ENCRYPTION: "false"

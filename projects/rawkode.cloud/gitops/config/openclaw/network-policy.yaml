@@ -1,0 +1,50 @@
+# In: only Warpgate. Out: only DNS and HTTPS on the internet, never the cluster, its servers or its
+# private networks. OpenClaw reads what strangers write, so don't open more without a decision about
+# what a tricked assistant could do with it.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: openclaw
+spec:
+  endpointSelector: {}
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: warpgate
+            app.kubernetes.io/name: warpgate
+      toPorts:
+        - ports:
+            - port: "18789"
+              protocol: TCP
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toCIDRSet:
+        - cidr: 0.0.0.0/0
+          except:
+            - 0.0.0.0/8
+            - 10.0.0.0/8
+            # NetBird
+            - 100.64.0.0/10
+            - 127.0.0.0/8
+            # Scaleway's metadata
+            - 169.254.0.0/16
+            - 172.16.0.0/12
+            - 192.168.0.0/16
+            - 224.0.0.0/3
+            # The servers. Add each new one: Cilium doesn't know these addresses as its nodes'.
+            - 62.210.216.250/32
+            - 62.210.216.237/32
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP

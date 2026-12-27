@@ -25,9 +25,13 @@ spec:
     - name: rawkode-cloud
       namespace: gateway
       sectionName: hubble-rawkode-cloud
+    - name: rawkode-cloud
+      namespace: gateway
+      sectionName: openclaw-rawkode-cloud
   hostnames:
     - rawkode.cloud
     - hubble.rawkode.cloud
+    - openclaw.rawkode.cloud
   rules:
     - backendRefs:
         - name: warpgate

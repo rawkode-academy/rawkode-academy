@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: openclaw
+  labels:
+    app.kubernetes.io/name: openclaw
+    pod-security.kubernetes.io/enforce: restricted
+---
+# Below everything else, so Kubernetes stops this first when a server runs short.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: gives-way
+value: -100
+preemptionPolicy: Never
+description: For software that everything else on the cluster comes before.

@@ -7,7 +7,7 @@ work=$(mktemp -d)
 trap 'kill "${pid:-}" 2>/dev/null || true; rm -rf -- "$work"' EXIT
 
 kubectl kustomize gitops/config >"$work/all.yaml"
-if grep -n REPLACE_WITH "$work/all.yaml"; then echo "gitops/config/secrets.yaml needs the ID that infrastructure/warpgate/academy.sh prints" >&2; exit 1; fi
+if grep -n REPLACE_WITH "$work/all.yaml"; then echo "gitops/config/secrets.yaml needs the ID of the identity that infrastructure/openclaw makes" >&2; exit 1; fi
 image=$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].image' "$work/all.yaml")
 version=$(warpgate version)
 [[ $image == *":${version#warpgate v}@sha256:"* ]] || { echo "$image is not $version" >&2; exit 1; }
@@ -30,7 +30,7 @@ if grep -i 'ignoring unknown' "$work/check"; then exit 1; fi
 warpgate unattended-setup --data-path "$work" --http-port 8888 --if-config-exists bootstrap
 warpgate config apply --yes "$work/apps.yaml"
 warpgate config plan "$work/apps.yaml" | tee "$work/plan"
-grep -q '0 to create, 0 to update, 0 to adopt, 0 to delete, 2 unchanged' "$work/plan"
+grep -q '0 to create, 0 to update, 0 to adopt, 0 to delete, 4 unchanged' "$work/plan"
 
 warpgate run >"$work/log" 2>&1 &
 pid=$!
@@ -41,5 +41,5 @@ for _ in {1..30}; do
 done
 [[ $(answer rawkode.cloud /@warpgate/api/info) == 200 ]] || { cat "$work/log"; exit 1; }
 # Nobody gets to an app without signing in.
-[[ $(answer hubble.rawkode.cloud /) == 401 ]]
+for app in hubble openclaw; do [[ $(answer "$app.rawkode.cloud" /) == 401 ]]; done
 echo "Warpgate accepts its settings and apps."

@@ -1,0 +1,96 @@
+# Fills OpenClaw's volume from the bucket. Not part of the bundle: it is applied by hand, as the README
+# describes. It takes the newest copy, or the one named in COPY, and puts what was there before aside.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  # The name the StatefulSet looks for. After losing a server this makes a new, empty one.
+  name: data-openclaw-0
+  namespace: openclaw
+  labels:
+    app.kubernetes.io/name: openclaw
+spec:
+  storageClassName: local-path
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: restore
+  namespace: openclaw
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 1000
+    runAsNonRoot: true
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  initContainers:
+    - name: fetch
+      image: docker.io/rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
+      command:
+        - sh
+        - -ec
+        - |
+          export RCLONE_CONFIG_COPIES_PASSWORD="$(rclone obscure "$PASSPHRASE")"
+          COPY=${COPY:-daily/$(rclone lsf copies:daily | sort | tail -n 1)}
+          echo "Fetching $COPY"
+          rclone copyto "copies:$COPY" /copies/openclaw.tar.gz
+      env:
+        # Such as daily/2027-01-31.tar.gz or weekly/2027-W04.tar.gz. Empty means the newest.
+        - name: COPY
+          value: ""
+      envFrom:
+        - configMapRef:
+            name: copies-target
+        - secretRef:
+            name: copies
+      securityContext: &locked
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts: &mounts
+        - name: copies
+          mountPath: /copies
+        - name: tmp
+          mountPath: /tmp
+        - name: cache
+          mountPath: /home/node/.cache
+        - name: data
+          mountPath: /volume
+  containers:
+    - name: restore
+      image: docker.io/openclaw/openclaw:2026.11.35@sha256:99129decfcf140ddd6436473cf4900e741be8abde81417b5cdef07b183483352
+      command:
+        - sh
+        - -ec
+        - |
+          umask 077
+          rm -rf /volume/restoring
+          OPENCLAW_STATE_DIR=/tmp/none node openclaw.mjs backup restore /copies/openclaw.tar.gz --target /volume/restoring
+          if [ -e /volume/openclaw ]; then mv /volume/openclaw "/volume/before-$(date -u +%Y%m%dT%H%M%SZ)"; fi
+          mv /volume/restoring/*/payload/posix/home/node/.openclaw /volume/openclaw
+          rm -rf /volume/restoring
+          echo "Restored."
+      securityContext: *locked
+      volumeMounts: *mounts
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: data-openclaw-0
+    - name: copies
+      emptyDir:
+        sizeLimit: 5Gi
+    - name: tmp
+      emptyDir:
+        sizeLimit: 5Gi
+    - name: cache
+      emptyDir:
+        sizeLimit: 1Gi

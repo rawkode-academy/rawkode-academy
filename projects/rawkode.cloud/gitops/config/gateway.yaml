@@ -91,6 +91,14 @@ spec:
         certificateRefs:
           - name: hubble-rawkode-cloud
       allowedRoutes: *warpgate
+    - name: openclaw-rawkode-cloud
+      protocol: HTTPS
+      port: 443
+      hostname: openclaw.rawkode.cloud
+      tls:
+        certificateRefs:
+          - name: openclaw-rawkode-cloud
+      allowedRoutes: *warpgate
 ---
 # Plain HTTP only redirects. Let's Encrypt's checks use exact paths, which win over this route.
 apiVersion: gateway.networking.k8s.io/v1

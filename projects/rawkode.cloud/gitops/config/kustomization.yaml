@@ -5,3 +5,4 @@ resources:
   - gateway.yaml
   - tartan.yaml
   - warpgate
+  - openclaw

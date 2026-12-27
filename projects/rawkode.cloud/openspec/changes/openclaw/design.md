@@ -112,7 +112,7 @@ The ChatGPT sign-in is different: OpenAI renews it all the time, so OpenClaw kee
 ### D6 Its data
 OpenClaw keeps several SQLite databases and files in one folder, which goes on a `local-path` volume. Litestream alone, as for Warpgate, would miss the files.
 
-A second container runs OpenClaw's own backup every hour. It takes a consistent copy while OpenClaw runs, encrypts it and sends it to a private R2 bucket. The newest copy of each of the last 14 days and 8 weeks is kept. The bucket is only for this.
+OpenClaw's own backup runs every hour and makes a consistent copy while OpenClaw runs. It only works inside OpenClaw's container, so a second container with the bucket's credentials encrypts the copy and sends it to a private R2 bucket. The newest copy of each of the last 14 days and 8 weeks is kept. The bucket is only for this.
 
 - One copy of OpenClaw runs at a time, as a StatefulSet.
 - After a restore David may have to connect ChatGPT again, because an older sign-in can have been replaced since.
