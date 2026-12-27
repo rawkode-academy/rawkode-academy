@@ -105,6 +105,7 @@ ci: pipelines: check: {
 		_t."studio-recording-ingest",
 		_t."video-thumbnails",
 		_t."video-updates",
+		_t.identityFlake,
 	]
 }
 

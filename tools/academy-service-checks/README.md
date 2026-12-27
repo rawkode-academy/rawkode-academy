@@ -1,11 +1,11 @@
 # Academy service checks
 
-One Tartan job runs the pull checks for 42 projects. The 35 projects using
-`#PlatformService` test and bundle their Workers. Seven other projects have
-individual task lists in [workers.cue](workers.cue). They share one code
-generation step and one frozen Bun install. Every service gets its own task. A skipped suite (no tests
-directory) still runs the bundle checks. A failure in one service should
-leave independent services free to finish.
+One Tartan job checks 42 services and Identity. The 35 projects using
+`#PlatformService` test and bundle their Workers. Seven other services have
+individual task lists in [workers.cue](workers.cue). All 42 share one code
+generation step and one frozen Bun install. Identity uses its own checkout.
+Every service gets a task. Services without tests still run the bundle checks.
+A failure in one service should leave independent services free to finish.
 
 cuenv 0.94 can revisit a non-hermetic dependency for each selected task.
 The setup records the exact installed revision in the checkout only after
@@ -19,8 +19,8 @@ The job has no environment, cloud credentials or deployment step. Its inputs
 include the service directory, inherited CUE, shared packages, Bun and Nix
 inputs and the original check workflow during migration. A change to one
 service's code selects just that service. A lockfile change or an inherited
-`env.cue` change can run all 42. Names starting with `game-` distinguish the
-games from platform services of the same name.
+`env.cue` change can run all 43 tasks. Names starting with `game-`
+distinguish the games from platform services of the same name.
 
 The publisher depends on the ingest ready-marker contract and review
 migrations. Ingest bundles with Wrangler and email uses the local cf binary
@@ -42,6 +42,29 @@ cuenv ci --pipeline check --path tools/academy-service-checks --all
 When adding a service, import its project and add its name to the pipeline
 and the appropriate service or Worker map. The full-selection test compares the map against the
 actual service definitions.
+
+## Identity flake
+
+The `identityFlake` task runs in `academy-service-checks/check`. It checks out
+the same commit in a private directory so sync and the full root install
+cannot change the Worker workspace. It checks the pinned flake, installs
+the frozen dependencies with scripts disabled and runs Identity’s existing
+`build` task. That tests the source, checks Astro and builds the site. Any
+changes to `cuenv.lock` are reported as line counts only.
+
+To run the task on the Linux runner, start at the root of a clean checkout
+with the read-only provider cache available.
+
+```sh
+cuenv sync -A
+bun test tools/academy-service-checks/identity.test.ts
+cuenv task --path tools/academy-service-checks identityFlake
+```
+
+Keep `rawkode-academy-identity-flake-pr.yml` until an affected branch and
+an approved external pull run all stages on Namespace without credentials.
+Verify a failure, recovery and an unrelated change at their exact revisions.
+Reverting this change leaves deployments and diagnostics in place.
 
 ## Local D1 rehearsal
 

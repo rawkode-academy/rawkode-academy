@@ -130,7 +130,7 @@ test("the full check includes every generated platform service, game and content
 		)
 		.sort();
 	expect(services).toHaveLength(35);
-	expect(selected()).toEqual([...services, ...workers].sort());
+	expect(selected()).toEqual([...services, ...workers, "identityFlake"].sort());
 }, 130_000);
 
 test("a platform test selects its own service", () => {
@@ -150,7 +150,9 @@ test("games and platform services with the same name stay distinct", () => {
 }, 130_000);
 
 test("a shared lockfile selects every service", () => {
-	expect(selected("bun.lock")).toHaveLength(42);
+	const tasks = selected("bun.lock");
+	expect(tasks).toHaveLength(43);
+	expect(tasks).toContain("identityFlake");
 }, 130_000);
 
 test("an unrelated change selects nothing", () => {
@@ -161,7 +163,7 @@ test("cuenv treats an inherited env.cue change as a full check", () => {
 	const tasks = selected(
 		"projects/rawkode.academy/games/secrets-of-kubernetes/env.cue",
 	);
-	expect(tasks).toHaveLength(42);
+	expect(tasks).toHaveLength(43);
 	expect(tasks.filter((task) => task.startsWith("game-"))).toEqual([
 		"game-achievements",
 		"game-leaderboard",
@@ -177,6 +179,19 @@ test("a workflow change selects the corresponding service during migration", () 
 			".github/workflows/rawkode-academy-platform-leaderboard-pullrequest.yml",
 		),
 	).toEqual(["leaderboard"]);
+}, 130_000);
+
+for (const file of [
+	"projects/rawkode.academy/identity/src/probe.ts",
+	".github/workflows/rawkode-academy-identity-flake-pr.yml",
+]) {
+	test(`Identity selects its isolated flake check for ${file}`, () => {
+		expect(selected(file)).toEqual(["identityFlake"]);
+	}, 130_000);
+}
+
+test("the cuenv lock includes Identity in the service checks", () => {
+	expect(selected("cuenv.lock")).toContain("identityFlake");
 }, 130_000);
 
 test("an ingest contract also selects the publisher that consumes it", () => {
