@@ -83,6 +83,9 @@ extensions: "pulls.tartan.rawkode.academy": {
 	settings: {
 		protected: ["main"]
 		strategies: ["rebase", "squash", "fast_forward"]
+		// The services' tests and builds. It reports on every push, also when a change
+		// touches none of them.
+		checks: [{project: "academy-service-checks", pipeline: "check"}]
 	}
 }
 
