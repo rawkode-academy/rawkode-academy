@@ -17,10 +17,10 @@
     "workerd": "1.20261031.1"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "5.20261214.1",
+    "@cloudflare/workers-types": "5.20261217.1",
     "@types/node": "24.10.1",
-    "miniflare": "5.20261210.0",
+    "miniflare": "5.20261217.1",
     "typescript": "5.9.3",
-    "wrangler": "4.173.1"
+    "wrangler": "4.177.0"
   }
 }
