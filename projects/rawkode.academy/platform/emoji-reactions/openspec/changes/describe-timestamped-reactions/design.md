@@ -6,7 +6,7 @@ Source snapshot for `projects/rawkode.academy/platform/emoji-reactions` at `0e53
 
 ### Separate browser checks from service calls
 
-The website action supplies a signed-in identity through `EMOJI_REACTIONS`. The write model validates Better Auth cookies for browser requests and compares the session ID with `personId`. Its internal path trusts the supplied ID. Classification relies on request headers, so the handler alone does not establish service identity. The read model compares the supplied person ID literally.
+The website action supplies a signed-in identity through `EMOJI_REACTIONS`. The write model validates Better Auth cookies for browser requests and compares the session ID with `personId`. Requests from the website's service binding use a separate path that takes the person ID from the caller. The read model compares the supplied person ID literally.
 
 ### D1 defines a duplicate
 

@@ -6,7 +6,7 @@ Source snapshot for `projects/rawkode.academy/platform/image-service` at `adb70e
 
 ### Payloads are public rendering inputs
 
-Astro exposes `GET /image` with a base64url JSON payload, `POST /image` for JSON and a separate HTML preview route. Both image paths trim text, apply defaults and coerce format to PNG. An optional image must parse as an absolute URL. This check does not constrain the host. The routes do not check a session, and input can appear in URLs and public caches.
+Astro exposes `GET /image` with a base64url JSON payload, `POST /image` for JSON and a separate HTML preview route. Both image paths trim text, apply defaults and coerce format to PNG. An optional image must parse as an absolute URL. Input can appear in URLs and public caches.
 
 ### Cache by version and normalised data
 

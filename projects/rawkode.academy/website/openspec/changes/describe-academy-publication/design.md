@@ -26,7 +26,7 @@ The authenticated POST accepts up to 1,000 tags or all collections. Tags have 1 
 
 ### Resolve sessions only where needed
 
-The middleware skips prerendered and development requests. A normal browser sign-in uses OIDC with PKCE. A real navigation sets a ten-minute, HTTP-only verifier cookie and redirects. The callback consumes the verifier, exchanges the code, requests userinfo and requires a subject and username. It writes a seven-day session by random ID when SESSION is bound and issues a SameSite Lax, HTTP-only cookie with Secure on HTTPS. The middleware looks up the local session first, then tries the provider cookie. The callback can issue a cookie without a KV write when the binding is absent. The state parser decodes the return target with a root fallback. The same-origin check on the referer fallback does not validate every state value, and a `returnTo` query value is encoded into the state and used as the redirect target without validation.
+The middleware skips prerendered and development requests. A normal browser sign-in uses OIDC with PKCE. A real navigation sets a ten-minute, HTTP-only verifier cookie and redirects. The callback consumes the verifier, exchanges the code, requests userinfo and requires a subject and username. It writes a seven-day session by random ID when SESSION is bound and issues a SameSite Lax, HTTP-only cookie with Secure on HTTPS. The middleware looks up the local session first, then tries the provider cookie. The callback can issue a cookie without a KV write when the binding is absent. The state parser decodes the return target with a root fallback. A `returnTo` query value is encoded into the state and used as the redirect target.
 
 ### Allow a narrow bearer surface
 
