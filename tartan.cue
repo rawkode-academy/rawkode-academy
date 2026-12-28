@@ -105,14 +105,26 @@ extensions: "adr.tartan.rawkode.academy": {
 // failed and passed, with each attempt and why it failed, and live, the task graph cuenv runs
 // with each task's state, cache result, time and output. Installed on every cuenv project
 // too, so each project has Builds of its own; the repository's tab shows them all.
-let build = extensions."cuenv-build.tartan.rawkode.academy"
-
+//
+// A run whose files are the same as in one that passed gets no machine. Two deployments always
+// do: they read files that they don't declare yet.
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.8.0"
-	settings: {}
+	version: "0.12.0"
+	settings: {
+		// A schedule that fails, such as a check's nightly run, opens an issue of the repository, and
+		// passing closes it. Not on the projects too, or each failure would open two.
+		scheduleIssues: true
+		always: {
+			"rawkode-tools-star-catcher": ["default"]
+			"rawkode-tools-telemetry-collector": ["default"]
+		}
+	}
 }
 
-projects: extensions: "cuenv-build.tartan.rawkode.academy": build
+projects: extensions: "cuenv-build.tartan.rawkode.academy": {
+	version: extensions."cuenv-build.tartan.rawkode.academy".version
+	settings: {}
+}
 
 // A pipeline that names one of these environments starts only from its branches, one run at a time,
 // and reaches its hosts besides those every run may. Infisical gives each environment's secrets to
