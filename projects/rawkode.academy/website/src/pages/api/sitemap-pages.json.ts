@@ -32,11 +32,11 @@ const externalNavigationItems: NavigationItem[] = [
 		description: "Visit our GitHub",
 	},
 	{
-		id: "github-issues",
-		title: "Report Issue",
-		href: "https://github.com/rawkode-academy/rawkode-academy/issues",
+		id: "issues",
+		title: "Issues",
+		href: "https://code.rawkode.dev/rawkode-academy/monorepo/-/issues",
 		category: "External",
-		description: "Report a bug or request a feature",
+		description: "Read known issues and requests",
 	},
 ];
 
