@@ -7,7 +7,7 @@ spec:
   interval: 5m
   url: oci://ghcr.io/rawkode-academy/rawkode-academy/cloud-platform
   ref:
-    digest: sha256:71a1a799db6fabab38c83fe2cbc25b04a5dbbca7164e2a33a35f016cfcfba545
+    digest: sha256:4a7e8d809bb861436606f0c568610af9a8fa9898612a54744dc48ad40892b2af
 ---
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
