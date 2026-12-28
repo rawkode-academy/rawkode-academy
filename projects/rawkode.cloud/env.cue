@@ -22,6 +22,17 @@ let _infraActions = [
 	"unlock",
 ]
 
+let _image = schema.#Task & {
+	hermetic: false
+	// The runner's login for the registry. cuenv clears a task's environment.
+	env: {
+		DOCKER_CONFIG: cuenvPassthrough:          true
+		TARTAN_CI_IMAGE_PREFIX: cuenvPassthrough: true
+		TARTAN_CI_REVISION: cuenvPassthrough:     true
+	}
+	command: "bash"
+}
+
 schema.#Project & {
 	let _t = tasks
 
@@ -51,27 +62,31 @@ schema.#Project & {
 
 	// By hand, on main, in Tartan's Builds tab. A run that passes puts the image at
 	// code.rawkode.dev/rawkode-academy/monorepo/cloud-backups, tagged with the commit, and its log
-	// ends with the digest for the jobs. Nothing deploys it.
+	// ends with the digest for the jobs. Nothing deploys it. commands-image does the same for
+	// cloud-commands, where OpenClaw runs commands.
 	ci: pipelines: "backups-image": {
 		providers:   ["tartan"]
 		environment: "images"
 		when: manual: true
 		tasks: [_t."backups-image"]
 	}
+	ci: pipelines: "commands-image": {
+		providers:   ["tartan"]
+		environment: "images"
+		when: manual: true
+		tasks: [_t."commands-image"]
+	}
 
 	tasks: {
-		"backups-image": schema.#Task & {
+		"backups-image": _image & {
 			description: "Test and push the image of the backup jobs (Tartan CI only)"
-			hermetic:    false
-			// The runner's login for the registry. cuenv clears a task's environment.
-			env: {
-				DOCKER_CONFIG: cuenvPassthrough:          true
-				TARTAN_CI_IMAGE_PREFIX: cuenvPassthrough: true
-				TARTAN_CI_REVISION: cuenvPassthrough:     true
-			}
-			command: "bash"
-			args:    ["backups/publish.sh"]
-			inputs:  ["backups/**"]
+			args:        ["scripts/publish-image.sh", "backups", "cloud-backups"]
+			inputs:      ["scripts/publish-image.sh", "backups/**"]
+		}
+		"commands-image": _image & {
+			description: "Test and push the image that OpenClaw's commands run in (Tartan CI only)"
+			args:        ["scripts/publish-image.sh", "commands", "cloud-commands"]
+			inputs:      ["scripts/publish-image.sh", "commands/**"]
 		}
 		cilium: schema.#Task & {
 			description: "Render the Cilium manifest that Talos applies at bootstrap"

@@ -1,0 +1,25 @@
+# The only settings of the SSH server. It runs without root, so everybody it lets in is the same user.
+Port 2222
+# From the cluster (gitops/config/openclaw): the server's own key, and the public half of OpenClaw's.
+HostKey /keys/host/key
+AuthorizedKeysFile /keys/client/authorized_keys
+# Kubernetes owns those files, and they are read-only.
+StrictModes no
+PidFile none
+UsePAM no
+AllowUsers commands
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+# For commands and files, not as a way into the network.
+DisableForwarding yes
+PermitUserRC no
+PrintMotd no
+ClientAliveInterval 30
+MaxSessions 50
+MaxStartups 50
+# So that pip and npm install into the home folder without being told to. OpenClaw sets its own PATH, and
+# adds this folder to it (openclaw.json).
+SetEnv PATH=/home/commands/.local/bin:/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 PIP_BREAK_SYSTEM_PACKAGES=1 PYTHONUSERBASE=/home/commands/.local NPM_CONFIG_PREFIX=/home/commands/.local
+Subsystem sftp internal-sftp
