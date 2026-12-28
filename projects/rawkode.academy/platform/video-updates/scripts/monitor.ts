@@ -26,7 +26,8 @@ if (import.meta.main) {
     status = await response.json() as Status;
   } catch (error) { console.log(`Reading ${STATUS_URL} failed (${error instanceof Error ? error.message : String(error)}); the Worker isn't live, not alerting.`); }
 
-  const problem = problemWith(status);
+  // Set in env.cue for the one-off proof that a failing scheduled run opens a Tartan issue and the next pass closes it.
+  const problem = process.env.MONITOR_FORCE_PROBLEM ? `Forced test failure (${process.env.MONITOR_FORCE_PROBLEM}). Nothing is wrong with video updates.` : problemWith(status);
   if (!problem) { console.log("Video updates are clean."); process.exit(0); }
   console.error(`\nPROBLEM: ${problem}\n\nStatus: ${STATUS_URL}`);
   process.exit(1);
