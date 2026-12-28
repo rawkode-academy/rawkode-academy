@@ -122,7 +122,7 @@ extensions: "cuenv-build.tartan.rawkode.academy": {
 }
 
 projects: extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: extensions."cuenv-build.tartan.rawkode.academy".version
+	version: "0.12.0"
 	settings: {}
 }
 

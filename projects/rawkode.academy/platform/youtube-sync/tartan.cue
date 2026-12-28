@@ -4,6 +4,6 @@ package tartan
 // failures comment at most once a day, and the next pass closes it. The monitors print the
 // problem as the last lines of their output, because the issue holds only the link.
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.8.0"
+	version: "0.12.0"
 	settings: scheduleIssues: true
 }
