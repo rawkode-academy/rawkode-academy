@@ -15,6 +15,9 @@ import (
 //
 // cuenv/cuenv has the same in its own repository. Sough and Tartan have no copy on GitHub.
 //
+// rawkode/dern is left out: its issues are private, and stay on GitHub until they have a private
+// place on Tartan.
+//
 // First time, from this directory:
 //
 //	cuenv sync infrastructure
@@ -121,11 +124,6 @@ _copies: {
 			squash_merge_commit_title:   "PR_TITLE"
 			squash_merge_commit_message: "PR_BODY"
 		}
-	}
-	// Dern's first repository, from before it joined the Academy's.
-	dern: _rawkode & {
-		name:     "dern"
-		settings: _private
 	}
 	// Slog, under its first name.
 	health: _rawkode & {
