@@ -107,9 +107,29 @@ ci: pipelines: apply: {
 	tasks: [_t.apply]
 }
 
+// Alert (scheduleIssues in tartan.cue). The plan runs daily at 09:47 UTC; the first check after it
+// is 10:17, then every six hours. A dead letter is a YouTube write that needs a person, not an
+// outage, so an hourly check gained nothing over this.
+ci: pipelines: monitor: {
+	providers:   ["tartan"]
+	environment: "monitoring"
+	when: {
+		scheduled: "17 4,10,16,22 * * *"
+		manual:    true
+	}
+	tasks: [_t.monitor]
+}
+
 tasks: [string]: hermetic: false
 
 tasks: {
+	monitor: schema.#Task & {
+		description: "Fail when the daily plan is stale, has drift or errors, or the queue gave up on a video"
+		command:     "node"
+		args: ["--experimental-transform-types", "scripts/run-monitor.ts"]
+		inputs: ["scripts/monitor.ts", "scripts/run-monitor.ts"]
+	}
+
 	check: schema.#Task & {
 		command: "sh"
 		args: ["-c", _npm + "npm run check --workspaces=false"]

@@ -104,9 +104,45 @@ ci: pipelines: inspect: {
 	tasks: [_t.inspect]
 }
 
+// Alerts. A failing run opens a Tartan issue (scheduleIssues in tartan.cue) and the next pass
+// closes it. Once a day is enough: the sync runs daily at 08:17 UTC and these read its result at
+// 10:47. The drift check has its own pipeline, so it has its own issue.
+ci: pipelines: monitor: {
+	providers:   ["tartan"]
+	environment: "monitoring"
+	when: {
+		scheduled: "47 10 * * *"
+		manual:    true
+	}
+	tasks: [_t.monitor]
+}
+
+ci: pipelines: drift: {
+	providers:   ["tartan"]
+	environment: "monitoring"
+	when: {
+		scheduled: "52 10 * * *"
+		manual:    true
+	}
+	tasks: [_t."monitor-drift"]
+}
+
 tasks: [string]: hermetic: false
 
 tasks: {
+	monitor: schema.#Task & {
+		description: "Fail when today's sync or the initial backfill failed"
+		command:     "node"
+		args: ["--experimental-transform-types", "scripts/run-monitor.ts", "sync"]
+		inputs: ["scripts/monitor.ts", "scripts/run-monitor.ts"]
+	}
+	"monitor-drift": schema.#Task & {
+		description: "Fail when the lake stays below YouTube's own counts, or videos are missing from them"
+		command:     "node"
+		args: ["--experimental-transform-types", "scripts/run-monitor.ts", "drift"]
+		inputs: ["scripts/monitor.ts", "scripts/run-monitor.ts"]
+	}
+
 	check: schema.#Task & {
 		command: "sh"
 		args: ["-c", _npm + "npm run check --workspaces=false"]

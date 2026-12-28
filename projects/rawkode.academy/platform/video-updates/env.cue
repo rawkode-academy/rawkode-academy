@@ -30,6 +30,19 @@ ci: pipelines: {
 		tasks: [_t.deploy]
 	}
 
+	// Alert (scheduleIssues in tartan.cue), every three hours: a rollback that failed leaves two
+	// databases disagreeing and is worth catching the same morning, and nothing here is urgent
+	// within the hour. Quiet until the Worker is live.
+	monitor: {
+		providers:   ["tartan"]
+		environment: "monitoring"
+		when: {
+			scheduled: "23 */3 * * *"
+			manual:    true
+		}
+		tasks: [_t.monitor]
+	}
+
 	// Pull requests run without credentials: tests only.
 	pullRequest: {
 		when: pullRequest: true
@@ -40,6 +53,13 @@ ci: pipelines: {
 tasks: [string]: hermetic: false
 
 tasks: {
+	monitor: schema.#Task & {
+		description: "Fail when a video update failed, got stuck or never published its event"
+		command:     "bun"
+		args: ["scripts/run-monitor.ts"]
+		inputs: ["scripts/monitor.ts", "scripts/run-monitor.ts"]
+	}
+
 	check: schema.#Task & {
 		command: "bun"
 		args: ["run", "check"]
