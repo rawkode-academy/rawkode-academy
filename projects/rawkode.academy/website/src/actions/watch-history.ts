@@ -38,6 +38,7 @@ export const updateWatchPosition = defineAction({
 					method: "POST",
 					headers: {
 						"Content-Type": "application/json",
+						Cookie: ctx.request.headers.get("Cookie") ?? "",
 					},
 					body: JSON.stringify({
 						videoId,
