@@ -105,7 +105,7 @@ A folder `/projects/rawkode-cloud/openclaw` in Infisical, which the cluster read
 
 OpenClaw's own process gets none of these. The bucket's credentials go to the container that makes the copies.
 
-A pair of SSH keys joins it to the pod for commands. OpenClaw has the private one, which opens only that pod. That pod has the public one and its own host key, and no other secret.
+A pair of SSH keys joins it to the pod for commands. OpenClaw has the private one, which opens only that pod. That pod has the public one and its own host key, and no other secret. External Secrets makes both pairs in the cluster, and they are kept nowhere else.
 
 The ChatGPT sign-in is different: OpenAI renews it all the time, so OpenClaw keeps it in its own database, without further encryption. It is in the encrypted copies too. It allows model use and basic identity, not reading David's ChatGPT conversations.
 
@@ -140,7 +140,7 @@ How it works:
 - **Two assistants.** The main one talks, remembers and plans, and has no tool for commands. It hands a task that needs them to a second one, whose commands and files are all in the second pod. With only one, its memory would live in the pod that holds nothing worth keeping. David can also talk to the second one directly.
 - **The second pod** has a small image of ours with a shell, Git, Python, Node.js and common tools. It isn't root, so it can install packages for itself, but not system packages. Those are a change of the image.
 - **It is a workbench, not a store.** Its files stay until the pod is replaced, at a release or when it moves. There are no copies. What is worth keeping goes into the chat or the main assistant's workspace.
-- **OpenClaw can't fall back** to running a command next to itself: the setting names the second pod as the only place, and a policy denies the other.
+- **OpenClaw can't fall back** to running a command next to itself: the setting names the second pod as the only place, and a policy denies the other. Its own terminal in the browser, on by default, opens a shell there, so it is off.
 - **One way around is left, and only for David:** signed in as administrator, they can allow commands next to OpenClaw for one chat, with full permission. OpenClaw has no setting that forbids it. No assistant can do this, because none has a tool for its settings. The README will say not to.
 
 ### D9 The Android app

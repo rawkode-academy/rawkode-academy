@@ -7,7 +7,7 @@ work=$(mktemp -d)
 trap 'kill "${pid:-}" 2>/dev/null || true; rm -rf -- "$work"' EXIT
 
 kubectl kustomize gitops/config >"$work/all.yaml"
-if grep -n REPLACE_WITH "$work/all.yaml"; then echo "gitops/config/secrets.yaml needs the ID of the identity that infrastructure/openclaw makes" >&2; exit 1; fi
+if grep -n REPLACE_WITH "$work/all.yaml"; then echo "fill these in first" >&2; exit 1; fi
 image=$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[0].image' "$work/all.yaml")
 version=$(warpgate version)
 [[ $image == *":${version#warpgate v}@sha256:"* ]] || { echo "$image is not $version" >&2; exit 1; }

@@ -1,0 +1,118 @@
+# Where the assistant for commands works, over SSH (../../../commands is the image). It holds no secret but
+# its own host key. Its files last as long as the pod: no volume, because nothing on the servers would stop
+# one from filling the disk that Tartan's data is on.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: commands
+  labels:
+    app.kubernetes.io/name: commands
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: commands
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: commands
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      priorityClassName: gives-way
+      securityContext:
+        runAsUser: 10002
+        runAsGroup: 10002
+        runAsNonRoot: true
+        fsGroup: 10002
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 5
+      initContainers:
+        # OpenClaw refuses a folder that others can write to, as the volume itself is, so it gets one inside.
+        - name: home
+          image: &image code.rawkode.dev/rawkode-academy/monorepo/cloud-commands@sha256:18f174cab06a03da0c2fe33218fdb8210626537de83b8f6200b6a1f99ec67574
+          command: [sh, -c, "umask 077 && mkdir -p /volume/home"]
+          securityContext: &locked
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: home
+              mountPath: /volume
+      containers:
+        - name: commands
+          image: *image
+          ports:
+            - name: ssh
+              containerPort: 2222
+          readinessProbe:
+            tcpSocket:
+              port: ssh
+          # When runaway commands leave no room for a new connection, this restarts it. Its files stay.
+          livenessProbe:
+            exec:
+              command: [sh, -c, "ssh-keyscan -T 5 -p 2222 127.0.0.1 2>/dev/null | grep -q ."]
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 4
+          securityContext: *locked
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+              ephemeral-storage: 100Mi
+            limits:
+              cpu: "4"
+              memory: 2Gi
+              # Kubernetes stops the pod when it uses more.
+              ephemeral-storage: 10Gi
+          volumeMounts:
+            - name: home
+              mountPath: /home/commands
+              subPath: home
+            - name: tmp
+              mountPath: /tmp
+            - name: host-key
+              mountPath: /keys/host
+              readOnly: true
+            - name: client-key
+              mountPath: /keys/client
+              readOnly: true
+      volumes:
+        - name: home
+          emptyDir:
+            sizeLimit: 10Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 10Gi
+        - name: host-key
+          secret:
+            secretName: commands-host-key
+            defaultMode: 0440
+            items:
+              - key: privateKey
+                path: key
+        - name: client-key
+          secret:
+            secretName: commands-client-key
+            items:
+              - key: publicKey
+                path: authorized_keys
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: commands
+  labels:
+    app.kubernetes.io/name: commands
+spec:
+  selector:
+    app.kubernetes.io/name: commands
+  ports:
+    - name: ssh
+      port: 2222
+      targetPort: ssh

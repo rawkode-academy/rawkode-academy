@@ -36,12 +36,48 @@
       },
     },
   },
-  agents: { defaults: { model: { primary: "openai/gpt-6-astra" } } },
+  agents: {
+    ownership: "explicit",
+    defaults: { model: { primary: "openai/gpt-6-astra" }, systemAgent: { agentId: "main" } },
+    entries: {
+      // Talks, remembers and plans. It sends what needs a command to the other one. As its own sub-agent
+      // that one couldn't run any, because sub-agents get no tool that their parent is denied.
+      main: {
+        workspace: "/home/node/.openclaw/workspace",
+        tools: { deny: ["group:runtime"], agentToAgent: { send: ["shell"] } },
+      },
+      // Its commands and files are all in the commands pod (commands.yaml), which holds nothing worth taking.
+      shell: {
+        workspace: "/home/node/.openclaw/workspace-shell",
+        tools: { deny: ["group:memory", "group:sessions", "cron"], agentToAgent: { send: [] } },
+        sandbox: {
+          mode: "all",
+          backend: "ssh",
+          scope: "agent",
+          workspaceAccess: "none",
+          // Never tidied up by age. Its files last as long as the pod.
+          prune: { idleHours: 0, maxAgeDays: 0 },
+          ssh: {
+            target: "commands@commands:2222",
+            workspaceRoot: "/home/commands/openclaw",
+            strictHostKeyChecking: true,
+            updateHostKeys: false,
+            identityFile: "/ssh/key",
+            knownHostsFile: "/ssh/known_hosts",
+          },
+        },
+      },
+    },
+  },
   browser: { enabled: false },
   tools: {
-    deny: ["group:runtime", "group:ui", "group:nodes", "mobile_ui", "skill_workshop", "gateway", "plugins", "openclaw", "message", "github_publish"],
+    deny: ["group:ui", "group:nodes", "mobile_ui", "skill_workshop", "gateway", "plugins", "openclaw", "message", "github_publish"],
     fs: { workspaceOnly: true },
-    exec: { security: "deny", ask: "always" },
+    // Only in the commands pod. Without it, commands fail. exec-approvals.json forbids them here.
+    exec: { host: "sandbox", pathPrepend: ["/home/commands/.local/bin"] },
     elevated: { enabled: false },
+    // Neither sees the other's conversations.
+    agentToAgent: { enabled: true, allow: ["main", "shell"] },
+    sessions: { visibility: "agent" },
   },
 }

@@ -32,10 +32,10 @@ spec:
           type: RuntimeDefault
       terminationGracePeriodSeconds: 60
       initContainers:
-        # OpenClaw refuses a folder that others can write to, as the volume itself is, so it gets one inside.
+        # OpenClaw refuses a folder that others can write to, as each volume itself is, so it gets one inside.
         - name: settings
           image: &openclaw docker.io/openclaw/openclaw:2026.11.35@sha256:99129decfcf140ddd6436473cf4900e741be8abde81417b5cdef07b183483352
-          command: [sh, -c, "umask 077 && mkdir -p /volume/openclaw && cp /settings/openclaw.json /volume/openclaw/openclaw.json"]
+          command: [sh, /settings/prepare.sh]
           securityContext: &locked
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -47,6 +47,15 @@ spec:
             - &settings
               name: settings
               mountPath: /settings
+              readOnly: true
+            - name: tmp
+              mountPath: /scratch/tmp
+            - name: cache
+              mountPath: /scratch/cache
+            - name: ssh
+              mountPath: /ssh
+            - name: ssh-keys
+              mountPath: /keys
               readOnly: true
       containers:
         - name: openclaw
@@ -83,8 +92,14 @@ spec:
               subPath: openclaw
             - name: tmp
               mountPath: /tmp
+              subPath: own
             - name: cache
               mountPath: /home/node/.cache
+              subPath: own
+            - name: ssh
+              mountPath: /ssh
+              subPath: own
+              readOnly: true
             - &copies
               name: copies
               mountPath: /copies
@@ -124,6 +139,23 @@ spec:
         - name: copies-tmp
           emptyDir:
             sizeLimit: 1Gi
+        - name: ssh
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: ssh-keys
+          projected:
+            sources:
+              - secret:
+                  name: commands-client-key
+                  items:
+                    - key: privateKey
+                      path: client
+              - secret:
+                  name: commands-host-key
+                  items:
+                    - key: publicKey
+                      path: host.pub
         - name: settings
           configMap:
             name: openclaw

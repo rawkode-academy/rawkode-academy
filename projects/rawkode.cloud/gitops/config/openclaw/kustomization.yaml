@@ -5,12 +5,15 @@ resources:
   - namespace.yaml
   - secrets.yaml
   - openclaw.yaml
+  - commands.yaml
   - network-policy.yaml
 # The names end in a hash of the contents, so a changed file restarts OpenClaw.
 configMapGenerator:
   - name: openclaw
     files:
       - openclaw.json
+      - exec-approvals.json
+      - prepare.sh
       - start.sh
   - name: copies
     files:

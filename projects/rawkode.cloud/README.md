@@ -137,8 +137,15 @@ Turn passwords off again in Warpgate's settings afterwards.
 - **To stop it**, set it to zero copies. Its data stays. To be sure, disconnect it in [ChatGPT's settings](https://chatgpt.com/settings/usage) too.
 
 ```sh
-kubectl -n openclaw scale statefulset openclaw --replicas 0
+kubectl -n openclaw scale statefulset/openclaw deployment/commands --replicas 0
 ```
+
+**Commands** run in a pod of their own, `commands`, which holds no secret, no conversation and no memory. There are two assistants: `main` talks and remembers, and sends what needs a command to `shell`. You can also talk to `shell` directly.
+
+- **Its files last as long as the pod**, at most until the next release that changes it. Have it put what is worth keeping into the chat.
+- **Never give a chat "Full access" to commands on the gateway**, and leave the terminal off. Both would run next to OpenClaw's own process, where the ChatGPT sign-in and every conversation are. No assistant can change that, only an administrator.
+- **To add a tool**, change [commands/Dockerfile](commands/Dockerfile), merge it, start `commands-image` in Tartan's **Builds**, and put the digest from the end of its log in [commands.yaml](gitops/config/openclaw/commands.yaml).
+- **To replace the SSH keys** between the two pods, delete the Secrets `commands-client-key` and `commands-host-key`, then both pods.
 
 **Connect ChatGPT**, once, and again if a restore brought back an old sign-in. The command prints an address on `localhost`. Forward its port in a second terminal before you open it:
 

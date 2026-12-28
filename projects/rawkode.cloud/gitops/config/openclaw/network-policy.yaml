@@ -1,21 +1,12 @@
-# In: only Warpgate. Out: only DNS and HTTPS on the internet, never the cluster, its servers or its
-# private networks. OpenClaw reads what strangers write, so don't open more without a decision about
-# what a tricked assistant could do with it.
+# Out: both pods reach only DNS and HTTPS on the internet, never the cluster, its servers or its private
+# networks. OpenClaw reads what strangers write, and a tricked one can run anything in the commands pod. So
+# don't open more without a decision about what it could do with that.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
-  name: openclaw
+  name: internet-only
 spec:
   endpointSelector: {}
-  ingress:
-    - fromEndpoints:
-        - matchLabels:
-            k8s:io.kubernetes.pod.namespace: warpgate
-            app.kubernetes.io/name: warpgate
-      toPorts:
-        - ports:
-            - port: "18789"
-              protocol: TCP
   egress:
     - toEndpoints:
         - matchLabels:
@@ -47,4 +38,49 @@ spec:
       toPorts:
         - ports:
             - port: "443"
+              protocol: TCP
+---
+# In: only Warpgate. Out: also the commands pod.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: openclaw
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: openclaw
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: warpgate
+            app.kubernetes.io/name: warpgate
+      toPorts:
+        - ports:
+            - port: "18789"
+              protocol: TCP
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            app.kubernetes.io/name: commands
+      toPorts:
+        - ports:
+            - port: "2222"
+              protocol: TCP
+---
+# In: only OpenClaw.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: commands
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: commands
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            app.kubernetes.io/name: openclaw
+      toPorts:
+        - ports:
+            - port: "2222"
               protocol: TCP
