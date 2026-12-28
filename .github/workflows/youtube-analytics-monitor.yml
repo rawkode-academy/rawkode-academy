@@ -70,13 +70,8 @@ jobs:
             if [ -n "$rec_error" ]; then
               drift="The daily reconciliation against YouTube could not run: $rec_error"
             elif [ "$persistent" -gt 0 ]; then
-              list=$(jq -r '.sync.reconcile.persistent[] | "- https://www.youtube.com/watch?v=\(.videoId): lake \(.lake), YouTube \(.youtube) three days earlier"' <<<"$status")
-              drift="$persistent video(s) were already below YouTube's public view count from three days earlier yesterday, and a heal backfill ran since. The lake still undercounts them (worst first, at most 20 listed):"$'\n\n'"$list"$'\n\n'"Check the heal run: \`youtube-analytics-backfill\` instances \`heal-<date>\`."
-            fi
-            unreported=$(jq -r '.sync.reconcile.unreportedPersistentCount // 0' <<<"$status")
-            if [ "$unreported" -gt 0 ]; then
-              list=$(jq -r '.sync.reconcile.unreportedPersistent[] | "- https://www.youtube.com/watch?v=\(.)"' <<<"$status")
-              drift="${drift:+$drift$'\n\n'}$unreported video(s) have been missing from YouTube's own statistics for two syncs running (private, deleted or a wrong ID), so they can't be compared (at most 20 listed):"$'\n\n'"$list"
+              list=$(jq -r '.sync.reconcile.persistent[] | "- https://www.youtube.com/watch?v=\(.videoId): lake \(.lake), YouTube \(.youtube)"' <<<"$status")
+              drift="$persistent video(s) were already below YouTube's public view count yesterday, and a heal backfill ran since. The lake still undercounts them (worst first, at most 20 listed):"$'\n\n'"$list"$'\n\n'"Check the heal run: \`youtube-analytics-backfill\` instances \`heal-<date>\`."
             fi
             report "YouTube analytics drifts from YouTube's own counts" "$drift" "The lake agrees with YouTube's public view counts again."
             [ -n "$drift" ] && failed=1
