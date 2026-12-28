@@ -1,11 +1,12 @@
+// Run with `bun scripts/monitor.ts`: exits 1 with the problem printed last, 0 when healthy or not live yet.
 // What the scheduled monitor reads from the video-updates Worker's public
 // /status (counts and times only, no secrets) and when that is a problem. A
 // Tartan pipeline runs run-monitor.ts; it exits 1 with the problem as its last
 // output, and Tartan's scheduleIssues opens, updates and closes the issue.
 
-export const STATUS_URL = "https://platform-video-updates.rawkodeacademy.workers.dev/status";
+const STATUS_URL = "https://platform-video-updates.rawkodeacademy.workers.dev/status";
 
-export type Status = { rollbackFailed?: number | null; stuck?: number; failedLast24h?: number; unpublishedEvents?: number };
+type Status = { rollbackFailed?: number | null; stuck?: number; failedLast24h?: number; unpublishedEvents?: number };
 
 // undefined: healthy, or the Worker isn't live yet. The first problem found wins, worst first.
 export function problemWith(status: Status | undefined): string | undefined {
@@ -15,4 +16,18 @@ export function problemWith(status: Status | undefined): string | undefined {
   if (status.unpublishedEvents) return `${status.unpublishedEvents} committed video update(s) never published their event, so YouTube has not been pushed. The daily sync still catches the change.`;
   if (status.failedLast24h) return `${status.failedLast24h} video update(s) failed in the last 24 hours and were rolled back cleanly. Look at the Worker's logs in Grafana for \`"operation":"video-update"\`.`;
   return undefined;
+}
+
+if (import.meta.main) {
+  let status: Status | undefined;
+  try {
+    const response = await fetch(STATUS_URL, { signal: AbortSignal.timeout(30000) });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    status = await response.json() as Status;
+  } catch (error) { console.log(`Reading ${STATUS_URL} failed (${error instanceof Error ? error.message : String(error)}); the Worker isn't live, not alerting.`); }
+
+  const problem = problemWith(status);
+  if (!problem) { console.log("Video updates are clean."); process.exit(0); }
+  console.error(`\nPROBLEM: ${problem}\n\nStatus: ${STATUS_URL}`);
+  process.exit(1);
 }

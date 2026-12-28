@@ -56,8 +56,8 @@ tasks: {
 	monitor: schema.#Task & {
 		description: "Fail when a video update failed, got stuck or never published its event"
 		command:     "bun"
-		args: ["scripts/run-monitor.ts"]
-		inputs: ["scripts/monitor.ts", "scripts/run-monitor.ts"]
+		args: ["scripts/monitor.ts"]
+		inputs: ["scripts/monitor.ts"]
 	}
 
 	check: schema.#Task & {
