@@ -86,7 +86,7 @@ describe("saving a watch position", () => {
 			context({ id: "u1" }, "better-auth.session_token=abc"),
 		);
 		expect(result.success).toBe(true);
-		const sent = fetchBinding.mock.calls[0][0] as PlainRequest;
+		const [sent] = fetchBinding.mock.calls[0] as [PlainRequest];
 		expect(sent.headers.get("Cookie")).toBe("better-auth.session_token=abc");
 	});
 
