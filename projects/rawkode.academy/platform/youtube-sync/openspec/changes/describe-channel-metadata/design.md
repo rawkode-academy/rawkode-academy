@@ -6,7 +6,7 @@ Source snapshot for `projects/rawkode.academy/platform/youtube-sync` at `adb70e3
 
 ### Plan and authorise writes separately
 
-Public GET routes are `/health` and `/status`. The admin bearer protects plan reports, individual diffs and POST operations. Plans in D1 compare mapped catalogue records with live snippets and classify changes, unchanged items, skips and errors. The renderer constrains titles to 100 characters and descriptions to 5000 bytes. It combines the site link, body, valid chapter list and footer. The Images binding converts WebP to 1280 by 720 JPEG within 2 MiB. A source tag avoids redundant image pushes.
+Public GET routes are `/health` and `/status`. The admin bearer protects plan reports, individual diffs and POST operations. Plans in D1 compare mapped catalogue records with live snippets and classify changes, unchanged items, skips and errors. The renderer constrains titles to 100 characters and descriptions to 5000 bytes. It combines the body, a header with the site link, a valid chapter list, show, guest and technology lines, and the footer. The Images binding converts WebP to 1280 by 720 JPEG within 2 MiB. A source tag avoids redundant image pushes.
 
 ### Use different budgets for scheduled and recent changes
 

@@ -14,7 +14,7 @@ The Vue entry exposes Button, Dialog, Tabs and NavigationDrawer. The button uses
 
 ## Operational limits and recovery
 
-The check task builds, checks generated output and runs Vue type checking. Rebuild after configuration or recipe changes and inspect Panda's missing and stale counts before diagnosing a consumer import. Pull request checks omit the production environment. The source check does not verify a pixel baseline or keyboard navigation in every host.
+The check task builds, checks generated output and runs Vue type checking. Rebuild after configuration or recipe changes before diagnosing a consumer import; the README says `styled-system/` should be regenerated whenever `panda.config.ts` changes. Pull request checks omit the production environment. The source check does not verify a pixel baseline or keyboard navigation in every host.
 
 ## Evidence
 

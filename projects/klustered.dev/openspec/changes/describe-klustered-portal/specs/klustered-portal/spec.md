@@ -6,7 +6,7 @@ Give Klustered competitors a private team area and operators an administration i
 
 ### Requirement: Establish a synchronised identity
 
-A username assignment conflict during sign-in SHALL stop the callback with 409 before creating the local session. A successful sync SHALL precede the KV and cookie writes.
+A username synchronisation error whose message contains "already assigned" SHALL stop the callback with 409 before creating the local session; other synchronisation errors return 502. A successful sync SHALL precede the KV and cookie writes.
 
 #### Scenario: Existing registration conflicts
 
@@ -42,7 +42,7 @@ A winning team SHALL map to a participating side with an entry. A solo result SH
 
 #### Scenario: Schedule-only edit
 
-- **WHEN** the operator changes only the scheduled time for a solo match
+- **WHEN** the operator submits a solo match edit with a valid status that omits the entry A and entry B fields
 - **THEN** both existing entry IDs are retained
 
 ### Requirement: Validate the transfer window

@@ -14,7 +14,7 @@ The event hook removes user, server name, tags, extras, modules and breadcrumbs.
 
 ## Operational limits and recovery
 
-Free-text masking is best effort and bounded. Credentials and personal data should never be placed in diagnostic text. Unrecognised path segments can survive. Truncated messages, absent binding, console filtering and downstream rejection can all produce gaps. This package has no durable retry queue or delivery receipt. The local wrapper probe used a stand-in SDK and did not transmit envelopes.
+Free-text masking is best effort and bounded. Credentials and personal data should never be placed in diagnostic text. Unrecognised path segments can survive. Truncated messages, absent binding, console filtering and downstream rejection can all produce gaps. This package has no durable retry queue or delivery receipt.
 
 ## Evidence
 

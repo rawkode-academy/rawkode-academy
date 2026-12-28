@@ -24,7 +24,7 @@ Acknowledging an open incident SHALL append to its timeline and announce a resou
 
 ### Requirement: Require consent for a severe resolution
 
-With a form-capable client, resolving an open sev1 incident without an answer SHALL ask for confirmation. The server SHALL only mark that incident resolved after an accepted affirmative answer.
+Resolving an open sev1 incident without a confirmation answer SHALL return an input request asking the user to confirm. The server SHALL only mark that incident resolved after an accepted affirmative answer.
 
 #### Scenario: Question pending
 

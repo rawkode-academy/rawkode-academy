@@ -6,7 +6,7 @@ Turn a game result into shareable text and a public SVG that the Academy site ca
 
 ### Requirement: Normalise the displayed result
 
-The generator SHALL choose names from its enemy and rank maps, using `api-server` and `SCRIPT_KIDDIE` for unknown values. It SHALL floor finite counts and clamp moves to 0–9,999 and seconds to 0–3,600.
+The generator SHALL choose names from its enemy and rank maps, using `api-server` and `SCRIPT_KIDDIE` for unknown values. It SHALL floor counts and clamp moves to 0–9,999 and seconds to 0–3,600.
 
 #### Scenario: Out of range
 

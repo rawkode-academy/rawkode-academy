@@ -6,7 +6,7 @@ Materialise consistent build inputs, Cloudflare Worker modes and Cuenv tasks fro
 
 ### Requirement: Respect managed and scaffold files
 
-Sync SHALL provide managed read-model entrypoints for enabled read services and scaffold HTTP and write handlers for their respective modes without replacing existing scaffold implementations.
+The generator SHALL emit the read-model entrypoint and schema publisher in managed mode when the read model is enabled, and the write-model and HTTP entrypoints in scaffold mode when those modes are enabled.
 
 #### Scenario: HTTP-only content
 

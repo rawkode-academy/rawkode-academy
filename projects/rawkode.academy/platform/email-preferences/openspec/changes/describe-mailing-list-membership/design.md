@@ -10,11 +10,11 @@ The site supplies a prefixed identity through `EMAIL_PREFERENCES`. RPC trusts th
 
 ### Check the generated GraphQL boundary separately
 
-The Person fields require `ctx.jwt.payload.sub` equal to the requested ID, filter by channel and audience and sort newest first. Event queries default to 50 with an upper limit of 100. The generated Yoga context provides `userId` from the gateway header. It supplies no JWT object here. An isolated local request with that header reached the guard and returned HTTP 200 with GraphQL errors for both fields.
+The Person fields require `ctx.jwt.payload.sub` equal to the requested ID, filter by channel and audience and sort newest first. Event queries default to 50 with an upper limit of 100. The generated Yoga context provides `userId` from the gateway header and no JWT object, so the guard throws for both fields. The `limit` argument is capped above at 100 but not checked below.
 
 ## Operational limits and recovery
 
-A direct schema probe with synthetic matching JWT context read timestamps and event actions. Selecting an existing preference's exposed `channel` field separately produced a Pothos primary-key resolution error on the composite-key table. These observations concern the local checkout. No deployed GraphQL success is assumed. Membership changes, event inserts and analytics are separate. Inspect current state and history before retrying. An analytics fetch exception is logged and an unsuccessful HTTP status alone is ignored.
+The GraphQL boundary was read from source and not exercised, and no deployed GraphQL success is assumed. Membership changes, event inserts and analytics are separate. Inspect current state and history before retrying. An analytics fetch exception is logged and an unsuccessful HTTP status alone is ignored.
 
 ## Evidence
 

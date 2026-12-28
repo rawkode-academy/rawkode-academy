@@ -14,11 +14,11 @@ Unauthenticated visits under /admin, /me and /join redirect to sign-in. The /api
 
 ### Read current sides and delegate decisions
 
-Drizzle reads the shared brackets D1 binding. The typed RPC binding sends show, season, registration, team, entry and match commands to the platform writer. Generating a bracket or recording a result can initiate workflow work. A form redirect acknowledges command submission. Live-end resolves the selected winner against the match and sends its entry ID, notes and recorder. The regular result route can also send scores and resolution time. Summer-to-Winter transfer parses UTC dates and reports service counts in the redirect.
+Drizzle reads the shared brackets D1 binding. The typed RPC binding sends season, registration, team, entry, break, competitor and match commands to the platform writer. Generating a bracket or recording a result can initiate workflow work. A form redirect acknowledges command submission. Live-end resolves the selected winner against the match and sends its entry ID, notes and recorder. The regular result route can also send scores and resolution time. Summer-to-Winter transfer parses UTC dates and reports service counts in the redirect.
 
 ## Operational limits and recovery
 
-A username already assigned in a season returns 409 and needs administrative reconciliation. Other synchronisation failures log the error and return 502 without a new session. The people helper tries the gateway binding with an eight-second timeout and can use a last good memo after its five-minute freshness window. A cold failed lookup throws. Worker logs and traces are configured. Check the platform state before resubmitting a workflow-backed operation. Testing used neither a live login nor a real tournament.
+A synchronisation error whose message contains "already assigned" returns 409 and needs administrative reconciliation. Other synchronisation failures log the error and return 502 without a new session. The people helper tries the gateway binding with an eight-second timeout and can use a last good memo after its five-minute freshness window. A cold failed lookup throws. Worker logs and traces are configured. Check the platform state before resubmitting a workflow-backed operation. Testing used neither a live login nor a real tournament.
 
 ## Evidence
 

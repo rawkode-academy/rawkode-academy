@@ -14,7 +14,7 @@ The profile scope supplies numeric epoch seconds for a valid updated time. Klust
 
 ### Treat the administrator, client role and membership as different authorities
 
-The admin APIs check the current session and configured administrator list. The UI manages organisations, members, teams and assignments. An application role is selected from the client registry. The Warpgate client registers three roles: admin and operator open the private apps except OpenClaw, and `openclaw` opens only OpenClaw. Organisation membership is a separate record, with owner, admin, moderator, contributor and member roles. The organization plugin sets limits of five organisations, ten teams and 100 memberships with 48-hour invitations.
+The admin APIs check the current session and configured administrator list. The UI manages organisations, members, teams and assignments. An application role is selected from the client registry. The Warpgate client registers three roles: admin and operator open the private apps except OpenClaw, and `openclaw` opens OpenClaw (which also keeps its own list of people). Organisation membership is a separate record, with owner, admin, moderator, contributor and member roles. The organization plugin sets limits of five organisations, ten teams and 100 memberships with 48-hour invitations.
 
 ### Bind grants to stable identities
 

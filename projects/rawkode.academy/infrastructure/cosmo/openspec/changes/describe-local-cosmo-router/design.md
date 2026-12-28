@@ -10,7 +10,7 @@ Source snapshot for `projects/rawkode.academy/infrastructure/cosmo` at `2d97f2d9
 
 ## Operational limits and recovery
 
-The default image tag is latest, dev mode defaults on and the container listens on all interfaces. The shell reads exported `PORT` with nounset enabled. In Just 1.60.0 the positional parameter alone did not populate that variable. With a substitute runtime the bare invocation stopped at the port message. The default container port is 3002. A missing execution file may allow launch arguments to be built with a warning. Neither router startup nor provider connectivity was tested.
+The default image tag is latest, dev mode defaults on and the container listens on all interfaces. The recipe body maps ports with the shell variable `${PORT}` (Justfile lines 97 and 116) and never interpolates the `{{PORT}}` parameter, so the positional port is ignored and a `PORT` that is not exported leaves the variable unset under `set -u`. The default container port is 3002. If an execution file path is given but missing, the container still launches without the execution-config mount, and a note is printed only when neither `ROUTER_TOKEN` nor `COSMO_API_KEY` is set. Neither router startup nor provider connectivity was tested.
 
 ## Evidence
 

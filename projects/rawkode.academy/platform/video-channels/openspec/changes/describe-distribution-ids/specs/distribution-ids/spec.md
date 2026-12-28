@@ -6,7 +6,7 @@ Translate between an Academy video and its platform-specific identifiers on YouT
 
 ### Requirement: Read all channels and the legacy field
 
-`Video.channels` SHALL return platform and external ID in stored platform order. `Video.youtubeId` SHALL select only the YouTube mapping and return null when absent.
+`Video.channels` SHALL return platform and external ID ordered by ascending stored platform value (`x` before `youtube`). `Video.youtubeId` SHALL select only the YouTube mapping and return null when absent.
 
 #### Scenario: LinkedIn only
 

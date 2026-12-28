@@ -15,10 +15,10 @@ The embed SHALL render an error for missing course or demo identifiers or an uns
 
 ### Requirement: Serve the working example's callback
 
-The oauth-pkce-demo JavaScript server SHALL return the client HTML at the root and for a URL containing the code query marker, supply the JavaScript and stylesheet assets and reject unknown paths.
+The oauth-pkce-demo JavaScript server SHALL return the client HTML at the root and for any URL containing the `?code=` marker, supply the JavaScript and stylesheet assets and return 404 for every other path.
 
 #### Scenario: Provider returns a code
 
 - **WHEN** a local GET requests the root with a synthetic code query
 - **THEN** the HTML matches the root document and the client can load both assets
-- **AND** an unrelated path without the marker returns 404
+- **AND** an unrelated path without the marker returns 404, while any path that contains the marker also returns the HTML

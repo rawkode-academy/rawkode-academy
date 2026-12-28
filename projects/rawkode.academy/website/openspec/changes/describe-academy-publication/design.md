@@ -26,7 +26,7 @@ The authenticated POST accepts up to 1,000 tags or all collections. Tags have 1 
 
 ### Resolve sessions only where needed
 
-The middleware skips prerendered and development requests. A normal browser sign-in uses OIDC with PKCE. A real navigation sets a ten-minute, HTTP-only verifier cookie and redirects. The callback consumes the verifier, exchanges the code, requests userinfo and requires a subject and username. It writes a seven-day session by random ID when SESSION is bound and issues a SameSite Lax, HTTP-only cookie with Secure on HTTPS. The middleware looks up the local session first, then tries the provider cookie. The callback can issue a cookie without a KV write when the binding is absent. The state parser decodes the return target with a root fallback. The same-origin check on the referer fallback does not validate every state value.
+The middleware skips prerendered and development requests. A normal browser sign-in uses OIDC with PKCE. A real navigation sets a ten-minute, HTTP-only verifier cookie and redirects. The callback consumes the verifier, exchanges the code, requests userinfo and requires a subject and username. It writes a seven-day session by random ID when SESSION is bound and issues a SameSite Lax, HTTP-only cookie with Secure on HTTPS. The middleware looks up the local session first, then tries the provider cookie. The callback can issue a cookie without a KV write when the binding is absent. The state parser decodes the return target with a root fallback. The same-origin check on the referer fallback does not validate every state value, and a `returnTo` query value is encoded into the state and used as the redirect target without validation.
 
 ### Allow a narrow bearer surface
 
@@ -62,7 +62,7 @@ Both complete-guide-zitadel examples specify `node server.js`. Their client read
 
 ## Operational limits and recovery
 
-The numbered-lesson fallback only runs if the lesson route executes. Static path generation does not add every old alias. The full Vitest run has 23 failures, reproduced by rerunning five suites. Nine route cases lack the watch recipe in their harness, four compare smaller lesson media objects and six reject the supporter component import. Two video schema checks find no expected JSON-LD object. One article description exceeds the 160-character test limit. One aggregate analytics test rejects the web query's path field. These observations do not establish production failures.
+The numbered-lesson fallback only runs if the lesson route executes. Static path generation does not add every old alias. Some Vitest suites conflict with the source: the aggregate analytics test forbids `url_path` in every reach query while the web query reads it, and the SEO test caps article descriptions below 160 characters while one article description is longer. A full Vitest run was not repeated for this review, so no failure count is asserted. These observations do not establish production failures.
 
 Invalidation distinguishes an absent token or KV binding (503), bad bearer (401), malformed body (400), generation write failure (500) and failed purge (502). Retrying after 502 can advance the generation again. A required source failure aborts detection. A failed CDN purge leaves the previous manifest available for the next run. The Worker logs failures and uses waitUntil. A gateway failure without a last good copy propagates. No live CDN invalidation was performed.
 
@@ -72,7 +72,7 @@ The snapshot job logs skipped runs if a token or KV is absent and reports refres
 
 A failed challenge and a rate-limit rejection have distinct form outcomes. An unavailable verifier, rate limiter or email service can return a mailto fallback. Course signup without an email reports a bad request. A sponsor write failure after the course write yields an unconfirmed sponsor result. These checks do not send real mail or verify a production contact.
 
-The oauth-pkce-demo server uses ES modules and serves its static client on the configured port or 3000. The oauth-pkce-app manifest also declares modules but its JavaScript server calls require. The configured command exits with ReferenceError under Node 24.22.3. That example's Bun script selects a different TypeScript entrypoint. A running WebContainer and a real provider exchange were not verified.
+The oauth-pkce-demo server uses ES modules and serves its static client on the configured port or 3000. The oauth-pkce-app manifest also declares modules but its JavaScript server calls require. The configured command exits with ReferenceError under Node. That example's Bun script selects a different TypeScript entrypoint. A running WebContainer and a real provider exchange were not verified.
 
 ## Evidence
 

@@ -6,12 +6,12 @@ Supply typed Panda recipes, generated CSS and Vue controls to Academy applicatio
 
 ### Requirement: Build consumable styles
 
-The package build SHALL generate the styled-system stylesheet and helpers from the configured sources with preflight disabled. The check script SHALL verify generated files before Vue type checking.
+The package build SHALL run `panda build` over `./src/**/*.{ts,vue}` with preflight disabled and strict tokens. The check script SHALL run `panda build`, then `panda check`, then `vue-tsc --noEmit`.
 
 #### Scenario: Clean package build
 
-- **WHEN** the source and dependency versions are unchanged and a full check succeeds
-- **THEN** the generated stylesheet exists and Panda reports no missing or stale files
+- **WHEN** the package check script runs
+- **THEN** `panda build`, `panda check` and `vue-tsc --noEmit` run in that order and each must succeed for the script to succeed
 
 ### Requirement: Block a pending action
 

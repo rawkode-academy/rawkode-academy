@@ -6,7 +6,7 @@ Source snapshot for `projects/rawkode.academy/api` at `2d97f2d918f6571a98135881b
 
 ### Use the collected files as composition input
 
-The API build starts with an empty schemas directory. It runs the local read-model publisher in each of 29 listed platform services and copies the resulting SDL. The composer parses every GraphQL file present and writes `supergraph.graphql`. Its older `SUBGRAPHS` constant is unused. Supporters and show seasons are included. The four island game names in that constant have no route through this binding map. The Worker imports the output as text.
+The API build starts with an empty schemas directory. It runs the local read-model publisher in each of 29 listed platform services and copies the resulting SDL. The composer parses every GraphQL file present and writes `supergraph.graphql`. Its older `SUBGRAPHS` constant is unused. Supporters and show seasons are collected and mapped to bindings but are absent from that constant. The four island game names in that constant have no route through this binding map. The Worker imports the output as text.
 
 ### Forward request context through explicit bindings
 

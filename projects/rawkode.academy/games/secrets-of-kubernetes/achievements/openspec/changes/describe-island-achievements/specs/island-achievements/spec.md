@@ -10,7 +10,7 @@ Show a player's achievement catalogue and record the awards earned in Secret of 
 
 #### Scenario: At the boundary
 
-- **WHEN** a player without awards has one win, a 60-second breach and no win flags or collections
+- **WHEN** a player without awards has one win, a streak below 7, a 60-second breach, no win flags and no collected phrases
 - **THEN** the checker awards `first-blood` and `speed-demon`
 - **AND** the same statistics in a later sequential check yield an empty list
 

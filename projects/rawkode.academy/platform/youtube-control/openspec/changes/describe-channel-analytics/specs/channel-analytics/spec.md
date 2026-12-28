@@ -12,11 +12,11 @@ Daily collection SHALL use distinct valid YouTube mappings including course vide
 
 - **WHEN** 201 eligible IDs are returned and the title lookup fails
 - **THEN** catalogue entries still have external IDs and blank titles
-- **AND** each per-video report receives two batches of 200 and one
+- **AND** each per-video report is queried in two batches, one of 200 IDs and one of 1
 
 ### Requirement: Detect undercounts in one direction
 
-Reconciliation SHALL compare latest-per-day lake totals with public counters from requests of up to 50 IDs. It SHALL flag a stored total strictly below 95 percent of the public count minus 25, treating absent lake totals as zero and skipping missing public counts.
+Reconciliation SHALL compare latest-per-day lake totals with public counters from requests of up to 50 IDs. It SHALL flag a stored total strictly below (95 percent of the public count) minus 25, treating absent lake totals as zero and skipping missing public counts.
 
 #### Scenario: Boundary for one thousand views
 

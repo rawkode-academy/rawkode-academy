@@ -6,11 +6,11 @@ Source snapshot for `projects/rawkode.academy/platform/studio-recording-ingest` 
 
 ### Accept only the recording contract
 
-The queue handler filters PutObject, CopyObject and CompleteMultipartUpload for `studio/recordings/<session>/<recording>/ready.json`. Version one binds the marker location, source extension (MKV, MP4 or WebM), source beneath that recording and `videos/<videoId>/`. The bucket and source ETag come from trusted storage and are compared with the marker. The consumer has D1, recordings R2 and the VideoProcessing service binding. Registration of the bucket notification is a separate deployment dependency.
+The queue handler filters PutObject, CopyObject and CompleteMultipartUpload for `studio/recordings/<session>/<recording>/ready.json`. Version one binds the marker location, source extension (MKV, MP4 or WebM), source beneath that recording and `videos/<videoId>/`. The marker's source bucket is compared with the notification bucket and its source ETag with the ETag of the R2 source object. The consumer has D1, recordings R2 and the VideoProcessing service binding. Registration of the bucket notification is a separate deployment dependency.
 
 ### Distinguish delivery, ownership and dispatch
 
-D1 keys events by bucket, key and event ETag with a 120-second owner lease. The permanent video claim binds video, session, recording, bucket, source key, ETag, format and output prefix. A deterministic token over those fields becomes the transcode job ID. Migration 0003 adds the returned job reference. Processing owns the running and terminal status updates.
+D1 keys events by bucket, key and event ETag with a 120-second owner lease. The permanent video claim binds video, session, recording, bucket, source key, ETag, format and output prefix. A deterministic token over those fields becomes the transcode job ID. Migration 0003 renames the former `cloud_run_execution` columns to `job_reference`, which holds the returned video-processing job ID. Processing owns the running and terminal status updates.
 
 ## Operational limits and recovery
 

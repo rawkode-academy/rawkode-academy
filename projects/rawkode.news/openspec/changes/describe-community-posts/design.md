@@ -26,9 +26,9 @@ New records enter pending review. Pulling an existing candidate refreshes fields
 
 ## Operational limits and recovery
 
-Post and tag-link inserts are separate writes. Comment creation and the count increment are also separate. Inspect persisted rows after a partial failure before replaying a submission. Invalid post IDs produce 400 and unknown valid ones 404. Authentication and admin errors map to 401 and 403. Local QA passed on the Astro runtime using matching local D1 state. Wrangler 4.174.0 rejected the generated Worker's legacy_env field. Wrangler 4.96.0 served it with the same local persistence directory used for migrations. Production and authenticated moderator flows were not exercised.
+Post and tag-link inserts are separate writes. Comment creation and the count increment are also separate. Inspect persisted rows after a partial failure before replaying a submission. Invalid post IDs produce 400 and unknown valid ones 404. Authentication and admin errors map to 401 and 403. The source cannot show production state or the outcome of any local QA run.
 
-Inspect each source's last pull status, message and count. A failing pull can leave earlier records committed and later sources still run. A conversion interrupted between creation and status update can leave a post that prevents another publication attempt. Reconcile the post link before retrying. Parser tests used local inputs. No external sources were polled for this review.
+Inspect each source's last pull status, message and count. A failing pull can leave earlier records committed and later sources still run. A conversion interrupted between creation and status update can leave a post that prevents another publication attempt. Reconcile the post link before retrying. Parser tests use local inputs.
 
 ## Evidence
 

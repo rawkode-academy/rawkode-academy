@@ -10,9 +10,9 @@ The Worker SHALL answer 404 for GET and HEAD under `studio/recordings/` before o
 
 #### Scenario: Marker and master
 
-- **WHEN** a known recording marker and its encoded master playlist both exist
-- **THEN** the marker is hidden and the public playlist can be read from the videos prefix
-- **AND** the playlist advertises a 300 second browser and 3600 second shared lifetime
+- **WHEN** a GET targets a key under `studio/recordings/` and another GET targets a `videos/` key ending in `.m3u8`
+- **THEN** the first is answered 404 without a bucket lookup and the second is read from the bucket
+- **AND** the playlist response carries `public, max-age=300, s-maxage=3600`
 
 ### Requirement: Serve a requested byte interval
 

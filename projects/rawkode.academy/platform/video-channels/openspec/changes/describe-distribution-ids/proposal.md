@@ -1,6 +1,6 @@
 ## Why
 
-Channel importers need to distinguish the same external string on two platforms. Existing pages still request the single YouTube field.
+Channel importers need to distinguish the same external string on two platforms. Existing consumers can still request the single YouTube field.
 
 ## What Changes
 

@@ -29,7 +29,7 @@ The handover tool SHALL ask for any missing form and leave the original person o
 
 ### Requirement: Reflect a board action in the embedded view
 
-The board server SHALL return structured items with the text summary. Taking a known item SHALL mark it taken and return the changed items.
+The board server SHALL return structured items with the text summary. Taking a known item SHALL mark it taken and return the full item list.
 
 #### Scenario: Accept an item
 

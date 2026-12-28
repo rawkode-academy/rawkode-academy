@@ -18,7 +18,7 @@ The 72-hour, single-use defaults still apply. In `/api/studio/guests` a signed-i
 
 ### Recover after a guest removal
 
-Studio saves the session removal before requesting provider deletion. A failed deletion leaves re-entry blocked and returns `providerRemoved: false` for retry. The guest’s access endpoint returns a removal flag. The removed page preserves access to local recordings. A manager can readmit the guest without a new invite. An in-flight join rechecks standing before handing out a token. Managers and hosts cannot be removed this way.
+Studio saves the session removal before requesting provider deletion. A failed deletion leaves re-entry blocked and returns `providerRemoved: false` for retry. The guest’s access endpoint returns a removal flag. The removed page preserves access to local recordings. A manager can readmit the guest without a new invite. An in-flight join rechecks standing after the provider issues a token, deletes that participant and withholds the token if the guest was removed meanwhile. Managers and hosts cannot be removed this way.
 
 ### Check what a private message proves
 

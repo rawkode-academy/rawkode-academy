@@ -10,7 +10,7 @@ The Worker has no public action and responds 404 to fetch. Every minute the sche
 
 ### Cross the storage boundary before encoding
 
-The copy goes from private drafts to the Academy content bucket at `studio/recordings/collaboration-reviews/<review>-v<version>/source.mp4`. A known byte count is checked on copy or reuse. This is no content digest check. The publisher README implies this copy can be fetched by anyone with the URL. The content Worker explicitly returns 404 for the Studio recording prefix, including the marker and source. Its public policy does allow the encoded outputs under `videos/` regardless of catalogue release. Bucket access through other routes is unverified. The adjacent version-one marker carries the copy ETag. Ingest and video-processing handle ownership and ffmpeg through their own bindings. The older README's rclone reference does not describe that current path.
+The copy goes from private drafts to the Academy content bucket at `studio/recordings/collaboration-reviews/<review>-v<version>/source.mp4`. A known byte count is checked on copy or reuse. This is no content digest check. The publisher README implies this copy can be fetched by anyone with the URL. The content Worker explicitly returns 404 for the Studio recording prefix, including the marker and source. Its public policy does allow the encoded outputs under `videos/` regardless of catalogue release. Bucket access through other routes is unverified. The adjacent `ready.json` marker (contract version 1) carries the copy ETag. Ingest and video-processing handle ownership and ffmpeg through their own bindings. The older README's rclone reference does not describe that current path.
 
 ### Join two independent results
 

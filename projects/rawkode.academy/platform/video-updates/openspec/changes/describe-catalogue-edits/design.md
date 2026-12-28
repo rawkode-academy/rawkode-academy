@@ -6,7 +6,7 @@ Source snapshot for `projects/rawkode.academy/platform/video-updates` at `adb70e
 
 ### Identify the operation before touching catalogue rows
 
-The `VideoUpdates` binding exposes `preview`, `update`, `schedule` and `status`. It trusts the caller for authentication and audit identity. Tools supply the operator, while the YouTube service submits channel links. The audit D1 retains actor, request, sections, status, flags and the snapshot. A request ID deduplicates the operation without comparing payloads and deterministically derives the new video ID for scheduling. IDs default to fresh values. Failed workflow creation drops its queued row.
+The `VideoUpdates` binding exposes `preview`, `update`, `schedule` and `status`. It trusts the caller for authentication and audit identity; the source comments say the caller is the Rawkode Tools MCP, which passes the operator as the actor. The audit D1 retains actor, request, sections, status, flags and the snapshot. A request ID deduplicates the operation without comparing payloads and deterministically derives the new video ID for scheduling. IDs default to fresh values. Failed workflow creation drops its queued row.
 
 ### Apply selected slices in order
 
@@ -14,7 +14,7 @@ The Workflow validates first, then saves current rows for active steps. It can u
 
 ## Operational limits and recovery
 
-A failed restoration records `rollback_failed` and emits an alert. Inspect the snapshot and affected stores before resubmission. Public `GET /status` counts unresolved rollback failures, open edits older than 30 minutes and succeeded rows created over ten minutes ago without publication. `GET /health` only identifies the process. Cache, thumbnail, analytics and queue failures can occur after success. A repeated request ID will not restart these steps.
+A failed restoration records `rollback_failed` and emits an alert. Inspect the snapshot and affected stores before resubmission. Public `GET /status` returns counts and times only: every `rollback_failed` row, open edits older than 30 minutes, succeeded rows created over ten minutes ago without publication, 24-hour counts of failed, rejected and succeeded edits, and the latest row's time and status. Any other path answers `not_found` with HTTP 200. `GET /health` only identifies the process. Cache, thumbnail, analytics and queue failures can occur after success. A repeated request ID will not restart these steps.
 
 ## Evidence
 

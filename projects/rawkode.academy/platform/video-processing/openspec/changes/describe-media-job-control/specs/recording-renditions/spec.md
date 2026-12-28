@@ -15,7 +15,7 @@ Without explicit keys the MP3 job SHALL prefer `videos/<id>/<id>.mkv` when it ex
 
 ### Requirement: Build a source-sized ladder
 
-A transcode SHALL produce `original.mkv`, `original.mp3` and `stream.m3u8` referencing presets no taller than the source, falling back to one even height below the smallest preset.
+A transcode SHALL produce `original.mkv`, `original.mp3` and `stream.m3u8` referencing the presets (2160p, 1440p, 1080p, 720p, 480p, 360p) no taller than the source. A source shorter than 360 pixels SHALL get a single rendition at its own height rounded down to an even number.
 
 #### Scenario: 720p source
 

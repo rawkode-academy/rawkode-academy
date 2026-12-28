@@ -31,7 +31,7 @@ The readiness check SHALL require live enabled unmuted video for each enabled ca
 
 ### Requirement: Distinguish damaged backups
 
-Recovery SHALL distinguish a finalized copy from a copy with missing chunks and a contiguous copy that never finalized. Downloading a retained local copy SHALL leave discard as a separate choice.
+Recovery SHALL distinguish a finalized copy from a copy with missing chunks and a contiguous copy that never finalized or finalized with an error. Downloading a retained local copy SHALL leave discard as a separate choice.
 
 #### Scenario: Missing middle chunk
 

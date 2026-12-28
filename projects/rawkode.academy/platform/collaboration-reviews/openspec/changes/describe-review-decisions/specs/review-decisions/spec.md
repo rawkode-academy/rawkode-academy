@@ -16,7 +16,7 @@ Review lookups SHALL return null for an invisible record and lists SHALL exclude
 
 ### Requirement: Carry comments between cuts
 
-Open reviews SHALL accept trimmed nonempty comments through 2000 characters with optional nonnegative millisecond position. An unresolved comment SHALL carry forward until resolved and withdrawn comments SHALL be hidden.
+Open reviews SHALL accept trimmed nonempty comments through 2000 characters with optional nonnegative millisecond position. An unresolved comment SHALL carry forward until resolved, and withdrawn comments SHALL be hidden from every cut's comment list.
 
 #### Scenario: Resolve on the second cut
 
@@ -25,7 +25,7 @@ Open reviews SHALL accept trimmed nonempty comments through 2000 characters with
 
 ### Requirement: Approve one version from two sides
 
-The service SHALL allow approval only for the current open version. Staff approval of a stored version SHALL require publishing text. Both sides on that version SHALL close the review and enqueue one stored-cut publication.
+The service SHALL allow approval only for the current open version. Staff approval of a stored version SHALL require a YouTube title on the review. Both sides on that version SHALL close the review and enqueue one stored-cut publication.
 
 #### Scenario: New draft after partner sign-off
 

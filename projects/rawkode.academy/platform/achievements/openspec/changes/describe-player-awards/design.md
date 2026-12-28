@@ -6,7 +6,7 @@ Source snapshot for `projects/rawkode.academy/platform/achievements` at `0e53cc8
 
 ### Clients choose award criteria
 
-The CNIcon score handler reads the previous board, calls `recordWeeklyStats`, evaluates achievements in the site and calls `unlockAchievements`. The write Worker accepts person, namespace and award IDs from the RPC caller. Its fetch handler replies `ok`. The federated read fields filter by supplied namespace and person ID. Those selectors alone establish no caller identity.
+The CNIcon score handler reads the current week's leaderboard entry (returning early if present), records the score, reads the previous week's rank, calls `recordWeeklyStats`, evaluates achievements in the site and calls `unlockAchievements`. The write Worker accepts person, namespace and award IDs from the RPC caller. Its fetch handler replies `ok`. The federated read fields filter by supplied namespace and person ID. Those selectors alone establish no caller identity.
 
 ### Two D1 keys serve different lifetimes
 

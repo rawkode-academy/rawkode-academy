@@ -30,7 +30,7 @@ On loopback `/host` the host reads tool metadata and the UI resource, loads a sa
 
 ## Operational limits and recovery
 
-A missing incident is a tool error on get and a resource-not-found error on resource read. Confirmation uses the client's elicitation capability. Without it the tested SDK returned protocol error -32021. Restart resets all acknowledgements and synthetic incidents. Use read-only mode to omit incident writes and keep the example on loopback. The separate servers that use port 3001 are alternatives. Stop one before starting the next.
+A missing incident is a tool error on get and a resource-not-found error on resource read. Resolving a sev1 incident returns an input request for confirmation until an answer arrives. Restart resets all acknowledgements and synthetic incidents. Use read-only mode to omit incident writes. The separate servers that use port 3001 are alternatives. Stop one before starting the next.
 
 Shift pagination rejects unknown cursors. In contrast a wallboard cursor from another process starts at zero with a truncation flag. Polls default to 50 matches and suggest waiting five seconds. Streaming can emit heartbeats. HTTP event requests check the event name header. The examples keep log output separate from standard I/O protocol replies.
 

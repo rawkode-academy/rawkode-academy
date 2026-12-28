@@ -11,7 +11,7 @@ Preview SHALL report touched sections and validation errors without scheduling a
 #### Scenario: Submit while running
 
 - **WHEN** an accepted request is replayed while still running and an independent edit targets the same video
-- **THEN** the replay reports duplicate and the independent edit is rejected as busy
+- **THEN** the replay reports duplicate and the independent edit throws an error that another update of the video is still running
 - **AND** the original receipt remains available by update ID
 
 ### Requirement: Keep projections consistent
@@ -36,7 +36,7 @@ On an exhausted write error the workflow SHALL restore the attempted sections in
 
 ### Requirement: Signal downstream work after commit
 
-After the database steps succeed, the workflow SHALL mark success before attempting artwork, the version-one `video.scheduled` event for creation with broadcast or `video.updated` otherwise, tagged cache invalidation and analytics.
+After the database steps succeed, the workflow SHALL mark success before attempting artwork (only for a new broadcast or when a thumbnail field is supplied), the version-one `video.scheduled` event for creation with broadcast or `video.updated` otherwise, tagged cache invalidation and analytics.
 
 #### Scenario: Lost publication
 

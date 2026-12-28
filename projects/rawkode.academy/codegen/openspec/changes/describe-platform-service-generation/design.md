@@ -18,7 +18,7 @@ The service-level pull request path includes optional tests and deployment dry r
 
 ## Operational limits and recovery
 
-Run `cuenv sync -A` at repository root before installing or validating generated consumers. Inspect the sync diff for unrelated lock churn. The individual mode commands are joined into a shell script. Ordering does not imply atomic deployment. Generated observability config enables invocation logs and traces. A local schema build can validate generated publishers without validating production bindings or running a migration.
+Run `cuenv sync -A` at repository root before installing or validating generated consumers (AGENTS.md). The individual mode commands are joined into a shell script. Ordering does not imply atomic deployment. Generated observability config enables invocation logs and traces. A local schema build can validate generated publishers without validating production bindings or running a migration.
 
 ## Evidence
 

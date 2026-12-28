@@ -21,4 +21,4 @@ The current shell recipe SHALL use the exported host PORT and the configured int
 
 - **WHEN** the recipe receives positional port 3100 and exported port 3200 with the default container port
 - **THEN** the runtime arguments map 3200 to 3002 and mount the router YAML read-only
-- **AND** without an exported PORT the tested recipe exits with an unbound variable error
+- **AND** with no PORT in the environment the recipe exits with an unbound variable error when it reaches the port message

@@ -10,11 +10,11 @@ GraphQL uses the gateway's user, roles and memberships. Staff with `collab_admin
 
 ### Use a versioned approval record
 
-D1 stores reviews, versions, comments, approvals and the publication outbox. Legacy `openReview` validates an HTTPS URL. Stored `deliverReviewCut` requires a canonical MP4 key and consecutive version. Staff set YouTube information before publication. Title and description are bounded at 100 characters and 5000 bytes and exclude angle brackets. A D1 batch records the side's approval, conditionally closes the current cut when both sides agree and queues a publication for a stored cut only.
+D1 stores reviews, versions, comments, approvals and the publication outbox. Legacy `openReview` validates an HTTPS URL. Stored `deliverReviewCut` requires a canonical MP4 key and consecutive version. Staff set YouTube information until a publication row exists. Staff approval of a stored cut requires only the YouTube title. Title and description are bounded at 100 characters and 5000 bytes and exclude angle brackets. A D1 batch records the side's approval, conditionally closes the current cut when both sides agree and queues a publication for a stored cut only.
 
 ## Operational limits and recovery
 
-The resolver checks a draft key but does not fetch R2 to confirm its contents. Delivery and publication perform their own object checks. Refresh after a version conflict. Only staff can read publication errors, stream URLs and YouTube IDs. A failed publication can be requeued by staff, incrementing the attempt and clearing the previous workflow reference and error. The API exposes per-side approvals and publication status for diagnosis.
+The resolver checks a draft key but does not fetch R2 to confirm its contents. The publisher checks the object when it copies the cut. Refresh after a version conflict. Only staff can read publication errors, stream URLs and YouTube IDs. A failed publication can be requeued by staff, incrementing the attempt and clearing the previous workflow reference and error. The API exposes per-side approvals and publication status for diagnosis.
 
 ## Evidence
 

@@ -14,7 +14,7 @@ The Android workflow pins Flutter 3.27.4 and Java 17. The setup script requires 
 
 ### Validate before replacing the saved response
 
-The client posts the course or video GraphQL query to the public API with a 20-second timeout. It caches separate raw response bodies in shared preferences and reapplies publication filters when reading them. The view shows a cached indicator during recovery. Course content is reduced to text. Video playback uses the content domain's HLS playlist by video ID. A scheduled item in the list is not proof that live playback is available.
+The client posts the course or video GraphQL query to the public API with a 20-second timeout. It caches separate raw response bodies in shared preferences and reapplies publication filters when reading them. The view shows a cached indicator during recovery. Course content is reduced to text. Video playback uses the content domain's HLS playlist by video ID. A video dated in the future opens a view with no player that says the session has not started; once its date has passed the app requests the HLS playlist and shows an error message if the stream cannot be loaded.
 
 ### Limit image storage and reject incomplete ranges
 
