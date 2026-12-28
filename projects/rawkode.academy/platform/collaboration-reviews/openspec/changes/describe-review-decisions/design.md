@@ -6,7 +6,7 @@ Source snapshot for `projects/rawkode.academy/platform/collaboration-reviews` at
 
 ### Scope reads and decisions separately
 
-GraphQL uses the gateway's user, roles and memberships. Staff with `collab_admin` can see all reviews. A signed-in organisation member can see that organisation's reviews through `review`, `reviews` and `Collaborator.reviews`. Staff deliver, triage and resolve. A partner can withdraw their own new unresolved feedback. A partner owner or admin can approve for the partner, while staff act only for staff even with overlapping memberships.
+Staff can see all reviews. A signed-in organisation member can see that organisation's reviews through `review`, `reviews` and `Collaborator.reviews`. Staff deliver, triage and resolve. A partner can withdraw their own new unresolved feedback. A partner owner or admin can approve for the partner, while staff act only for staff even with overlapping memberships.
 
 ### Use a versioned approval record
 

@@ -6,7 +6,7 @@ Source snapshot for `projects/rawkode.academy/platform/watch-history` at `0e53cc
 
 ### The identity comes from the calling context
 
-The website action requires a user and uses its `WATCH_HISTORY` binding. The browser path validates filtered Better Auth cookies with Academy Identity and uses the session user's ID. Requests from the website's service binding use a separate path that takes the user ID from the caller. GraphQL takes explicit user IDs.
+The website action requires a user and uses its `WATCH_HISTORY` binding. The browser path validates filtered Better Auth cookies with Academy Identity and uses the session user's ID. Requests from the website's service binding use a separate path that takes the user ID from the caller.
 
 ### One row per viewer and video
 

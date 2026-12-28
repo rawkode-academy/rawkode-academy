@@ -10,7 +10,7 @@ The `VIDEO_COLLABORATIONS` Worker reads collaborator profiles and D1 video links
 
 ### Use gateway roles and memberships
 
-The generated context forwards the user, roles and organisations. `mayViewAnalytics` permits `collab_admin` or membership of the collaborator's non-null identity organisation. The resolver reads a KV snapshot and calls the shared partner helper with active video IDs. It combines watch and lesson views, omits unmatched Academy records and lets per-video YouTube totals remain null.
+`mayViewAnalytics` permits staff or membership of the collaborator's non-null identity organisation. The resolver reads a KV snapshot and calls the shared partner helper with active video IDs. It combines watch and lesson views, omits unmatched Academy records and lets per-video YouTube totals remain null.
 
 ## Operational limits and recovery
 

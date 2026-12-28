@@ -8,9 +8,9 @@ Source snapshot for `projects/rawkode.academy/platform/people` at `0e53cc8b89db5
 
 The `PEOPLE` service binding resolves `Person` by D1 ID. Pothos exposes names, public handles, derived GitHub avatar and profile URLs and optional social links. `updatedAt` describes the people row alone. Biographies, extra links and credits are independently projected by other subgraphs.
 
-### Member lookup trusts gateway context
+### Member lookup
 
-`me` reads the forwarded GitHub username from the request. It performs no login and does not derive identity from the person ID argument to another query. This read Worker exposes no profile mutation. Its generated Yoga handler caches the schema for the current environment and reads D1 for each lookup.
+`me` looks a person up by the GitHub username on the request. This read Worker exposes no profile mutation. Its generated Yoga handler caches the schema for the current environment and reads D1 for each lookup.
 
 ## Operational limits and recovery
 
