@@ -22,6 +22,13 @@ let _t = tasks
 ci: pipelines: {
 	check: {
 		providers: ["tartan"]
+		when: {
+			branch: ["main"]
+			pullRequest: true
+			manual:      true
+			// Every task in full, every night: a push runs only what its files changed.
+			scheduled: "12 1 * * *"
+		}
 		tasks: [_t.check]
 	}
 }
@@ -51,7 +58,9 @@ tasks: {
 		// .gitignore, since it skips what that names.
 		inputs: [
 			schema.#ModuleFiles & {paths: [
-				".gitignore", "bun.lock", "knip.json", "package.json", "env.cue",
+				".gitignore", "knip.json", "env.cue",
+				for path in check_inputs.#EveryProject {path},
+				for path in check_inputs.#Install {path},
 				for directory in ["tools", "packages", "projects", "infrastructure", "content", "presentations"] {"\(directory)/\(check_inputs.#Code)"},
 			]},
 			"env.cue",

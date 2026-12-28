@@ -21,6 +21,8 @@ ci: pipelines: bundles: {
 		branch:      ["main"]
 		pullRequest: true
 		manual:      true
+		// Every task in full, every night: a push runs only what its files changed.
+		scheduled: "37 1 * * *"
 	}
 	continueOnError: true
 	tasks:           [_bundleTasks."bundle-link", _bundleTasks."bundle-observability", _bundleTasks."bundle-transcriptions"]

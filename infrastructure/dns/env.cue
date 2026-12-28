@@ -54,6 +54,8 @@ ci: pipelines: check: {
 		branch:      ["main"]
 		pullRequest: true
 		manual:      true
+		// Every task in full, every night: a push runs only what its files changed.
+		scheduled: "17 1 * * *"
 	}
 	tasks: [_t.checkAssociations]
 }

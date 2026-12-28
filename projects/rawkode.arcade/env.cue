@@ -18,7 +18,13 @@ let _t = tasks
 ci: pipelines: {
 	check: {
 		providers: ["tartan"]
-		when:      {branch: ["main"], pullRequest: true, manual: true}
+		when: {
+			branch: ["main"]
+			pullRequest: true
+			manual:      true
+			// Every task in full, every night: a push runs only what its files changed.
+			scheduled: "7 2 * * *"
+		}
 		tasks:     [_t.validateLinux]
 	}
 	default: {
