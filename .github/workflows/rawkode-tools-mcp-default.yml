@@ -28,6 +28,7 @@ on:
     - projects/rawkode.tools/mcp/test/**
     - projects/rawkode.tools/mcp/wrangler.jsonc
     - projects/rawkode.tools/mcp/wrangler.jsonc/**
+    - tools/check-inputs/inputs.cue
   workflow_dispatch: {}
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}

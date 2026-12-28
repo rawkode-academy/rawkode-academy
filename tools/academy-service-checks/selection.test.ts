@@ -58,7 +58,11 @@ beforeAll(() => {
 }, 60_000);
 afterAll(() => rmSync(temp, { recursive: true, force: true }));
 
-function selected(file?: string) {
+function selected(
+	file?: string,
+	project = "tools/academy-service-checks",
+	pipeline = "check",
+) {
 	const cuenv = Bun.which("cuenv");
 	if (!cuenv)
 		throw new Error(
@@ -102,9 +106,9 @@ function selected(file?: string) {
 		[
 			"ci",
 			"--pipeline",
-			"check",
+			pipeline,
 			"--path",
-			"tools/academy-service-checks",
+			project,
 			"--context-file",
 			ctx,
 			"--dry-run",
@@ -225,6 +229,14 @@ test("a migration shared with the publisher selects both services", () => {
 	).toEqual(["collaboration-publisher", "collaboration-reviews"]);
 }, 130_000);
 
+test("a migration that the video updates are tested with selects them too", () => {
+	expect(
+		selected(
+			"projects/rawkode.academy/platform/people/data-model/migrations/probe.sql",
+		),
+	).toEqual(["people", "video-updates"]);
+}, 130_000);
+
 test("a thumbnail test does not select another Worker", () => {
 	expect(
 		selected(
@@ -232,3 +244,85 @@ test("a thumbnail test does not select another Worker", () => {
 		),
 	).toEqual(["video-thumbnails"]);
 }, 130_000);
+
+// The checks that name their inputs with tools/check-inputs. Documents, and only
+// documents, start none of them.
+const checks = [
+	["tools/academy-service-checks", "check"],
+	["tools/academy-service-checks", "bundles"],
+	["tools/knip", "check"],
+	["projects/collab.rawkode.academy", "check"],
+	["projects/rawkode.academy/platform/video-processing", "check"],
+	["projects/rawkode.academy/platform/youtube-control", "check"],
+	["projects/rawkode.academy/platform/youtube-sync", "check"],
+	["projects/rawkode.tools/mcp", "check"],
+	["projects/rawkode.arcade", "check"],
+] as const;
+
+test("documents select nothing", () => {
+	for (const file of [
+		"projects/rawkode.academy/platform/videos/openspec/changes/probe/specs/probe/spec.md",
+		"projects/rawkode.academy/platform/videos/openspec/changes/probe/.openspec.yaml",
+		"projects/collab.rawkode.academy/openspec/changes/probe/design.md",
+		"projects/rawkode.tools/mcp/README.md",
+		"packages/design-system/README.md",
+		"packages/live-viewer/openspec/changes/probe/specs/probe/spec.md",
+		"tools/academy-service-checks/README.md",
+		"docs/openspec-coverage.md",
+	])
+		for (const [project, pipeline] of checks)
+			expect([file, project, selected(file, project, pipeline)]).toEqual([
+				file,
+				project,
+				[],
+			]);
+}, 600_000);
+
+test("the pattern itself selects every check that uses it", () => {
+	for (const [project, pipeline] of checks)
+		expect([
+			project,
+			selected("tools/check-inputs/inputs.cue", project, pipeline).length > 0,
+		]).toEqual([project, true]);
+}, 600_000);
+
+test("every other file of a project still selects its check", () => {
+	for (const file of [
+		"wrangler.jsonc",
+		".gitignore",
+		"test/probe.yaml",
+		"src/guide.mdx",
+		"probe",
+		"openspec.ts",
+	])
+		expect([
+			file,
+			selected(join("projects/rawkode.tools/mcp", file), "projects/rawkode.tools/mcp"),
+		]).toEqual([file, ["standalone"]]);
+	expect(
+		selected("packages/design-system/src/probe.ts", "projects/collab.rawkode.academy"),
+	).toEqual(["standalone"]);
+	expect(
+		selected("packages/live-viewer/src/probe.ts", "projects/rawkode.arcade"),
+	).toEqual(["validateLinux"]);
+	expect(selected("content/articles/probe.mdx", "tools/knip")).toEqual(["check"]);
+	expect(selected(".gitignore", "tools/knip")).toEqual(["check"]);
+}, 600_000);
+
+test("the pattern leaves out Markdown and OpenSpec manifests, and nothing else", () => {
+	const source = readFileSync(join(root, "tools/check-inputs/inputs.cue"), "utf8");
+	const patterns = [...source.matchAll(/^\t"([^"{}]*[^"{}])"/gm)]
+		.flatMap((match) => match[1].split(",").filter(Boolean))
+		.map((ending) => new Bun.Glob(ending));
+	const reads = (name: string) => patterns.some((pattern) => pattern.match(name));
+	for (const name of ["README.md", ".md", "openspec.yaml", ".openspec.yaml"])
+		expect([name, reads(name)]).toEqual([name, false]);
+	for (const name of git("ls-files")
+		.split("\n")
+		.map((file) => file.split("/").at(-1) ?? "")
+		.concat("d", "md", "cmd", "l", "yaml", "spec.yaml", "nspec.yml", "a.mdx", "a.MD"))
+		expect([name, reads(name)]).toEqual([
+			name,
+			!name.endsWith(".md") && !name.endsWith("openspec.yaml"),
+		]);
+});

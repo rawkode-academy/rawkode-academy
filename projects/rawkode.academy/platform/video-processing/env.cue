@@ -4,6 +4,7 @@ import (
 	"list"
 
 	"github.com/cuenv/cuenv/schema"
+	"github.com/rawkode-academy/rawkode-academy/tools/check-inputs:check_inputs"
 )
 
 schema.#Project
@@ -78,7 +79,7 @@ tasks: {
 			npx --no-install wrangler deploy --dry-run --containers-rollout=none --outdir "$work/worker"
 			test -n "$(find "$work/worker" -type f \\( -name '*.js' -o -name '*.mjs' \\) -size +0c -print -quit)"
 			"""]
-		inputs: ["**", schema.#ModuleFiles & {
+		inputs: [check_inputs.#Code, schema.#ModuleFiles & {
 			paths: [
 				"{projects/rawkode.academy/platform/env.cue,.github/workflows/rawkode-academy-platform-video-processing-pullrequest.yml}",
 				"projects/rawkode.academy/env.cue",

@@ -4,6 +4,7 @@ import (
 	"path"
 	"strings"
 	"github.com/cuenv/cuenv/schema"
+	"github.com/rawkode-academy/rawkode-academy/tools/check-inputs:check_inputs"
 	content "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/content:cuenv"
 	game_achievements "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/games/secrets-of-kubernetes/achievements:cuenv"
 	game_leaderboard "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/games/secrets-of-kubernetes/leaderboard:cuenv"
@@ -168,9 +169,9 @@ tasks: {
 			""", "workspace", for _, service in _services {"\(service.root):cf"}, for _, worker in _workers {"\(worker.root):\(worker.binary)"}]
 		inputs: [schema.#ModuleFiles & {
 			paths: [
-				"tools/academy-service-checks/**", "projects/rawkode.academy/codegen/**",
+				"tools/academy-service-checks/\(check_inputs.#Code)", "tools/check-inputs/**", "projects/rawkode.academy/codegen/**",
 				"cue.mod/**", "env.cue", "projects/env.cue", "projects/rawkode.academy/env.cue",
-				"cuenv.lock", "bun.lock", "package.json", "packages/**", "flake.nix", "flake.lock", "flakes/**",
+				"cuenv.lock", "bun.lock", "package.json", "packages/\(check_inputs.#Code)", "flake.nix", "flake.lock", "flakes/**",
 			]
 		}]
 	}
@@ -192,7 +193,7 @@ tasks: {
 				"""]
 			inputs: [schema.#ModuleFiles & {
 				paths: [
-					"\(service.root)/**",
+					"\(service.root)/\(check_inputs.#Code)",
 					// Each cuenv file glob must match. The parent still exists
 					// after a verified mirror workflow is retired.
 					"{\(path.Dir(service.root))/env.cue,.github/workflows/\(service.project)-pullrequest.yml}",

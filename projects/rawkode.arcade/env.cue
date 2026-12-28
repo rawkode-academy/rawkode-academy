@@ -4,6 +4,7 @@ import (
 	"list"
 
 	"github.com/cuenv/cuenv/schema"
+	"github.com/rawkode-academy/rawkode-academy/tools/check-inputs:check_inputs"
 )
 
 schema.#Project
@@ -122,7 +123,7 @@ tasks: {
 		env: CI: "true"
 		// Keep workerd users sequential and build exactly once. A single task
 		// also avoids deeply expanded CUE task references during evaluation.
-		inputs: ["src/**", "tests/**", "e2e/**", "scripts/**", "public/**", "migrations/**", "astro.config.mts", "panda.config.ts", "tsconfig.json", "vitest.config.ts", "wrangler.jsonc", "wrangler.test.jsonc", "env.cue", "package.json", "flake.nix", "flake.lock", schema.#ModuleFiles & {paths: ["bun.lock"]}, schema.#ModuleFiles & {paths: ["packages/live-viewer/**"]}]
+		inputs: ["src/**", "tests/**", "e2e/**", "scripts/**", "public/**", "migrations/**", "astro.config.mts", "panda.config.ts", "tsconfig.json", "vitest.config.ts", "wrangler.jsonc", "wrangler.test.jsonc", "env.cue", "package.json", "flake.nix", "flake.lock", schema.#ModuleFiles & {paths: ["bun.lock"]}, schema.#ModuleFiles & {paths: ["packages/live-viewer/\(check_inputs.#Code)"]}]
 		outputs: ["dist/**", "styled-system/**", ".astro/**", ".wrangler/deploy/config.json"]
 	}
 	migrate: schema.#TaskGroup & {

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/cuenv/cuenv/schema"
+	"github.com/rawkode-academy/rawkode-academy/tools/check-inputs:check_inputs"
 	linkProject "github.com/rawkode-academy/rawkode-academy/projects/rawkode.link:cuenv"
 	collector "github.com/rawkode-academy/rawkode-academy/projects/rawkode.tools/observability-collector:cuenv"
 	transcripts "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/transcriptions:cuenv"
@@ -89,11 +90,11 @@ tasks: {
 			""", "workspace", for _, worker in _bundleWorkers {"\(worker.root):\(worker.binary)"}]
 		inputs: [schema.#ModuleFiles & {
 			paths: [
-				"tools/academy-service-checks/bundles/**",
+				"tools/academy-service-checks/bundles/\(check_inputs.#Code)",
 				"tools/academy-service-checks/bundles.cue", "tools/academy-service-checks/bundles.test.ts",
 				"tools/academy-service-checks/env.cue", "tools/academy-service-checks/workspace.sh",
 				"cue.mod/**", "env.cue", "projects/env.cue", "cuenv.lock",
-				"bun.lock", "package.json", "packages/**", "flakes/**", "flake.nix", "flake.lock",
+				"bun.lock", "package.json", "packages/\(check_inputs.#Code)", "flakes/**", "flake.nix", "flake.lock",
 			]
 		}]
 	}
@@ -110,7 +111,7 @@ tasks: {
 				\(strings.Join(worker.checks, "\n"))
 				./node_modules/.bin/\(worker.command) \(_bundleEnd[worker.binary])
 				"""]
-			inputs: [schema.#ModuleFiles & {paths: list.Concat([["\(worker.root)/**"], worker.inputs])}]
+			inputs: [schema.#ModuleFiles & {paths: list.Concat([["\(worker.root)/\(check_inputs.#Code)"], worker.inputs])}]
 		}
 	}
 }

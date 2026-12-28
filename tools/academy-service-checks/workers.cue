@@ -3,6 +3,7 @@ package cuenv
 import (
 	"strings"
 	"github.com/cuenv/cuenv/schema"
+	"github.com/rawkode-academy/rawkode-academy/tools/check-inputs:check_inputs"
 	publisher "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/collaboration-publisher:cuenv"
 	email "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/email-service:cuenv"
 	images "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/image-service:cuenv"
@@ -68,6 +69,8 @@ _workers: {
 			strings.TrimPrefix(ingest.tasks.test.args[1], _runtime),
 			strings.TrimPrefix(ingest.tasks.deploy."dry-run".args[1], _runtime),
 		]
+		// tests/contracts.test.ts reads both workflows.
+		extra: [".github/workflows/\(ingest.name)-default.yml"]
 	}
 	"video-thumbnails": {
 		project: thumbnails.name
@@ -84,6 +87,12 @@ _workers: {
 			strings.Join([updates.tasks.check.command, for arg in updates.tasks.check.args {arg}], " "),
 			strings.Join([updates.tasks.test.command, for arg in updates.tasks.test.args {arg}], " "),
 		]
+		// test/env.ts builds the databases from these services' own migrations.
+		extra: [for service in [
+			"videos", "people", "people-links", "technologies", "shows", "episodes", "courses",
+			"casting-credits", "video-guests", "video-technologies", "chapters",
+			"video-collaborations", "video-channels",
+		] {"\(_platform)/\(service)/data-model/migrations/**"}]
 	}
 }
 
@@ -101,7 +110,7 @@ tasks: {
 				"""]
 			inputs: [schema.#ModuleFiles & {
 				paths: [
-					"\(worker.root)/**",
+					"\(worker.root)/\(check_inputs.#Code)",
 					// Each cuenv file glob must match. The parent still exists
 					// after a verified mirror workflow is retired.
 					"{\(_platform)/env.cue,.github/workflows/\(worker.project)-pullrequest.yml}",

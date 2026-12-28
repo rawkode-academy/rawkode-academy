@@ -4,6 +4,7 @@ import (
 	"list"
 
 	"github.com/cuenv/cuenv/schema"
+	"github.com/rawkode-academy/rawkode-academy/tools/check-inputs:check_inputs"
 )
 
 schema.#Project
@@ -103,10 +104,10 @@ tasks: {
 			npx --no-install wrangler deploy -c fingerprinter/wrangler.jsonc --dry-run --containers-rollout=none --outdir "$work/fingerprinter"
 			test -n "$(find "$work/fingerprinter" -type f \\( -name '*.js' -o -name '*.mjs' \\) -size +0c -print -quit)"
 			"""]
-		inputs: ["**", schema.#ModuleFiles & {
+		inputs: [check_inputs.#Code, schema.#ModuleFiles & {
 			paths: [
 				"{projects/env.cue,.github/workflows/rawkode-academy-collab-pullrequest.yml}",
-				"packages/design-system/**",
+				"packages/design-system/\(check_inputs.#Code)",
 				"env.cue", "cue.mod/**", "cuenv.lock", "flakes/node/**",
 			]
 		}]

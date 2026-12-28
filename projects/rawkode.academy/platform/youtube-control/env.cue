@@ -4,6 +4,7 @@ import (
 	"list"
 
 	"github.com/cuenv/cuenv/schema"
+	"github.com/rawkode-academy/rawkode-academy/tools/check-inputs:check_inputs"
 )
 
 schema.#Project
@@ -69,7 +70,7 @@ tasks: standalone: schema.#Task & {
 		bash -n scripts/backfill.sh
 		bash -n scripts/verify.sh
 		""", "standalone", _t.check.args[1], _t.test.args[1]]
-	inputs: ["**", schema.#ModuleFiles & {
+	inputs: [check_inputs.#Code, schema.#ModuleFiles & {
 		paths: [
 			".github/workflows/youtube-analytics-checks.yml",
 			".github/workflows/youtube-analytics-monitor.yml",

@@ -30,6 +30,7 @@ on:
     - projects/rawkode.academy/platform/video-processing/tsconfig.json/**
     - projects/rawkode.academy/platform/video-processing/wrangler.jsonc
     - projects/rawkode.academy/platform/video-processing/wrangler.jsonc/**
+    - tools/check-inputs/inputs.cue
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true

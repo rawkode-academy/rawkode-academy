@@ -4,6 +4,7 @@ import (
 	"list"
 
 	"github.com/cuenv/cuenv/schema"
+	"github.com/rawkode-academy/rawkode-academy/tools/check-inputs:check_inputs"
 )
 
 schema.#Project
@@ -71,7 +72,7 @@ tasks: standalone: schema.#Task & {
 		python -I -c "import google_auth_oauthlib, py_compile; py_compile.compile('scripts/consent.py', doraise=True)"
 		bash -n scripts/call.sh
 		""", "standalone", _t.check.args[1], _t.test.args[1]]
-	inputs: ["**", schema.#ModuleFiles & {
+	inputs: [check_inputs.#Code, schema.#ModuleFiles & {
 		paths: [
 			".github/workflows/youtube-sync-checks.yml",
 			".github/workflows/youtube-sync-monitor.yml",

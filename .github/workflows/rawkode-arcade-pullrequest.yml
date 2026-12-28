@@ -38,6 +38,7 @@ on:
     - projects/rawkode.arcade/wrangler.jsonc/**
     - projects/rawkode.arcade/wrangler.test.jsonc
     - projects/rawkode.arcade/wrangler.test.jsonc/**
+    - tools/check-inputs/inputs.cue
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true

@@ -4,6 +4,7 @@ import (
 	"list"
 
 	"github.com/cuenv/cuenv/schema"
+	"github.com/rawkode-academy/rawkode-academy/tools/check-inputs:check_inputs"
 )
 
 schema.#Project
@@ -66,7 +67,7 @@ tasks: standalone: schema.#Task & {
 		sh -c "$1"
 		sh -c "$2"
 		""", "standalone", _t.check.args[1], _t.test.args[1]]
-	inputs: ["**", schema.#ModuleFiles & {
+	inputs: [check_inputs.#Code, schema.#ModuleFiles & {
 		paths: [
 			".github/workflows/rawkode-tools-mcp-checks.yml",
 			"projects/rawkode.tools/env.cue",

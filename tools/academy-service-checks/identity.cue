@@ -1,6 +1,9 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+import (
+	"github.com/cuenv/cuenv/schema"
+	"github.com/rawkode-academy/rawkode-academy/tools/check-inputs:check_inputs"
+)
 
 // Work from the checked-out commit. Full sync can rewrite cuenv.lock, and
 // the root install differs from the filtered install shared by the Workers.
@@ -44,7 +47,7 @@ tasks: identityFlake: schema.#Task & {
 		"""]
 	inputs: [schema.#ModuleFiles & {
 		paths: [
-			"projects/rawkode.academy/identity/**",
+			"projects/rawkode.academy/identity/\(check_inputs.#Code)",
 			"tools/academy-service-checks/env.cue",
 			"tools/academy-service-checks/identity.cue",
 			"tools/academy-service-checks/identity.test.ts",

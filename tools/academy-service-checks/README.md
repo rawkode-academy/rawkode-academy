@@ -22,6 +22,11 @@ service's code selects just that service. A lockfile change or an inherited
 `env.cue` change can run all 43 tasks. Names starting with `game-`
 distinguish the games from platform services of the same name.
 
+Markdown and OpenSpec manifests (`openspec.yaml`) aren't inputs, so a push that
+changes only those runs no check. The pattern is
+[tools/check-inputs](../check-inputs/inputs.cue). MDX is an input. If a check
+starts to read a Markdown file, name that file in the task's inputs.
+
 The publisher depends on the ingest ready-marker contract and review
 migrations. Ingest bundles with Wrangler and email uses the local cf binary
 with both `--no-provision` and `--dry-run`. None of these tasks triggers a

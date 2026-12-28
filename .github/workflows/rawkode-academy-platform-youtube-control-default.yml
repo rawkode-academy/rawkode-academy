@@ -29,6 +29,7 @@ on:
     - projects/rawkode.academy/platform/youtube-control/test/**
     - projects/rawkode.academy/platform/youtube-control/wrangler.jsonc
     - projects/rawkode.academy/platform/youtube-control/wrangler.jsonc/**
+    - tools/check-inputs/inputs.cue
   workflow_dispatch: {}
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}

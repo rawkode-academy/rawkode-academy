@@ -1,6 +1,9 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+import (
+	"github.com/cuenv/cuenv/schema"
+	"github.com/rawkode-academy/rawkode-academy/tools/check-inputs:check_inputs"
+)
 
 schema.#Project
 
@@ -44,11 +47,12 @@ tasks: {
 			"""]
 
 		// Everything knip reads: the workspace's packages and projects, the
-		// root and infrastructure sources it also scans, and its own config.
+		// root and infrastructure sources it also scans, its own config, and the root
+		// .gitignore, since it skips what that names.
 		inputs: [
 			schema.#ModuleFiles & {paths: [
-				"bun.lock", "knip.json", "package.json", "env.cue",
-				"tools/**", "packages/**", "projects/**", "infrastructure/**", "content/**", "presentations/**",
+				".gitignore", "bun.lock", "knip.json", "package.json", "env.cue",
+				for directory in ["tools", "packages", "projects", "infrastructure", "content", "presentations"] {"\(directory)/\(check_inputs.#Code)"},
 			]},
 			"env.cue",
 		]
