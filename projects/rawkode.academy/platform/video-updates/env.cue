@@ -58,6 +58,8 @@ tasks: {
 		command:     "bun"
 		args: ["scripts/monitor.ts"]
 		inputs: ["scripts/monitor.ts"]
+		// Temporary: proves that a failing scheduled run opens a Tartan issue. Removed by the next commit.
+		env: MONITOR_FORCE_PROBLEM: "scheduleIssues proof, 28 December 2026"
 	}
 
 	check: schema.#Task & {
