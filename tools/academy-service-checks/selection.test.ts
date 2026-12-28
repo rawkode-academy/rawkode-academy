@@ -293,6 +293,22 @@ test("the lock of any project's flake selects Identity, whose sync locks them al
 	expect(selected("projects/rawkode.news/flake.lock")).toEqual(["identityFlake"]);
 }, 130_000);
 
+test("the files a Worker's deployment is built from select it, and others don't", () => {
+	for (const project of ["star-catcher", "telemetry-collector"]) {
+		const deploys = (file: string) =>
+			selected(file, `projects/rawkode.tools/${project}`, "default").includes("deploy");
+		for (const file of [
+			"bun.lock",
+			"infrastructure/deploys/in-workspace.sh",
+			"packages/worker-telemetry/src/probe.ts",
+			"packages/worker-telemetry/tsconfig.json",
+		])
+			expect([project, file, deploys(file)]).toEqual([project, file, true]);
+		expect(deploys("projects/rawkode.academy/openspec/probe.md")).toBe(false);
+		expect(deploys("packages/design-system/src/probe.ts")).toBe(false);
+	}
+}, 300_000);
+
 test("the arcade's PostCSS configuration selects its check", () => {
 	expect(
 		selected("projects/rawkode.arcade/postcss.config.cjs", "projects/rawkode.arcade"),

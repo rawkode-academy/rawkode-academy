@@ -23,7 +23,13 @@ let _deployInputs = [
 	"flake.nix",
 	"package.json",
 	"src/**",
+	"tsconfig.json",
 	"wrangler.jsonc",
+	schema.#ModuleFiles & {paths: list.Concat([deploys.#WorkspaceFiles, [
+		"packages/worker-telemetry/package.json",
+		"packages/worker-telemetry/src/**",
+		"packages/worker-telemetry/tsconfig.json",
+	]])},
 ]
 
 // Deployed by Tartan: the secrets come from Infisical, not 1Password. Each task
@@ -101,11 +107,10 @@ tasks: {
 		env: ALSO_INSTALL: "projects/rawkode.tools/star-catcher"
 		inputs: list.Concat([_deployInputs, [
 			"test/**",
-			"tsconfig.json",
 			schema.#ModuleFiles & {paths: [
-				"bun.lock",
-				"packages/worker-telemetry/src/**",
+				"projects/rawkode.tools/star-catcher/package.json",
 				"projects/rawkode.tools/star-catcher/src/**",
+				"projects/rawkode.tools/star-catcher/tsconfig.json",
 			]},
 		]])
 	}

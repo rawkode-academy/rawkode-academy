@@ -26,6 +26,16 @@ let _nixpkgs = "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c?na
 	]
 }
 
+// The files outside a project that decide what its deploy with in-workspace.sh puts live, as
+// module paths. Not the CUE and package.json of other projects: the script reads those too, but
+// they can only make it fail, and the repository's checks fail on them as well.
+#WorkspaceFiles: [
+	"bun.lock",
+	"package.json",
+	"infrastructure/deploys/in-workspace.sh",
+	"infrastructure/login-check/infisical-secret.sh",
+]
+
 // The production environment of a Worker: the Cloudflare account, and the
 // Workers token that infrastructure/bootstrap copies from 1Password. A project
 // that uses it sets _ownEnvironment and _ownCloudflareToken, so that nothing is

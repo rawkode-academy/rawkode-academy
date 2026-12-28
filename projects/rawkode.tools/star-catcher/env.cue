@@ -1,6 +1,8 @@
 package cuenv
 
 import (
+	"list"
+
 	"github.com/cuenv/cuenv/schema"
 	"github.com/rawkode-academy/rawkode-academy/infrastructure/deploys"
 )
@@ -64,7 +66,11 @@ tasks: {
 			"src/**",
 			"tsconfig.json",
 			"wrangler.jsonc",
-			schema.#ModuleFiles & {paths: ["packages/worker-telemetry/package.json", "packages/worker-telemetry/src/**"]},
+			schema.#ModuleFiles & {paths: list.Concat([deploys.#WorkspaceFiles, [
+				"packages/worker-telemetry/package.json",
+				"packages/worker-telemetry/src/**",
+				"packages/worker-telemetry/tsconfig.json",
+			]])},
 		]
 	}
 }

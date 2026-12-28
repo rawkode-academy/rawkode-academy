@@ -106,18 +106,14 @@ extensions: "adr.tartan.rawkode.academy": {
 // with each task's state, cache result, time and output. Installed on every cuenv project
 // too, so each project has Builds of its own; the repository's tab shows them all.
 //
-// A run whose files are the same as in one that passed gets no machine. Two deployments always
-// do: they read files that they don't declare yet.
+// A run whose files are the same as in one that passed gets no machine.
 extensions: "cuenv-build.tartan.rawkode.academy": {
 	version: "0.12.0"
 	settings: {
-		// A schedule that fails, such as a check's nightly run, opens an issue of the repository, and
-		// passing closes it. Not on the projects too, or each failure would open two.
+		// A schedule that fails, such as a check's nightly run or a monitor, opens an issue of the
+		// repository that links to the run. Later failures comment at most once a day, and passing
+		// closes it. Not on the projects too, or each failure would open two.
 		scheduleIssues: true
-		always: {
-			"rawkode-tools-star-catcher": ["default"]
-			"rawkode-tools-telemetry-collector": ["default"]
-		}
 	}
 }
 
