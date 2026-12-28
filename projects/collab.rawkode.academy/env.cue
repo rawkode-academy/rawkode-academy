@@ -109,6 +109,7 @@ tasks: {
 				"{projects/env.cue,.github/workflows/rawkode-academy-collab-pullrequest.yml}",
 				"packages/design-system/\(check_inputs.#Code)",
 				"env.cue", "cue.mod/**", "cuenv.lock", "flakes/node/**",
+				for path in check_inputs.#Install {path},
 			]
 		}]
 	}

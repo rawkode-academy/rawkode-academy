@@ -72,6 +72,8 @@ tasks: standalone: schema.#Task & {
 			".github/workflows/rawkode-tools-mcp-checks.yml",
 			"projects/rawkode.tools/env.cue",
 			"env.cue", "projects/env.cue", "cue.mod/**", "cuenv.lock", "flakes/node/**",
+			for path in check_inputs.#Install {path},
+			"packages/guest-scope/\(check_inputs.#Code)",
 		]
 	}]
 }

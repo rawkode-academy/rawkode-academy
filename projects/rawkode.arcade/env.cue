@@ -70,7 +70,9 @@ tasks: {
 			"ci-browsers.nix",
 			schema.#ModuleFiles & {
 				paths: [
-					"projects/env.cue", "cue.mod/**", "package.json",
+					for path in check_inputs.#EveryProject {path},
+					"projects/env.cue", "cue.mod/**", "cuenv.lock",
+					for path in check_inputs.#Install {path},
 					"flakes/bun/**", "flakes/node/**",
 					// Every module glob must match. The root config survives workflow removal.
 					"{env.cue,.github/workflows/rawkode-arcade-default.yml,.github/workflows/rawkode-arcade-pullrequest.yml}",

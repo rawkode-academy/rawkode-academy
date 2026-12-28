@@ -76,6 +76,7 @@ tasks: standalone: schema.#Task & {
 			".github/workflows/youtube-analytics-monitor.yml",
 			"projects/rawkode.academy/env.cue", "projects/rawkode.academy/platform/env.cue",
 			"env.cue", "projects/env.cue", "cue.mod/**", "cuenv.lock", "flakes/node/**",
+			for path in check_inputs.#Install {path},
 		]
 	}]
 }

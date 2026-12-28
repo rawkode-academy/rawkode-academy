@@ -84,6 +84,7 @@ tasks: {
 				"{projects/rawkode.academy/platform/env.cue,.github/workflows/rawkode-academy-platform-video-processing-pullrequest.yml}",
 				"projects/rawkode.academy/env.cue",
 				"env.cue", "projects/env.cue", "cue.mod/**", "cuenv.lock", "flakes/node/**",
+				for path in check_inputs.#Install {path},
 			]
 		}]
 	}

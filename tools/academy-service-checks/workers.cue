@@ -40,7 +40,7 @@ _workers: {
 		]
 		extra: [
 			"\(_platform)/collaboration-reviews/data-model/migrations/**",
-			"\(_platform)/studio-recording-ingest/src/contracts.ts",
+			"\(_platform)/studio-recording-ingest/{src/contracts.ts,tsconfig.json,package.json}",
 		]
 	}
 	"email-service": {

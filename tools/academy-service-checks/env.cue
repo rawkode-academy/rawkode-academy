@@ -117,6 +117,8 @@ _services: [string]: {
 	database: *"migrate" | "none"
 	project:  string
 	root:     string
+	// Files of other projects that its tests or bundles import.
+	extra:    *[] | [...string]
 	test:     {command: "sh", args: ["-c", string]}
 	bundle:   {command: "sh", args: ["-c", =~"^bun x cf deploy -m (read-model|write-model|http) --dry-run(\\nbun x cf deploy -m (read-model|write-model|http) --dry-run)*$"]}
 }
@@ -124,7 +126,7 @@ _services: {
 	"content":                     {database: "none", root: "projects/rawkode.academy/content", project: content.name, test: content.tasks.ciTest, bundle: content.tasks.ciDryRun}
 	"game-achievements":           {root: "projects/rawkode.academy/games/secrets-of-kubernetes/achievements", project: game_achievements.name, test: game_achievements.tasks.ciTest, bundle: game_achievements.tasks.ciDryRun}
 	"game-leaderboard":            {root: "projects/rawkode.academy/games/secrets-of-kubernetes/leaderboard", project: game_leaderboard.name, test: game_leaderboard.tasks.ciTest, bundle: game_leaderboard.tasks.ciDryRun}
-	"game-player-learned-phrases": {root: "projects/rawkode.academy/games/secrets-of-kubernetes/player-learned-phrases", project: game_player_learned_phrases.name, test: game_player_learned_phrases.tasks.ciTest, bundle: game_player_learned_phrases.tasks.ciDryRun}
+	"game-player-learned-phrases": {extra: ["projects/rawkode.academy/games/secrets-of-kubernetes/constants/**"], root: "projects/rawkode.academy/games/secrets-of-kubernetes/player-learned-phrases", project: game_player_learned_phrases.name, test: game_player_learned_phrases.tasks.ciTest, bundle: game_player_learned_phrases.tasks.ciDryRun}
 	"game-player-stats":           {root: "projects/rawkode.academy/games/secrets-of-kubernetes/player-stats", project: game_player_stats.name, test: game_player_stats.tasks.ciTest, bundle: game_player_stats.tasks.ciDryRun}
 	"game-share-cards":            {database: "none", root: "projects/rawkode.academy/games/secrets-of-kubernetes/share-cards", project: game_share_cards.name, test: game_share_cards.tasks.ciTest, bundle: game_share_cards.tasks.ciDryRun}
 	"achievements":                {root: "projects/rawkode.academy/platform/achievements", project: achievements.name, test: achievements.tasks.ciTest, bundle: achievements.tasks.ciDryRun}
@@ -169,9 +171,11 @@ tasks: {
 			""", "workspace", for _, service in _services {"\(service.root):cf"}, for _, worker in _workers {"\(worker.root):\(worker.binary)"}]
 		inputs: [schema.#ModuleFiles & {
 			paths: [
+				for path in check_inputs.#EveryProject {path},
+				for path in check_inputs.#Install {path},
 				"tools/academy-service-checks/\(check_inputs.#Code)", "tools/check-inputs/**", "projects/rawkode.academy/codegen/**",
 				"cue.mod/**", "env.cue", "projects/env.cue", "projects/rawkode.academy/env.cue",
-				"cuenv.lock", "bun.lock", "package.json", "packages/\(check_inputs.#Code)", "flake.nix", "flake.lock", "flakes/**",
+				"cuenv.lock", "packages/\(check_inputs.#Code)", "flake.nix", "flake.lock", "flakes/**",
 			]
 		}]
 	}
@@ -194,6 +198,7 @@ tasks: {
 			inputs: [schema.#ModuleFiles & {
 				paths: [
 					"\(service.root)/\(check_inputs.#Code)",
+					for input in service.extra {input},
 					// Each cuenv file glob must match. The parent still exists
 					// after a verified mirror workflow is retired.
 					"{\(path.Dir(service.root))/env.cue,.github/workflows/\(service.project)-pullrequest.yml}",

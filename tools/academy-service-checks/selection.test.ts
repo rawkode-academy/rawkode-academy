@@ -237,6 +237,68 @@ test("a migration that the video updates are tested with selects them too", () =
 	).toEqual(["people", "video-updates"]);
 }, 130_000);
 
+test("a word list selects the game that imports it", () => {
+	expect(
+		selected(
+			"projects/rawkode.academy/games/secrets-of-kubernetes/constants/insults.ts",
+		),
+	).toEqual(["game-player-learned-phrases"]);
+}, 130_000);
+
+test("the ingest's own configuration selects the publisher's type check", () => {
+	expect(
+		selected(
+			"projects/rawkode.academy/platform/studio-recording-ingest/tsconfig.json",
+		),
+	).toEqual(["collaboration-publisher", "studio-recording-ingest"]);
+}, 130_000);
+
+test("a patch or a package.json of any project selects everything that installs", () => {
+	for (const file of [
+		"projects/rawkode.dev/patches/@alteran-social%2Fastro@0.10.4.patch",
+		"projects/workshop-automation/package.json",
+	]) {
+		expect([file, selected(file)]).toEqual([file, selected("bun.lock")]);
+		expect([
+			file,
+			selected(file, undefined, "bundles").length > 0,
+			...[
+				"projects/rawkode.arcade",
+				"projects/rawkode.tools/mcp",
+				"projects/collab.rawkode.academy",
+				"projects/rawkode.academy/platform/video-processing",
+				"projects/rawkode.academy/platform/youtube-control",
+				"projects/rawkode.academy/platform/youtube-sync",
+			].map((project) => selected(file, project).length),
+		]).toEqual([file, true, 1, 1, 1, 1, 1, 1]);
+	}
+}, 900_000);
+
+test("the CUE of any project selects the checks that sync all of them", () => {
+	for (const file of [
+		"infrastructure/dns/probe.cue",
+		"infrastructure/openclaw/kubernetes-ca.crt",
+		"projects/rawkode.tools/observability-collector/basin/typed.sql",
+	]) {
+		expect([file, selected(file)]).toEqual([file, selected("bun.lock")]);
+		expect([
+			file,
+			selected(file, "projects/rawkode.arcade").length,
+			selected(file, undefined, "bundles").length > 0,
+		]).toEqual([file, 1, true]);
+	}
+}, 600_000);
+
+test("the lock of any project's flake selects Identity, whose sync locks them all", () => {
+	expect(selected("projects/rawkode.news/flake.lock")).toEqual(["identityFlake"]);
+}, 130_000);
+
+test("the guests' scope selects the tools MCP", () => {
+	expect(selected("packages/guest-scope/index.ts", "projects/rawkode.tools/mcp")).toEqual([
+		"standalone",
+	]);
+}, 130_000);
+
 test("a thumbnail test does not select another Worker", () => {
 	expect(
 		selected(

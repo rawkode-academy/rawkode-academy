@@ -47,13 +47,17 @@ tasks: identityFlake: schema.#Task & {
 		"""]
 	inputs: [schema.#ModuleFiles & {
 		paths: [
+			for path in check_inputs.#EveryProject {path},
+			for path in check_inputs.#Install {path},
+			// Unlike `cuenv sync codegen`, a full sync locks the flake of every project.
+			"**/flake.lock",
 			"projects/rawkode.academy/identity/\(check_inputs.#Code)",
 			"tools/academy-service-checks/env.cue",
 			"tools/academy-service-checks/identity.cue",
 			"tools/academy-service-checks/identity.test.ts",
 			".github/workflows/rawkode-academy-identity-flake-pr.yml",
-			"bun.lock", "cuenv.lock", "package.json", "cue.mod/**",
-			"flake.nix", "flake.lock", "flakes/**",
+			"cuenv.lock", "cue.mod/**",
+			"flake.nix", "flakes/**",
 			"env.cue", "projects/env.cue", "projects/rawkode.academy/env.cue",
 		]
 	}]

@@ -90,11 +90,13 @@ tasks: {
 			""", "workspace", for _, worker in _bundleWorkers {"\(worker.root):\(worker.binary)"}]
 		inputs: [schema.#ModuleFiles & {
 			paths: [
+				for path in check_inputs.#EveryProject {path},
+				for path in check_inputs.#Install {path},
 				"tools/academy-service-checks/bundles/\(check_inputs.#Code)",
 				"tools/academy-service-checks/bundles.cue", "tools/academy-service-checks/bundles.test.ts",
 				"tools/academy-service-checks/env.cue", "tools/academy-service-checks/workspace.sh",
 				"cue.mod/**", "env.cue", "projects/env.cue", "cuenv.lock",
-				"bun.lock", "package.json", "packages/\(check_inputs.#Code)", "flakes/**", "flake.nix", "flake.lock",
+				"packages/\(check_inputs.#Code)", "flakes/**", "flake.nix", "flake.lock",
 			]
 		}]
 	}
