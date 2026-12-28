@@ -39,13 +39,11 @@ export default {
 
 		try {
 			const cookies = req.headers.get("Cookie") || "";
-			const isInternalRequest = !origin && !cookies;
 
 			// Parse the request body
 			const body = (await req.json()) as {
 				videoId: string;
 				positionSeconds: number;
-				userId?: string;
 			};
 
 			// Validate required fields
@@ -64,38 +62,17 @@ export default {
 				);
 			}
 
-			let userId: string;
+			// The member comes from the session alone, never from the request body.
+			const sessionData = cookies ? await getSession(cookies) : null;
 
-			// External requests require session validation
-			if (!isInternalRequest) {
-				if (!cookies) {
-					return Response.json(
-						{ error: "Missing session cookies" },
-						{ status: 401, headers: corsHeaders },
-					);
-				}
-
-				const sessionData = await getSession(cookies);
-
-				if (!sessionData?.user) {
-					console.error("Session validation failed");
-					return Response.json(
-						{ error: "Invalid or expired session" },
-						{ status: 401, headers: corsHeaders },
-					);
-				}
-
-				userId = sessionData.user.id;
-			} else {
-				// Internal request - userId must be provided
-				if (!body.userId) {
-					return Response.json(
-						{ error: "userId required for internal requests" },
-						{ status: 400, headers: corsHeaders },
-					);
-				}
-				userId = body.userId;
+			if (!sessionData?.user) {
+				return Response.json(
+					{ error: "Invalid or expired session" },
+					{ status: 401, headers: corsHeaders },
+				);
 			}
+
+			const userId = sessionData.user.id;
 
 			// Create a new workflow instance
 			const instance = await env.updateWatchPosition.create({

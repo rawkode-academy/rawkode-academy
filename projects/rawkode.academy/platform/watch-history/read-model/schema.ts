@@ -5,12 +5,30 @@ import drizzlePlugin from "@pothos/plugin-drizzle";
 import federationPlugin from "@pothos/plugin-federation";
 import { and, desc, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
-import type { GraphQLSchema } from "graphql";
+import { GraphQLError, type GraphQLSchema } from "graphql";
 import * as dataSchema from "../data-model/schema";
 
 export interface PothosTypes {
 	DrizzleSchema: typeof dataSchema;
+	// userId is the member the gateway verified; it is null for signed-out callers.
+	Context: { userId?: string | null };
 }
+
+// Watch history is private: the only history a caller can see is their own,
+// whatever arguments they send.
+const callerOf = (context: { userId?: string | null }): string => {
+	if (!context.userId) {
+		throw new GraphQLError("Sign in first", {
+			extensions: { code: "UNAUTHENTICATED" },
+		});
+	}
+	return context.userId;
+};
+
+const userIdArg = {
+	description: "Ignored: the signed-in member's own history is always used.",
+	deprecationReason: "The signed-in member is taken from the session.",
+};
 
 const createBuilder = (env: { DB: D1Database }) => {
 	const db = drizzle(env.DB);
@@ -87,11 +105,12 @@ const createBuilder = (env: { DB: D1Database }) => {
 					args: {
 						userId: t.arg({
 							type: "String",
-							required: true,
+							required: false,
+							...userIdArg,
 						}),
 					},
-					resolve: async (video, args) =>
-						getWatchPositionForVideo(args.userId, video.id),
+					resolve: async (video, _args, context) =>
+						getWatchPositionForVideo(callerOf(context), video.id),
 				}),
 			}),
 		});
@@ -103,15 +122,16 @@ const createBuilder = (env: { DB: D1Database }) => {
 				args: {
 					userId: t.arg({
 						type: "String",
-						required: true,
+						required: false,
+						...userIdArg,
 					}),
 					limit: t.arg({
 						type: "Int",
 						required: false,
 					}),
 				},
-				resolve: async (_root, args) =>
-					getContinueWatching(args.userId, args.limit ?? 10),
+				resolve: async (_root, args, context) =>
+					getContinueWatching(callerOf(context), args.limit ?? 10),
 			}),
 			getWatchPosition: t.field({
 				type: watchPositionRef,
@@ -119,15 +139,16 @@ const createBuilder = (env: { DB: D1Database }) => {
 				args: {
 					userId: t.arg({
 						type: "String",
-						required: true,
+						required: false,
+						...userIdArg,
 					}),
 					videoId: t.arg({
 						type: "String",
 						required: true,
 					}),
 				},
-				resolve: async (_root, args) =>
-					getWatchPositionForVideo(args.userId, args.videoId),
+				resolve: async (_root, args, context) =>
+					getWatchPositionForVideo(callerOf(context), args.videoId),
 			}),
 		}),
 	});
