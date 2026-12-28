@@ -8,7 +8,8 @@ export default defineConfig({
 		compatibilityDate: "2025-04-05",
 		compatibilityFlags: ["nodejs_compat"],
 		entrypoint: "./rpc/main.ts",
-		workersDev: true,
+		workersDev: false,
+		previewUrls: false,
 		placement: { mode: "smart" },
 		observability: {
 			traces: { enabled: true, destinations: ["grafana-traces"] },
