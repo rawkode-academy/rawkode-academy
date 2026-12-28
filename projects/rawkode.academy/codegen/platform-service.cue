@@ -495,7 +495,11 @@ import (
 	_baseWorker: {
 		compatibilityDate:  "2025-04-05"
 		compatibilityFlags: ["nodejs_compat"]
-		workersDev:         true
+		// Platform workers are reached through service bindings only. They trust
+		// the identity headers the gateway sets, so they must have no public
+		// address of their own.
+		workersDev:         false
+		previewUrls:        false
 		placement: mode: "smart"
 		observability: {
 			enabled:         true

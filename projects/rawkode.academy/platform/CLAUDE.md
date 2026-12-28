@@ -383,7 +383,7 @@ Cloudflare Worker configuration:
     "mode": "smart"
   },
 
-  "workers_dev": true,
+  "workers_dev": false,
 
   // D1 Database binding
   "d1_databases": [
@@ -589,7 +589,7 @@ export default {
     "mode": "smart"
   },
 
-  "workers_dev": true,
+  "workers_dev": false,
 
   // D1 Database binding
   "d1_databases": [
