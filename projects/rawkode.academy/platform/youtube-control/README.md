@@ -80,6 +80,8 @@ today's public count; comparing with today's would flag every busy video. A
 video with no count that old (a new one) isn't compared yet. A video the lake
 undercounts by more than 5% plus 25 views is "drifting". That covers a newly
 mapped video (never seen by the lake, so zero) and a hole in its history.
+A video YouTube doesn't report at all (private, deleted, a wrong ID) has no count to compare, so
+`sync.reconcile.unreportedPersistent` lists those missing two syncs running and the monitor names them.
 
 - Drifting videos are backfilled the same day: the sync starts a
   `youtube-analytics-backfill` instance `heal-<date>` with `scope: "videos"`

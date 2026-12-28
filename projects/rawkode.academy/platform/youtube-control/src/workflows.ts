@@ -86,10 +86,15 @@ async function reconcileLake(env: CloudflareEnv, step: WorkflowStep, videos: Vid
       // The public counts go to the lake too: partner analytics shows no lifetime below them.
       const delivered = await sendEvents(lake(env), await videoStatsEvents(youtube, env.YOUTUBE_CHANNEL_ID));
       if (delivered.failed > 0) throw new ServiceError("lake_rejected", `The analytics collector rejected ${delivered.failed} video statistics rows (${delivered.error})`, 502);
-      return { checked: youtube.size, drifting: findDrift(ids, stored, earlier) };
+      return { checked: youtube.size, drifting: findDrift(ids, stored, earlier), unreported: ids.filter(id => !youtube.has(id)) };
     })));
     const yesterday = await env.SYNC.get(syncInstanceId(new Date(now.getTime() - 86400000))).then(instance => instance.status()).catch(() => undefined);
-    const yesterdays = new Set<string>((yesterday?.output as { reconcile?: { driftingIds?: string[] } } | undefined)?.reconcile?.driftingIds ?? []);
+    const previous = (yesterday?.output as { reconcile?: { driftingIds?: string[]; unreportedIds?: string[] } } | undefined)?.reconcile;
+    const yesterdays = new Set<string>(previous?.driftingIds ?? []);
+    // Videos YouTube doesn't report (private, deleted, wrong ID) never get a stored count, so
+    // the comparison skips them for good. Naming the ones missing two days running keeps that visible.
+    const unreportedBefore = new Set<string>(previous?.unreportedIds ?? []);
+    const unreportedPersistent = drifting.unreported.filter(id => unreportedBefore.has(id));
     const persistent = drifting.drifting.filter(drift => yesterdays.has(drift.videoId));
     let healing: string | undefined;
     if (drifting.drifting.length > 0) {
@@ -105,6 +110,7 @@ async function reconcileLake(env: CloudflareEnv, step: WorkflowStep, videos: Vid
     }
     return {
       checked: drifting.checked, drifting: drifting.drifting.length, driftingIds: drifting.drifting.map(drift => drift.videoId),
+      unreported: drifting.unreported.length, unreportedIds: drifting.unreported.slice(0, 50), unreportedPersistent: unreportedPersistent.slice(0, 20), unreportedPersistentCount: unreportedPersistent.length,
       worst: shown(drifting.drifting), persistent: shown(persistent), persistentCount: persistent.length, ...(healing ? { healing } : {}),
     };
   } catch (error) {
