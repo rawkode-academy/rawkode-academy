@@ -147,12 +147,17 @@ kubectl -n openclaw scale statefulset/openclaw deployment/commands --replicas 0
 - **To add a tool**, change [commands/Dockerfile](commands/Dockerfile), merge it, start `commands-image` in Tartan's **Builds**, and put the digest from the end of its log in [commands.yaml](gitops/config/openclaw/commands.yaml).
 - **To replace the SSH keys** between the two pods, delete the Secrets `commands-client-key` and `commands-host-key`, then both pods.
 
-**Connect ChatGPT**, once, and again if a restore brought back an old sign-in. The command prints an address on `localhost`. Forward its port in a second terminal before you open it:
+**Connect ChatGPT**, once, and again if a restore brought back an old sign-in. It takes a computer with `kubectl`, because ChatGPT sends the browser back to an address on `localhost` that only OpenClaw's pod answers. You have 5 minutes:
+
+1. On the website, open **Settings → Models**, choose the agent `main`, then **Connect provider → OpenAI → Sign in with ChatGPT**. Not the Codex login, which these settings can't use.
+2. Approve it. The browser ends on a page at `localhost` that doesn't load. Leave it open.
+3. Forward the port in its address, which changes every time, then reload the page:
 
 ```sh
-kubectl -n openclaw exec -it openclaw-0 -c openclaw -- node openclaw.mjs models auth login --provider openai --method siwc
 kubectl -n openclaw port-forward openclaw-0 PORT
 ```
+
+OpenClaw's own `models auth login` doesn't work here, because it needs a gateway with a token or password.
 
 **Copies.** Every hour it sends an encrypted copy of its data to a private R2 bucket, which keeps the newest of each of the last 14 days and 8 weeks. `Sent a copy` in the log of the container `copies` says that it worked.
 
