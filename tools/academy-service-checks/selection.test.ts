@@ -293,6 +293,12 @@ test("the lock of any project's flake selects Identity, whose sync locks them al
 	expect(selected("projects/rawkode.news/flake.lock")).toEqual(["identityFlake"]);
 }, 130_000);
 
+test("the arcade's PostCSS configuration selects its check", () => {
+	expect(
+		selected("projects/rawkode.arcade/postcss.config.cjs", "projects/rawkode.arcade"),
+	).toEqual(["validateLinux"]);
+}, 130_000);
+
 test("the guests' scope selects the tools MCP", () => {
 	expect(selected("packages/guest-scope/index.ts", "projects/rawkode.tools/mcp")).toEqual([
 		"standalone",
