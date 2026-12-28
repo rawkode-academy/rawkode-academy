@@ -4,9 +4,20 @@ import { ServiceError } from "./domain.ts";
 // for a video (the latest observation of each day, summed) are compared with
 // the public count from the Data API. A video the lake undercounts is
 // backfilled; one still undercounted the next day raises the alert.
+//
+// The Analytics API publishes a day's views about three days late, so the lake
+// can never hold today's public count. It is compared with the public count
+// recorded LAG_DAYS ago (the `youtube.video_stats` events the sync stores), which the
+// lake should have caught up with. A video with no count that old, such as one
+// published in the last three days, is not compared yet.
 
-// The lake lags YouTube by about three days and the public count includes
-// views the Analytics API reports differently, so allow 5% plus a small floor.
+export const LAG_DAYS = 3;
+// The sync records each day's counts a minute or so after its own start, so
+// the count from exactly LAG_DAYS ago would just miss a cutoff set at the
+// sync's start. An hour of slack picks it up.
+const CUTOFF_SLACK_MS = 3600000;
+// The public count includes views the Analytics API reports differently, so
+// allow 5% plus a small floor.
 export const TOLERANCE_RATIO = 0.05;
 export const TOLERANCE_FLOOR = 25;
 
@@ -22,11 +33,27 @@ SELECT video, SUM(views) AS views FROM (
   WHERE event_source = 'rawkode-academy-youtube' AND event_type = 'youtube.video_daily'
 ) WHERE rn = 1 GROUP BY video`;
 
-export async function lakeTotals(basin: Basin, fetcher: typeof fetch = (...args) => fetch(...args)): Promise<Map<string, number>> {
+// Each video's latest public count recorded at or before the cutoff.
+export const publicCountsSql = (cutoff: string) => `
+SELECT video, views FROM (
+  SELECT json_get_str(value, 'data', 'video') AS video,
+    json_get_int(value, 'data', 'viewCount') AS views,
+    ROW_NUMBER() OVER (PARTITION BY json_get_str(value, 'data', 'video') ORDER BY json_get_str(value, 'data', 'fetchedAt') DESC) AS rn
+  FROM analytics.events_archive
+  WHERE event_source = 'rawkode-academy-youtube' AND event_type = 'youtube.video_stats'
+    AND json_get_str(value, 'data', 'fetchedAt') <= '${cutoff}'
+) WHERE rn = 1`;
+
+export const lagCutoff = (now: Date) => new Date(now.getTime() - LAG_DAYS * 86400000 + CUTOFF_SLACK_MS).toISOString();
+
+export const lakeTotals = (basin: Basin, fetcher?: typeof fetch) => totals(basin, LAKE_TOTALS_SQL, fetcher);
+export const publicCountsAsOf = (basin: Basin, cutoff: string, fetcher?: typeof fetch) => totals(basin, publicCountsSql(cutoff), fetcher);
+
+async function totals(basin: Basin, query: string, fetcher: typeof fetch = (...args) => fetch(...args)): Promise<Map<string, number>> {
   const response = await fetcher(`https://api.sql.cloudflarestorage.com/api/v1/accounts/${basin.accountId}/basin-sql/query/${basin.bucket}`, {
     method: "POST", signal: AbortSignal.timeout(60000), redirect: "manual",
     headers: { authorization: `Bearer ${basin.token}`, "content-type": "application/json" },
-    body: JSON.stringify({ query: LAKE_TOTALS_SQL }),
+    body: JSON.stringify({ query }),
   });
   if (!response.ok) { await response.body?.cancel(); throw new ServiceError("basin_error", `Basin SQL query failed (HTTP ${response.status})`, 502, response.status); }
   const body = await response.json() as { success?: boolean; result?: { rows?: unknown; schema?: ({ name: string } | string)[] }; rows?: unknown };
@@ -42,8 +69,9 @@ export async function lakeTotals(basin: Basin, fetcher: typeof fetch = (...args)
   return totals;
 }
 
-// Videos the lake undercounts beyond the tolerance. A video YouTube doesn't
-// report is skipped; a video the lake has never seen counts as zero.
+// Videos the lake undercounts beyond the tolerance, against the public counts
+// from LAG_DAYS ago. A video with no such count is skipped; a video the lake
+// has never seen counts as zero.
 export function findDrift(videoIds: string[], lake: Map<string, number>, youtube: Map<string, number>): Drift[] {
   const drift: Drift[] = [];
   for (const videoId of videoIds) {

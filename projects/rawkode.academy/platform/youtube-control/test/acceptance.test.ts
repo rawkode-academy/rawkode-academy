@@ -23,7 +23,10 @@ class Upstreams {
     }
     if (url.hostname === "api.sql.cloudflarestorage.com") {
       assert.equal(request.headers.get("authorization"), "Bearer basin");
-      return json({ success: true, result: { schema: [{ name: "video" }, { name: "views" }], rows: [["abcdefghijk", 10], ["bcdefghijkl", 1000]] } });
+      const query = String((await request.json() as Json).query);
+      // The lake's totals, or the public counts recorded three days ago.
+      const rows = query.includes("youtube.video_stats") ? [["abcdefghijk", 1000], ["bcdefghijkl", 1000]] : [["abcdefghijk", 10], ["bcdefghijkl", 1000]];
+      return json({ success: true, result: { schema: [{ name: "video" }, { name: "views" }], rows } });
     }
     if (url.hostname === "www.googleapis.com" && url.pathname === "/youtube/v3/videos") return json({ items: url.searchParams.get("id")!.split(",").map(id => ({ id, statistics: { viewCount: "1000" } })) });
     if (url.hostname === "youtubeanalytics.googleapis.com" && url.pathname === "/v2/reports") {

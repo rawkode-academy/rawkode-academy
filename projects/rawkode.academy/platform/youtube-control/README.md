@@ -73,10 +73,13 @@ Revoke the app in the Google account's security settings and delete the three se
 
 The daily sync ends with a reconciliation (`src/reconcile.ts`). It sums the
 lake's `youtube.video_daily` views per video (latest observation per day) and
-compares them with the public view count from the Data API (`videos.list`, 50
-IDs a call). A video the lake undercounts by more than 5% plus 25 views is
-"drifting". That covers a new video, a newly mapped one (never seen by the
-lake, so zero) and a hole in its history.
+compares them with the public view count the sync recorded three days earlier
+(`youtube.video_stats`, from the Data API's `videos.list`, 50 IDs a call). The
+Analytics API publishes a day about three days late, so the lake can't hold
+today's public count; comparing with today's would flag every busy video. A
+video with no count that old (a new one) isn't compared yet. A video the lake
+undercounts by more than 5% plus 25 views is "drifting". That covers a newly
+mapped video (never seen by the lake, so zero) and a hole in its history.
 
 - Drifting videos are backfilled the same day: the sync starts a
   `youtube-analytics-backfill` instance `heal-<date>` with `scope: "videos"`

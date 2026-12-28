@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { findDrift, lakeTotals } from "../src/reconcile.ts";
+import { findDrift, lagCutoff, lakeTotals, publicCountsAsOf, publicCountsSql } from "../src/reconcile.ts";
 import { GoogleClient } from "../src/google.ts";
 import { ServiceError } from "../src/domain.ts";
 
@@ -43,4 +43,39 @@ test("public view counts are read 50 videos to a call", async () => {
   assert.equal(counts.size, 120);
   assert.deepEqual(calls.map(call => call.split(",").length), [50, 50, 20]);
   assert.equal(counts.get(ids[0]!), 12);
+});
+
+// A video getting about 150 views a day. The lake holds days up to three days
+// ago; the public count has moved on.
+const growing = { lakeNow: 1000, publicToday: 1450, publicThreeDaysAgo: 1000 };
+
+test("the 28 December false alarm: a lake three days behind a busy video is not drift against the count from three days earlier", () => {
+  const id = "7FA9h9GC8Ws";
+  // Compared with today's count (the old check) the lake is 31% short and alerts.
+  assert.equal(findDrift([id], new Map([[id, growing.lakeNow]]), new Map([[id, growing.publicToday]])).length, 1);
+  // Compared with the count from three days ago it agrees.
+  assert.deepEqual(findDrift([id], new Map([[id, growing.lakeNow]]), new Map([[id, growing.publicThreeDaysAgo]])), []);
+});
+
+test("real drift still alerts: a lake short of the count from three days ago, or empty for a video that had views", () => {
+  const earlier = new Map([["aaaaaaaaaaa", 1000], ["bbbbbbbbbbb", 500]]);
+  assert.deepEqual(findDrift(["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"], new Map([["aaaaaaaaaaa", 400], ["bbbbbbbbbbb", 495]]), earlier), [
+    { videoId: "aaaaaaaaaaa", lake: 400, youtube: 1000 },
+  ]);
+  assert.deepEqual(findDrift(["bbbbbbbbbbb"], new Map(), earlier), [{ videoId: "bbbbbbbbbbb", lake: 0, youtube: 500 }]);
+});
+
+test("a video with no count from three days ago, such as a new one, is not compared yet", () => {
+  assert.deepEqual(findDrift(["newvideo0001"], new Map(), new Map([["aaaaaaaaaaa", 5]])), []);
+});
+
+test("the earlier count is the latest recorded at or before three days ago, with an hour's slack for the sync's own start", async () => {
+  const now = new Date("2026-12-28T08:17:55.000Z");
+  assert.equal(lagCutoff(now), "2026-12-25T09:17:55.000Z");
+  assert.match(publicCountsSql(lagCutoff(now)), /event_type = 'youtube.video_stats'[\s\S]*fetchedAt'\) <= '2026-12-25T09:17:55.000Z'/);
+  let sent = "";
+  const fetcher = (async (_url: string, init: RequestInit) => { sent = String(JSON.parse(String(init.body)).query); return Response.json({ result: { rows: [{ video: "aaaaaaaaaaa", views: 128 }] } }); }) as unknown as typeof fetch;
+  const counts = await publicCountsAsOf({ accountId: "acct", bucket: "bucket", token: "t" }, lagCutoff(now), fetcher);
+  assert.deepEqual([...counts], [["aaaaaaaaaaa", 128]]);
+  assert.equal(sent, publicCountsSql("2026-12-25T09:17:55.000Z"));
 });

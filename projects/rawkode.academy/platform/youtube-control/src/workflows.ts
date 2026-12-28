@@ -2,7 +2,7 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloud
 import { backfillJobs, collect, collectChannelStats, collectVideos, jobName, syncJobs, videoBackfillJobs, videoSyncJobs, type Job } from "./collect.ts";
 import { daySchema, ServiceError } from "./domain.ts";
 import { fetchVideos, type Video } from "./academy.ts";
-import { findDrift, lakeTotals, type Drift } from "./reconcile.ts";
+import { findDrift, lagCutoff, lakeTotals, publicCountsAsOf, type Drift } from "./reconcile.ts";
 import { syncInstanceId } from "./collect.ts";
 import { GoogleClient } from "./google.ts";
 import { sendEvents, videoStatsEvents, type AnalyticsCollector } from "./lake.ts";
@@ -69,7 +69,8 @@ export class SyncWorkflow extends WorkflowEntrypoint<CloudflareEnv, { now?: stri
 const day = (date: Date) => date.toISOString().slice(0, 10);
 const shown = (drift: Drift[]) => drift.slice(0, 20);
 
-// Compares the lake's lifetime views per video with YouTube's public counts.
+// Compares the lake's lifetime views per video with YouTube's public counts
+// from three days ago, the lag of the Analytics API.
 // Undercounted videos (a new video, a newly mapped one, a hole in the history)
 // are backfilled in a heal instance of the backfill workflow. Videos that were
 // already undercounted yesterday, after yesterday's heal, are `persistent`:
@@ -81,15 +82,15 @@ async function reconcileLake(env: CloudflareEnv, step: WorkflowStep, videos: Vid
     const ids = videos.map(video => video.videoId);
     const drifting = unwrap(await step.do("reconcile with YouTube", retries, () => guarded(async () => {
       const basin = { accountId: env.CLOUDFLARE_ACCOUNT_ID, bucket: env.BASIN_BUCKET, token: env.BASIN_SQL_TOKEN };
-      const [stored, youtube] = await Promise.all([lakeTotals(basin), client(env).videoViewCounts(ids)]);
+      const [stored, earlier, youtube] = await Promise.all([lakeTotals(basin), publicCountsAsOf(basin, lagCutoff(now)), client(env).videoViewCounts(ids)]);
       // The public counts go to the lake too: partner analytics shows no lifetime below them.
       const delivered = await sendEvents(lake(env), await videoStatsEvents(youtube, env.YOUTUBE_CHANNEL_ID));
       if (delivered.failed > 0) throw new ServiceError("lake_rejected", `The analytics collector rejected ${delivered.failed} video statistics rows (${delivered.error})`, 502);
-      return { checked: youtube.size, drifting: findDrift(ids, stored, youtube) };
+      return { checked: youtube.size, drifting: findDrift(ids, stored, earlier) };
     })));
     const yesterday = await env.SYNC.get(syncInstanceId(new Date(now.getTime() - 86400000))).then(instance => instance.status()).catch(() => undefined);
-    const earlier = new Set<string>((yesterday?.output as { reconcile?: { driftingIds?: string[] } } | undefined)?.reconcile?.driftingIds ?? []);
-    const persistent = drifting.drifting.filter(drift => earlier.has(drift.videoId));
+    const yesterdays = new Set<string>((yesterday?.output as { reconcile?: { driftingIds?: string[] } } | undefined)?.reconcile?.driftingIds ?? []);
+    const persistent = drifting.drifting.filter(drift => yesterdays.has(drift.videoId));
     let healing: string | undefined;
     if (drifting.drifting.length > 0) {
       healing = `heal-${day(now)}`;
