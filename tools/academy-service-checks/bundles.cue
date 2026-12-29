@@ -49,7 +49,7 @@ _bundleWorkers: [string]: {
 	root:    string
 	binary:  "cf" | "wrangler"
 	inputs:  [...string]
-	checks:  [...("bun test" | "bun run test")]
+	check:   "bun test" | "bun run test"
 	command: "cf deploy --no-provision" | "wrangler deploy" | "wrangler deploy --config ./wrangler.jsonc"
 }
 
@@ -58,14 +58,14 @@ _bundleWorkers: {
 		root:    "projects/rawkode.link"
 		binary:  "cf"
 		inputs:  ["{projects/env.cue,.github/workflows/\(linkProject.name)-default.yml}"]
-		checks:  ["bun run test"]
+		check:   "bun run test"
 		command: strings.Join(_bundleLink.args[1:], " ")
 	}
 	observability: {
 		root:    "projects/rawkode.tools/observability-collector"
 		binary:  "wrangler"
 		inputs:  ["{projects/rawkode.tools/env.cue,.github/workflows/\(collector.name)-default.yml}"]
-		checks:  [strings.Join([_bundleTest.command, _bundleTest.args[0]], " ")]
+		check:   strings.Join([_bundleTest.command, _bundleTest.args[0]], " ")
 		command: strings.Join(_bundleCollector.args[1:], " ")
 	}
 	transcriptions: {
@@ -75,7 +75,7 @@ _bundleWorkers: {
 			"projects/rawkode.academy/env.cue",
 			"{projects/rawkode.academy/platform/env.cue,.github/workflows/\(transcripts.name)-default.yml}",
 		]
-		checks:  []
+		check:   "bun test"
 		command: strings.TrimPrefix(_bundleTranscribe.args[1], _bundleRuntime)
 	}
 }
@@ -112,7 +112,7 @@ tasks: {
 				cd "$(git rev-parse --show-toplevel)"
 				source tools/academy-service-checks/bundles/isolated.sh "\(worker.root)"
 				cd "\(worker.root)"
-				\(strings.Join(worker.checks, "\n"))
+				\(worker.check)
 				./node_modules/.bin/\(worker.command) \(_bundleEnd[worker.binary])
 				"""]
 			inputs: [schema.#ModuleFiles & {paths: list.Concat([["\(worker.root)/\(check_inputs.#Code)"], worker.inputs])}]

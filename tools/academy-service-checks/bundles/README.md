@@ -22,7 +22,7 @@ and Bun package caches while isolating user configuration and CLI state.
 | --- | --- |
 | Rawkode Link | Redirect tests and a CF dry run with provisioning disabled |
 | Observability Collector | The collector's Bun tests and a Wrangler dry run |
-| Transcriptions | A Wrangler dry run with the owner's config |
+| Transcriptions | Nova-3 and WebVTT tests, then a Wrangler dry run with the owner's config |
 
 Use the task results and exit codes on the exact head. A no-work result
 only verifies exclusion. No upload, rollout, transcription scheduling,

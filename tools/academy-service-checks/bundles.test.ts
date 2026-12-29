@@ -48,7 +48,7 @@ test("only the three dry runs and their unprivileged workspace can run", () => {
 		[
 			"bundle-transcriptions",
 			"projects/rawkode.academy/platform/transcriptions",
-			"",
+			"bun test",
 			'wrangler deploy --config ./wrangler.jsonc --dry-run --outdir "$work/worker"',
 		],
 	];
@@ -74,15 +74,12 @@ test("only the three dry runs and their unprivileged workspace can run", () => {
 			`source tools/academy-service-checks/bundles/isolated.sh "${path}"`,
 			`cd "${path}"`,
 		]);
-		expect(lines.filter((s: string) => s.startsWith("bun "))).toEqual(
-			tests ? [tests] : [],
-		);
+		expect(lines[3]).toBe(tests);
+		expect(lines.filter((s: string) => s.startsWith("bun "))).toEqual([tests]);
 		expect(lines.filter((s: string) => s.includes("deploy"))).toEqual([
 			`./node_modules/.bin/${command}`,
 		]);
-		expect(lines).toHaveLength(
-			4 + Number(Boolean(tests)) + Number(name !== "bundle-link"),
-		);
+		expect(lines).toHaveLength(5 + Number(name !== "bundle-link"));
 	}
 	const pkg = JSON.parse(
 		readFileSync(join(root, "projects/rawkode.link/package.json"), "utf8"),
