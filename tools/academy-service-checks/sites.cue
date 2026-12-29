@@ -1,0 +1,103 @@
+package cuenv
+
+import (
+	"list"
+	"strings"
+
+	"github.com/cuenv/cuenv/schema"
+	"github.com/rawkode-academy/rawkode-academy/tools/check-inputs:check_inputs"
+	designProject "github.com/rawkode-academy/rawkode-academy/packages/design-system:cuenv"
+	klusteredProject "github.com/rawkode-academy/rawkode-academy/projects/klustered.dev:cuenv"
+	studioProject "github.com/rawkode-academy/rawkode-academy/projects/rawkode.studio:cuenv"
+)
+
+let _siteTasks = tasks
+
+ci: pipelines: sites: {
+	providers: ["tartan"]
+	when: {
+		branch:      ["main"]
+		pullRequest: true
+		manual:      true
+	}
+	continueOnError: true
+	tasks:           [_siteTasks."site-design", _siteTasks."site-klustered", _siteTasks."site-studio"]
+}
+
+// The root flake already supplies Bun and Node. Use the same package scripts
+// the projects run, without resolving a second, unpinned nixpkgs channel.
+// A changed project command outside this allowlist must be reviewed first.
+let _prefix = "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c "
+#SiteScript: "bun run check" | "bun run build" | "bun run test" | "bun run deploy:dry-run"
+
+_sites: [string]: {
+	root:    string
+	scripts: [#SiteScript, ...#SiteScript]
+	inputs:  [...string]
+}
+
+_sites: {
+	design: {
+		root:    "packages/design-system"
+		scripts: [strings.Join([designProject.tasks.check.command, for arg in designProject.tasks.check.args {arg}], " ")]
+		inputs: [
+			"packages/env.cue",
+			".github/workflows/\(designProject.name)-default.yml",
+			".github/workflows/\(designProject.name)-pullrequest.yml",
+		]
+	}
+	klustered: {
+		root: "projects/klustered.dev"
+		scripts: [
+			strings.TrimPrefix(klusteredProject.tasks.check.args[1], _prefix),
+			strings.TrimPrefix(klusteredProject.tasks.build.args[1], _prefix),
+		]
+		inputs: ["projects/env.cue", ".github/workflows/\(klusteredProject.name)-pullrequest.yml"]
+	}
+	studio: {
+		root: "projects/rawkode.studio"
+		scripts: [
+			strings.TrimPrefix(studioProject.tasks.check.args[1], _prefix),
+			strings.TrimPrefix(studioProject.tasks.test.args[1], _prefix),
+			strings.TrimPrefix(studioProject.tasks.build.args[1], _prefix),
+			strings.TrimPrefix(studioProject.tasks.deploy."dry-run".args[1], _prefix),
+		]
+		inputs: [
+			"projects/env.cue", ".github/workflows/\(studioProject.name)-pullrequest.yml",
+			"projects/rawkode.academy/platform/notifications/\(check_inputs.#Code)",
+			"projects/rawkode.academy/codegen/\(check_inputs.#Code)",
+		]
+	}
+}
+
+tasks: {
+	siteWorkspace: schema.#Task & {
+		hermetic: false
+		command:  "bash"
+		args: ["-euo", "pipefail", "-c", """
+			cd "$(git rev-parse --show-toplevel)"
+			bash tools/academy-service-checks/sites/workspace.sh "$@"
+			""", "workspace", for _, site in _sites {site.root}]
+		inputs: [schema.#ModuleFiles & {
+			paths: [
+				for path in check_inputs.#Install {path},
+				"tools/academy-service-checks/env.cue", "tools/academy-service-checks/sites.cue",
+				"tools/academy-service-checks/sites/**", "cuenv.lock", "cue.mod/**", "env.cue",
+				"flake.nix", "flake.lock", "flakes/**",
+			]
+		}]
+	}
+	for name, site in _sites {
+		("site-\(name)"): schema.#Task & {
+			hermetic:  false
+			dependsOn: [_siteTasks.siteWorkspace]
+			env:       {ASTRO_TELEMETRY_DISABLED: "1", WRANGLER_SEND_METRICS: "false"}
+			command:   "bash"
+			args: ["-euo", "pipefail", "-c", """
+				cd "$(git rev-parse --show-toplevel)/\(site.root)"
+				\(strings.Join(site.scripts, "\n"))
+				"""]
+			inputs: [schema.#ModuleFiles & {paths: list.Concat([["\(site.root)/\(check_inputs.#Code)"], site.inputs])}]
+		}
+	}
+}

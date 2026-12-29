@@ -80,7 +80,7 @@ function selected(
 			"user.email=test@example.invalid",
 			"commit",
 			"-qm",
-			"test: select " + file,
+			`test: select ${file}`,
 		);
 	}
 	const ctx = join(temp, "context.json");
@@ -455,3 +455,27 @@ test("the pattern leaves out Markdown and OpenSpec manifests, and nothing else",
 			!name.endsWith(".md") && !name.endsWith("openspec.yaml"),
 		]);
 });
+
+const allSites = ["site-design", "site-klustered", "site-studio"];
+for (const [file, expected] of [
+	[undefined, allSites],
+	["projects/rawkode.studio/src/probe.ts", ["site-studio"]],
+	[
+		"projects/rawkode.academy/platform/notifications/src/probe.ts",
+		["site-studio"],
+	],
+	["packages/design-system/src/probe.ts", ["site-design"]],
+	["projects/klustered.dev/src/probe.ts", ["site-klustered"]],
+	["projects/rawkode.news/src/probe.ts", []],
+	[
+		".github/workflows/rawkode-academy-design-system-default.yml",
+		["site-design"],
+	],
+	["bun.lock", allSites],
+	["README.md", []],
+	["projects/rawkode.studio/README.md", []],
+] as const) {
+	test(`site selection for ${file ?? "a manual run"}`, () => {
+		expect(selected(file, "tools/academy-service-checks", "sites")).toEqual(expected);
+	}, 130_000);
+}

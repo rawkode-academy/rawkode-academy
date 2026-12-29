@@ -125,3 +125,44 @@ that failure is visible on the same revision, credentials are absent and
 the complete run fits the runner's CPU, disk, memory and time limits.
 A no-work result cannot prove execution. The games and platform deploy
 proposals in #235 and #236 are separate from these checks.
+
+## Site checks
+
+The separate `sites` pipeline uses the repository's existing Nix runtime,
+without changing the application pipelines or triggering a deployment.
+One runner installs the frozen Bun workspace for the selected checks.
+It disables install scripts and reuses the install only in this checkout
+at this revision. A failed repair invalidates the marker. [sites.cue](sites.cue)
+reads the checked-in project commands and allows only the following scripts.
+
+| Task | Project | Package scripts |
+| --- | --- | --- |
+| site-design | Design system | check |
+| site-klustered | Klustered | check, build |
+| site-studio | Studio | check, test, build, deploy:dry-run |
+
+Studio also watches its notifications and code generation dependencies.
+The dry run bundles the Worker locally. None of these tasks selects an
+environment, requests a cloud login, creates a preview or publishes a site.
+
+Rawkode News still uses its GitHub check. Without access to the Google
+and Fontsource providers, Astro can finish without any of the three
+configured fonts. Verify Sora, IBM Plex Sans and Monaspace Neon in a
+fresh site bundle before adding News here.
+
+Run these commands from a clean checkout at the repository root.
+
+```sh
+cuenv sync -A
+bash tools/academy-service-checks/sites/workspace.test.sh
+bun test tools/academy-service-checks/
+cuenv ci --pipeline sites --path tools/academy-service-checks --all
+```
+
+Keep the three GitHub pull checks and the design system's main and manual
+workflow until each has matching evidence. Check the exact revision,
+attempt, selected tasks, failures and recovery on Namespace. Exercise
+affected branches, an approved external pull without credentials, an
+unrelated edit and the main and manual paths. Verify the Studio test
+counts and local bundle. To roll back, revert the sites pipeline and its
+tests. The service check and site deployments are independent.
