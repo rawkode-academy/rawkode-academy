@@ -4,7 +4,6 @@ on:
   pull_request:
     paths:
       - .github/workflows/youtube-analytics-checks.yml
-      - .github/workflows/youtube-analytics-monitor.yml
       - projects/rawkode.academy/platform/youtube-control/**
   workflow_dispatch:
 permissions:

@@ -104,7 +104,7 @@ When the monitor issue or a log says `reauthorization_required`, repeat step 2.
 | `POST /apply` | bearer | `{ planId, limit, videos?, dryRun? }`. Enqueues the selected videos (a dry run only lists them). |
 | `POST /rollback` | bearer | `{ planId \| youtubeId, limit }`. |
 
-`.github/workflows/youtube-sync-monitor.yml` reads `/status` hourly and opens an issue if the plan stopped running, or found drift or errors.
+The Tartan `monitor` pipeline (every six hours, `scripts/run-monitor.ts`) reads `/status` and fails if the plan stopped running, or found drift or errors. Tartan opens an issue for a failed scheduled run and closes it when the pipeline next passes.
 
 ## Tartan checks
 

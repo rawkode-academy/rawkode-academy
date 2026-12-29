@@ -24,7 +24,7 @@ Dates are YouTube's `America/Los_Angeles` reporting days. YouTube revises recent
 - **History.** The first cron after deploy also starts `youtube-analytics-backfill` once for the channel (instance `backfill-initial`: `daily` and `daily_traffic`) and once for videos (instance `backfill-videos-3`: `video_daily` for every video in that list), from `YOUTUBE_HISTORY_SINCE` (2015-01-01) in 30-day steps. `cuenv task backfill -e production` starts another (`SCOPE=videos` for per-video history); it is safe to repeat.
 - **Credentials.** `YOUTUBE_CLIENT_ID`, `YOUTUBE_CLIENT_SECRET` and `YOUTUBE_REFRESH_TOKEN` live in Infisical at `/projects/rawkode-academy/platform/youtube-control` (production). `cuenv task consent` writes them; nothing else does. The YouTube Analytics API doesn't accept service accounts, so a channel owner's refresh token is unavoidable.
 - **Deploy.** CI on `main` (`rawkode-academy-platform-youtube-control-default`) runs the tests and `wrangler deploy --secrets-file secrets.env`, with the three secrets read from Infisical as the `github-actions` identity and the Workers token from the root `env.cue`. Nothing is deployed from a laptop.
-- **Alerts.** `.github/workflows/youtube-analytics-monitor.yml` reads `GET /status` at 10:47 UTC. If today's sync didn't complete (or the initial backfill failed), it opens an issue titled "YouTube analytics sync is failing", or comments on the open one, and closes it once a sync completes. A revoked or expired grant (`invalid_grant`) stops the sync without retries and the issue says to run `cuenv task consent`.
+- **Alerts.** The Tartan `monitor` pipeline (`scripts/run-monitor.ts sync`, 10:47 UTC daily) reads `GET /status`. If today's sync didn't complete (or the initial backfill failed) it exits 1, and Tartan opens an issue "Scheduled pipeline rawkode-academy-platform-youtube-control / monitor is failing" that closes itself when the pipeline next passes. A revoked or expired grant (`invalid_grant`) stops the sync without retries and the issue says to run `cuenv task consent`.
 
 ## Going live
 
@@ -88,9 +88,9 @@ A video YouTube doesn't report at all (private, deleted, a wrong ID) has no coun
   and `videoIds`, which loads their full history from `YOUTUBE_HISTORY_SINCE`.
 - A video that was already drifting in yesterday's sync, after yesterday's heal,
   is `persistent`. `/status` reports `sync.reconcile` (`checked`, `drifting`,
-  `worst`, `persistent`, `healing`, or `error`), and the monitor workflow opens
-  the issue "YouTube analytics drifts from YouTube's own counts" for
-  persistent drift or a reconciliation that can't run, and closes it when they
-  agree.
+  `worst`, `persistent`, `healing`, or `error`). The Tartan `drift` pipeline
+  (10:52 UTC daily) fails for persistent drift or a reconciliation that can't
+  run, which opens a Tartan issue, and the issue closes when the pipeline next
+  passes.
 - The reconciliation needs `BASIN_SQL_TOKEN` (Infisical, same folder as the
   Google credential, uploaded with the deploy). It never fails the sync.
