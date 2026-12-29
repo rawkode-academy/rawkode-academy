@@ -5,7 +5,11 @@ import {
 	MANIFEST_KEY,
 	runChangeDetection,
 } from "@/lib/live-content/change-detection";
-import { SETTLE_MS } from "@/lib/live-content/invalidate";
+import {
+	PURGE_BATCH,
+	type PurgeTags,
+	SETTLE_MS,
+} from "@/lib/live-content/invalidate";
 import {
 	GENERATION_KEY,
 	resetContentCacheForTests,
@@ -157,6 +161,33 @@ describe("runChangeDetection", () => {
 		vi.spyOn(console, "log").mockImplementation(() => {});
 	});
 
+	it("purges everything and still stores the manifest when a long backlog would exceed the purge rate limit", async () => {
+		const kv = memoryKv();
+		const purge = vi.fn(async (_tags: string[]) => {}) as unknown as PurgeTags;
+		purge.everything = vi.fn(async () => {});
+		const loadSources = async () => ({ videos: [video("a")], news: [] });
+		await runChangeDetection({ env: {}, kv, purge, loadSources, settleMs: 0 });
+
+		// A month of changes: every video differs from the stored manifest.
+		clock = T0 + HOUR;
+		const videos = Array.from({ length: 1_000 }, (_, i) =>
+			video(`v${i}`, { title: "changed" }),
+		);
+		const result = await runChangeDetection({
+			env: {},
+			kv,
+			purge,
+			loadSources: async () => ({ videos, news: [] }),
+			settleMs: 0,
+		});
+		expect(result.diff.tags.length).toBeGreaterThan(PURGE_BATCH * 8);
+		expect(purge).not.toHaveBeenCalled();
+		expect(purge.everything).toHaveBeenCalledTimes(1);
+		expect(
+			Object.keys(JSON.parse(kv.store.get(MANIFEST_KEY)!).entities),
+		).toHaveLength(1_000);
+	});
+
 	it("stores a baseline, then bumps the generation and purges changed tags in batches", async () => {
 		const kv = memoryKv();
 		const purge = vi.fn(async (_tags: string[]) => {});
@@ -194,7 +225,7 @@ describe("runChangeDetection", () => {
 		expect(result.generation).toBe(clock);
 		expect(JSON.parse(kv.store.get(GENERATION_KEY)!).generation).toBe(clock);
 		const purged = purge.mock.calls.flatMap(([tags]) => tags);
-		expect(purge.mock.calls.every(([tags]) => tags.length <= 30)).toBe(true);
+		expect(purge.mock.calls.every(([tags]) => tags.length <= PURGE_BATCH)).toBe(true);
 		expect(new Set(purged)).toEqual(new Set(result.diff.tags));
 	});
 

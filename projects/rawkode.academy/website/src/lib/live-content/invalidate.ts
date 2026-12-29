@@ -5,11 +5,22 @@ import { bumpGeneration, type GenerationState } from "./kv-cache";
 import { COLLECTIONS } from "./types";
 
 /** Cloudflare purges at most this many tags per call. */
-export const PURGE_BATCH = 30;
+export const PURGE_BATCH = 100;
+/**
+ * Most purge calls one pass may make before purging everything instead.
+ * Workers cache purges always use the Free-plan limits, shared by the whole
+ * account: 5 calls a minute with room for a burst of 25. Every purge is made
+ * twice (see SETTLE_MS), so 8 calls a pass spends 16 of the 25 and leaves the
+ * rest for writers calling /api/cache/invalidate.
+ */
+export const MAX_PURGE_CALLS = 8;
 const MAX_TAGS = 1_000;
 const TAG_PATTERN = /^[^\s,]{1,1024}$/;
 
-export type PurgeTags = (tags: string[]) => Promise<void>;
+export type PurgeTags = ((tags: string[]) => Promise<void>) & {
+	/** Purge the whole cache in one call. */
+	everything?: () => Promise<void>;
+};
 
 /**
  * How long after a generation bump a stale render can still be produced: an
@@ -25,7 +36,9 @@ const sleep = (ms: number) =>
 	new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 interface WorkersCache {
-	purge(options: { tags: string[] }): Promise<unknown>;
+	purge(
+		options: { tags: string[] } | { purgeEverything: true },
+	): Promise<unknown>;
 }
 
 /**
@@ -34,11 +47,11 @@ interface WorkersCache {
  * Astro provider's invalidate() ignores that result, so check it here.
  */
 export function workersCachePurge(cache: WorkersCache | undefined): PurgeTags {
-	return async (tags) => {
+	const run = async (options: Parameters<WorkersCache["purge"]>[0]) => {
 		if (!cache || typeof cache.purge !== "function") {
 			throw new Error("cache.purge is not available in this runtime");
 		}
-		const result = (await cache.purge({ tags })) as
+		const result = (await cache.purge(options)) as
 			| { success?: boolean; errors?: { code?: number; message?: string }[] }
 			| undefined;
 		if (result && result.success === false) {
@@ -48,6 +61,9 @@ export function workersCachePurge(cache: WorkersCache | undefined): PurgeTags {
 			throw new Error(`cache.purge failed${detail ? ` (${detail})` : ""}`);
 		}
 	};
+	const purge: PurgeTags = (tags) => run({ tags });
+	purge.everything = () => run({ purgeEverything: true });
+	return purge;
 }
 
 /** Purge now, and again once stale generations can no longer be read. */
@@ -82,6 +98,14 @@ export async function purgeInBatches(
 	purge: PurgeTags,
 	tags: string[],
 ): Promise<void> {
+	// A catch-up (for example after change detection could not store its
+	// manifest for weeks) can name thousands of tags. That would need more
+	// calls than the rate limit allows and fail every run, so purge
+	// everything with one call instead.
+	if (purge.everything && tags.length > PURGE_BATCH * MAX_PURGE_CALLS) {
+		await purge.everything();
+		return;
+	}
 	for (let i = 0; i < tags.length; i += PURGE_BATCH) {
 		await purge(tags.slice(i, i + PURGE_BATCH));
 	}

@@ -2,6 +2,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	expandTags,
 	handleInvalidationRequest,
+	MAX_PURGE_CALLS,
+	PURGE_BATCH,
+	type PurgeTags,
+	purgeAndSettle,
 	SETTLE_MS,
 	tokensMatch,
 	workersCachePurge,
@@ -257,5 +261,46 @@ describe("workersCachePurge", () => {
 			settleMs: 0,
 		});
 		expect(res.status).toBe(502);
+	});
+});
+
+describe("purgeAndSettle call budget", () => {
+	const tags = (n: number) => Array.from({ length: n }, (_, i) => `t:${i}`);
+	const stub = () => {
+		const purge = vi.fn(async (_tags: string[]) => {}) as unknown as PurgeTags;
+		purge.everything = vi.fn(async () => {});
+		return purge;
+	};
+
+	it("batches at 100 tags and stays under the call budget", async () => {
+		const purge = stub();
+		await purgeAndSettle(purge, tags(PURGE_BATCH * MAX_PURGE_CALLS), 0);
+		expect(purge).toHaveBeenCalledTimes(MAX_PURGE_CALLS);
+		expect(purge.everything).not.toHaveBeenCalled();
+	});
+
+	it("purges everything, once per pass, when tags need more calls than the rate limit allows", async () => {
+		const purge = stub();
+		const wait = vi.fn(async () => {});
+		await purgeAndSettle(purge, tags(2_000), 1, wait);
+		expect(purge).not.toHaveBeenCalled();
+		expect(purge.everything).toHaveBeenCalledTimes(2);
+	});
+
+	it("falls back to batches when purge everything is not available", async () => {
+		const purge = vi.fn(async (_tags: string[]) => {});
+		await purgeAndSettle(purge, tags(2_000), 0);
+		expect(purge).toHaveBeenCalledTimes(20);
+	});
+
+	it("workersCachePurge.everything sends purgeEverything", async () => {
+		const calls: unknown[] = [];
+		await workersCachePurge({
+			purge: async (o) => {
+				calls.push(o);
+				return { success: true };
+			},
+		}).everything?.();
+		expect(calls).toEqual([{ purgeEverything: true }]);
 	});
 });
