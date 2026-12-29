@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "bun:test";
 import {
 	MAX_AGE_MS,
 	problemWith,
 	SCHEDULE_STARTS,
-} from "../../scripts/monitor-deploy";
+} from "./monitor.ts";
 
 const HOUR = 3_600_000;
 const run = (at: number) => ({

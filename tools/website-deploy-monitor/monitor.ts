@@ -1,5 +1,5 @@
-// Run with `bun scripts/monitor-deploy.ts`: exits 1 with the problem printed last, 0 when healthy.
-// A Tartan pipeline (`monitor` in env.cue) runs it each morning, after the daily
+// Run with `bun monitor.ts`: exits 1 with the problem printed last, 0 when healthy.
+// A Tartan pipeline (this project) runs it each morning, after the daily
 // website deploy. The website's pages are built from the API gateway at deploy
 // time, so a daily deploy that failed or never started leaves content stale.
 // It reads the workflow's public run list (no secrets); Tartan's scheduleIssues
