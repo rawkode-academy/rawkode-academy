@@ -38,8 +38,26 @@ ci: pipelines: {
 			branch: ["main"]
 			defaultBranch: true
 			manual:        true
+			// Every day, so content that changed in the API gateway (a new video,
+			// a course, a changelog entry) reaches the static pages within a day.
+			// Moves with this deploy when it moves to Tartan.
+			scheduled: "17 5 * * *"
 		}
 		tasks: [_t.deploy.main]
+	}
+
+	// Alert (scheduleIssues in tartan.cue): fails when no scheduled deploy
+	// succeeded in the last 26 hours, whether it failed or never started.
+	// Runs at 09:23 UTC, after the 05:17 deploy and its build (about 8 minutes).
+	// The deploy and this check move to Tartan together with the website deploy.
+	monitor: {
+		providers:   ["tartan"]
+		environment: "monitoring"
+		when: {
+			scheduled: "23 9 * * *"
+			manual:    true
+		}
+		tasks: [_t.monitorDeploy]
 	}
 
 	pullRequest: {
@@ -53,6 +71,14 @@ ci: pipelines: {
 }
 
 tasks: {
+	monitorDeploy: schema.#Task & {
+		description: "Fail when the daily website deploy has not succeeded in the last 26 hours"
+		hermetic:    false
+		command:     "bun"
+		args: ["scripts/monitor-deploy.ts"]
+		inputs: ["scripts/monitor-deploy.ts"]
+	}
+
 	dev: schema.#Task & {
 		hermetic: false
 		command:  "bun"

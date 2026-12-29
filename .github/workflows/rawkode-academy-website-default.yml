@@ -40,6 +40,8 @@ on:
     - projects/rawkode.academy/website/wrangler.jsonc
     - projects/rawkode.academy/website/wrangler.jsonc/**
   workflow_dispatch: {}
+  schedule:
+  - cron: 17 5 * * *
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true

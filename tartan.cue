@@ -146,11 +146,13 @@ extensions: "environments.tartan.rawkode.academy": {
 		// Only the main-only pilot build fetches locked provider schemas.
 		// No production, infrastructure or Infisical grants.
 		"pilot-build": hosts: ["registry.terraform.io", "releases.hashicorp.com"]
-		// The scheduled monitors read the Workers' public /status pages and nothing else. No secrets.
+		// The scheduled monitors read the Workers' public /status pages and the website deploy's public GitHub run list, and nothing else. No secrets.
 		monitoring: hosts: [
 			"rawkode-academy-youtube-analytics.rawkodeacademy.workers.dev",
 			"rawkode-academy-youtube-sync.rawkodeacademy.workers.dev",
 			"platform-video-updates.rawkodeacademy.workers.dev",
+			// The website's daily deploy monitor reads the public run list of its workflow.
+			"api.github.com",
 		]
 		infrastructure: hosts: _infrastructureHosts
 		"infrastructure-plan": {
