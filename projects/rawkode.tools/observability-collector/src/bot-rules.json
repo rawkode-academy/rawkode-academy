@@ -89,6 +89,14 @@
 		{
 			"asn": 46635,
 			"name": "AviationAI"
+		},
+		{
+			"asn": 55990,
+			"name": "Huawei Cloud"
+		},
+		{
+			"asn": 136907,
+			"name": "Huawei Cloud"
 		}
 	]
 }

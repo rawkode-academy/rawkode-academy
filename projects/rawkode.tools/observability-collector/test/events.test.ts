@@ -132,6 +132,16 @@ describe("prepareCloudEvent", () => {
 		});
 	});
 
+	test("labels Huawei Cloud networks as hosting", () => {
+		for (const asn of [55990, 136907]) {
+			expect(prepareCloudEvent({ ...shortLink, asn })).toMatchObject({
+				asn,
+				bot: true,
+				botreason: "hosting-asn",
+			});
+		}
+	});
+
 	test("a sender's reason wins over its own signals", () => {
 		expect(
 			prepareCloudEvent({
