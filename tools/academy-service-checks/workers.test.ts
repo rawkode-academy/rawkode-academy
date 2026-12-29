@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { projectJSON } from "./test-project";
 
 const root = resolve(import.meta.dir, "../..");
 const checks = {
@@ -30,17 +30,10 @@ type Task = {
 };
 
 test("Worker tasks preserve their checks without deploy credentials or publish commands", () => {
-	const cue = Bun.which("cue");
-	if (!cue) throw new Error("Install cue before checking Worker commands");
-	const tasks: Record<string, Task> = JSON.parse(
-		execFileSync(
-			cue,
-			["export", "./tools/academy-service-checks", "-e", "tasks"],
-			{ cwd: root, encoding: "utf8" },
-		),
-	);
+	const tasks: Record<string, Task> = JSON.parse(projectJSON).tasks;
 	const packages = tasks.workspace.args.slice(4);
-	expect(new Set(packages).size).toBe(42);
+	expect(new Set(packages).size).toBe(43);
+	expect(packages).toContain("projects/rawkode.academy/api:wrangler");
 	for (const [name, [binary, ...commands]] of Object.entries(checks)) {
 		const path = "projects/rawkode.academy/platform/" + name;
 		const task = tasks[name];
@@ -65,6 +58,35 @@ test("Worker tasks preserve their checks without deploy credentials or publish c
 			`{projects/rawkode.academy/platform/env.cue,.github/workflows/rawkode-academy-platform-${name}-pullrequest.yml}`,
 		);
 	}
+	// Keep the selector list in step with the fixture without importing
+	// Miniflare or starting its worker during a configuration test.
+	const fixture = readFileSync(
+		resolve(
+			root,
+			"projects/rawkode.academy/platform/video-updates/test/env.ts",
+		),
+		"utf8",
+	);
+	const databases = /const DATABASES\s*=\s*\{([^}]+)\}\s*as const/.exec(
+		fixture,
+	);
+	if (!databases) throw new Error("Check the Video Updates database fixture");
+	const paths = databases[1]
+		.split(",")
+		.map((s) => s.trim())
+		.filter(Boolean)
+		.map((entry) => {
+			const match = /^[A-Z_]+:\s*["']([a-z-]+)["']$/.exec(entry);
+			if (!match) throw new Error("Unexpected Video Updates database mapping");
+			return `projects/rawkode.academy/platform/${match[1]}/data-model/migrations/**`;
+		});
+	expect(paths).toHaveLength(13);
+	expect(
+		tasks["video-updates"].inputs[0].paths
+			.filter((s) => s.endsWith("/migrations/**"))
+			.sort(),
+	).toEqual(paths.sort());
+
 	const ingest = JSON.parse(
 		readFileSync(
 			resolve(

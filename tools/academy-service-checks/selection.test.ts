@@ -134,7 +134,9 @@ test("the full check includes every generated platform service, game and content
 		)
 		.sort();
 	expect(services).toHaveLength(35);
-	expect(selected()).toEqual([...services, ...workers, "identityFlake"].sort());
+	expect(selected()).toEqual(
+		[...services, ...workers, "identityFlake", "apiGateway"].sort(),
+	);
 }, 130_000);
 
 test("a platform test selects its own service", () => {
@@ -155,7 +157,7 @@ test("games and platform services with the same name stay distinct", () => {
 
 test("a shared lockfile selects every service", () => {
 	const tasks = selected("bun.lock");
-	expect(tasks).toHaveLength(43);
+	expect(tasks).toHaveLength(44);
 	expect(tasks).toContain("identityFlake");
 }, 130_000);
 
@@ -167,7 +169,7 @@ test("cuenv treats an inherited env.cue change as a full check", () => {
 	const tasks = selected(
 		"projects/rawkode.academy/games/secrets-of-kubernetes/env.cue",
 	);
-	expect(tasks).toHaveLength(43);
+	expect(tasks).toHaveLength(44);
 	expect(tasks.filter((task) => task.startsWith("game-"))).toEqual([
 		"game-achievements",
 		"game-leaderboard",
@@ -196,6 +198,49 @@ for (const file of [
 
 test("the cuenv lock includes Identity in the service checks", () => {
 	expect(selected("cuenv.lock")).toContain("identityFlake");
+}, 130_000);
+
+for (const file of [
+	"projects/rawkode.academy/api/src/index.ts",
+	".github/workflows/rawkode-academy-api-default.yml",
+]) {
+	test(`select only the gateway for ${file}`, () => {
+		expect(selected(file)).toEqual(["apiGateway"]);
+	}, 130_000);
+}
+
+test("Identity and API inputs also work without the mirror workflows", () => {
+	const identity = ".github/workflows/rawkode-academy-identity-flake-pr.yml";
+	const api = ".github/workflows/rawkode-academy-api-default.yml";
+	// Populate the temporary checkout even when a mirror has been retired.
+	expect(selected(identity)).toEqual(["identityFlake"]);
+	expect(selected(api)).toEqual(["apiGateway"]);
+	git("rm", "-q", "--", identity, api);
+	expect(selected("README.md").sort()).toEqual(["apiGateway", "identityFlake"]);
+	expect(selected("README.md")).toEqual([]);
+}, 510_000);
+
+for (const file of ["read-model/schema.ts", "data-model/schema.ts"]) {
+	test(`check the gateway when the shows schema changes via ${file}`, () => {
+		expect(selected(`projects/rawkode.academy/platform/shows/${file}`)).toEqual(
+			["apiGateway", "shows"],
+		);
+	}, 130_000);
+}
+
+test("imported service CUE selects the full pipeline, including the API", () => {
+	const tasks = selected("projects/rawkode.academy/platform/shows/service.cue");
+	expect(tasks).toHaveLength(44);
+	expect(tasks).toContain("shows");
+	expect(tasks).toContain("apiGateway");
+}, 130_000);
+
+test("a migration outside Video Updates' fixture stays with its service", () => {
+	expect(
+		selected(
+			"projects/rawkode.academy/platform/adrs/data-model/migrations/probe.sql",
+		),
+	).toEqual(["adrs"]);
 }, 130_000);
 
 test("an ingest contract also selects the publisher that consumes it", () => {

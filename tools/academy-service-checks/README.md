@@ -1,26 +1,25 @@
 # Academy service checks
 
-One Tartan job checks 42 services and Identity. The 35 projects using
-`#PlatformService` test and bundle their Workers. Seven other services have
-individual task lists in [workers.cue](workers.cue). All 42 share one code
-generation step and one frozen Bun install. Identity uses its own checkout.
-Every service gets a task. Services without tests still run the bundle checks.
+One Tartan job checks 42 services, the API gateway and Identity. Of those
+services, 35 use `#PlatformService` to test and bundle Workers. The other
+seven have individual task lists in [workers.cue](workers.cue). All 42 and
+the gateway share code generation and one frozen Bun install. Identity
+uses a separate checkout. Services without tests still check their bundles.
 A failure in one service should leave independent services free to finish.
 
 cuenv 0.94 can revisit a non-hermetic dependency for each selected task.
-The setup records the exact installed revision in the checkout only after
-both commands succeed. It checks a required local binary for each project before reusing that
-install. A failed repair invalidates the completion marker. CI starts from a fresh checkout. Tasks explicitly enter the
-repository or service directory so they also work when launched from this
-project. Bundles use only the installed CLI. No executable is fetched on
-demand.
+The setup records the installed revision after both commands succeed.
+It checks a required local binary for each project before reusing that
+install. A failed repair invalidates the completion marker. CI starts from
+a fresh checkout. Tasks enter the repository or service directory so they
+also work when launched from this project. Bundles use the installed CLI.
 
-The job has no environment, cloud credentials or deployment step. Its inputs
+The job has no environment, cloud credentials or publishing steps. Its inputs
 include the service directory, inherited CUE, shared packages, Bun and Nix
-inputs and the original check workflow during migration. A change to one
-service's code selects just that service. A lockfile change or an inherited
-`env.cue` change can run all 43 tasks. Names starting with `game-`
-distinguish the games from platform services of the same name.
+inputs and the original check workflow during migration. A service test
+usually selects just its own service. A schema change also checks the API.
+A lockfile or imported CUE change can run all 44 tasks. The `game-` prefix
+distinguishes games from platform services of the same name.
 
 Markdown and OpenSpec manifests (`openspec.yaml`) aren't inputs, so a push that
 changes only those runs no check. The pattern is
@@ -28,8 +27,10 @@ changes only those runs no check. The pattern is
 starts to read a Markdown file, name that file in the task's inputs.
 
 The publisher depends on the ingest ready-marker contract and review
-migrations. Ingest bundles with Wrangler and email uses the local cf binary
-with both `--no-provision` and `--dry-run`. None of these tasks triggers a
+migrations. Video Updates consumes 13 services’ migrations for its tests.
+Changing a game dialogue constant also checks the player phrases Worker.
+Ingest bundles with Wrangler. Email uses the local cf binary with both
+`--no-provision` and `--dry-run`. None of these tasks triggers a
 queue, creates resources or publishes. The Docker build for video processing
 and the two YouTube services have separate requirements and stay outside
 this Bun workspace.
@@ -47,6 +48,25 @@ cuenv ci --pipeline check --path tools/academy-service-checks --all
 When adding a service, import its project and add its name to the pipeline
 and the appropriate service or Worker map. The full-selection test compares the map against the
 actual service definitions.
+
+## API gateway
+
+The `apiGateway` task runs the API’s schema collection and composition
+commands in a temporary copy. It checks that each generated schema matches
+one subgraph in the gateway transport and routes to the corresponding Worker
+in Wrangler. It bundles the gateway in a temporary directory with
+`--dry-run`.
+Run it from a clean checkout with no deployment credentials.
+
+```sh
+cuenv sync -A
+bun test tools/academy-service-checks/api.test.ts
+cuenv task --path tools/academy-service-checks apiGateway
+```
+
+Keep `rawkode-academy-api-default.yml`. This is only the build portion.
+A trusted main or manual run still needs to prove the deployment identity,
+the live bindings, a staging rollout, recovery and an approved release.
 
 ## Identity flake
 

@@ -12,17 +12,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { projectJSON } from "./test-project";
 
 const path = "projects/rawkode.academy/identity";
 const cache = "/opt/tartan-cache/providers";
-const cue = Bun.which("cue");
-if (!cue) throw new Error("Install cue before running the Identity CI tests");
-const config = JSON.parse(
-	execFileSync(cue, ["export", ".:cuenv", "-e", "ci.pipelines"], {
-		cwd: import.meta.dir,
-		encoding: "utf8",
-	}),
-);
+const config = JSON.parse(projectJSON).ci.pipelines;
 const { tasks, ...pipeline } = config.check;
 const identity = tasks.filter(
 	(entry: { cuenvRef: { name: string } }) =>
@@ -51,7 +45,7 @@ test("Identity keeps all four original path filters and has no deploy environmen
 	expect(task.inputs[0].paths).toEqual(
 		expect.arrayContaining([
 			`${path}/**`,
-			".github/workflows/rawkode-academy-identity-flake-pr.yml",
+			"{env.cue,.github/workflows/rawkode-academy-identity-flake-pr.yml}",
 			"bun.lock",
 			"cuenv.lock",
 			"flakes/**",

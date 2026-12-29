@@ -55,10 +55,12 @@ tasks: identityFlake: schema.#Task & {
 			"tools/academy-service-checks/env.cue",
 			"tools/academy-service-checks/identity.cue",
 			"tools/academy-service-checks/identity.test.ts",
-			".github/workflows/rawkode-academy-identity-flake-pr.yml",
+			// Each cuenv file glob must match. env.cue always exists, so the
+			// mirror workflow can be retired without breaking the glob.
+			"{env.cue,.github/workflows/rawkode-academy-identity-flake-pr.yml}",
 			"cuenv.lock", "cue.mod/**",
 			"flake.nix", "flakes/**",
-			"env.cue", "projects/env.cue", "projects/rawkode.academy/env.cue",
+			"projects/env.cue", "projects/rawkode.academy/env.cue",
 		]
 	}]
 }

@@ -109,6 +109,7 @@ ci: pipelines: check: {
 		_t."video-thumbnails",
 		_t."video-updates",
 		_t.identityFlake,
+		_t.apiGateway,
 	]
 }
 
@@ -170,7 +171,7 @@ tasks: {
 		args: ["-eu", "-c", """
 			cd "$(git rev-parse --show-toplevel)"
 			exec sh tools/academy-service-checks/workspace.sh "$@"
-			""", "workspace", for _, service in _services {"\(service.root):cf"}, for _, worker in _workers {"\(worker.root):\(worker.binary)"}]
+			""", "workspace", "\(_apiRoot):wrangler", for _, service in _services {"\(service.root):cf"}, for _, worker in _workers {"\(worker.root):\(worker.binary)"}]
 		inputs: [schema.#ModuleFiles & {
 			paths: [
 				for path in check_inputs.#EveryProject {path},

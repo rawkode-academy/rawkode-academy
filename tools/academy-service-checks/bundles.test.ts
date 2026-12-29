@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	mkdirSync,
@@ -13,16 +13,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { projectJSON } from "./test-project";
 
 const root = resolve(import.meta.dir, "../..");
-const cue = Bun.which("cue");
-if (!cue) throw new Error("Install cue before checking Worker bundles");
-const config = JSON.parse(
-	execFileSync(cue, ["export", ".:cuenv", "-e", "ci.pipelines.bundles"], {
-		cwd: import.meta.dir,
-		encoding: "utf8",
-	}),
-);
+const config = JSON.parse(projectJSON).ci.pipelines.bundles;
 
 test("only the three dry runs and their unprivileged workspace can run", () => {
 	const { tasks, ...pipeline } = config;
