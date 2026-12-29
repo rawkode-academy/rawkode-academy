@@ -77,7 +77,39 @@ const textOrDefault = (
   return trimmed.length > 0 ? trimmed : fallback;
 };
 
+const IMAGE_HOSTS = new Set([
+  "rawkode.academy",
+  "i.ytimg.com",
+  "img.youtube.com",
+  "avatars.githubusercontent.com",
+]);
+
+const isAllowedImage = (url: URL): boolean => {
+  if (url.protocol === "data:") {
+    return /^data:\s*image\//i.test(url.href);
+  }
+
+  if (url.protocol !== "https:" || url.username || url.password) {
+    return false;
+  }
+
+  const host = url.hostname.toLowerCase();
+  return (
+    IMAGE_HOSTS.has(host) ||
+    host.endsWith(".rawkode.academy")
+  );
+};
+
 const imageUrlOrDefault = (value: unknown): URL | undefined => {
+  const image = parseImageUrl(value);
+  if (image && !isAllowedImage(image)) {
+    throw new PayloadError("image host is not supported");
+  }
+
+  return image;
+};
+
+const parseImageUrl = (value: unknown): URL | undefined => {
   if (value === undefined || value === null || value === "") {
     return undefined;
   }

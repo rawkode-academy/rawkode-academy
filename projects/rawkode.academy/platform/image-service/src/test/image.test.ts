@@ -99,3 +99,32 @@ describe("/image", () => {
     });
   });
 });
+
+describe("image sources", () => {
+  test("accepts site and known image hosts", () => {
+    for (const image of [
+      "https://content.rawkode.academy/logos/a.svg",
+      "https://rawkode.academy/a.png",
+      "https://i.ytimg.com/vi/x/hq.jpg",
+      "https://avatars.githubusercontent.com/rawkode",
+      "data:image/png;base64,AAAA",
+    ]) {
+      expect(normalizePayload({ image }).image?.href).toEqual(
+        new URL(image).href,
+      );
+    }
+  });
+
+  test("rejects other sources", () => {
+    for (const image of [
+      "https://example.com/a.png",
+      "http://content.rawkode.academy/a.png",
+      "https://rawkode.academy.example.com/a.png",
+      "https://user:pw@rawkode.academy/a.png",
+      "file:///etc/hosts",
+      "data:text/html,hi",
+    ]) {
+      expect(() => normalizePayload({ image })).toThrow();
+    }
+  });
+});
