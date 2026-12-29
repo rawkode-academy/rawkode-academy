@@ -5,6 +5,8 @@
  * Sessions are validated via Service Binding calls to the identity provider.
  */
 
+import { safeReturnPath } from "./return-path";
+
 const ID_PROVIDER_URL = "https://id.rawkode.academy";
 export const CLIENT_ID = "rawkode-academy-website";
 export const PKCE_COOKIE_NAME = "pkce_verifier";
@@ -82,7 +84,7 @@ export async function buildAuthorizationUrl(
 export function parseState(state: string): { returnTo: string } {
 	try {
 		const decoded = JSON.parse(decodeBase64Url(state));
-		return { returnTo: decoded.returnTo || "/" };
+		return { returnTo: safeReturnPath(decoded.returnTo) };
 	} catch {
 		return { returnTo: "/" };
 	}

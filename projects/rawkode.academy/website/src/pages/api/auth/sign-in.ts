@@ -1,6 +1,7 @@
 import type { APIRoute } from "astro";
 import { botReason, clientAsn } from "@/lib/analytics/automation";
 import { isPrefetch } from "@/lib/auth/prefetch";
+import { safeReturnPath } from "@/lib/auth/return-path";
 import { buildAuthorizationUrl, PKCE_COOKIE_NAME } from "@/lib/auth/server";
 import {
 	analyticsFor,
@@ -20,7 +21,7 @@ export const GET: APIRoute = async (context) => {
 		});
 	}
 
-	let returnTo = context.url.searchParams.get("returnTo") || "/";
+	let returnTo = safeReturnPath(context.url.searchParams.get("returnTo"));
 
 	// Fallback to Referer header if returnTo is a server island path
 	// (Server islands have their own internal URL context)
@@ -31,7 +32,7 @@ export const GET: APIRoute = async (context) => {
 				const refererUrl = new URL(referer);
 				// Only use referer if it's same-origin
 				if (refererUrl.origin === context.url.origin) {
-					returnTo = refererUrl.pathname;
+					returnTo = safeReturnPath(refererUrl.pathname);
 				}
 			} catch {
 				// Invalid referer URL, keep default
