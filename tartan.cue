@@ -190,3 +190,13 @@ access: {
 		randax: roles: ["contributor"]
 	}
 }
+
+// Images from before Tartan moved to its own repository. No build here makes them any more. With
+// a rule only the newest of each stays: a commit's tag no longer keeps an older one. For now this
+// only changes the report of the registry's clean-up. `cloud-commands` and `cloud-backups` get no
+// rule, because the cluster names the first by digest.
+registry: images: {
+	"tartan": tag:               "latest"
+	"tartan-release/forge": tag: "latest"
+	"tartan-release/tt": tag:    "latest"
+}
