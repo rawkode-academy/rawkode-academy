@@ -12,7 +12,7 @@ This directory contains infrastructure-as-code configurations for DNS, GitHub or
 | `github-copies/` | cuenv infrastructure | Turns off issues and pull requests on the GitHub copies of the repositories that live on Tartan; run by hand |
 | `google-play/` | cuenv infrastructure | The Google service accounts that release apps to Google Play, which jobs on Tartan sign in as without a key; run by hand |
 | `login-check/` | Tartan pipeline | Reads a harmless test secret from Infisical as a Tartan job, to prove the login before deploys use it; started by hand from Builds |
-| `nix-cache-signing/` | cuenv infrastructure | The Google key that signs Tartan's shared Nix cache, a test key, and Tartan's login to use them, without a stored secret; run by hand |
+| `nix-cache-signing/` | cuenv infrastructure | The Google project with the key that signs Tartan's shared Nix cache, a test key, and Tartan's login to use them, without a stored secret; run by hand |
 | `openclaw/` | cuenv infrastructure | The R2 bucket for OpenClaw's copies, its Infisical folder and secrets, and the identity the cluster reads them with; run by hand |
 | `review-drafts/` | cuenv infrastructure | The partner portal's private R2 drafts bucket (lifecycle, CORS, no public URL) and its read and write tokens, written to Infisical |
 | `warpgate/` | cuenv infrastructure | Warpgate's R2 bucket, its Infisical folder and secrets, and the identity the cluster reads them with; run by hand |

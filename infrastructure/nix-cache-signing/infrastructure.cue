@@ -8,14 +8,16 @@ import (
 	"registry.terraform.io/hashicorp/google/resources/google_kms_crypto_key"
 	"registry.terraform.io/hashicorp/google/resources/google_kms_crypto_key_iam_member"
 	"registry.terraform.io/hashicorp/google/resources/google_kms_key_ring"
+	"registry.terraform.io/hashicorp/google/resources/google_project"
+	"registry.terraform.io/hashicorp/google/resources/google_project_service"
 )
 
 // The key that signs the packages in Tartan's shared Nix cache, and Tartan's login to use it. The
 // key never leaves Google, and nothing here is a secret. Tartan's specification is
 // openspec/changes/shared-nix-cache in tartan/monorepo.
 //
-// The Google project, its billing and its APIs (cloudkms, iam, sts) are set up once with gcloud:
-// Google answers nothing about a project before those exist.
+// gcloud says which billing account pays and which organization owns the project: neither is for
+// a public repository. With more than one, billing-account.sh and organization.sh ask for a choice.
 
 _account: "0aeb879de8e3cdde5fb3d413025222ce"
 
@@ -46,18 +48,48 @@ infrastructure: {
 		secretAccessKey: schema.#OnePasswordRef & {ref: "op://sa.rawkode.academy/cuenv-state/password"}
 	}
 
-	providers: google: google_provider.#Provider & {
-		configuration: {
-			project:               _project
-			billing_project:       _project
-			user_project_override: true
+	providers: {
+		google: google_provider.#Provider & {
+			configuration: {
+				project:               _project
+				billing_project:       _project
+				user_project_override: true
+			}
 		}
+		// Makes the project, so it can't name it as the one its requests count against.
+		google_account: google_provider.#Provider
 	}
 
 	resources: {
-		tartan: workload_identity_pool.#Resource & {
+		project: google_project.#Resource & {
+			provider: "google_account"
 			configuration: {
-				project:                   _project
+				project_id:      _project
+				name:            "Tartan signing"
+				billing_account: schema.#ExecSecret & {command: "bash", args: ["billing-account.sh"]}
+				org_id:          schema.#ExecSecret & {command: "bash", args: ["organization.sh"]}
+				deletion_policy: "PREVENT"
+			}
+		}
+		for label, api in {
+			kms: "cloudkms.googleapis.com"
+			iam: "iam.googleapis.com"
+			sts: "sts.googleapis.com"
+		} {
+			"\(label)_api": google_project_service.#Resource & {
+				provider: "google_account"
+				configuration: {
+					project:            infrastructure.resources.project.outputs.project_id
+					service:            api
+					disable_on_destroy: false
+				}
+			}
+		}
+
+		tartan: workload_identity_pool.#Resource & {
+			dependsOn: ["iam_api", "sts_api"]
+			configuration: {
+				project:                   infrastructure.resources.project.outputs.project_id
 				workload_identity_pool_id: "tartan"
 				display_name:              "Tartan"
 			}
@@ -78,8 +110,9 @@ infrastructure: {
 		}
 
 		keys: google_kms_key_ring.#Resource & {
+			dependsOn: ["kms_api"]
 			configuration: {
-				project:  _project
+				project:  infrastructure.resources.project.outputs.project_id
 				name:     "tartan"
 				location: "europe-west4"
 			}
