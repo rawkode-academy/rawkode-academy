@@ -238,6 +238,20 @@ tests, 41 Collector tests and three dry runs. These two entries in
 the corresponding deployment workflows. The digest on the attempt
 does not show whether the runner image was already cached.
 
+## Monitors on 29 December 2026
+
+The GitHub monitor workflows for video-updates, youtube-sync and
+youtube-analytics are replaced by Tartan pipelines that exit 1 on a problem,
+so that Tartan opens and closes issues itself. The forced-failure test is
+Tartan issue 2185: the 03:23 UTC scheduled run of the video-updates monitor
+failed (`run_01mazx5bbw5rdg5vg2jqek0gy6`) and opened it, and the 06:23 UTC run
+passed (`run_01mb07et5dfmrr45g0b5v28pek`) and closed it. Each pipeline has a
+scheduled and a manual passed run in `native.tsv`. Schedules are slower than
+the original workflows (video-updates every three hours, youtube-sync every
+six, analytics once a day) because the sources change that slowly. The first
+manual drift run failed on the previous day's reconciliation, which predated
+the three-day lag fix, and is not recorded.
+
 ## Before removal
 
 For each retained row, link an affected pull head (including fork approval

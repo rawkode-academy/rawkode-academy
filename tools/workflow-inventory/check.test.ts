@@ -226,9 +226,11 @@ test("every recorded native check cites successful work on the named task", () =
 	for (const row of checks) {
 		for (const evidence of row.evidence.split(",")) {
 			const run = records.get(evidence);
-			const [target, task] = row.target.split(" (");
-			expect(run?.target).toBe(target);
-			expect(run?.tasks.has(task?.slice(0, -1) ?? "")).toBe(true);
+			// A row can name several targets; each run belongs to one of them.
+			const named = row.target.split(",").map(entry => entry.split(" ("));
+			const match = named.find(([target]) => target === run?.target);
+			expect(match).toBeDefined();
+			expect(run?.tasks.has(match?.[1]?.slice(0, -1) ?? "")).toBe(true);
 		}
 	}
 	const [header, first, second] = tsv.split("\n");
