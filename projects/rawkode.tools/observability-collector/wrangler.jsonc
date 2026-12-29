@@ -16,7 +16,8 @@
 	"placement": {
 		"mode": "smart"
 	},
-	"workers_dev": true,
+	"workers_dev": false,
+	"preview_urls": false,
 	// Basin stream `analytics_events`, created by infrastructure.cue. Its only
 	// column is a JSON `value`, so it is never replaced and this ID never changes.
 	"pipelines": [
