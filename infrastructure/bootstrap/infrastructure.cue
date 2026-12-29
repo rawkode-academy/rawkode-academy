@@ -37,9 +37,9 @@ import (
 //   infrastructure writes BASIN_SQL_TOKEN into, which its plan refreshes.
 // - github-actions, the identity deploys on main log in as, in the
 //   `production` GitHub environment. It reads project secrets only.
-// - sough-release, dern-release, slog-release and tartan-release, the
-//   identities those apps' releases log in as, from their own repositories on
-//   Tartan. Each reads its app's folder and no other.
+// - sough-release, dern-release, slog-release, tartan-release and
+//   alteran-release, the identities those apps' releases log in as, from their
+//   own repositories on Tartan. Each reads its app's folder and no other.
 //
 // Every other pull request job gets no identity and no secrets. Only main can
 // enter the `infrastructure` environment. Tartan's main takes pull requests
@@ -134,6 +134,9 @@ _tartan: {
 		// Not in _projectSecretPaths, so this repository's own deploys can't read it, and not in
 		// the forge's folder, so a release can't read the forge's keys.
 		tartan: {title: "Tartan", repositoryId: "01marzzawcvsqxgfnvg8kacy47", folder: "/projects/tartan-release"}
+		// The npm token that stages versions of @alteran-social/astro, set by hand because npm makes
+		// one only for a person. Not in _projectSecretPaths, for the same reason as Tartan's.
+		alteran: {title: "Alteran", repositoryId: "01majcpwtsrhf418f7x8rmf48k", folder: "/projects/alteran"}
 	}
 	// cuenv asks for a token meant for the Infisical API it logs in to.
 	audience: "https://app.infisical.com"
@@ -303,7 +306,7 @@ infrastructure: {
 			}
 		}
 
-		// For the apps' releases to Google Play, each from its own repository.
+		// For the apps' releases, each from its own repository.
 		for app, about in _tartan.apps {
 			"\(app)_role": infisical_project_role.#Resource & {
 				configuration: {
@@ -623,6 +626,14 @@ infrastructure: {
 				environment_slug: _infisical.environment
 				folder_path:      "/projects"
 				name:             "tartan-release"
+			}
+		}
+		alteran_folder: infisical_secret_folder.#Resource & {
+			configuration: {
+				project_id:       _infisical.projectId
+				environment_slug: _infisical.environment
+				folder_path:      "/projects"
+				name:             "alteran"
 			}
 		}
 		dern_folder: infisical_secret_folder.#Resource & {
