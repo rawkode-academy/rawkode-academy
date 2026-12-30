@@ -1,6 +1,6 @@
 ## Purpose
 
-Query the public gateway for the content the website builds from and fail when the answers are wrong.
+Fail when the gateway's video or people list is missing, too short or has repeated ids, which the website build accepts silently.
 
 ## ADDED Requirements
 
@@ -10,7 +10,7 @@ Query the public gateway for the content the website builds from and fail when t
 
 #### Scenario: Everything passes
 
-- **WHEN** the gateway answers every request with valid data
+- **WHEN** both lists meet their floors and have no repeated ids
 - **THEN** the task prints one line per request and exits 0
 
 #### Scenario: Unknown environment
@@ -20,39 +20,39 @@ Query the public gateway for the content the website builds from and fail when t
 
 ### Requirement: Read-only requests
 
-Every saved request SHALL be a GraphQL query. The workspace SHALL contain no mutation, no subscription and no authentication.
+Every saved request SHALL be a GraphQL query selecting only fields the website's own queries select. The workspace SHALL contain no mutation, subscription or authentication.
 
 #### Scenario: Review
 
 - **WHEN** a request file contains `mutation` or an auth type other than none
 - **THEN** reviewers reject the change
 
-### Requirement: Check the answer, not the status
+### Requirement: Fail on a missing or short list
 
-Each request SHALL fail when the response has a GraphQL `errors` member, when its list is shorter than its minimum, when ids repeat, or when a date does not parse.
-
-#### Scenario: Partial failure behind a 200
-
-- **WHEN** the gateway answers 200 with `errors` and `data: null`
-- **THEN** the request fails and the failure shows the error message
+The Videos and People requests SHALL fail when their list is missing, null or shorter than the floor in the environment file. The floors SHALL be environment values, not script text.
 
 #### Scenario: Emptied list
 
 - **WHEN** `allPeople` returns an empty list
-- **THEN** the People request fails with the minimum count named
+- **THEN** the People request fails and names the floor
 
-### Requirement: Detect unresolved relations
+#### Scenario: Floor raised
 
-The Videos request SHALL select `name` on each guest and each episode show, so a relation the owning service cannot resolve surfaces as a GraphQL error.
+- **WHEN** `minVideos` is set above the number of videos returned
+- **THEN** the Videos request fails
 
-#### Scenario: Guest without a person
+### Requirement: Fail on repeated ids
 
-- **WHEN** a video lists a guest whose person the people service cannot resolve
-- **THEN** the request fails and shows the gateway's error message
+The Videos request SHALL fail when two videos share an id or a slug, and the People request when two people share an id.
+
+#### Scenario: Duplicate slug
+
+- **WHEN** two videos have the slug `a`
+- **THEN** the Videos request fails
 
 ### Requirement: Pinned tool
 
-`flakes/kurlo` SHALL fetch Kurlo by version and content hash, and SHALL build on every system the repository's other flakes support.
+The project's `flake.nix` SHALL fetch Kurlo by version and content hash.
 
 #### Scenario: Changed tarball
 

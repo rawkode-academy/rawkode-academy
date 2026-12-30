@@ -1,52 +1,50 @@
 ## Why
 
-The website build reads its content from the public GraphQL gateway at `https://api.rawkode.academy/`. When a platform service returns an error, an empty list or a half-resolved relation, the build still gets a 200 from the gateway. Nothing checks the answers today.
+The website build reads its lists from the public gateway at `https://api.rawkode.academy/`. It already fails on a GraphQL `errors` member and on `data: null` (`website/src/lib/live-content/gateway.ts:100-113`) and then serves the last good copy. It does not fail on a list that is missing, empty or far too short:
 
-[Kurlo](https://kurlo.dev) is a free API client under the MIT licence. It saves requests as YAML in the repository, and its command line (`kurlo run`) runs them with JavaScript checks on the response. This is a first, small use of it.
+- `store.ts:100` turns a missing or null list into an empty one (`data[root] ?? []`) and caches it.
+- The hourly change check (`change-detection.ts:217`) only requires that the answer is an array. An empty array passes.
+- Nothing under `tools/` or CI queries `getAllVideos` or `allPeople`. `academy-service-checks` checks schemas and bindings, and `website-deploy-monitor` checks that a deploy happened.
+
+So a platform service that starts returning `[]` (a wrong D1 binding, a bad migration) rebuilds the site with no videos and no alert.
+
+[Kurlo](https://kurlo.dev) is a free, MIT-licensed API client that saves requests as YAML in the repository. Its command line, `kurlo run`, runs them with JavaScript checks on the response. This is a first, deliberately small use of it.
 
 ## What Changes
 
-A new project, `tools/academy-api-checks`, holds one Kurlo workspace and one task, `cuenv task check`. The task sends five read-only queries to production and checks the answers. It needs no secrets and nothing in Cloudflare changes.
+A new project, `tools/academy-api-checks`, holds one Kurlo workspace with two read-only requests and one task, `cuenv task check`. No secrets.
 
-Kurlo is not in nixpkgs. A shared flake, `flakes/kurlo`, packages the pinned release binary from npm (`@kurlo/<platform>@3.4.0`, MIT, static Go executable, sha512 integrity in the flake). The project's own `flake.nix` uses it, as other projects use `flakes/node`.
-
-### The queries
-
-Each query is the website's own root field (`website/src/lib/live-content/queries.ts`) with only the fields the checks read. Relations ask for `name`, which the website's own queries leave out (they select only `id`). `Person.name` and `Show.name` are non-null, so a guest or show that cannot be resolved makes the gateway return a GraphQL error and null the data above it. The `errors` check catches that, and the failure shows the gateway's message. It will not name the video, because the data is null by then.
-
-| Request | Query | Checks beyond "200 and no `errors`" |
+| Request | Query | Fails when |
 | --- | --- | --- |
-| Videos | `getAllVideos { id slug title publishedAt guests { id name } episode { code show { id name } } }` | at least 1 row; ids unique; slugs unique; `publishedAt` parses when set; guests and episode shows resolve (through `errors`, see above) |
-| Shows | `allShows { id name }` | at least 1 row; ids unique |
-| People | `allPeople { id name }` | same |
-| Technologies | `allTechnologies { id name }` | same |
-| Changelog | `allChangelogEntries { id title date type }` | at least 1 row; ids unique; dates parse |
+| Videos | `getAllVideos { id slug }` | the list is missing, shorter than `minVideos`, or has a repeated id or slug |
+| People | `allPeople { id }` | the list is missing, shorter than `minPeople`, or has a repeated id |
 
-Kurlo exit codes are 0 for pass, 1 for any failed check or request, and 2 for a workspace problem such as an unknown environment.
+The floors are `minVideos` and `minPeople` in the Production environment file. Moving a floor is a one-line change to a YAML value, not to a script. Both fields are the ones the website's own queries select, and the queries select nothing else, so they cannot fail on data the site tolerates. A GraphQL `errors` answer also fails the request, because the check cannot read a list from it.
+
+Kurlo is not in nixpkgs, so the project's own `flake.nix` builds it from the npm release binary (`@kurlo/<platform>@3.4.0`, a static Go executable) pinned by sha512 integrity. There is no shared flake, because nothing else uses it.
 
 ### Evidence so far
 
-Run locally with `kurlo` 3.4.0 built from `flakes/kurlo`, in the project's dev shell:
+Run locally in the project's dev shell, with `kurlo` 3.4.0 built by that flake:
 
-- Against a stub gateway returning good data: 5 requests, 22 of 22 checks pass, exit 0.
-- Against the same stub returning an error, an empty list, duplicate slugs and a bad date: 4 of 5 requests fail with the check named, exit 1. The stub does not imitate a federation error for an unresolvable guest, so that path is unproven.
-- Against the real gateway: **not run.** The build sandbox blocks `api.rawkode.academy`. The minimum row counts and the relation checks are therefore unproven against live data.
-- `cuenv` is not installed in the sandbox, so `cuenv task check` and `cuenv sync -A` are also not run.
+- Against a stub gateway with good data: 2 requests, 4 of 4 checks pass, exit 0.
+- Same stub with an empty people list and a repeated slug: both requests fail with the check named, exit 1. With `--var minVideos=5` and two videos, the Videos request fails.
+- Against the real gateway: **not run.** The build sandbox blocks `api.rawkode.academy`. The real list sizes, and so the right floors, are unknown.
+- `cuenv task check` is not run. `cuenv sync -A` was run by the reviewer and adds an entry to `cuenv.lock`. The implementation will include that change.
 
 ## Capabilities
 
 ### New Capabilities
 
-- [`academy-api-checks`](specs/academy-api-checks/spec.md) — Query the public gateway for the content the website builds from and fail when the answers are wrong.
+- [`academy-api-checks`](specs/academy-api-checks/spec.md) — Fail when the gateway's video or people list is missing, too short or has repeated ids.
 
 ## Open decisions
 
-1. **Where it runs first: by hand only.** Suggested: `cuenv task check` locally now. A Tartan pipeline comes in a second pull request, because a pipeline's environment only works once it is on main, and `tartan.cue` is read from main only. That pipeline needs an environment that allows `api.rawkode.academy`, with `manual: true` first and a schedule once a manual run has passed.
-2. **Minimum row counts.** Suggested: 1 now, then set each to a little under the live count after the first real run, so an emptied list fails.
-3. **Relation checks.** Suggested: keep the `name` selections. The first live run should confirm that a clean gateway returns no errors for them. If it doesn't, drop the selections rather than loosen the `errors` check.
-4. **Kurlo's maturity.** The npm package was created on 2026-10-06 and has 32 releases since. Suggested: accept, because the YAML is plain text and the checks are JavaScript, so moving to another runner means rewriting one task. The version and hashes are pinned in the flake, so an update is a deliberate change.
-5. **More requests later.** Suggested: courses, learning paths and supporters next, then mutations never.
+1. **Why Kurlo and not a bun task.** A bun task would do this job in about 60 lines, with a unit test. Suggested: use Kurlo as David asked, for the saved, reviewable YAML requests that also open in its desktop client, and treat this as the trial. If the trial adds nothing over a task, the replacement is one file. The cost is a young dependency: the npm package was created on 2026-10-06 and has 32 releases, from one repository.
+2. **Floors.** Suggested: ship at 1, which catches an empty list. After the first live run, set each floor to about 90% of the live count, in the same pull request that adds the pipeline.
+3. **Running on Tartan.** Suggested: a later pull request. A pipeline's environment only works once it is on main, and it needs an environment allowing `api.rawkode.academy`, preferably its own minimal one like `monitoring` rather than `site-build`. Start with `manual: true`, then a schedule once a manual run passed. Alerting follows `website-deploy-monitor` (a scheduled run that exits 1, with `scheduleIssues` opening the issue).
+4. **More lists.** Suggested: none until this has caught something or been proven to be noise.
 
 ## Impact
 
-New files only: `tools/academy-api-checks/`, `flakes/kurlo/`. No runtime, deployment, secret, `cuenv.lock` or `bun.lock` change. `cuenv sync -A` may add generated files for the new project, to be committed with the implementation.
+New files only, under `tools/academy-api-checks/`. No runtime, deployment or secret change. `cuenv sync -A` adds a `[runtimes."tools/academy-api-checks"]` entry to `cuenv.lock` in the implementation pull request, which will be announced before it is pushed. `bun.lock` is untouched.
