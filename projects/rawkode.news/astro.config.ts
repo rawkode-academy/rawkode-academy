@@ -25,27 +25,70 @@ export default defineConfig({
     },
     plugins: tailwindcss(),
   },
+  // The fonts are kept in src/assets/fonts (SIL OFL 1.1, licences alongside),
+  // so a build needs no network and cannot silently fall back to system fonts.
   fonts: [
     {
-      provider: fontProviders.google(),
+      provider: fontProviders.local(),
       name: "Sora",
       cssVariable: "--font-sora",
-      weights: ["500", "600", "700"],
-      styles: ["normal"],
+      options: {
+        variants: [
+          {
+            weight: "500",
+            style: "normal",
+            src: ["./src/assets/fonts/sora-latin-500-normal.woff2"],
+          },
+          {
+            weight: "600",
+            style: "normal",
+            src: ["./src/assets/fonts/sora-latin-600-normal.woff2"],
+          },
+          {
+            weight: "700",
+            style: "normal",
+            src: ["./src/assets/fonts/sora-latin-700-normal.woff2"],
+          },
+        ],
+      },
     },
     {
-      provider: fontProviders.google(),
+      provider: fontProviders.local(),
       name: "IBM Plex Sans",
       cssVariable: "--font-ibm-plex-sans",
-      weights: ["400", "500", "600"],
-      styles: ["normal"],
+      options: {
+        variants: [
+          {
+            weight: "400",
+            style: "normal",
+            src: ["./src/assets/fonts/ibm-plex-sans-latin-400-normal.woff2"],
+          },
+          {
+            weight: "500",
+            style: "normal",
+            src: ["./src/assets/fonts/ibm-plex-sans-latin-500-normal.woff2"],
+          },
+          {
+            weight: "600",
+            style: "normal",
+            src: ["./src/assets/fonts/ibm-plex-sans-latin-600-normal.woff2"],
+          },
+        ],
+      },
     },
     {
-      provider: fontProviders.fontsource(),
+      provider: fontProviders.local(),
       name: "Monaspace Neon",
       cssVariable: "--font-monaspace-neon",
-      weights: ["400"],
-      styles: ["normal"],
+      options: {
+        variants: [
+          {
+            weight: "400",
+            style: "normal" as const,
+            src: ["./src/assets/fonts/monaspace-neon-latin-400-normal.woff2"],
+          },
+        ],
+      },
     },
   ],
 });
