@@ -3,7 +3,7 @@
 The website build reads its lists from the public gateway at `https://api.rawkode.academy/`. It already fails on a GraphQL `errors` member and on `data: null` (`website/src/lib/live-content/gateway.ts:100-113`) and then serves the last good copy. It does not fail on a list that is missing, empty or far too short:
 
 - `store.ts:100` turns a missing or null list into an empty one (`data[root] ?? []`) and caches it.
-- The hourly change check (`change-detection.ts:217`) only requires that the answer is an array. An empty array passes.
+- The hourly change check (`change-detection.ts:218-221`) only requires that the answer is an array. An empty array passes.
 - Nothing under `tools/` or CI queries `getAllVideos` or `allPeople`. `academy-service-checks` checks schemas and bindings, and `website-deploy-monitor` checks that a deploy happened.
 
 So a platform service that starts returning `[]` (a wrong D1 binding, a bad migration) rebuilds the site with no videos and no alert.
@@ -40,9 +40,9 @@ Run locally in the project's dev shell, with `kurlo` 3.4.0 built by that flake:
 
 ## Open decisions
 
-1. **Why Kurlo and not a bun task.** A bun task would do this job in about 60 lines, with a unit test. Suggested: use Kurlo as David asked, for the saved, reviewable YAML requests that also open in its desktop client, and treat this as the trial. If the trial adds nothing over a task, the replacement is one file. The cost is a young dependency: the npm package was created on 2026-10-06 and has 32 releases, from one repository.
+1. **Why Kurlo and not a bun task.** The review recommends a bun task: about 30 lines with a unit test, no flake, no young dependency, no JavaScript inside YAML. Suggested, if David wants the Kurlo trial: keep Kurlo and run it by hand, for the saved YAML requests that also open in its desktop client. If the trial adds nothing over a task, the replacement is one file. The cost is a young dependency: the npm package was created on 2026-10-06 and has 32 releases, from one repository.
 2. **Floors.** Suggested: ship at 1, which catches an empty list. After the first live run, set each floor to about 90% of the live count, in the same pull request that adds the pipeline.
-3. **Running on Tartan.** Suggested: a later pull request. A pipeline's environment only works once it is on main, and it needs an environment allowing `api.rawkode.academy`, preferably its own minimal one like `monitoring` rather than `site-build`. Start with `manual: true`, then a schedule once a manual run passed. Alerting follows `website-deploy-monitor` (a scheduled run that exits 1, with `scheduleIssues` opening the issue).
+3. **Running on Tartan.** The review found a real problem for Kurlo here: the `monitoring` environment allows only four hosts, and `website-deploy-monitor` says a flake dev shell cannot build there. This flake build needs github.com, cache.nixos.org and registry.npmjs.org. A bun task like `website-deploy-monitor` has no such problem. Suggested: a later pull request, and it first has to show that an environment can build the shell, or the check becomes a bun task then. A pipeline's environment only works once it is on main, and it needs an environment allowing `api.rawkode.academy`, preferably its own minimal one like `monitoring` rather than `site-build`. Start with `manual: true`, then a schedule once a manual run passed. Alerting follows `website-deploy-monitor` (a scheduled run that exits 1, with `scheduleIssues` opening the issue).
 4. **More lists.** Suggested: none until this has caught something or been proven to be noise.
 
 ## Impact
