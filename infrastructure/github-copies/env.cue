@@ -32,8 +32,8 @@ schema.#Project & {
 	}
 
 	tasks: {
-		// Records the repositories in the state, which changes nothing on GitHub. Run it once,
-		// before the first apply. Running it again skips those already recorded.
+		// Records the repositories in the state, which changes nothing on GitHub. Run it before
+		// the first apply. Running it again skips those already recorded.
 		adopt: schema.#Task & {
 			hermetic: false
 			script: """
@@ -41,9 +41,10 @@ schema.#Project & {
 				set -euo pipefail
 				recorded=$(cuenv i state list)
 				while read -r key name; do
-					if grep -qw "github_repository.$key" <<<"$recorded"; then
+					if grep -q "^github_repository\\.$key " <<<"$recorded"; then
 						echo "$key is recorded already"
 					else
+						echo "$key: recording"
 						cuenv i import "github_repository.$key" "$name" </dev/null
 					fi
 				done <<'COPIES'
@@ -52,45 +53,43 @@ schema.#Project & {
 				"""
 		}
 
-		// The provider can't turn pull requests off
-		// (integrations/terraform-provider-github#3198), so these tasks do it, for the same list
-		// of repositories.
-		pulls: {
-			type: "group"
+		// Run it after the apply. The provider can't turn pull requests off
+		// (integrations/terraform-provider-github#3198). This also turns issues off, because after
+		// an interrupted apply the provider can report them as off while they're still on.
+		//
+		// To let one repository take both again, take it out of `_copies` as infrastructure.cue
+		// says, and then:
+		//   gh api --method PATCH repos/<owner>/<name> -F has_issues=true -F has_pull_requests=true
+		close: schema.#Task & {
+			hermetic: false
+			script: """
+				#!/usr/bin/env bash
+				set -euo pipefail
+				while read -r repo; do
+					gh api --method PATCH "repos/$repo" -F has_issues=false -F has_pull_requests=false --silent
+					echo "$repo: issues and pull requests are off"
+				done <<'COPIES'
+				\(_repositories)
+				COPIES
+				"""
+		}
 
-			// Fails while any copy still takes issues or pull requests.
-			check: schema.#Task & {
-				hermetic: false
-				script: """
-					#!/usr/bin/env bash
-					set -euo pipefail
-					open=0
-					while read -r repo; do
-						state=$(gh api "repos/$repo" --jq '"issues \\(.has_issues), pull requests \\(.has_pull_requests)"')
-						echo "$repo: $state"
-						[ "$state" = "issues false, pull requests false" ] || open=1
-					done <<'COPIES'
-					\(_repositories)
-					COPIES
-					exit "$open"
-					"""
-			}
-
-			// Run it after the apply. To undo it for one repository:
-			//   gh api --method PATCH repos/<owner>/<name> -F has_pull_requests=true
-			disable: schema.#Task & {
-				hermetic: false
-				script: """
-					#!/usr/bin/env bash
-					set -euo pipefail
-					while read -r repo; do
-						gh api --method PATCH "repos/$repo" -F has_pull_requests=false --silent
-						echo "$repo: pull requests are off"
-					done <<'COPIES'
-					\(_repositories)
-					COPIES
-					"""
-			}
+		// Fails while any copy still takes issues or pull requests.
+		check: schema.#Task & {
+			hermetic: false
+			script: """
+				#!/usr/bin/env bash
+				set -euo pipefail
+				open=0
+				while read -r repo; do
+					state=$(gh api "repos/$repo" --jq '"issues \\(.has_issues), pull requests \\(.has_pull_requests)"')
+					echo "$repo: $state"
+					[ "$state" = "issues false, pull requests false" ] || open=1
+				done <<'COPIES'
+				\(_repositories)
+				COPIES
+				exit "$open"
+				"""
 		}
 	}
 }

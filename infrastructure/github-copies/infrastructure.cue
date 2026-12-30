@@ -13,8 +13,6 @@ import (
 // Every other setting is the one the repository had on 28 December 2026, because the provider
 // resets what isn't written down.
 //
-// cuenv/cuenv has the same in its own repository. Sough and Tartan have no copy on GitHub.
-//
 // rawkode/dern is left out: its issues are private, and stay on GitHub until they have a private
 // place on Tartan.
 //
@@ -23,11 +21,20 @@ import (
 //	cuenv sync infrastructure
 //	cuenv task adopt
 //	cuenv i apply
-//	cuenv task pulls.disable
-//	cuenv task pulls.check
+//	cuenv task close
+//	cuenv task check
 //
-// Never run `cuenv i destroy` here: it archives the repositories, and only GitHub's website can
-// undo that.
+// Say yes to the apply only if it creates, replaces and deletes no repository.
+//
+// After an apply that failed or was interrupted, the next one can say "No changes" although a
+// setting never reached GitHub. For each repository that wasn't done, run
+// `cuenv i state remove github_repository.<key>`, then adopt and apply again.
+// If cuenv itself was killed, its next run says what to do first.
+//
+// To take a repository out of the list, run that `state remove` first. Otherwise the next apply
+// deletes or archives it. Never run `cuenv i destroy`.
+//
+// Dependabot can't open pull requests on these copies any more.
 
 _account: "0aeb879de8e3cdde5fb3d413025222ce"
 
@@ -35,10 +42,10 @@ _account: "0aeb879de8e3cdde5fb3d413025222ce"
 	owner!: string
 	name!:  string
 	// Its settings on GitHub, besides issues and pull requests.
-	settings: {...}
+	settings: _defaults
 }
 
-// What GitHub gives a new repository.
+// What most of the copies have.
 _defaults: {
 	visibility:                  "public" | "private" | *"public"
 	has_wiki:                    bool | *true
@@ -59,13 +66,7 @@ _defaults: {
 	...
 }
 
-_private: _defaults & {
-	visibility:   "private"
-	has_wiki:     false
-	has_projects: true
-}
-
-_korora:  #Copy & {owner: "korora-tech", settings: _defaults}
+_korora:  #Copy & {owner: "korora-tech"}
 _rawkode: #Copy & {owner: "rawkode"}
 
 _copies: [string]: #Copy
@@ -90,7 +91,7 @@ _copies: {
 	alteran: #Copy & {
 		owner: "alteran-social"
 		name:  "alteran"
-		settings: _defaults & {
+		settings: {
 			description:               "atproto PDS built around Cloudflare Workers"
 			has_wiki:                  false
 			allow_merge_commit:        false
@@ -102,19 +103,19 @@ _copies: {
 	}
 	apsides: _rawkode & {
 		name: "apsides"
-		settings: _defaults & {
+		settings: {
 			description:  "Compiled reactive GitOps for Kubernetes"
 			has_wiki:     false
 			has_projects: true
 		}
 	}
 	kubectl_ditto: _rawkode & {
-		name:     "kubectl-ditto"
-		settings: _defaults & {has_projects: true}
+		name: "kubectl-ditto"
+		settings: has_projects: true
 	}
 	rawkode: _rawkode & {
 		name: "rawkode"
-		settings: _defaults & {
+		settings: {
 			description:                 "Rawkode's Modern Life"
 			homepage_url:                "https://rawkode.dev"
 			has_wiki:                    false
@@ -127,13 +128,17 @@ _copies: {
 	}
 	// Slog, under its first name.
 	health: _rawkode & {
-		name:     "health"
-		settings: _private
+		name: "health"
+		settings: {
+			visibility:   "private"
+			has_wiki:     false
+			has_projects: true
+		}
 	}
 	academy: #Copy & {
 		owner: "rawkode-academy"
 		name:  "rawkode-academy"
-		settings: _defaults & {
+		settings: {
 			description:                 "Rawkode Academy Monorepository"
 			homepage_url:                "https://rawkode.academy"
 			has_wiki:                    false
