@@ -233,34 +233,130 @@ export default defineConfig({
 	security: {
 		checkOrigin: true,
 	},
+	// The fonts are the @fontsource packages the site already depends on
+	// (SIL OFL 1.1), loaded through Astro's local provider. A build needs no
+	// network and cannot fall back to system fonts when a provider is unreachable.
 	fonts: [
 		// One type system across every route. Display and text are preloaded
 		// by the document head; code and metadata load mono on demand.
 		{
-			provider: fontProviders.google(),
+			provider: fontProviders.local(),
 			name: "Besley",
 			cssVariable: "--font-besley",
-			weights: ["500", "600", "700", "800", "900"],
-			styles: ["normal"],
 			display: "swap",
+			options: {
+				// The same discrete weights the site always declared: one variable file,
+				// one face per weight, so every other weight falls to the nearest one.
+				variants: [
+					{
+						weight: "500",
+						style: "normal",
+						src: ["@fontsource-variable/besley/files/besley-latin-wght-normal.woff2"],
+					},
+					{
+						weight: "600",
+						style: "normal",
+						src: ["@fontsource-variable/besley/files/besley-latin-wght-normal.woff2"],
+					},
+					{
+						weight: "700",
+						style: "normal",
+						src: ["@fontsource-variable/besley/files/besley-latin-wght-normal.woff2"],
+					},
+					{
+						weight: "800",
+						style: "normal",
+						src: ["@fontsource-variable/besley/files/besley-latin-wght-normal.woff2"],
+					},
+					{
+						weight: "900",
+						style: "normal",
+						src: ["@fontsource-variable/besley/files/besley-latin-wght-normal.woff2"],
+					},
+				],
+			},
 		},
 		{
-			provider: fontProviders.google(),
+			provider: fontProviders.local(),
 			name: "Figtree",
 			cssVariable: "--font-figtree",
-			weights: ["400", "500", "600", "700"],
-			// Prose emphasis needs a true italic; the display and mono faces
-			// never render italic, so they stay upright-only.
-			styles: ["normal", "italic"],
 			display: "swap",
+			options: {
+				// Prose emphasis needs a true italic; the display and mono faces
+				// never render italic, so they stay upright-only.
+				variants: [
+					{
+						weight: "400",
+						style: "normal",
+						src: ["@fontsource-variable/figtree/files/figtree-latin-wght-normal.woff2"],
+					},
+					{
+						weight: "500",
+						style: "normal",
+						src: ["@fontsource-variable/figtree/files/figtree-latin-wght-normal.woff2"],
+					},
+					{
+						weight: "600",
+						style: "normal",
+						src: ["@fontsource-variable/figtree/files/figtree-latin-wght-normal.woff2"],
+					},
+					{
+						weight: "700",
+						style: "normal",
+						src: ["@fontsource-variable/figtree/files/figtree-latin-wght-normal.woff2"],
+					},
+					{
+						weight: "400",
+						style: "italic",
+						src: ["@fontsource-variable/figtree/files/figtree-latin-wght-italic.woff2"],
+					},
+					{
+						weight: "500",
+						style: "italic",
+						src: ["@fontsource-variable/figtree/files/figtree-latin-wght-italic.woff2"],
+					},
+					{
+						weight: "600",
+						style: "italic",
+						src: ["@fontsource-variable/figtree/files/figtree-latin-wght-italic.woff2"],
+					},
+					{
+						weight: "700",
+						style: "italic",
+						src: ["@fontsource-variable/figtree/files/figtree-latin-wght-italic.woff2"],
+					},
+				],
+			},
 		},
 		{
-			provider: fontProviders.fontsource(),
+			provider: fontProviders.local(),
 			name: "Monaspace Neon",
 			cssVariable: "--font-monaspace-neon",
-			weights: ["400", "500", "600", "700"],
-			styles: ["normal"],
 			display: "swap",
+			options: {
+				variants: [
+					{
+						weight: "400",
+						style: "normal",
+						src: ["@fontsource/monaspace-neon/files/monaspace-neon-latin-400-normal.woff2"],
+					},
+					{
+						weight: "500",
+						style: "normal",
+						src: ["@fontsource/monaspace-neon/files/monaspace-neon-latin-500-normal.woff2"],
+					},
+					{
+						weight: "600",
+						style: "normal",
+						src: ["@fontsource/monaspace-neon/files/monaspace-neon-latin-600-normal.woff2"],
+					},
+					{
+						weight: "700",
+						style: "normal",
+						src: ["@fontsource/monaspace-neon/files/monaspace-neon-latin-700-normal.woff2"],
+					},
+				],
+			},
 		},
 	],
 });
