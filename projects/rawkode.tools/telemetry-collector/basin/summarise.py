@@ -78,6 +78,7 @@ DAYS_SCHEMA = pa.schema([
     ("service", pa.string()),
     ("environment", pa.string()),
     # In how many of the 24 hours any metric arrived, listed or not. Fewer than 24 is a partial day.
+    # Never lowered: unlisted metrics expire before the last time a day can be computed.
     ("hours", pa.int64()),
     # Raw points of listed metrics, each counted once.
     ("raw_points", pa.int64()),
@@ -395,6 +396,16 @@ def compare(expected, found, day):
             raise Mismatch(f"{day}: {metric} has {b} in its summary and {a} in its raw points")
 
 
+def keep_hours(sources, before, now):
+    """Raises the hours of a day's sources to what they had before, and keeps those with no points left."""
+    had = {(row["project"], row["service"], row["environment"]): row for row in before}
+    for row in sources:
+        old = had.pop((row["project"], row["service"], row["environment"]), None)
+        row["hours"] = max(row["hours"], old["hours"] if old else 0)
+    gone = [{**row, "raw_points": 0, "state": COMPUTED, "computed_at": now} for row in had.values()]
+    return sources + gone
+
+
 def summarise(catalog, days, now, entries=LISTED):
     """Computes days, stores them, reads them back and marks the good ones verified.
 
@@ -406,6 +417,9 @@ def summarise(catalog, days, now, entries=LISTED):
     raw = catalog.load_table(RAW)
     listed = is_listed(entries)
     known = summarised_points(catalog, days, entries)
+    before = defaultdict(list)
+    for row in stored(catalog, DAYS, days) if days else []:
+        before[row["day"]].append(row)
     daily_rows, days_rows, unverified = [], [], set()
     computed = []
     for day in sorted(days):
@@ -426,7 +440,7 @@ def summarise(catalog, days, now, entries=LISTED):
             unverified.add(day)
         computed.append(day)
         daily_rows += daily
-        days_rows += sources
+        days_rows += keep_hours(sources, before[day], now)
     if not computed:
         return problems
 

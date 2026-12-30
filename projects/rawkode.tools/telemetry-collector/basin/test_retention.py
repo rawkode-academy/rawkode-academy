@@ -124,6 +124,20 @@ def test_a_point_that_every_run_missed(world):
     assert raw(world) == [] and world.states() == {FIRST: LOCKED}
 
 
+def test_hours_outlive_the_unlisted_metrics(world):
+    world.arrive(
+        total(OUTCOMES, at(23), 1.0), *(total(UNLISTED, at(23, hour), 2.0) for hour in range(24)),
+        total(UNLISTED, at(23), 2.0, service="only-unlisted"),
+    )
+    ok(world.run(at(24, 2, 23)))
+    # The day is computed again when only its listed points are left.
+    world.arrive(total(OUTCOMES, at(23), 10.0))
+    assert expire(world) == []
+    assert raw(world) == [] and world.row(OUTCOMES)["total"] == 11.0
+    days = {row["service"]: (row["hours"], row["raw_points"], row["state"]) for row in world.rows(name=summarise.DAYS)}
+    assert days == {"tartan-gateway": (24, 2, LOCKED), "only-unlisted": (1, 0, LOCKED)}
+
+
 def test_a_held_day_stops_nothing_else(world):
     world.catalog.create_table("telemetry.logs", schema=SCHEMA)
     append(world.catalog, "telemetry.logs", [("old", DUE - timedelta(days=8)), ("new", DUE)])
