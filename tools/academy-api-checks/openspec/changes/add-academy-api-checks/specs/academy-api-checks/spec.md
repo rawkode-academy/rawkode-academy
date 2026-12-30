@@ -29,7 +29,7 @@ Every saved request SHALL be a GraphQL query. The workspace SHALL contain no mut
 
 ### Requirement: Check the answer, not the status
 
-Each request SHALL fail when the response has a GraphQL `errors` member, when its list is shorter than its minimum, when ids repeat, or when a required field is empty.
+Each request SHALL fail when the response has a GraphQL `errors` member, when its list is shorter than its minimum, when ids repeat, or when a date does not parse.
 
 #### Scenario: Partial failure behind a 200
 
@@ -43,12 +43,12 @@ Each request SHALL fail when the response has a GraphQL `errors` member, when it
 
 ### Requirement: Detect unresolved relations
 
-The Videos request SHALL fail when a video's guest or episode show has no name.
+The Videos request SHALL select `name` on each guest and each episode show, so a relation the owning service cannot resolve surfaces as a GraphQL error.
 
 #### Scenario: Guest without a person
 
 - **WHEN** a video lists a guest whose person the people service cannot resolve
-- **THEN** the request fails and names the video's slug
+- **THEN** the request fails and shows the gateway's error message
 
 ### Requirement: Pinned tool
 
