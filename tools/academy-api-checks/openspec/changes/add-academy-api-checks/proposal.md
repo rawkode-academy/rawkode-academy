@@ -19,7 +19,7 @@ A new project, `tools/academy-api-checks`, holds one Kurlo workspace with two re
 | Videos | `getAllVideos { id slug }` | the list is missing, shorter than `minVideos`, or has a repeated id or slug |
 | People | `allPeople { id }` | the list is missing, shorter than `minPeople`, or has a repeated id |
 
-The floors are `minVideos` and `minPeople` in the Production environment file. Moving a floor is a one-line change to a YAML value, not to a script. Both fields are the ones the website's own queries select, and the queries select nothing else, so they cannot fail on data the site tolerates. A GraphQL `errors` answer also fails the request, because the check cannot read a list from it.
+The floors are `minVideos` and `minPeople` in the Production environment file. Moving a floor is a one-line change to a YAML value, not to a script. Both fields are the ones the website's own queries select, and the queries select nothing else, so they cannot fail on data the site tolerates. A GraphQL `errors` or null answer also fails the request, and the failure shows the gateway's error message.
 
 Kurlo is not in nixpkgs, so the project's own `flake.nix` builds it from the npm release binary (`@kurlo/<platform>@3.4.0`, a static Go executable) pinned by sha512 integrity. There is no shared flake, because nothing else uses it.
 
@@ -47,4 +47,4 @@ Run locally in the project's dev shell, with `kurlo` 3.4.0 built by that flake:
 
 ## Impact
 
-New files only, under `tools/academy-api-checks/`. No runtime, deployment or secret change. `cuenv sync -A` adds a `[runtimes."tools/academy-api-checks"]` entry to `cuenv.lock` in the implementation pull request, which will be announced before it is pushed. `bun.lock` is untouched.
+New files only, under `tools/academy-api-checks/`. No runtime, deployment or secret change. `cuenv sync -A` adds a `[runtimes."tools/academy-api-checks"]` entry to `cuenv.lock` in the implementation pull request. It also adds ten unrelated entries, and only this project's hunk will be committed. The change will be announced before it is pushed. `bun.lock` is untouched.
