@@ -82,6 +82,19 @@ export function rehearse(root: string, mode: string) {
 			lstatSync(migrations).isDirectory(),
 		"Unexpected generated migration configuration",
 	);
+	return replay(root, migrations, generated.compatibility_date, "DB");
+}
+
+// Both services and Rawkode Dev use Wrangler’s default history table.
+// Keep local IDs, CLI state, credentials and SQL output out of the checkout.
+export function replay(
+	root: string,
+	migrations: string,
+	date: string,
+	binding: "DB" | "ALTERAN_DB",
+) {
+	check(/^\d{4}-\d{2}-\d{2}$/.test(date), "Invalid compatibility date");
+	check(lstatSync(migrations).isDirectory(), "Unsafe migrations directory");
 	const files = readdirSync(migrations)
 		.filter((name) => name.endsWith(".sql"))
 		.sort();
@@ -103,10 +116,10 @@ export function rehearse(root: string, mode: string) {
 			join(temp, "wrangler.jsonc"),
 			JSON.stringify({
 				name: "local-migrations",
-				compatibility_date: generated.compatibility_date,
+				compatibility_date: date,
 				d1_databases: [
 					{
-						binding: "DB",
+						binding,
 						database_name: "local-only",
 						migrations_dir: "./migrations",
 					},
@@ -120,7 +133,7 @@ export function rehearse(root: string, mode: string) {
 				"d1",
 				"migrations",
 				"apply",
-				"DB",
+				binding,
 				"--local",
 				"--config",
 				"wrangler.jsonc",

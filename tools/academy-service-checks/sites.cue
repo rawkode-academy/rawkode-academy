@@ -21,14 +21,15 @@ ci: pipelines: sites: {
 		manual:      true
 	}
 	continueOnError: true
-	tasks:           [_siteTasks."site-design", _siteTasks."site-klustered", _siteTasks."site-studio"]
+	tasks:           [_siteTasks."site-design", _siteTasks."site-dev", _siteTasks."site-klustered", _siteTasks."site-studio"]
 }
 
 // The root flake already supplies Bun and Node. Use the same package scripts
 // the projects run, without resolving a second, unpinned nixpkgs channel.
 // A changed project command outside this allowlist must be reviewed first.
 let _prefix = "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c "
-#SiteScript: "bun run check" | "bun run build" | "bun run test" | "bun run deploy:dry-run"
+let _devBuild = "bash \"$(git rev-parse --show-toplevel)/tools/academy-service-checks/sites/dev.sh\""
+#SiteScript: _devBuild | "bun run check" | "bun run build" | "bun run test" | "bun run deploy:dry-run"
 
 _sites: [string]: {
 	root:    string
@@ -44,6 +45,17 @@ _sites: {
 			"packages/env.cue",
 			".github/workflows/\(designProject.name)-default.yml",
 			".github/workflows/\(designProject.name)-pullrequest.yml",
+		]
+	}
+	dev: {
+		root:    "projects/rawkode.dev"
+		scripts: [_devBuild]
+		inputs: [
+			"projects/env.cue",
+			"tools/academy-service-checks/migrations.ts",
+			"projects/rawkode.academy/mobile/assets/fonts/RedHatText.ttf",
+			".github/workflows/rawkode-dev-default.yml",
+			".github/workflows/rawkode-dev-pullrequest.yml",
 		]
 	}
 	klustered: {

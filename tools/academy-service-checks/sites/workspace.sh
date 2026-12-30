@@ -8,6 +8,9 @@ installed() {
 	[[ -f node_modules/@types/node/index.d.ts &&
 		-x packages/design-system/node_modules/.bin/panda &&
 		-x projects/klustered.dev/node_modules/.bin/astro &&
+		-x projects/rawkode.dev/node_modules/.bin/astro &&
+		-x projects/rawkode.dev/node_modules/.bin/wrangler &&
+		-d projects/rawkode.dev/node_modules/@alteran-social/astro/migrations &&
 		-x projects/rawkode.studio/node_modules/.bin/astro &&
 		-x projects/rawkode.studio/node_modules/.bin/wrangler ]]
 }

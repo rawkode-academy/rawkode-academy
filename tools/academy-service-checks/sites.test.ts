@@ -35,11 +35,15 @@ function exportProject() {
 	};
 }
 
-// Export this checkout once before running the assertions.
-const project = exportProject();
+// All assertions inspect the same immutable export from this checkout.
+let snapshot: ReturnType<typeof exportProject> | undefined;
+function project() {
+	return (snapshot ??= exportProject());
+}
 
 const sites = {
 	design: ["packages/design-system", ["check"]],
+	dev: ["projects/rawkode.dev", []],
 	klustered: ["projects/klustered.dev", ["check", "build"]],
 	studio: [
 		"projects/rawkode.studio",
@@ -48,7 +52,7 @@ const sites = {
 } as const;
 
 test("Tartan can discover the check on pushes and pulls without deployment access", () => {
-	const { ci, env, tasks } = project;
+	const { ci, env, tasks } = project();
 	expect(env).toBeUndefined();
 	expect(tasks.siteWorkspace.env).toBeUndefined();
 	expect(Object.keys(ci.pipelines).sort()).toEqual([
@@ -69,8 +73,8 @@ test("Tartan can discover the check on pushes and pulls without deployment acces
 	);
 }, 30_000);
 
-test("the frozen workspace and task lists cover all three projects", () => {
-	const { siteWorkspace: workspace, ...checks } = project.tasks;
+test("the frozen workspace and task lists cover each site", () => {
+	const { siteWorkspace: workspace, ...checks } = project().tasks;
 	expect(
 		Object.keys(checks)
 			.filter((name) => name.startsWith("site-"))
@@ -108,13 +112,17 @@ test("the frozen workspace and task lists cover all three projects", () => {
 		expect(check.labels ?? []).toEqual([]);
 		expect(check.args[3].split("\n")).toEqual([
 			`cd "$(git rev-parse --show-toplevel)/${path}"`,
-			...scripts.map((script) => `bun run ${script}`),
+			...(name === "dev"
+				? [
+						'bash "$(git rev-parse --show-toplevel)/tools/academy-service-checks/sites/dev.sh"',
+					]
+				: scripts.map((script) => `bun run ${script}`)),
 		]);
 	}
 }, 30_000);
 
 test("Studio checks the local notifications dependency and only bundles the Worker", () => {
-	const studio = project.tasks["site-studio"];
+	const studio = project().tasks["site-studio"];
 	expect(
 		studio.inputs[0].paths.some((p: string) =>
 			p.startsWith("projects/rawkode.academy/platform/notifications/{"),

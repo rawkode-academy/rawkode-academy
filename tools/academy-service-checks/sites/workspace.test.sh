@@ -15,9 +15,11 @@ CUE
 cat >bin/bun <<'BUN'
 #!/bin/sh
 set -eu
-test "$*" = "install --frozen-lockfile --ignore-scripts --filter=rawkodeacademy --filter=./packages/design-system --filter=./projects/klustered.dev --filter=./projects/rawkode.studio"
+test "$*" = "install --frozen-lockfile --ignore-scripts --filter=rawkodeacademy --filter=./packages/design-system --filter=./projects/rawkode.dev --filter=./projects/klustered.dev --filter=./projects/rawkode.studio"
 echo install >>calls
+mkdir -p projects/rawkode.dev/node_modules/@alteran-social/astro/migrations
 for f in node_modules/@types/node/index.d.ts packages/design-system/node_modules/.bin/panda \
+    projects/rawkode.dev/node_modules/.bin/astro projects/rawkode.dev/node_modules/.bin/wrangler \
     projects/klustered.dev/node_modules/.bin/astro \
     projects/rawkode.studio/node_modules/.bin/astro projects/rawkode.studio/node_modules/.bin/wrangler; do
   mkdir -p "$(dirname "$f")"
@@ -29,7 +31,7 @@ BUN
 chmod +x bin/*
 export PATH="$dir/bin:$PATH"
 run() {
-  bash "$setup" packages/design-system projects/klustered.dev projects/rawkode.studio
+  bash "$setup" packages/design-system projects/rawkode.dev projects/klustered.dev projects/rawkode.studio
 }
 run
 run
@@ -43,4 +45,7 @@ test "$(wc -l <calls)" = 3
 git -c user.name=Fixture -c user.email=test@example.invalid commit -qm 'test: new revision' --allow-empty
 run
 test "$(wc -l <calls)" = 4
+rmdir projects/rawkode.dev/node_modules/@alteran-social/astro/migrations
+run
+test "$(wc -l <calls)" = 5
 echo 'Frozen site workspace and failed repair recovery passed'

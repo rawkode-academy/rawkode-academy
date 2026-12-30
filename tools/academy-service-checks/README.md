@@ -138,6 +138,7 @@ reads the checked-in project commands and allows only the following scripts.
 | Task | Project | Package scripts |
 | --- | --- | --- |
 | site-design | Design system | check |
+| site-dev | Rawkode.dev | check preview bindings, replay local migrations, build, bundle locally |
 | site-klustered | Klustered | check, build |
 | site-studio | Studio | check, test, build, deploy:dry-run |
 
@@ -145,10 +146,21 @@ Studio also watches its notifications and code generation dependencies.
 The dry run bundles the Worker locally. None of these tasks selects an
 environment, requests a cloud login, creates a preview or publishes a site.
 
-Rawkode News still uses its GitHub check. Without access to the Google
-and Fontsource providers, Astro can finish without any of the three
-configured fonts. Verify Sora, IBM Plex Sans and Monaspace Neon in a
-fresh site bundle before adding News here.
+Rawkode.dev checks that the preview D1, KV and R2 references differ from
+production. It replays the installed Alteran SQL against a fresh local D1
+and builds in a temporary directory. Sharp uses the pinned Node runtime's
+C++ library on Linux and an existing Red Hat Text font for SVG text.
+The check compares the generated social image with its client copy and
+bundles the generated Worker using Wrangler's dry run. It has no authority
+to create, update, migrate or delete a preview. Keep both GitHub preview
+workflows until an approved publisher and close event can identify the
+same preview and prove isolation, failure handling and cleanup.
+
+Rawkode News is not in this pipeline yet. Its build needs the Sora, IBM Plex
+Sans and Monaspace Neon fonts from Astro's font providers, and Tartan's
+sandbox has no network, so Astro builds without them and exits cleanly.
+Add it when the fonts are available offline, with a check that each weight
+references a local WOFF2 file.
 
 Run these commands from a clean checkout at the repository root.
 
@@ -159,7 +171,7 @@ bun test tools/academy-service-checks/
 cuenv ci --pipeline sites --path tools/academy-service-checks --all
 ```
 
-Keep the three GitHub pull checks and the design system's main and manual
+Keep the GitHub pull checks and the design system's main and manual
 workflow until each has matching evidence. Check the exact revision,
 attempt, selected tasks, failures and recovery on Namespace. Exercise
 affected branches, an approved external pull without credentials, an

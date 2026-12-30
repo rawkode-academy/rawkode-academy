@@ -456,7 +456,12 @@ test("the pattern leaves out Markdown and OpenSpec manifests, and nothing else",
 		]);
 });
 
-const allSites = ["site-design", "site-klustered", "site-studio"];
+const allSites = [
+	"site-design",
+	"site-dev",
+	"site-klustered",
+	"site-studio",
+];
 for (const [file, expected] of [
 	[undefined, allSites],
 	["projects/rawkode.studio/src/probe.ts", ["site-studio"]],
@@ -467,6 +472,11 @@ for (const [file, expected] of [
 	["packages/design-system/src/probe.ts", ["site-design"]],
 	["projects/klustered.dev/src/probe.ts", ["site-klustered"]],
 	["projects/rawkode.news/src/probe.ts", []],
+	["projects/rawkode.dev/src/probe.ts", ["site-dev"]],
+	[".github/workflows/rawkode-dev-pullrequest.yml", ["site-dev"]],
+	[".github/workflows/rawkode-dev-default.yml", ["site-dev"]],
+	["tools/academy-service-checks/migrations.ts", ["site-dev"]],
+	["projects/rawkode.academy/mobile/assets/fonts/RedHatText.ttf", ["site-dev"]],
 	[
 		".github/workflows/rawkode-academy-design-system-default.yml",
 		["site-design"],
