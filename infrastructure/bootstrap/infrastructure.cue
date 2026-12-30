@@ -99,7 +99,7 @@ _basinWritePaths: [_projectSecretPaths.collector, _projectSecretPaths.mcp, _proj
 // Every folder a project's infrastructure writes secrets into.
 _infrastructureWritePaths: list.Concat([_basinWritePaths, [_projectSecretPaths.collab, _tartanSecretPath, _projectSecretPaths.telemetryCollector]])
 // What a plan reads of those: Tartan's are for applies only.
-_infrastructureReadPaths: [for path in _infrastructureWritePaths if path != _tartanSecretPath {path}]
+_infrastructureReadPaths: list.Concat([_basinWritePaths, [_projectSecretPaths.collab, _projectSecretPaths.telemetryCollector]])
 
 _github: {
 	issuer:     "https://token.actions.githubusercontent.com"
