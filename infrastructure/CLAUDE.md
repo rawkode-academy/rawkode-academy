@@ -55,7 +55,7 @@ cuenv i apply
 
 **Importing:** bring an existing object under management with `cuenv i import <type>.<name> <provider id>` (DNS records take `<zone id>/<record id>`), then `cuenv i plan`.
 
-**CI:** pushes to `main` that touch DNS apply as `github-read-write`, in the `infrastructure` GitHub environment, which only `main` can enter. Each apply waits until a reviewer approves it on the run's page. Plans don't run in CI for now, and the plan job on a pull request fails at its login: run `cuenv i plan` before merging.
+**CI** — After the bootstrap changes are applied, DNS pushes to `main` use `github-read-write` in the main-only `infrastructure` GitHub environment. Each apply needs reviewer approval. Pull requests can still start the plan workflow, but bootstrap no longer configures a CI login for `github-read-only`. Run `cuenv i plan` locally from `infrastructure/dns` before merging.
 
 **Provider types:** pinned in the root `cuenv.lock`; generated into `cue.mod/gen` (gitignored). Run `cuenv sync infrastructure` after cloning.
 
