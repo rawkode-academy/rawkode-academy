@@ -39,6 +39,9 @@ import (
 // - sough-release, dern-release, slog-release and tartan-release, the
 //   identities those apps' releases log in as, from their own repositories on
 //   Tartan. Each reads its app's folder and no other.
+// - eloquawk-release, flipper-release, chinstrap-release and
+//   rockhopper-release, the identities the Korora Tech websites' deploys log
+//   in as. They read the Workers token and nothing else.
 //
 // Every other pull request job gets no identity and no secrets. Only main can
 // enter the `infrastructure` environment. Tartan's main takes pull requests
@@ -141,6 +144,12 @@ _tartan: {
 		// Not in _projectSecretPaths, so this repository's own deploys can't read it, and not in
 		// the forge's folder, so a release can't read the forge's keys.
 		tartan: {title: "Tartan", repositoryId: "01marzzawcvsqxgfnvg8kacy47", folder: "/projects/tartan-release"}
+		// Korora Tech's websites on Tartan, deployed with the Workers token. They share one folder that
+		// holds that token and nothing else, so a deploy can't read the cache invalidation token.
+		eloquawk:   {title: "Eloquawk", repositoryId: "01majcr7he0gk2cavg4xxem2sd", folder: "/projects/korora-deploys"}
+		flipper:    {title: "Flipper", repositoryId: "01majcrjb2yyh46wpp3d6h3a6x", folder: "/projects/korora-deploys"}
+		chinstrap:  {title: "Chinstrap", repositoryId: "01majcqv776h3mzg57xdvxsd2b", folder: "/projects/korora-deploys"}
+		rockhopper: {title: "Rockhopper", repositoryId: "01m9h4xz7fb5vnqwzcft0gewt8", folder: "/projects/korora-deploys"}
 	}
 	// cuenv asks for a token meant for the Infisical API it logs in to.
 	audience: "https://app.infisical.com"
@@ -626,6 +635,25 @@ infrastructure: {
 				workspace_id:     _infisical.projectId
 				env_slug:         _infisical.environment
 				folder_path:      infrastructure.resources.deploys_folder.outputs.path
+				name:             "CLOUDFLARE_API_TOKEN"
+				value_wo:         schema.#WriteOnly & _workersToken
+				value_wo_version: 1
+			}
+		}
+		// The Korora Tech websites' deploys read this copy, not the folder above.
+		korora_deploys_folder: infisical_secret_folder.#Resource & {
+			configuration: {
+				project_id:       _infisical.projectId
+				environment_slug: _infisical.environment
+				folder_path:      "/projects"
+				name:             "korora-deploys"
+			}
+		}
+		korora_deploys_cloudflare_token_secret: infisical_secret.#Resource & {
+			configuration: {
+				workspace_id:     _infisical.projectId
+				env_slug:         _infisical.environment
+				folder_path:      infrastructure.resources.korora_deploys_folder.outputs.path
 				name:             "CLOUDFLARE_API_TOKEN"
 				value_wo:         schema.#WriteOnly & _workersToken
 				value_wo_version: 1
