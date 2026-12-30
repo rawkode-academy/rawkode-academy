@@ -154,6 +154,19 @@ extensions: "environments.tartan.rawkode.academy": {
 			// The website's daily deploy monitor reads the public run list of its workflow.
 			"api.github.com",
 		]
+		// The website build prerenders its pages from the API gateway and fetches its
+		// fonts from Google and Fontsource. No secrets. Pull requests may run it.
+		"site-build": {
+			branches: ["*"]
+			hosts: [
+				"api.rawkode.academy",
+				"fonts.googleapis.com",
+				"fonts.gstatic.com",
+				"api.fontsource.org",
+				"cdn.jsdelivr.net",
+				"data.jsdelivr.com",
+			]
+		}
 		infrastructure: hosts: _infrastructureHosts
 		"infrastructure-plan": {
 			branches: ["*"]
