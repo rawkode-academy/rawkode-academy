@@ -133,6 +133,12 @@ extensions: "environments.tartan.rawkode.academy": {
 			// The analytics lake: its catalog, and the bucket with its data files.
 			"catalog.cloudflarestorage.com",
 			"0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com",
+			// The website's deploy builds its pages from the API gateway, and purges
+			// its content caches through the site, as the GitHub deploy does.
+			"api.rawkode.academy",
+			"rawkode.academy",
+			// Prerendered pages pass remote cover images to Astro, which downloads them at build time.
+			"content.rawkode.academy",
 		]
 		// For building images, which gets no secrets: Go modules and Ubuntu packages.
 		images: hosts: [
