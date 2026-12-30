@@ -6,12 +6,12 @@
 - [x] 1.4 Find the days by `__ingest_ts`, replace them in one commit, read back, verify, record the run
 - [x] 1.5 Tests on a disposable catalog: late point after failed runs, same day twice, duplicates, two instances, changed boundaries, missing minimum and maximum, a gap, a wrong form, a locked day
 - [x] 1.6 The scheduled pipeline at 02:23 UTC, and the new tests in the pull request pipeline
-- [ ] 1.7 Fill from 23 December 2026
+- [x] 1.7 Fill from 23 December 2026
 
 ## 2. Compare
 
-- [ ] 2.1 Compare a week of summaries with queries on the raw metrics that don't share code with the job
-- [ ] 2.2 Check the memory and time of a run on a complete production day
+- [x] 2.1 Compare a week of summaries with queries on the raw metrics that don't share code with the job
+- [x] 2.2 Check the memory and time of a run on a complete production day
 
 ## 3. Deletion, live before 23 March 2027
 
@@ -24,4 +24,4 @@
 
 - [x] 4.1 Saved queries for build rates, latency and server capacity
 - [x] 4.2 Update README: the two tables, the list, retention
-- [ ] 4.3 Run `bun run test`, `python3 basin/test_retention.py` and the new tests
+- [x] 4.3 Run `bun run test`, `python3 basin/test_retention.py` and the new tests

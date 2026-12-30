@@ -86,7 +86,7 @@ _projectSecretPaths: {
 	loginCheck: "/projects/login-check"
 	// Dern's Android upload keystore and Play publisher service account (set by hand).
 	dern: "/projects/dern"
-	// Slog's Android upload key, which upload-key.sh makes.
+	// Slog's Android upload key is managed outside bootstrap.
 	slog: "/projects/slog"
 }
 // Tartan's own credentials. The cluster reads them and infrastructure/tartan writes them. Not in
@@ -599,19 +599,6 @@ infrastructure: {
 				environment_slug: _infisical.environment
 				folder_path:      "/projects"
 				name:             "slog"
-			}
-		}
-		// Made on the computer that applies, and never kept in the state. Bump
-		// value_wo_version only after asking Google to reset the upload key.
-		slog_upload_key: infisical_secret.#Resource & {
-			dependsOn: ["slog_folder"]
-			configuration: {
-				workspace_id:     _infisical.projectId
-				env_slug:         _infisical.environment
-				folder_path:      _projectSecretPaths.slog
-				name:             "ANDROID_UPLOAD_KEY"
-				value_wo:         schema.#WriteOnly & schema.#ExecSecret & {command: "sh", args: ["upload-key.sh"]}
-				value_wo_version: 1
 			}
 		}
 		sough_folder: infisical_secret_folder.#Resource & {
