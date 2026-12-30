@@ -42,10 +42,10 @@ A total SHALL keep the day's sum, and for infrastructure the sum of the busiest 
 
 #### Scenario: Wrong form
 - **WHEN** a metric listed as a total arrives as a gauge
-- **THEN** that metric's day fails, the run fails at the end, and the other metrics are summarised
+- **THEN** that metric's day fails and keeps the rows it had, the run fails at the end, and the other metrics are summarised
 
 ### Requirement: Gaps are shown
-The job SHALL record, for each day, project, service and environment, in how many of the 24 hours any metric arrived. A day with fewer than 24 SHALL be shown as partial. An absent row SHALL NOT be read as zero.
+The job SHALL record, for each day, project, service and environment, in how many of the 24 hours any metric arrived. A day with fewer than 24 SHALL be shown as partial. An absent row SHALL NOT be read as zero. Computing a day again SHALL NOT lower its hours, because unlisted metrics expire first.
 
 #### Scenario: Exporter down for three hours
 - **WHEN** a service sends nothing between 04:00 and 07:00
@@ -67,7 +67,7 @@ Each run SHALL recompute every day touched by raw rows that reached Basin since 
 - **THEN** the day isn't verified, the run fails, and the next run starts from the last success
 
 ### Requirement: Recomputing is repeatable
-The job SHALL compute a day from all its raw points, counting each `point_id` once, and SHALL replace the day's rows in one commit. Computing the same raw points again SHALL give the same rows apart from the time of computation. A locked day SHALL NOT be computed again.
+The job SHALL compute a day from all its raw points, counting each `point_id` once, and SHALL replace the day's rows of listed metrics in one commit. Computing the same raw points again SHALL give the same rows apart from the time of computation. A locked day SHALL NOT be computed again. Neither SHALL a day in which a listed metric has fewer raw points than its summary was computed from: the run SHALL fail and name both.
 
 #### Scenario: Same day twice
 - **WHEN** a day is computed twice with no new points
@@ -76,6 +76,14 @@ The job SHALL compute a day from all its raw points, counting each `point_id` on
 #### Scenario: Redelivered point
 - **WHEN** a point is stored twice with one `point_id`
 - **THEN** it counts once
+
+#### Scenario: Metric taken off the list
+- **WHEN** a day is computed again after one of its metrics was taken off the list
+- **THEN** that metric's rows stay as they were
+
+#### Scenario: Raw points went missing
+- **WHEN** a listed metric has 9 raw points on a day whose summary was computed from 10
+- **THEN** the day's rows stay as they were, and the run fails naming the day and the metric
 
 #### Scenario: Job dies while writing
 - **WHEN** the job stops before its commit

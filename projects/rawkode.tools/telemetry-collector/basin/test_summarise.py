@@ -56,8 +56,8 @@ def total(metric, observed, value, arrived=None, **fields):
     return point(metric, observed, arrived, kind="sum", temporality="delta", value=value, **fields)
 
 
-def level(metric, observed, value, **fields):
-    return point(metric, observed, kind="gauge", temporality="", value=value, **fields)
+def level(metric, observed, value, arrived=None, **fields):
+    return point(metric, observed, arrived, kind="gauge", temporality="", value=value, **fields)
 
 
 def buckets(metric, observed, counts, sum_of, bounds=(1, 5), low=None, high=None, **fields):
@@ -308,6 +308,65 @@ def test_taken_off_the_list(world):
     world.arrive(*(total(OUTCOMES, at(24), 1.0) for _ in range(5)))
     days, problems = world.run(at(25, 7))
     assert len(problems) == 1 and "0 raw points of process.cpu.time, fewer than the 1" in problems[0], problems
+    # Without the summary of what was lost, the day is computed from what is left.
+    world.catalog.load_table(DAILY).delete("metric == 'process.cpu.time' and day == '2026-12-24'")
+    ok(world.run(at(25, 8)))
+    assert world.row(OUTCOMES, date(2026, 12, 24))["total"] == 9.0
+
+
+def test_good_rows_outlive_a_wrong_point(world):
+    cpu = "process.cpu.time"
+    world.arrive(total(OUTCOMES, at(23), 1.0), total(cpu, at(23), 2.0))
+    ok(world.run(at(24, 2, 23)))
+    before = world.rows(cpu)
+    world.arrive(level(cpu, at(23), 4.0, arrived=at(24, 3)))
+    days, problems = world.run(at(24, 5))
+    assert len(problems) == 1 and "arrived as" in problems[0], problems
+    assert world.rows(cpu) == before and world.states() == {date(2026, 12, 23): summarise.COMPUTED}
+    # So does one that can be read, but not added up exactly.
+    world.catalog.load_table(RAW).delete("kind == 'gauge'")
+    world.arrive(total(cpu, at(23), 1.7e308), total(cpu, at(23, 13), 1.7e308, project="another"))
+    days, problems = world.run(at(24, 5, 30))
+    assert len(problems) == 1 and "in its raw points" in problems[0], problems
+    assert world.rows(cpu) == before and world.states()[date(2026, 12, 23)] == summarise.COMPUTED
+    # Deleting the bad points repairs the day.
+    world.catalog.load_table(RAW).delete("value > 1000.0")
+    ok(world.run(at(24, 5, 45)))
+    assert without_time(world.rows(cpu)) == without_time(before)
+    before = world.rows(cpu)
+    world.arrive(level(cpu, at(23), 4.0, arrived=at(24, 5, 50)))
+    # Taking the metric off the list verifies the day, with the row it had.
+    ok(world.run(at(24, 6), entries=tuple(entry for entry in listed.LISTED if entry.metric != cpu)))
+    assert world.rows(cpu) == before and world.states() == {date(2026, 12, 23): VERIFIED}
+
+
+def test_numbers_that_are_too_large(world):
+    world.arrive(
+        total("process.cpu.time", at(23), 1.7e308), total("process.cpu.time", at(23), 1.7e308),
+        buckets(CALLS, at(23), [1], 1.0, bounds=()) | {"count": 1e300},
+        # Two rows of one metric, and only the second can't be added up.
+        buckets("tartan.ci.attempt.duration", at(23), [1], 1.0, bounds=(), attributes={"outcome": "a"}),
+        buckets("tartan.ci.attempt.duration", at(23), [1], 1.0, bounds=(), attributes={"outcome": "b"})
+        | {"count": 1e300},
+        # Each of these fits, and their sum doesn't.
+        buckets("tartan.ci.queue.duration", at(23), [1], 1.0, bounds=()) | {"count": 1.7e308},
+        buckets("tartan.ci.queue.duration", at(23), [1], 1.0, bounds=(), project="b") | {"count": 1.7e308},
+        buckets("tartan.actor.rpc.duration", at(23), [1], 1.0, bounds=()) | {"count": -1e300},
+        total(OUTCOMES, at(23), 1.0), total(OUTCOMES, at(24), 2.0),
+    )
+    days, problems = world.run(at(25, 2, 23))
+    assert len(problems) == 5 and all("2026-12-23" in problem for problem in problems), problems
+    assert [(row["metric"], row["total"]) for row in world.rows()] == [(OUTCOMES, 1.0), (OUTCOMES, 2.0)]
+    assert world.states()[date(2026, 12, 24)] == VERIFIED
+
+
+def test_no_service(world):
+    world.arrive(total(OUTCOMES, at(23), 1.0, service=None), total(OUTCOMES, at(23), 2.0))
+    ok(world.run(at(24, 2, 23)))
+    world.arrive(total(OUTCOMES, at(23), 4.0, service=None))
+    ok(world.run(at(24, 5)))
+    assert {row["service"]: row["total"] for row in world.rows(OUTCOMES)} == {None: 5.0, "tartan-gateway": 2.0}
+    assert len(world.rows()) == 2
 
 
 def test_a_run_that_dies_leaves_the_old_rows(world):

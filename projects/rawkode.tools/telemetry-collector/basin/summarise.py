@@ -24,7 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 import pyarrow as pa
 import pyarrow.compute as pc
 from pyiceberg.exceptions import CommitFailedException
-from pyiceberg.expressions import And, EqualTo, GreaterThanOrEqual, In, LessThan, Or
+from pyiceberg.expressions import And, EqualTo, GreaterThanOrEqual, In, LessThan, NotNull, Or
 
 from listed import BUCKETS, LEVEL, LISTED, STATUS_CLASS, TOTAL
 
@@ -38,6 +38,8 @@ ALWAYS = 3
 OVERLAP = timedelta(hours=6)
 # Table property of DAILY: every raw row that arrived before this is in its day's summary.
 ARRIVED = "summaries.arrived-before"
+# The largest count a column holds.
+MOST = 2**63 - 1
 COMPUTED, VERIFIED, LOCKED = "computed", "verified", "locked"
 
 _time = pa.timestamp("us", tz="UTC")
@@ -96,10 +98,6 @@ class WrongForm(Exception):
     """A metric arrived in a form its kind doesn't allow."""
 
 
-class Mismatch(Exception):
-    """What was stored isn't what the raw points say."""
-
-
 def connect():
     from pyiceberg.catalog.rest import RestCatalog
 
@@ -146,11 +144,15 @@ def on(day):
 
 
 def is_listed(entries=LISTED):
-    """The raw points, or the daily rows, of listed metrics."""
+    """The raw points, or the daily rows, of listed metrics.
+
+    PyIceberg's delete keeps a row whose service is null, whatever its metric, unless the filter asks
+    about null too.
+    """
     anywhere = [entry.metric for entry in entries if entry.service is None]
     terms = [In("metric", anywhere)] if anywhere else []
     terms += [
-        And(EqualTo("metric", entry.metric), EqualTo("service", entry.service))
+        And(EqualTo("metric", entry.metric), NotNull("service"), EqualTo("service", entry.service))
         for entry in entries
         if entry.service is not None
     ]
@@ -216,6 +218,8 @@ class Group:
         else:
             self.sums.append(point["total"] or 0.0)
             count = int(point["count"])
+            if count < 0:
+                raise ValueError(f"a count of {count}")
             self.count += count
             if point["min"] is not None and point["max"] is not None:
                 self.with_min_max += count
@@ -228,6 +232,8 @@ class Group:
 
     def row(self, entry):
         total = math.fsum(self.sums)
+        if self.count > MOST:
+            raise OverflowError(f"a count of {self.count}")
         if entry.kind == TOTAL:
             hours = [math.fsum(values) for values in self.hours.values()]
             return {"total": total, "busiest_hour": max(hours) if hours else None}
@@ -272,10 +278,14 @@ def hours_with_data(raw, day):
     return hours
 
 
+def source_order(source):
+    return tuple(part or "" for part in source)
+
+
 def compute(raw, day, now, entries=LISTED):
     """The rows of a day in both tables, its raw points per metric, and what was wrong with it.
 
-    A metric in the wrong form gets no rows, and the day isn't verified.
+    What was wrong is by metric. Such a metric gets no rows, and the day isn't verified.
     """
     by_name = {entry.metric: entry for entry in entries}
     groups = defaultdict(Group)
@@ -299,20 +309,25 @@ def compute(raw, day, now, entries=LISTED):
             groups[key].add(entry, point)
         except WrongForm as error:
             wrong[entry.metric] = str(error)
-        except (TypeError, ValueError) as error:
+        except (TypeError, ValueError, OverflowError) as error:
             wrong[entry.metric] = f"{entry.metric} has a point that can't be read: {error}"
 
     daily = []
-    for key in sorted(groups, key=lambda key: tuple(part or "" for part in key)):
+    for key in sorted(groups, key=source_order):
         project, service, environment, instance, metric, unit, dimensions, bounds = key
         if metric in wrong:
             continue
         entry = by_name[metric]
+        try:
+            values = groups[key].row(entry)
+        except (TypeError, OverflowError) as error:
+            wrong[metric] = f"{metric} can't be added up: {error}"
+            continue
         row = dict.fromkeys(DAILY_SCHEMA.names)
         row.update(
             day=day, project=project, service=service, environment=environment, instance=instance,
             metric=metric, kind=entry.kind, unit=unit, dimensions=dimensions, bounds=bounds,
-            raw_points=groups[key].points, computed_at=now, **groups[key].row(entry),
+            raw_points=groups[key].points, computed_at=now, **values,
         )
         daily.append(row)
     hours = hours_with_data(raw, day)
@@ -322,9 +337,10 @@ def compute(raw, day, now, entries=LISTED):
             "hours": len(hours[source]), "raw_points": points[source], "state": COMPUTED,
             "computed_at": now,
         }
-        for source in sorted(hours)
+        for source in sorted(hours, key=source_order)
     ]
-    return daily, days, per_metric, list(wrong.values())
+    # An earlier group of a metric may have been fine.
+    return [row for row in daily if row["metric"] not in wrong], days, per_metric, wrong
 
 
 def rows_of(days, only=None):
@@ -348,17 +364,22 @@ def stored(catalog, name, days=None, only=None):
     return scan.to_arrow().to_pylist()
 
 
-def summarised_points(catalog, days, entries=LISTED):
-    """How many raw points the summary of each listed metric was computed from, for each day."""
-    points = defaultdict(Counter)
-    for row in stored(catalog, DAILY, days, is_listed(entries)) if days else []:
-        points[row["day"]][row["metric"]] += row["raw_points"]
+def points_per_metric(rows):
+    """How many raw points the daily rows of each metric were computed from."""
+    points = Counter()
+    for row in rows:
+        points[row["metric"]] += row["raw_points"]
     return points
 
 
 def locked_days(catalog):
     scan = catalog.load_table(DAYS).scan(row_filter=EqualTo("state", LOCKED), selected_fields=("day",))
     return set(scan.to_arrow()["day"].to_pylist())
+
+
+def whole(number):
+    """A count as an integer. One that is too large for a float equals nothing."""
+    return int(number) if math.isfinite(number) else math.nan
 
 
 def raw_sums(raw, day, entries=LISTED):
@@ -372,11 +393,19 @@ def raw_sums(raw, day, entries=LISTED):
     return {
         row["metric"]: (
             row["point_id_count"],
-            int(row["count_max_sum"] or 0),
+            whole(row["count_max_sum"] or 0),
             (row["value_max_sum"] or 0.0) + (row["total_max_sum"] or 0.0),
         )
         for row in sums.to_pylist()
     }
+
+
+def add_up(values):
+    """The sum, or NaN, which equals nothing, if it is too large."""
+    try:
+        return math.fsum(values)
+    except OverflowError:
+        return math.nan
 
 
 def stored_sums(rows):
@@ -386,14 +415,17 @@ def stored_sums(rows):
         of[0] += row["raw_points"]
         of[1] += row["count"] or 0
         of[2].append(row["readings_total"] if row["kind"] == LEVEL else row["total"])
-    return {metric: (points, count, math.fsum(total)) for metric, (points, count, total) in sums.items()}
+    return {metric: (points, count, add_up(total)) for metric, (points, count, total) in sums.items()}
 
 
-def compare(expected, found, day):
+def differences(expected, found):
+    """In which metrics a summary isn't what the raw points say, and how."""
+    wrong = {}
     for metric in sorted(expected.keys() | found.keys()):
         a, b = expected.get(metric, (0, 0, 0.0)), found.get(metric, (0, 0, 0.0))
         if a[:2] != b[:2] or not math.isclose(a[2], b[2], rel_tol=1e-9, abs_tol=1e-9):
-            raise Mismatch(f"{day}: {metric} has {b} in its summary and {a} in its raw points")
+            wrong[metric] = f"{metric} has {b} in its summary and {a} in its raw points"
+    return wrong
 
 
 def keep_hours(sources, before, now):
@@ -416,31 +448,41 @@ def summarise(catalog, days, now, entries=LISTED):
     locked = locked_days(catalog)
     raw = catalog.load_table(RAW)
     listed = is_listed(entries)
-    known = summarised_points(catalog, days, entries)
-    before = defaultdict(list)
-    for row in stored(catalog, DAYS, days) if days else []:
-        before[row["day"]].append(row)
-    daily_rows, days_rows, unverified = [], [], set()
+    before, sources_before = defaultdict(list), defaultdict(list)
+    if days:
+        for row in stored(catalog, DAILY, days, listed):
+            before[row["day"]].append(row)
+        for row in stored(catalog, DAYS, days):
+            sources_before[row["day"]].append(row)
+    daily_rows, days_rows, unverified, expected = [], [], set(), {}
     computed = []
     for day in sorted(days):
         if day in locked:
             problems.append(f"{day} is locked: its raw points were deleted")
             continue
         daily, sources, points, wrong = compute(raw, day, now, entries)
-        fewer = [metric for metric in sorted(known[day]) if points[metric] < known[day][metric]]
+        known = points_per_metric(before[day])
+        fewer = [metric for metric in sorted(known) if points[metric] < known[metric]]
         if fewer:
             problems += [
                 f"{day} has {points[metric]} raw points of {metric}, fewer than the "
-                f"{known[day][metric]} of its summary"
+                f"{known[metric]} of its summary"
                 for metric in fewer
             ]
             continue
+        # Checked before anything is written, so that bad points can't replace good rows.
+        sums = raw_sums(raw, day, entries)
+        wrong = differences(sums, stored_sums(daily)) | wrong
         if wrong:
-            problems += [f"{day}: {error}" for error in wrong]
+            problems += [f"{day}: {error}" for error in wrong.values()]
             unverified.add(day)
+            # The rows such a metric had were good.
+            daily = [row for row in daily if row["metric"] not in wrong]
+            daily += [row for row in before[day] if row["metric"] in wrong]
         computed.append(day)
+        expected[day] = sums
         daily_rows += daily
-        days_rows += keep_hours(sources, before[day], now)
+        days_rows += keep_hours(sources, sources_before[day], now)
     if not computed:
         return problems
 
@@ -453,10 +495,9 @@ def summarise(catalog, days, now, entries=LISTED):
     for day in computed:
         if day in unverified:
             continue
-        try:
-            compare(raw_sums(raw, day, entries), stored_sums(back[day]), day)
-        except Mismatch as error:
-            problems.append(str(error))
+        lost = differences(expected[day], stored_sums(back[day]))
+        if lost:
+            problems += [f"{day}: {error}" for error in lost.values()]
             unverified.add(day)
     for row in days_rows:
         if row["day"] not in unverified:

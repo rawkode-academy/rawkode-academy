@@ -105,7 +105,20 @@ then marks the day `verified`. A metric that arrives in another form than the li
 doesn't match, fails the run after the other days are done, and the next run starts from the last
 success. After a change to the list, `python3 basin/summarise.py --all` computes every day again that
 still has its raw points. A metric that is taken off the list keeps the rows it has, and no run changes
-them.
+them. The same goes for rows of other services when a metric is narrowed to one service.
+
+When a run names a day and a metric, that metric keeps the rows it had, and the day isn't verified. After
+a repair, run `--all`, because a daily run may not come back to that day.
+
+- **Wrong form, can't be read, or doesn't add up:** correct the metric's kind in the list, or delete the
+  bad raw points.
+- **A metric changed its form for good:** its older days can't be computed as the new kind. Take it off the
+  list and run `--all`. Put it back with the new kind when the last day in the old form is more than three
+  days ago, and don't run `--all` while raw points in the old form are left. On the day it changed, delete
+  the metric's rows and its raw points in the old form.
+- **Fewer raw points than its summary:** some were deleted outside these jobs. Retention holds the day.
+  Bring them back, or delete the metric's rows of that day from `metrics_daily` to get a summary of the
+  points that are left.
 
 ## PII
 

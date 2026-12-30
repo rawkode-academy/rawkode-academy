@@ -67,7 +67,8 @@ def matches(catalog, day, entries=LISTED):
     if not rows or any(row["state"] != VERIFIED for row in rows):
         return False
     points = Counter(point["metric"] for point in summarise.read_points(catalog.load_table(RAW), day, entries))
-    return points == summarise.summarised_points(catalog, [day], entries)[day]
+    daily = summarise.stored(catalog, DAILY, [day], summarise.is_listed(entries))
+    return points == summarise.points_per_metric(daily)
 
 
 def lock(catalog, day):
