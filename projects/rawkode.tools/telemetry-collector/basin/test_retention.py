@@ -18,7 +18,7 @@ import listed
 import retention
 import summarise
 from summarise import LOCKED, VERIFIED
-from test_summarise import OUTCOMES, World, at, level, ok, total
+from test_summarise import OUTCOMES, World, at, level, ok, point, total
 
 SCHEMA = pa.schema([
     ("event_id", pa.string()),
@@ -204,6 +204,86 @@ def test_a_metric_that_changed_its_form(world):
     assert expire(world, DUE + timedelta(days=5), entries=changed) == []
     assert raw(world) == [] and set(world.states().values()) == {LOCKED}
     assert [row["kind"] for row in sorted(world.rows(cpu), key=lambda row: row["day"])] == ["total"] + ["level"] * 5
+
+
+def test_a_relisted_metric_is_checked_again(world):
+    cpu = "process.cpu.time"
+    first = total(cpu, at(23), 1.0)
+    world.arrive(first, total(OUTCOMES, at(23), 4.0))
+    ok(world.run(at(24, 2, 23)))
+    before = world.rows(cpu)
+    world.arrive(level(cpu, at(23), 2.0, arrived=at(24, 3), point_id=first["point_id"]))
+    assert world.run(at(24, 5))[1]
+    assert world.states() == {FIRST: summarise.COMPUTED}
+    without = tuple(entry for entry in listed.LISTED if entry.metric != cpu)
+    ok(world.run(at(24, 6), everything=True, entries=without))
+    assert world.states() == {FIRST: VERIFIED} and world.rows(cpu) == before
+
+    # Only the other metric was verified by the last run.
+    (problem,) = expire(world)
+    assert "held" in problem and cpu in problem, problem
+    assert world.states() == {FIRST: summarise.COMPUTED}
+    assert raw(world) == [1.0, 2.0, 4.0] and world.rows(cpu) == before
+    world.catalog.load_table(summarise.RAW).delete("kind == 'gauge'")
+    assert expire(world) == []
+    assert world.states() == {FIRST: LOCKED} and raw(world) == []
+
+
+def test_relisted_levels_keep_their_historical_form(world):
+    gauge, running = "process.memory.usage", "http.server.active_requests"
+    world.arrive(
+        level(gauge, at(23), 4.0),
+        point(running, at(23), value=5.0, kind="sum", temporality="cumulative"),
+    )
+    ok(world.run(at(24, 2, 23)))
+    before = world.rows()
+    without = tuple(entry for entry in listed.LISTED if entry.metric not in (gauge, running))
+    ok(world.run(at(24, 6), everything=True, entries=without))
+    changed = tuple(
+        replace(entry, kind=listed.TOTAL, running_total=False) if entry.metric in (gauge, running) else entry
+        for entry in listed.LISTED
+    )
+    assert expire(world, entries=changed) == []
+    assert world.rows() == before and world.states() == {FIRST: LOCKED} and raw(world) == []
+
+
+def test_relisted_wrong_form_with_the_same_value_is_held(world):
+    cpu = "process.cpu.time"
+    world.arrive(total(cpu, at(23), 1.0), total(OUTCOMES, at(23), 4.0))
+    ok(world.run(at(24, 2, 23)))
+    before = world.rows(cpu)
+    world.catalog.load_table(summarise.RAW).delete("value == 1.0")
+    world.arrive(level(cpu, at(23), 1.0))
+    assert world.run(at(24, 5))[1]
+    without = tuple(entry for entry in listed.LISTED if entry.metric != cpu)
+    ok(world.run(at(24, 6), everything=True, entries=without))
+    assert world.states() == {FIRST: VERIFIED}
+    (problem,) = expire(world)
+    assert "held" in problem and cpu in problem, problem
+    assert world.states() == {FIRST: summarise.COMPUTED}
+    assert raw(world) == [1.0, 4.0] and world.rows(cpu) == before
+
+
+def test_a_relisted_metric_with_different_dimensions_is_recomputed(world):
+    world.arrive(total(OUTCOMES, at(23), 1.0, attributes={"outcome": "passed"}))
+    ok(world.run(at(24, 2, 23)))
+    without = tuple(entry for entry in listed.LISTED if entry.metric != OUTCOMES)
+    ok(world.run(at(24, 6), everything=True, entries=without))
+    world.catalog.load_table(summarise.RAW).delete("value == 1.0")
+    world.arrive(total(OUTCOMES, at(23), 1.0, attributes={"outcome": "failed"}))
+    assert expire(world) == []
+    assert world.row(OUTCOMES)["dimensions"] == '{"outcome":"failed"}'
+    assert world.states() == {FIRST: LOCKED} and raw(world) == []
+
+
+def test_same_count_is_rechecked_after_a_correction(world):
+    world.arrive(total(OUTCOMES, at(23), 1.0))
+    ok(world.run(at(24, 2, 23)))
+    world.catalog.load_table(summarise.RAW).delete("value == 1.0")
+    world.arrive(total(OUTCOMES, at(23), 3.0))
+    assert expire(world) == []
+    assert world.row(OUTCOMES)["total"] == 3.0
+    assert world.states() == {FIRST: LOCKED} and raw(world) == []
 
 
 def test_one_more_does_not_hide_one_less(world):

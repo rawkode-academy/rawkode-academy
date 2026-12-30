@@ -66,9 +66,20 @@ def matches(catalog, day, entries=LISTED):
     rows = summarise.stored(catalog, SUMMARISED, [day])
     if not rows or any(row["state"] != VERIFIED for row in rows):
         return False
-    points = Counter(point["metric"] for point in summarise.read_points(catalog.load_table(RAW), day, entries))
+    raw = catalog.load_table(RAW)
     daily = summarise.stored(catalog, DAILY, [day], summarise.is_listed(entries))
-    return points == summarise.points_per_metric(daily)
+    # The last verification may have excluded a metric now back on the list.
+    # Compare every listed row, including its form and dimensions, without
+    # rewriting a historical summary in the metric's current form.
+    expected, _, _, wrong = summarise.aggregate(raw, day, None, entries, previous=daily)
+    fields = [field for field in summarise.DAILY_SCHEMA.names if field != "computed_at"]
+
+    def contents(records):
+        return Counter(tuple(row[field] for field in fields) for row in records)
+
+    if wrong or contents(expected) != contents(daily):
+        return False
+    return not summarise.differences(summarise.raw_sums(raw, day, entries), summarise.stored_sums(daily))
 
 
 def lock(catalog, day):

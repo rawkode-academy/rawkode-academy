@@ -19,6 +19,7 @@ import os
 import sys
 import time
 from collections import Counter, defaultdict
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 
 import pyarrow as pa
@@ -282,11 +283,9 @@ def source_order(source):
     return tuple(part or "" for part in source)
 
 
-def compute(raw, day, now, entries=LISTED):
-    """The rows of a day in both tables, its raw points per metric, and what was wrong with it.
-
-    What was wrong is by metric. Such a metric gets no rows, and the day isn't verified.
-    """
+def aggregate(raw, day, now, entries, previous=()):
+    """Group listed points for a daily run, or to check previously stored rows."""
+    earlier = {row["metric"]: row for row in previous}
     by_name = {entry.metric: entry for entry in entries}
     groups = defaultdict(Group)
     points, per_metric = Counter(), Counter()
@@ -296,6 +295,16 @@ def compute(raw, day, now, entries=LISTED):
         points[source] += 1
         per_metric[point["metric"]] += 1
         entry = by_name[point["metric"]]
+        old = earlier.pop(entry.metric, None)
+        if old and old["kind"] != entry.kind:
+            # A verified total can predate a switch to a level, or vice versa.
+            # A level's original encoding (gauge or cumulative sum) isn't stored.
+            # Use the first point's encoding and require the rest to agree.
+            entry = replace(
+                entry, kind=old["kind"], busiest_hour=old["busiest_hour"] is not None,
+                running_total=point["kind"] == "sum",
+            )
+            by_name[entry.metric] = entry
         try:
             check_form(entry, point["kind"], point["temporality"])
             key = (
@@ -330,6 +339,13 @@ def compute(raw, day, now, entries=LISTED):
             raw_points=groups[key].points, computed_at=now, **values,
         )
         daily.append(row)
+    # An earlier group of a metric may have been fine.
+    return [row for row in daily if row["metric"] not in wrong], points, per_metric, wrong
+
+
+def compute(raw, day, now, entries=LISTED):
+    """The rows of a day in both tables, its raw points per metric, and what was wrong with it."""
+    daily, points, per_metric, wrong = aggregate(raw, day, now, entries)
     hours = hours_with_data(raw, day)
     days = [
         {
@@ -339,8 +355,7 @@ def compute(raw, day, now, entries=LISTED):
         }
         for source in sorted(hours, key=source_order)
     ]
-    # An earlier group of a metric may have been fine.
-    return [row for row in daily if row["metric"] not in wrong], days, per_metric, wrong
+    return daily, days, per_metric, wrong
 
 
 def rows_of(days, only=None):
