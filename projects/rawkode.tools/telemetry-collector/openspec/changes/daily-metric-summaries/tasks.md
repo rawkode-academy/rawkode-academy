@@ -22,6 +22,6 @@
 
 ## 4. Queries and docs
 
-- [ ] 4.1 Saved queries for build rates, latency and server capacity
+- [x] 4.1 Saved queries for build rates, latency and server capacity
 - [x] 4.2 Update README: the two tables, the list, retention
 - [ ] 4.3 Run `bun run test`, `python3 basin/test_retention.py` and the new tests
