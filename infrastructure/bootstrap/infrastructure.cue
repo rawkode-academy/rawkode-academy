@@ -27,14 +27,13 @@ import (
 //
 // - github-read-write, the Infisical identity infrastructure applies log in
 //   as. Its login only works from an apply workflow on main, in the
-//   `infrastructure` GitHub environment, so only a merge applies.
+//   `infrastructure` GitHub environment, where a reviewer approves each run.
 //   It reads the github-read-write Cloudflare token (CLOUDFLARE_ROOT_TOKEN)
 //   and the state bucket credentials.
-// - github-read-only, the identity infrastructure plans on pull requests log
-//   in as, in the `infrastructure-plan` GitHub environment. It reads
+// - github-read-only, the identity for infrastructure plans. It reads
 //   /infrastructure/github-read-only: a Cloudflare token and a state key
-//   that can only read. It also reads the project folders the collector's
-//   infrastructure writes BASIN_SQL_TOKEN into, which its plan refreshes.
+//   that can only read. It also reads the folders projects' infrastructure
+//   writes secrets into, except Tartan's. No CI job can log in as it now.
 // - github-actions, the identity deploys on main log in as, in the
 //   `production` GitHub environment. It reads project secrets only.
 // - sough-release, dern-release, slog-release and tartan-release, the
@@ -45,9 +44,10 @@ import (
 // enter the `infrastructure` environment. Tartan's main takes pull requests
 // only, and its mirror moves GitHub's.
 //
-// Each identity trusts two CIs: GitHub Actions over OIDC Auth, and Tartan over
+// github-actions trusts two CIs: GitHub Actions over OIDC Auth, and Tartan over
 // JWT Auth, because an identity holds one configuration of each kind. The
-// GitHub half goes once the deploys have moved to Tartan.
+// GitHub half goes once the deploys have moved to Tartan. github-read-write
+// trusts GitHub Actions only, and the releases trust Tartan only.
 //
 // The DNSimple delegations live here too. DNSimple has no read-only tokens,
 // so its token stays in 1Password and only this project, run by hand, holds
@@ -75,14 +75,12 @@ _projectSecretPaths: {
 	youtubeSync: "/projects/rawkode-academy/platform/youtube-sync"
 	// The partner portal's S3 credentials for its private drafts bucket.
 	collab: "/projects/collab-rawkode-academy"
-	// Tartan's S3 credentials for its R2 bucket, which the cluster reads.
-	tartan: "/projects/tartan"
 	// Tartan's old Fly.io deploy. Nothing reads it any more.
 	codeRawkodeAcademy: "/projects/code-rawkode-academy"
 	// Sough's Android upload keystore and Play publisher service account (set by hand).
 	sough: "/projects/sough"
-	// What several projects' deploys share. Only deploys on main read it: a plan, which runs on
-	// branches, can read the website's folder, so the cache token isn't there.
+	// What several projects' deploys share. Only deploys on main read it. The cache token isn't in
+	// the website's folder, because the role for plans reads that one.
 	deploys: "/projects/deploys"
 	// Holds nothing secret: a job reads it to show that its login works.
 	loginCheck: "/projects/login-check"
@@ -91,12 +89,17 @@ _projectSecretPaths: {
 	// Slog's Android upload key, which upload-key.sh makes.
 	slog: "/projects/slog"
 }
+// Tartan's own credentials. The cluster reads them and infrastructure/tartan writes them. Not in
+// _projectSecretPaths, because no deploy uses them.
+_tartanSecretPath: "/projects/tartan"
+
 // Every folder the collector's infrastructure writes BASIN_SQL_TOKEN into
 // (youtube-control's verify tasks query Basin too).
 _basinWritePaths: [_projectSecretPaths.collector, _projectSecretPaths.mcp, _projectSecretPaths.website, _projectSecretPaths.youtube]
-// Every folder a project's infrastructure writes secrets into: an apply writes
-// them, a plan reads them.
-_infrastructureWritePaths: list.Concat([_basinWritePaths, [_projectSecretPaths.collab, _projectSecretPaths.tartan, _projectSecretPaths.telemetryCollector]])
+// Every folder a project's infrastructure writes secrets into.
+_infrastructureWritePaths: list.Concat([_basinWritePaths, [_projectSecretPaths.collab, _tartanSecretPath, _projectSecretPaths.telemetryCollector]])
+// What a plan reads of those: Tartan's are for applies only.
+_infrastructureReadPaths: [for path in _infrastructureWritePaths if path != _tartanSecretPath {path}]
 
 _github: {
 	issuer:     "https://token.actions.githubusercontent.com"
@@ -115,6 +118,8 @@ _github: {
 	infrastructureEnvironment: "infrastructure"
 	// The one infrastructure plans on pull requests run in.
 	planEnvironment: "infrastructure-plan"
+	// Who approves infrastructure applies: github.com/rawkode, by id.
+	reviewerId: 145816
 }
 
 // The forge signs a token for each CI job, which says what the job is. It adds
@@ -401,16 +406,6 @@ infrastructure: {
 			}
 		}
 
-		read_write_tartan_login: _tartanLogin & {
-			configuration: {
-				identity_id: infrastructure.resources.read_write_identity.outputs.id
-				bound_claims: {
-					ref:         "refs/heads/main"
-					environment: _github.infrastructureEnvironment
-				}
-			}
-		}
-
 		// What a plan may read. Nothing here can change Cloudflare or the state.
 		read_only_role: infisical_project_role.#Resource & {
 			configuration: {
@@ -426,7 +421,7 @@ infrastructure: {
 							secretPath: "$eq":  "/infrastructure/github-read-only"
 						})
 					},
-					for path in _infrastructureWritePaths {
+					for path in _infrastructureReadPaths {
 						subject: "secrets"
 						action: ["describeSecret", "readValue"]
 						conditions: json.Marshal({
@@ -446,41 +441,6 @@ infrastructure: {
 			}
 		}
 
-		// A plan workflow on a pull request, in the `infrastructure-plan`
-		// environment. Anyone who can push a branch can change that workflow,
-		// so treat everything this identity reads as readable by them.
-		read_only_oidc_login: infisical_identity_oidc_auth.#Resource & {
-			configuration: {
-				identity_id:        infrastructure.resources.read_only_identity.outputs.id
-				oidc_discovery_url: _github.issuer
-				bound_issuer:       _github.issuer
-				bound_audiences: [_github.audience]
-				bound_claims: {
-					repository:          _github.repo
-					repository_id:       _github.repositoryId
-					repository_owner_id: _github.ownerId
-					ref:                 "refs/pull/*/merge"
-					environment:         _github.planEnvironment
-					event_name:          "pull_request"
-					workflow_ref:        "\(_github.repo)/.github/workflows/*-infrastructure-plan.yml@refs/pull/*/merge"
-				}
-				access_token_ttl:     3600
-				access_token_max_ttl: 3600
-			}
-		}
-
-		// Plans run on the branch itself, so the same warning holds: whoever can
-		// push a branch can read what this identity reads.
-		read_only_tartan_login: _tartanLogin & {
-			configuration: {
-				identity_id: infrastructure.resources.read_only_identity.outputs.id
-				bound_claims: {
-					ref:         "refs/heads/*"
-					environment: _github.planEnvironment
-				}
-			}
-		}
-
 		// Deploys, and website previews on pull requests. Any branch can enter
 		// it and it holds no secrets: github-actions only logs in from main.
 		production_environment: github_repository_environment.#Resource & {
@@ -491,14 +451,14 @@ infrastructure: {
 			}
 		}
 
-		// Infrastructure applies. Only main can enter it. Applies run as soon
-		// as a change merges: the merge is the approval, made after reading the
-		// plan on the pull request.
+		// Infrastructure applies. Only main can enter it, and each apply waits
+		// for a reviewer. A reviewer may approve a change they merged.
 		infrastructure_environment: github_repository_environment.#Resource & {
 			configuration: {
 				repository:        _github.repository
 				environment:       _github.infrastructureEnvironment
 				can_admins_bypass: false
+				reviewers: [{users: [_github.reviewerId]}]
 				deployment_branch_policy: [{
 					protected_branches:     false
 					custom_branch_policies: true
@@ -516,7 +476,7 @@ infrastructure: {
 		}
 
 		// Infrastructure plans on pull requests. Any branch can enter it and it
-		// holds no secrets: it only names the job in its OIDC token.
+		// holds no secrets, and no login accepts it.
 		plan_environment: github_repository_environment.#Resource & {
 			configuration: {
 				repository:  _github.repository
@@ -751,9 +711,9 @@ infrastructure: {
 			}
 		}
 
-		// What CI runs infrastructure with. Write-only keeps it out of state, where
-		// any branch could read it. Changing the secret doesn't plan an update, so
-		// bump the version to rotate it.
+		// What CI runs infrastructure with. Write-only keeps it out of state.
+		// Changing the secret doesn't plan an update, so bump the version to
+		// rotate it.
 		root_token_secret: infisical_secret.#Resource & {
 			configuration: {
 				workspace_id:     _infisical.projectId
@@ -845,7 +805,7 @@ infrastructure: {
 		}
 
 		// R2 credentials that read the state bucket and can't write it. The
-		// bucket holds every project's state, so a plan can read all of it.
+		// bucket holds every project's state.
 		state_read_only_token: account_token.#Resource & {
 			configuration: {
 				account_id: _account
