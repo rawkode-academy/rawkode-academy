@@ -5,6 +5,7 @@ Every test puts raw points in a table like telemetry.metrics, runs the job, and 
 import json
 import random
 import warnings
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from itertools import count
 from pathlib import Path
@@ -278,16 +279,47 @@ def test_locked_and_deleted_days(world):
     assert world.row(OUTCOMES, date(2026, 12, 23))["total"] == 3.0
 
 
+def test_taken_off_the_list(world):
+    engine = "rivet_process_cpu_seconds_total"
+    world.arrive(
+        total(OUTCOMES, at(23), 1.0), *(total("process.cpu.time", at(23, hour), 2.0) for hour in range(3)),
+        total(OUTCOMES, at(24), 4.0), total("process.cpu.time", at(24), 8.0),
+        total(engine, at(23), 16.0, service="tartan-engine"),
+    )
+    ok(world.run(at(25, 2, 23)))
+    before = world.rows("process.cpu.time") + world.rows(engine)
+    assert len(before) == 3
+    # One is taken off, and the other is wanted from another service from now on.
+    shorter = tuple(
+        replace(entry, service="another") if entry.metric == engine else entry
+        for entry in listed.LISTED if entry.metric != "process.cpu.time"
+    )
+    world.arrive(total(OUTCOMES, at(23), 32.0, arrived=at(25, 3)))
+    for options in ({}, {"everything": True}):
+        ok(world.run(at(25, 5), entries=shorter, **options))
+        assert world.row(OUTCOMES, date(2026, 12, 23))["total"] == 33.0
+        assert world.rows("process.cpu.time") + world.rows(engine) == before
+        assert set(world.states().values()) == {VERIFIED}
+    # Back on the list, its days are computed again as usual.
+    ok(world.run(at(25, 6), everything=True))
+    assert without_time(world.rows("process.cpu.time") + world.rows(engine)) == without_time(before)
+    # More of a listed metric doesn't hide that another has lost points.
+    world.catalog.load_table(RAW).delete("metric == 'process.cpu.time' and value = 8.0")
+    world.arrive(*(total(OUTCOMES, at(24), 1.0) for _ in range(5)))
+    days, problems = world.run(at(25, 7))
+    assert len(problems) == 1 and "0 raw points of process.cpu.time, fewer than the 1" in problems[0], problems
+
+
 def test_a_run_that_dies_leaves_the_old_rows(world):
     world.arrive(total(OUTCOMES, at(23), 1.0))
     ok(world.run(at(24, 2, 23)))
     world.arrive(total(OUTCOMES, at(23), 2.0))
-    replace = summarise.replace_days
+    store = summarise.replace_days
 
     def dies(catalog, name, *rest):
         if name == DAILY:
             raise KeyboardInterrupt
-        replace(catalog, name, *rest)
+        store(catalog, name, *rest)
 
     summarise.replace_days = dies
     try:
@@ -296,7 +328,7 @@ def test_a_run_that_dies_leaves_the_old_rows(world):
     except KeyboardInterrupt:
         pass
     finally:
-        summarise.replace_days = replace
+        summarise.replace_days = store
     assert world.row(OUTCOMES)["total"] == 1.0
     assert world.states() == {date(2026, 12, 23): summarise.COMPUTED}
     ok(world.run(at(24, 6)))
@@ -306,16 +338,16 @@ def test_a_run_that_dies_leaves_the_old_rows(world):
 
 def test_what_is_read_back_is_checked(world):
     world.arrive(total(OUTCOMES, at(23), 1.0))
-    replace = summarise.replace_days
+    store = summarise.replace_days
 
-    def loses(catalog, name, schema, days, rows):
-        replace(catalog, name, schema, days, [] if name == DAILY else rows)
+    def loses(catalog, name, schema, days, rows, *only):
+        store(catalog, name, schema, days, [] if name == DAILY else rows, *only)
 
     summarise.replace_days = loses
     try:
         days, problems = world.run(at(24, 2, 23))
     finally:
-        summarise.replace_days = replace
+        summarise.replace_days = store
     assert "in its raw points" in problems[0], problems
     assert world.states() == {date(2026, 12, 23): summarise.COMPUTED}
     assert summarise.ARRIVED not in world.catalog.load_table(DAILY).properties

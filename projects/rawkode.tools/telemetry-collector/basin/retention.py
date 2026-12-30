@@ -15,6 +15,7 @@ Requires: CLOUDFLARE_ACCOUNT_ID, BASIN_CATALOG_TOKEN (written to Infisical by
 infrastructure.cue).
 """
 import sys
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 
 import pyarrow as pa
@@ -57,12 +58,16 @@ def old_days(catalog, now, entries=LISTED):
 
 
 def matches(catalog, day, entries=LISTED):
-    """Whether a day has a verified summary of exactly the raw points that are there now."""
+    """Whether a day has a verified summary of exactly the raw points that are there now.
+
+    Each metric is counted by itself, so one that was put on or taken off the list since can't hide
+    another that is missing.
+    """
     rows = summarise.stored(catalog, SUMMARISED, [day])
     if not rows or any(row["state"] != VERIFIED for row in rows):
         return False
-    points = sum(1 for _ in summarise.read_points(catalog.load_table(RAW), day, entries))
-    return points == sum(row["raw_points"] for row in rows)
+    points = Counter(point["metric"] for point in summarise.read_points(catalog.load_table(RAW), day, entries))
+    return points == summarise.summarised_points(catalog, [day], entries)[day]
 
 
 def lock(catalog, day):

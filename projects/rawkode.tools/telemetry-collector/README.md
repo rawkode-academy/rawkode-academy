@@ -104,7 +104,8 @@ three, from all their raw points. It reads the rows back, compares them with the
 then marks the day `verified`. A metric that arrives in another form than the list says, or a day that
 doesn't match, fails the run after the other days are done, and the next run starts from the last
 success. After a change to the list, `python3 basin/summarise.py --all` computes every day again that
-still has its raw points.
+still has its raw points. A metric that is taken off the list keeps the rows it has, and no run changes
+them.
 
 ## PII
 
@@ -123,7 +124,7 @@ older than 180 days, logs older than 7, metrics older than 90 and spans older
 than 14. Metrics in `basin/listed.py` go one observed UTC day at a time, once the whole day is more than
 90 days old. Their raw points are counted again first. If the count isn't the summary's, the day is
 computed again, and if it still isn't, the day is held: its raw points stay, everything else still
-expires, and the run fails naming the day. A day is `locked` in `metrics_days` before its raw points
+expires, and the run fails naming the day. Each metric is counted by itself. A day is `locked` in `metrics_days` before its raw points
 are deleted, and is never computed again. The daily tables keep five years. The catalog's existing snapshot expiry
 (7 days, from the observability collector's maintenance task) then removes the
 snapshots and unreferenced data files, so logs leave storage within about 14

@@ -5,7 +5,8 @@ telemetry.metrics_days says how complete each day is and whether its summary was
 recomputes the days that got raw points since the last successful run, and always the last three.
 
 A day is always computed from all its raw points, never added to. Once retention has deleted a day's
-raw points the day is locked, and it is never computed again.
+raw points the day is locked, and it is never computed again. Rows of a metric that was taken off the
+list are left alone: they are kept as long as the others.
 
 Usage: python3 basin/summarise.py [--all]
 --all recomputes every day that still has its raw points, such as after a change to the list.
@@ -17,7 +18,7 @@ import math
 import os
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 
 import pyarrow as pa
@@ -144,7 +145,7 @@ def on(day):
 
 
 def is_listed(entries=LISTED):
-    """The raw points of listed metrics."""
+    """The raw points, or the daily rows, of listed metrics."""
     anywhere = [entry.metric for entry in entries if entry.service is None]
     terms = [In("metric", anywhere)] if anywhere else []
     terms += [
@@ -271,17 +272,18 @@ def hours_with_data(raw, day):
 
 
 def compute(raw, day, now, entries=LISTED):
-    """The rows of a day in both tables, and what was wrong with it.
+    """The rows of a day in both tables, its raw points per metric, and what was wrong with it.
 
     A metric in the wrong form gets no rows, and the day isn't verified.
     """
     by_name = {entry.metric: entry for entry in entries}
     groups = defaultdict(Group)
-    points = defaultdict(int)
+    points, per_metric = Counter(), Counter()
     wrong = {}
     for point in read_points(raw, day, entries):
         source = point["project"], point["service"], point["environment"]
         points[source] += 1
+        per_metric[point["metric"]] += 1
         entry = by_name[point["metric"]]
         try:
             check_form(entry, point["kind"], point["temporality"])
@@ -321,23 +323,36 @@ def compute(raw, day, now, entries=LISTED):
         }
         for source in sorted(hours)
     ]
-    return daily, days, list(wrong.values())
+    return daily, days, per_metric, list(wrong.values())
 
 
-def replace_days(catalog, name, schema, days, rows):
-    """Puts rows in place of everything a table has for days, in one commit."""
+def rows_of(days, only=None):
+    of_days = In("day", list(days))
+    return of_days if only is None else And(of_days, only)
+
+
+def replace_days(catalog, name, schema, days, rows, only=None):
+    """Puts rows in place of those a table has for days, or of the ones only matches, in one commit."""
     data = pa.Table.from_pylist(rows, schema=schema)
 
     def change():
-        catalog.load_table(name).overwrite(data, overwrite_filter=In("day", list(days)))
+        catalog.load_table(name).overwrite(data, overwrite_filter=rows_of(days, only))
 
     commit(change)
 
 
-def stored(catalog, name, days=None):
+def stored(catalog, name, days=None, only=None):
     table = catalog.load_table(name)
-    scan = table.scan(row_filter=In("day", list(days))) if days is not None else table.scan()
+    scan = table.scan(row_filter=rows_of(days, only)) if days is not None else table.scan()
     return scan.to_arrow().to_pylist()
+
+
+def summarised_points(catalog, days, entries=LISTED):
+    """How many raw points the summary of each listed metric was computed from, for each day."""
+    points = defaultdict(Counter)
+    for row in stored(catalog, DAILY, days, is_listed(entries)) if days else []:
+        points[row["day"]][row["metric"]] += row["raw_points"]
+    return points
 
 
 def locked_days(catalog):
@@ -383,25 +398,28 @@ def compare(expected, found, day):
 def summarise(catalog, days, now, entries=LISTED):
     """Computes days, stores them, reads them back and marks the good ones verified.
 
-    Returns what went wrong. A locked day is refused, and so is one with fewer raw points than its
-    summary was computed from, because some of them must have been deleted.
+    Returns what went wrong. A locked day is refused, and so is one where a listed metric has fewer
+    raw points than its summary was computed from, because some of them must have been deleted.
     """
     problems = []
     locked = locked_days(catalog)
     raw = catalog.load_table(RAW)
-    known = defaultdict(int)
-    for row in stored(catalog, DAYS, days) if days else []:
-        known[row["day"]] += row["raw_points"]
+    listed = is_listed(entries)
+    known = summarised_points(catalog, days, entries)
     daily_rows, days_rows, unverified = [], [], set()
     computed = []
     for day in sorted(days):
         if day in locked:
             problems.append(f"{day} is locked: its raw points were deleted")
             continue
-        daily, sources, wrong = compute(raw, day, now, entries)
-        points = sum(row["raw_points"] for row in sources)
-        if points < known[day]:
-            problems.append(f"{day} has {points} raw points, fewer than the {known[day]} of its summary")
+        daily, sources, points, wrong = compute(raw, day, now, entries)
+        fewer = [metric for metric in sorted(known[day]) if points[metric] < known[day][metric]]
+        if fewer:
+            problems += [
+                f"{day} has {points[metric]} raw points of {metric}, fewer than the "
+                f"{known[day][metric]} of its summary"
+                for metric in fewer
+            ]
             continue
         if wrong:
             problems += [f"{day}: {error}" for error in wrong]
@@ -414,9 +432,9 @@ def summarise(catalog, days, now, entries=LISTED):
 
     # No day counts as verified while its rows are being replaced.
     replace_days(catalog, DAYS, DAYS_SCHEMA, computed, days_rows)
-    replace_days(catalog, DAILY, DAILY_SCHEMA, computed, daily_rows)
+    replace_days(catalog, DAILY, DAILY_SCHEMA, computed, daily_rows, listed)
     back = defaultdict(list)
-    for row in stored(catalog, DAILY, computed):
+    for row in stored(catalog, DAILY, computed, listed):
         back[row["day"]].append(row)
     for day in computed:
         if day in unverified:

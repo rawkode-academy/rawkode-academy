@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 import pyarrow as pa
 from pyiceberg.catalog.sql import SqlCatalog
 
+import listed
 import retention
 import summarise
 from summarise import LOCKED, VERIFIED
@@ -89,8 +90,8 @@ def raw(world, metric=None):
     return sorted(row["value"] for row in rows if metric in (None, row["metric"]))
 
 
-def expire(world, now=DUE):
-    return retention.run(world.catalog, now)
+def expire(world, now=DUE, **options):
+    return retention.run(world.catalog, now, **options)
 
 
 def test_only_due_days_go(world):
@@ -138,6 +139,33 @@ def test_a_held_day_stops_nothing_else(world):
     world.arrive(total(OUTCOMES, at(22), 1.0))
     assert expire(world) == []
     assert raw(world) == [] and world.row(OUTCOMES, date(2026, 12, 22))["total"] == 1.0
+
+
+def test_taken_off_the_list(world):
+    world.arrive(total(OUTCOMES, at(23), 1.0), total("process.cpu.time", at(23), 2.0),
+                 total("process.cpu.time", at(24), 4.0))
+    ok(world.run(at(25, 2, 23)))
+    before = world.rows()
+    shorter = tuple(entry for entry in listed.LISTED if entry.metric != "process.cpu.time")
+    assert expire(world, entries=shorter) == []
+    # The other metric's day is locked as it is, and the removed one's points expire as unlisted ones do.
+    assert raw(world) == [4.0] and world.rows() == before
+    assert world.states() == {FIRST: LOCKED, date(2026, 12, 24): VERIFIED}
+    # A point that every run missed computes the day again, and leaves the removed metric's row.
+    world.arrive(total(OUTCOMES, at(24), 8.0), total(OUTCOMES, at(24), 16.0))
+    assert expire(world, DUE + timedelta(days=1), entries=shorter) == []
+    assert raw(world) == [] and world.row(OUTCOMES, date(2026, 12, 24))["total"] == 24.0
+    assert world.rows("process.cpu.time") == [row for row in before if row["metric"] == "process.cpu.time"]
+
+
+def test_one_on_and_one_off_the_list(world):
+    # As many points as before, but of a metric that has no summary yet.
+    world.arrive(total(OUTCOMES, at(23), 1.0), total("process.cpu.time", at(23), 2.0))
+    without = lambda metric: tuple(entry for entry in listed.LISTED if entry.metric != metric)  # noqa: E731
+    ok(world.run(at(24, 2, 23), entries=without("process.cpu.time")))
+    assert expire(world, entries=without(OUTCOMES)) == []
+    assert raw(world) == [] and world.states() == {FIRST: LOCKED}
+    assert (world.row("process.cpu.time")["total"], world.row(OUTCOMES)["total"]) == (2.0, 1.0)
 
 
 def test_a_run_that_dies_after_locking(world):
