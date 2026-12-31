@@ -10,12 +10,14 @@ const pkg = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
 test("the native job selects the complete validation with no deployment grant", () => {
 	const cue = Bun.which("cue");
 	if (!cue) throw new Error("Install cue before running the Arcade CI tests");
-	const ci = JSON.parse(
-		execFileSync(cue, ["export", ".", "-e", "ci.pipelines"], {
+	const exported = JSON.parse(
+		execFileSync(cue, ["export", "."], {
 			cwd: root,
 			encoding: "utf8",
 		}),
 	);
+	const ci = exported.ci.pipelines;
+	const validate = exported.tasks.validate;
 	const { tasks, ...config } = ci.check;
 	expect(config).toEqual({
 		providers: ["tartan"],
@@ -49,11 +51,8 @@ test("the native job selects the complete validation with no deployment grant", 
 		/deploy|--remote|sudo|--provision|--with-deps chromium/,
 	);
 	expect(ci.pullRequest).toBeUndefined();
-	expect(ci.default.tasks).toHaveLength(1);
-	expect(ci.default.tasks[0].cuenvRef.name).toBe("validate");
-	expect(task.inputs).toEqual(
-		expect.arrayContaining(ci.default.tasks[0].inputs),
-	);
+	expect(ci.default).toBeUndefined();
+	expect(task.inputs).toEqual(expect.arrayContaining(validate.inputs));
 	expect(task.inputs).toContain("ci-browsers.nix");
 }, 30_000);
 

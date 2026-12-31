@@ -27,11 +27,6 @@ ci: pipelines: {
 		}
 		tasks: [_t.validateLinux]
 	}
-	default: {
-		when: {branch: ["main"], defaultBranch: true, manual: true}
-		// Hold deployment until the Studio and viewer rollout is coordinated.
-		tasks: [_t.validate]
-	}
 }
 
 env: {
