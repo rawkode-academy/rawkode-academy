@@ -12,26 +12,27 @@ The collector SHALL accept `application/json` and `application/x-protobuf` (`ide
 - **THEN** valid gzipped protobuf returns `200`, unsupported media/encoding returns `415`, and over-cap batches return `413` with zero rows written
 
 ### Requirement: Enforce complete safe proto3 decoding
-The protobuf decoder SHALL be static, zero-`eval` pure TypeScript supporting wire types `0`, `1`, `2`, and `5`, packed (`length % 8 === 0`) and unpacked `fixed64`/`double`, `sfixed64` `as_int`, and signed `int64` `AnyValue.int_value` normalized to JSON-safe values. It SHALL reject field `0`, truncated/overflowing varints, invalid UTF-8, and depth > 16, and compute span `duration_ms` via `BigInt` subtraction in both JSON and protobuf.
+The protobuf decoder SHALL be static, zero-`eval` pure TypeScript supporting wire types `0`, `1`, `2`, and `5`, packed (`length % 8 === 0`) and unpacked `fixed64`/`double`, `sfixed64` `as_int`, and signed `int64` `AnyValue.int_value`. It SHALL emit decimal strings for 64-bit ints, canonicalize `point.attributes` presence, reject field `0`, truncated/overflowing varints, invalid UTF-8, and depth > 16, and compute `duration_ms` via `BigInt`.
 
 #### Scenario: Packed histograms, negative values, and differential parity
-- **WHEN** a canonical protobuf encoder encodes packed `bucket_counts`/`explicit_bounds`, negative `sfixed64` `as_int`, negative `AnyValue.int_value`, and nanosecond span timestamps
-- **THEN** `metricRows` and `spanRows` produce identical output to equivalent OTLP/JSON without throwing on `BigInt` serialization in `point_id`
+- **WHEN** a canonical protobuf encoder encodes packed `bucket_counts`/`explicit_bounds`, negative `sfixed64` `as_int`, negative `AnyValue.int_value`, empty/omitted `point.attributes`, and nanosecond span timestamps
+- **THEN** `src/otlp-proto.ts` emits canonical OTLP/JSON decimal strings for all 64-bit integer fields (`intValue`, `asInt`, `count`, `bucketCounts`, timestamps) and canonicalized `point.attributes` presence
+- **AND** `metricRows` and `spanRows` match OTLP/JSON output including cross-transport `point_id` parity without throwing on `BigInt` serialization
 
 #### Scenario: Malformed protobuf or gzip bomb overflow
 - **WHEN** a caller sends field `0`, wire types `3`/`4`/`6`/`7`, a truncated or 10th-byte-overflow varint, packed `fixed64` with `length % 8 !== 0`, invalid UTF-8, depth > 16, or a gzip bomb expanding past the byte cap
 - **THEN** the collector returns `400` (malformed/depth/UTF-8) or `413` (preserving `Reject(413)` across `TransformStream` -> `DecompressionStream`) with zero rows written
 
 ### Requirement: Ingest Cloudflare Workers native OTLP in two phases
-`cf-otlp` on `POST /v1/traces` SHALL verify constant-time `X-CF-Telemetry-Token`, `cf-otlp:ingest` quota, `application/json`, and streaming 4 MiB cap pre-body. Post-parse, it SHALL answer empty `{"resourceSpans": []}` with `200 {}` (handshake), map `project` per `resourceSpans` via `CF_WORKER_PROJECTS[service.name]`, drop unlisted entries with a counter (returning `403` only if all non-empty entries are unlisted), and apply an explicit span-attribute allowlist.
+`cf-otlp` on `POST /v1/traces` SHALL verify constant-time `X-CF-Telemetry-Token`, `cf-otlp:ingest` quota, `application/json`, and 4 MiB cap pre-body. Post-parse, it SHALL answer `{"resourceSpans": []}` with `200 {}`, map `project` per `resourceSpans` via `CF_WORKER_PROJECTS[service.name]`, drop unlisted entries (`403` only if all non-empty entries unlisted), and use a dedicated allowlist bypassing `safeAttributes()`.
 
 #### Scenario: Destination handshake and mixed multi-Worker batch
 - **WHEN** Cloudflare sends `{"resourceSpans": []}` during setup, or a batch containing one listed Worker and one unlisted Worker with a valid `X-CF-Telemetry-Token`
 - **THEN** the empty handshake returns `200 {}` with zero rows, and the mixed batch stores only the listed Worker's spans while counting and dropping the unlisted entry without poisoning the batch
 
-#### Scenario: Explicit CF span-attribute allowlist scrubbing
-- **WHEN** a Cloudflare span contains `http.request.header.cf-connecting-ip`, `http.request.header.referer`, `db.statement`, `kv.key`, `r2.key`, `url.full`, `client.address`, and `url.path` with IDs and query
-- **THEN** headers, SQL, KV/R2 keys, raw URLs, and IPs are dropped while `url.path` is templated (or derived from `url.full` when absent) and only `CF_ALLOWED_SPAN_ATTRS` survive
+#### Scenario: Explicit CF span-attribute and event allowlist scrubbing
+- **WHEN** a Cloudflare span contains `network.protocol.name`, 32-hex `cloudflare.ray_id` and `faas.invocation_id`, `http.request.header.cf-connecting-ip`, `http.request.header.referer`, `db.statement`, `kv.key`, `r2.key`, `url.full`, `client.address`, `url.path` with IDs/query, and `span.events[].attributes`
+- **THEN** `network.protocol.name` survives (bypassing `safeAttributes()`), `cloudflare.ray_id`/`faas.invocation_id` validate via bounded regexes (not `[hex]`), headers/SQL/KV/R2 keys/raw URLs/IPs are dropped, `url.path` is templated (or derived from `url.full`), and `span.events[].attributes` keeps only `exception.type` and scrubbed `exception.message`
 
 ### Requirement: Configure Worker trace correlation and migration
 `@rawkodeacademy/worker-telemetry` SHALL omit `tracesSampleRate` and `tracesSampler` so `@sentry/cloudflare` inherits Cloudflare's invocation `trace_id`. Workers exporting traces SHALL set `persist: false` and explicit `head_sampling_rate` (`0.1` HTTP, `1.0` cron/staging, `0.01`-`0.05` edge). `star-catcher` SHALL retire `grafana-traces` and `grafana-logs` after a live staging correlation proof at `head_sampling_rate: 1.0`.
@@ -46,7 +47,7 @@ The protobuf decoder SHALL be static, zero-`eval` pure TypeScript supporting wir
 #### Scenario: Unauthenticated browser OPTIONS and valid public trace
 - **WHEN** a browser sends an unauthenticated `OPTIONS /v1/traces` (no `X-Telemetry-Key`) whose `Origin` matches the union of `origins` across `allow_browser: true` entries with `"traces"`, followed by a `POST /v1/traces` with its active key
 - **THEN** `OPTIONS` returns `204` with exact `Access-Control-Allow-Origin`, `Vary: Origin`, `Access-Control-Allow-Methods: POST, OPTIONS`, `Access-Control-Allow-Headers`, and `Access-Control-Max-Age: 600`
-- **AND** `POST` returns `200` with those CORS headers, empty `instance`, and no `user_agent.original`
+- **AND** `POST` returns `200` echoing `Access-Control-Allow-Origin` and `Vary: Origin`, empty `instance`, and no `user_agent.original`
 
 #### Scenario: Public key attempts metrics, disallowed Origin, or exceeds caps
 - **WHEN** a caller uses `X-Telemetry-Key` on `POST /v1/metrics`, sends 65 spans, uses a revoked key, or sends a disallowed `Origin` on `OPTIONS`/`POST`

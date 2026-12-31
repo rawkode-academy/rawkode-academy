@@ -18,19 +18,19 @@ The public handler SHALL accept `POST /api/1/envelope/` (optional trailing slash
 #### Scenario: Valid external service error with trace correlation and status
 - **WHEN** Tartan submits a gzipped Sentry envelope using its dedicated `tartan-errors` ES256 JWT (`aud: "https://telemetry.rawkode.tools"`, `signals: ["errors"]`), `contexts.service.name`, `contexts.response.status_code: 502`, `contexts.trace.trace_id`, `contexts.trace.span_id`, `environment: "staging"`, `platform: "rust"`, and a non-empty `fingerprint` array
 - **THEN** the collector responds `202` with `content-type: application/json` and `{"id":"<event_id>"}`
-- **AND** the stored row carries `project: "tartan"`, `service`, `platform: "rust"`, `http_status: 502`, `environment`, lowercase `trace_id`/`span_id`, and a `fingerprint` hashed from `project` and the custom tokens
+- **AND** the stored row carries `project: "tartan"`, `service`, `platform: "rust"`, `http_status: "502"` (cast to Iceberg `INT` `502` by `telemetry_errors.sql`), `environment`, lowercase `trace_id`/`span_id`, and a `fingerprint` hashed from `project` and the custom tokens
 
 #### Scenario: Event ID precedence, UUID normalization, and empty fingerprint
-- **WHEN** an envelope carries a 36-char dashed UUID `event_id` in the envelope header and payload with `fingerprint: []`
+- **WHEN** an `event` item carries a 36-char dashed UUID `event_id` in the envelope header and payload with `fingerprint: []`
 - **THEN** the collector normalizes `event_id` to lowercase 32-hex and falls back to derived grouping instead of hashing an empty custom fingerprint
-- **AND** differing header and payload `event_id` values return `400`, while missing/invalid/all-zero `event_id` returns `422`
+- **AND** differing valid IDs, or a valid header paired with a present-but-malformed payload `event_id` (or vice versa), return `400`, while neither side valid returns `422` (private `Ingest` log-only envelopes are unaffected)
 
 #### Scenario: OTLP subject, invalid JWT, log-only body, or outage
 - **WHEN** a `tartan-telemetry` OTLP JWT lacking `"errors"`, an invalid/expired JWT, a log-only envelope, or a request during `oidc-errors:<project>` exhaustion or sink outage hits `POST /api/1/envelope/`
 - **THEN** the collector returns `403`, `401`, `422`, or `429`/`503` with `Retry-After: 60` respectively and writes no row
 
 ### Requirement: Accept public-key error envelopes
-The public handler SHALL accept `POST /api/:id/envelope/` (`:id >= 2`; `"1"` reserved for OIDC/binding) with a 32-char lowercase alphanumeric key (`^[a-z0-9]{32}$`) in `X-Sentry-Auth` or `?sentry_key=` matching an active `PUBLIC_PROJECTS` entry (`signals` includes `"errors"`). It SHALL accept Sentry envelope `Content-Type`/`Content-Encoding`, cap bodies at 64 KiB, 30 frames, and 5 dropped items, drop `log` items, and ignore caller `fingerprint`.
+The public handler SHALL accept `POST /api/:id/envelope/` (`:id` matching `^(?:[2-9]|[1-9]\d+)$`; `"1"` reserved; others `404`) with a 32-char lowercase alphanumeric key (`^[a-z0-9]{32}$`) in `X-Sentry-Auth` or `?sentry_key=` for an active `PUBLIC_PROJECTS` entry (`"errors"` signal). It SHALL accept Sentry envelope media types, cap at 64 KiB, 30 frames, and 5 dropped items, drop `log` items, and ignore caller `fingerprint`.
 
 #### Scenario: Valid installed app error report
 - **WHEN** a desktop or CLI app posts a 12 KiB `application/x-sentry-envelope` or `text/plain` envelope to `/api/2/envelope/` with an active non-browser key for project `2` and no `Origin` header

@@ -15,14 +15,14 @@ Every handled request and internal failure SHALL emit a structured JSON log reco
 - **THEN** captured structured diagnostic logs record `project: "unknown"`, status, and reason code, and contain none of the token, cookie, email, raw client IP, or untrusted name
 
 ### Requirement: Expose hardened minimal readiness probe
-The public handler SHALL expose `GET /status` returning `Content-Type: application/json` and `Cache-Control: no-store`, with `200 {"status":"ok"}` when all 8 required bindings (`ERRORS`, `LOGS`, `METRICS`, `SPANS`, `QUOTA`, `PUBLIC_IP_QUOTA`, `PUBLIC_IP_GLOBAL_QUOTA`, `PUBLIC_PROJECT_QUOTA`), non-empty `IP_HASH_SALT`, and valid `CF_OTLP_TOKENS` JSON (when `CF_WORKER_PROJECTS` is non-empty) are configured, or `503 {"status":"degraded"}` otherwise. Non-`GET` returns `405`.
+The public handler SHALL expose `GET /status` (`Content-Type: application/json`, `Cache-Control: no-store`), returning `200 {"status":"ok"}` when the 5 core bindings (`ERRORS`, `LOGS`, `METRICS`, `SPANS`, `QUOTA`), public quotas and `IP_HASH_SALT` (when `PUBLIC_PROJECTS` is non-empty), and valid `CF_OTLP_TOKENS` JSON (when `CF_WORKER_PROJECTS` is non-empty) are configured, or `503 {"status":"degraded"}` otherwise. Non-`GET` returns `405`.
 
-#### Scenario: Missing binding or invalid secret configuration
-- **WHEN** `GET /status` is requested while `PUBLIC_IP_GLOBAL_QUOTA` is unbound, `IP_HASH_SALT` is empty, or `CF_OTLP_TOKENS` is invalid JSON
+#### Scenario: Missing required binding or invalid conditional secret
+- **WHEN** `GET /status` is requested with a missing core binding, with non-empty `PUBLIC_PROJECTS` and unbound `PUBLIC_IP_GLOBAL_QUOTA` or empty `IP_HASH_SALT`, or with non-empty `CF_WORKER_PROJECTS` and invalid `CF_OTLP_TOKENS` JSON
 - **THEN** it returns `503` with `{"status":"degraded"}`, `Cache-Control: no-store`, and no binding name or secret detail
 
-#### Scenario: Healthy readiness probe
-- **WHEN** a monitor requests `GET /status` while all bindings and secrets are valid
+#### Scenario: Healthy readiness probe across rollout phases
+- **WHEN** a monitor requests `GET /status` while the 5 core bindings are present and `PUBLIC_PROJECTS` is empty (Phases 2-3), or while all conditional public/CF bindings and secrets are valid (Phases 4-5)
 - **THEN** it returns `200` with `{"status":"ok"}` and `Cache-Control: no-store`
 
 ### Requirement: Alert independently of Basin
