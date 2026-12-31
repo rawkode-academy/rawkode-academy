@@ -59,20 +59,20 @@ _sites: {
 		root:    "packages/design-system"
 		scripts: [strings.Join([designProject.tasks.check.command, for arg in designProject.tasks.check.args {arg}], " ")]
 		inputs: [
-			"packages/env.cue",
-			".github/workflows/\(designProject.name)-default.yml",
-			".github/workflows/\(designProject.name)-pullrequest.yml",
+			// Each cuenv file glob must match. The parent still exists
+			// after the verified mirror workflows are retired.
+			"{packages/env.cue,.github/workflows/\(designProject.name)-default.yml,.github/workflows/\(designProject.name)-pullrequest.yml}",
 		]
 	}
 	dev: {
 		root:    "projects/rawkode.dev"
 		scripts: [_devBuild]
 		inputs: [
-			"projects/env.cue",
+			// Each cuenv file glob must match. The parent still exists
+			// after the verified mirror workflows are retired.
+			"{projects/env.cue,.github/workflows/rawkode-dev-default.yml,.github/workflows/rawkode-dev-pullrequest.yml}",
 			"tools/academy-service-checks/migrations.ts",
 			"projects/rawkode.academy/mobile/assets/fonts/RedHatText.ttf",
-			".github/workflows/rawkode-dev-default.yml",
-			".github/workflows/rawkode-dev-pullrequest.yml",
 		]
 	}
 	klustered: {
@@ -81,7 +81,7 @@ _sites: {
 			strings.TrimPrefix(klusteredProject.tasks.check.args[1], _prefix),
 			strings.TrimPrefix(klusteredProject.tasks.build.args[1], _prefix),
 		]
-		inputs: ["projects/env.cue", ".github/workflows/\(klusteredProject.name)-pullrequest.yml"]
+		inputs: ["{projects/env.cue,.github/workflows/\(klusteredProject.name)-pullrequest.yml}"]
 	}
 	studio: {
 		root: "projects/rawkode.studio"
@@ -92,7 +92,7 @@ _sites: {
 			strings.TrimPrefix(studioProject.tasks.deploy."dry-run".args[1], _prefix),
 		]
 		inputs: [
-			"projects/env.cue", ".github/workflows/\(studioProject.name)-pullrequest.yml",
+			"{projects/env.cue,.github/workflows/\(studioProject.name)-pullrequest.yml}",
 			"projects/rawkode.academy/platform/notifications/\(check_inputs.#Code)",
 			"projects/rawkode.academy/codegen/\(check_inputs.#Code)",
 		]

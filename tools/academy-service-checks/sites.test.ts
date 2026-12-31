@@ -1,7 +1,16 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import {
+	cpSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "../..");
 type Task = {
@@ -144,3 +153,152 @@ test("Studio checks the local notifications dependency and only bundles the Work
 	);
 	expect(pkg.scripts["deploy:dry-run"]).toBe("bun x wrangler deploy --dry-run");
 }, 30_000);
+
+function copyGenerated(source: string, target: string) {
+	mkdirSync(target, { recursive: true });
+	for (const entry of readdirSync(source, { withFileTypes: true })) {
+		const from = join(source, entry.name);
+		const to = join(target, entry.name);
+		if (entry.isDirectory()) copyGenerated(from, to);
+		else cpSync(from, to);
+	}
+}
+
+test("site workflow inputs use retirement-safe brace globs", () => {
+	const expected: Record<string, string> = {
+		"site-design":
+			"{packages/env.cue,.github/workflows/rawkode-academy-design-system-default.yml,.github/workflows/rawkode-academy-design-system-pullrequest.yml}",
+		"site-dev":
+			"{projects/env.cue,.github/workflows/rawkode-dev-default.yml,.github/workflows/rawkode-dev-pullrequest.yml}",
+		"site-klustered":
+			"{projects/env.cue,.github/workflows/klustered-dev-pullrequest.yml}",
+		"site-studio":
+			"{projects/env.cue,.github/workflows/rawkode-academy-studio-pullrequest.yml}",
+		"site-website":
+			"{projects/rawkode.academy/env.cue,.github/workflows/rawkode-academy-website-pullrequest.yml}",
+	};
+	const { tasks } = project();
+	for (const [taskName, glob] of Object.entries(expected)) {
+		const paths = tasks[taskName].inputs[0].paths;
+		expect(paths.some((p) => p.startsWith(".github/workflows/"))).toBe(false);
+		expect(paths).toContain(glob);
+	}
+}, 30_000);
+
+test("sites and website pipelines survive removal of their mirror workflows", () => {
+	const temp = mkdtempSync(join(tmpdir(), "academy-sites-brace-"));
+	try {
+		const checkout = join(temp, "checkout");
+		const git = (...args: string[]) =>
+			execFileSync("git", args, { cwd: checkout, encoding: "utf8" }).trim();
+		const dryRun = (pipeline: string) => {
+			const cuenv = Bun.which("cuenv");
+			if (!cuenv)
+				throw new Error("Install cuenv before running the site check tests");
+			const ctx = join(temp, "context.json");
+			const plan = join(temp, "plan.json");
+			writeFileSync(
+				ctx,
+				JSON.stringify({
+					version: "1",
+					provider: "tartan",
+					event: "push",
+					ref_name: "refs/heads/probe",
+					sha: git("rev-parse", "HEAD"),
+					base: {
+						kind: "sha",
+						sha: git("rev-parse", "HEAD~1"),
+						mode: "revision",
+						on_unresolvable: "fail",
+					},
+					checkout: { require_clean: true },
+					metadata: { run_id: "local", attempt_id: "sites-brace" },
+				}),
+			);
+			rmSync(plan, { force: true });
+			execFileSync(
+				cuenv,
+				[
+					"ci",
+					"--path",
+					"tools/academy-service-checks",
+					"--pipeline",
+					pipeline,
+					"--context-file",
+					ctx,
+					"--dry-run",
+					"--plan-format",
+					"json",
+					"--output",
+					plan,
+				],
+				{ cwd: checkout, timeout: 120_000 },
+			);
+			const tasks = JSON.parse(readFileSync(plan, "utf8")).tasks as string[];
+			return tasks.filter((n) => n !== "siteWorkspace").sort();
+		};
+		execFileSync("git", [
+			"clone",
+			"-q",
+			"--no-hardlinks",
+			"--no-checkout",
+			root,
+			checkout,
+		]);
+		git("checkout", "-q", "-b", "probe");
+		copyGenerated(join(root, "cue.mod/gen"), join(checkout, "cue.mod/gen"));
+		git(
+			"rm",
+			"-q",
+			"--",
+			".github/workflows/rawkode-academy-design-system-default.yml",
+			".github/workflows/rawkode-academy-design-system-pullrequest.yml",
+			".github/workflows/rawkode-dev-default.yml",
+			".github/workflows/rawkode-dev-pullrequest.yml",
+			".github/workflows/klustered-dev-pullrequest.yml",
+			".github/workflows/rawkode-academy-studio-pullrequest.yml",
+			".github/workflows/rawkode-academy-website-pullrequest.yml",
+		);
+		git(
+			"-c",
+			"commit.gpgsign=false",
+			"-c",
+			"user.name=probe",
+			"-c",
+			"user.email=probe@example.invalid",
+			"commit",
+			"-q",
+			"-m",
+			"retire site workflows",
+		);
+		expect(dryRun("sites")).toEqual([
+			"site-design",
+			"site-dev",
+			"site-klustered",
+			"site-studio",
+		]);
+		expect(dryRun("website")).toEqual(["site-website"]);
+
+		writeFileSync(
+			join(checkout, "README.md"),
+			readFileSync(join(checkout, "README.md"), "utf8") + "\n",
+		);
+		git("add", "README.md");
+		git(
+			"-c",
+			"commit.gpgsign=false",
+			"-c",
+			"user.name=probe",
+			"-c",
+			"user.email=probe@example.invalid",
+			"commit",
+			"-q",
+			"-m",
+			"unrelated edit",
+		);
+		expect(dryRun("sites")).toEqual([]);
+		expect(dryRun("website")).toEqual([]);
+	} finally {
+		rmSync(temp, { recursive: true, force: true });
+	}
+}, 180_000);
