@@ -35,17 +35,6 @@ env: {
 	}
 }
 
-ci: pipelines: {
-	pullRequest: {
-		environment: "production"
-		when: {
-			pullRequest: true
-		}
-		tasks: [_t.deploy.preview]
-		annotations: "Preview URL": _t.deploy.preview.captures.previewUrl
-	}
-}
-
 tasks: {
 	dev: schema.#Task & {
 		hermetic: false

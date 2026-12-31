@@ -283,3 +283,8 @@ whether to remove both folders with these three named as lost.
 - `loss-dern-emulators` covers dern-androiddevices.yml. The daily run on
   emulators has no schedule. The pipeline `android-devices` in the new
   repository starts by hand and had not passed on Tartan by then.
+- Website PR preview URL publication from `rawkode-academy-website-pullrequest.yml`
+  (`deploy.preview`) is retired ahead of native Tartan preview publication so
+  PR checks run without production credentials; build, typecheck, and bundle
+  verification remain covered by `academy-service-checks/website (site-website)`
+  (`#355`).
