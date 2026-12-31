@@ -2,6 +2,7 @@ package cuenv
 
 import (
 	"list"
+	"strings"
 
 	"github.com/cuenv/cuenv/schema"
 	"github.com/rawkode-academy/rawkode-academy/infrastructure/deploys"
@@ -90,12 +91,23 @@ let _inputs = schema.#ModuleFiles & {
 	]])
 }
 
+// The website's own build and deploy command with the GitHub Actions
+// `nix shell nixpkgs#...` wrapper stripped via CUE unification constraints.
+// On Tartan, `cuenv ci` already activates the root flake.nix devShell (bun 1.4.4,
+// nodejs_24 v24.22.2), `flake:nixpkgs` is absent from runner flake registries
+// (failed trial run_01mb6fzd8m1rzxdatxab36mx4e), and d2 is unused by the build.
+// Any change to the wrapper or inner quoting in website/env.cue fails `cue vet`.
+let _websiteDeployPrefix = "nix shell nixpkgs#bun nixpkgs#nodejs_24 nixpkgs#d2 -c sh -c '"
+let _websiteDeploySuffix = "'"
+let _websiteDeployRaw = website.tasks.deploy.main.args[1] & strings.HasPrefix(_websiteDeployPrefix) & strings.HasSuffix(_websiteDeploySuffix)
+let _websiteDeployCmd = strings.TrimSuffix(strings.TrimPrefix(_websiteDeployRaw, _websiteDeployPrefix), _websiteDeploySuffix) & !~"'"
+
 tasks: deploy: schema.#Task & {
 	description: "Build the website, deploy it to production and purge the content caches"
 	command:     "sh"
 	// The website's own deploy command, run in its directory with the Bun
 	// workspace installed.
-	args: ["-euc", "cd \"$(git rev-parse --show-toplevel)/projects/rawkode.academy/website\" && exec sh ../../../infrastructure/deploys/in-workspace.sh sh -c \"$1\"", "website", website.tasks.deploy.main.args[1]]
+	args: ["-euc", "cd \"$(git rev-parse --show-toplevel)/projects/rawkode.academy/website\" && exec sh ../../../infrastructure/deploys/in-workspace.sh sh -c \"$1\"", "website", _websiteDeployCmd]
 	env: {
 		// As the site checks do (tools/academy-service-checks/sites/dev.sh): Astro starts
 		// Vite on localhost, and runners may have no external IPv6 address.
