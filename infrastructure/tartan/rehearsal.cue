@@ -9,8 +9,9 @@ import (
 	infisical_secret "registry.terraform.io/infisical/infisical/resources/infisical_secret"
 )
 
-// A bucket and token for the rehearsal at code.rawkode.dev, so it can't touch
-// the live forge's data. Delete this file once the live forge runs there.
+// A bucket and token for the rehearsal that ran at code.rawkode.dev before the
+// live forge moved there, so it couldn't touch the live forge's data. Removing
+// this file destroys both on the next apply, so do that in a change of its own.
 _rehearsalBucket: "rawkode-academy-tartan-rehearsal"
 
 infrastructure: resources: {

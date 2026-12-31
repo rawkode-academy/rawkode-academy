@@ -71,7 +71,7 @@ projects: extensions: "issues.tartan.rawkode.academy": issues
 
 // Delivery follows the Issues installed here and the Reviews in approvals.cue.
 extensions: "delivery.tartan.rawkode.academy": {
-	version: "0.1.3"
+	version: "0.1.6"
 	settings: {}
 }
 
@@ -79,7 +79,7 @@ extensions: "delivery.tartan.rawkode.academy": {
 // administer the forge may still push, so that a mistake here can be fixed. Fast-forward is for
 // catching up with commits that were merged on GitHub.
 extensions: "pulls.tartan.rawkode.academy": {
-	version: "0.6.0"
+	version: "0.8.3"
 	settings: {
 		protected: ["main"]
 		strategies: ["rebase", "squash", "fast_forward"]
@@ -108,7 +108,7 @@ extensions: "adr.tartan.rawkode.academy": {
 //
 // A run whose files are the same as in one that passed gets no machine.
 extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.12.0"
+	version: "0.12.1"
 	settings: {
 		// A schedule that fails, such as a check's nightly run or a monitor, opens an issue of the
 		// repository that links to the run. Later failures comment at most once a day, and passing
@@ -118,7 +118,7 @@ extensions: "cuenv-build.tartan.rawkode.academy": {
 }
 
 projects: extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.12.0"
+	version: "0.12.1"
 	settings: {}
 }
 
@@ -126,7 +126,7 @@ projects: extensions: "cuenv-build.tartan.rawkode.academy": {
 // and reaches its hosts besides those every run may. Infisical gives each environment's secrets to
 // the runs in it: see infrastructure/bootstrap.
 extensions: "environments.tartan.rawkode.academy": {
-	version: "0.3.0"
+	version: "0.3.1"
 	settings: environments: {
 		production: hosts: [
 			"api.cloudflare.com",
@@ -190,7 +190,7 @@ extensions: "mirrors.tartan.rawkode.academy": {
 // Releases of the repository as a whole: a version, its notes and its Git tag (`v1.2.0`). A
 // project that releases on its own installs it in its own tartan.cue.
 extensions: "releases.tartan.rawkode.academy": {
-	version: "0.2.0"
+	version: "0.3.0"
 	settings: {}
 }
 
