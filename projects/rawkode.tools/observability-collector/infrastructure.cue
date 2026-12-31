@@ -38,7 +38,7 @@ import (
 
 _account: env.CLOUDFLARE_ACCOUNT_ID
 
-_bucket:  "rawkode-analytics"
+_bucket: "rawkode-analytics"
 
 // Bucket-scoped resource key for account token policies.
 _bucketResources: json.Marshal({
@@ -72,11 +72,11 @@ _symbolsSecret: {
 // docs, looked up by name so no ID is hardcoded. A lookup that matches
 // nothing fails the plan.
 _permissionNames: {
-	workersR2DataCatalogWrite: "Workers R2 Data Catalog Write"
-	workersR2DataCatalogRead: "Workers R2 Data Catalog Read"
+	workersR2DataCatalogWrite:       "Workers R2 Data Catalog Write"
+	workersR2DataCatalogRead:        "Workers R2 Data Catalog Read"
 	workersR2StorageBucketItemWrite: "Workers R2 Storage Bucket Item Write"
-	workersR2StorageBucketItemRead: "Workers R2 Storage Bucket Item Read"
-	workersR2SQLRead: "Workers R2 SQL Read"
+	workersR2StorageBucketItemRead:  "Workers R2 Storage Bucket Item Read"
+	workersR2SQLRead:                "Workers R2 SQL Read"
 }
 
 // Permission group IDs by name, read from Cloudflare.
@@ -131,10 +131,10 @@ infrastructure: {
 		region:   "auto"
 		endpoint: "https://0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com"
 		// Used by plans and state commands: this key can't write.
-		accessKeyId: _readOnly & {secretName: "CUENV_STATE_ACCESS_KEY_ID"}
+		accessKeyId:     _readOnly & {secretName: "CUENV_STATE_ACCESS_KEY_ID"}
 		secretAccessKey: _readOnly & {secretName: "CUENV_STATE_SECRET_ACCESS_KEY"}
 		context: apply: {
-			accessKeyId: _readWrite & {secretName: "CUENV_STATE_ACCESS_KEY_ID"}
+			accessKeyId:     _readWrite & {secretName: "CUENV_STATE_ACCESS_KEY_ID"}
 			secretAccessKey: _readWrite & {secretName: "CUENV_STATE_SECRET_ACCESS_KEY"}
 		}
 	}
@@ -149,13 +149,6 @@ infrastructure: {
 				auth: oidc: {}
 			}
 		}
-	}
-
-	// Plan (and comment the plan) on pull requests with the read-only
-	// credentials; apply on pushes to main.
-	workflows: {
-		plan: environment:  "infrastructure-plan"
-		apply: environment: "infrastructure"
 	}
 
 	data: {
@@ -237,7 +230,7 @@ infrastructure: {
 				http: {
 					enabled:        false
 					authentication: false
-					cors: {}
+					cors:           {}
 				}
 			}
 		}
@@ -353,7 +346,7 @@ infrastructure: {
 					http: {
 						enabled:        false
 						authentication: false
-						cors: {}
+						cors:           {}
 					}
 				}
 			}
@@ -467,8 +460,8 @@ infrastructure: {
 				account_id: _account
 				name:       "telemetry-symbols-read"
 				policies: [{
-					effect:    "allow"
-					resources: _symbolsBucketResources
+					effect:            "allow"
+					resources:         _symbolsBucketResources
 					permission_groups: [{id: _permissions.workersR2StorageBucketItemRead}]
 				}]
 			}

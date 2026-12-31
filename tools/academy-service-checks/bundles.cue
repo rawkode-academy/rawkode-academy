@@ -31,8 +31,8 @@ ci: pipelines: bundles: {
 // Only the reviewed command arguments cross the project boundary. A change
 // to an owner's deploy command must not silently turn this into a publisher.
 let _bundleLink = linkProject.tasks.deploy & {command: "bun", args: ["x", "cf", "deploy", "--no-provision"]}
-let _bundleTest = collector.tasks.test & {command: "bun", args: ["test"]}
-let _bundleCollector = collector.tasks.deploy & {command: "bun", args: ["x", "wrangler", "deploy"]}
+let _bundleTest = collector.tasks.test & {command: "sh", args: ["../../../infrastructure/deploys/in-workspace.sh", "bun", "test"]}
+let _bundleCollector = collector.tasks.deploy & {command: "sh", args: ["../../../infrastructure/deploys/in-workspace.sh", "bun", "x", "wrangler", "deploy"]}
 let _bundleRuntime = "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun x "
 let _bundleTranscribe = transcripts.tasks.deploy & {command: "/bin/sh", args: ["-lc", "\(_bundleRuntime)wrangler deploy --config ./wrangler.jsonc"]}
 
@@ -64,9 +64,9 @@ _bundleWorkers: {
 	observability: {
 		root:    "projects/rawkode.tools/observability-collector"
 		binary:  "wrangler"
-		inputs:  ["{projects/rawkode.tools/env.cue,.github/workflows/\(collector.name)-default.yml}"]
-		check:   strings.Join([_bundleTest.command, _bundleTest.args[0]], " ")
-		command: strings.Join(_bundleCollector.args[1:], " ")
+		inputs:  ["projects/rawkode.tools/env.cue"]
+		check:   strings.Join(_bundleTest.args[1:], " ")
+		command: strings.Join(_bundleCollector.args[3:], " ")
 	}
 	transcriptions: {
 		root:   "projects/rawkode.academy/platform/transcriptions"
