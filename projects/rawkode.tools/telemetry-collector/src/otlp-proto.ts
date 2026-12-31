@@ -13,6 +13,7 @@ const maxAttrsPerMessage = 512;
 const maxEventsPerSpan = 128;
 const maxContainerValues = 512;
 const minEntriesBudget = 4_096;
+const entriesHeadroom = 1_024;
 const maxEntriesBudget = 65_536;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -28,7 +29,10 @@ function makeBudget(maxItems: number): Budget {
 		seen: 0,
 		max: maxItems,
 		entries: 0,
-		maxEntries: Math.min(maxEntriesBudget, Math.max(minEntriesBudget, maxItems * 32)),
+		maxEntries: Math.min(
+			maxEntriesBudget,
+			Math.max(minEntriesBudget, maxItems * 32 + entriesHeadroom),
+		),
 	};
 }
 
@@ -278,6 +282,7 @@ function decodeAnyValue(
 				break;
 			case 5: {
 				expectWire(wireType, 2);
+				chargeEntry(budget);
 				const prev =
 					target.arrayValue && typeof target.arrayValue === "object"
 						? (target.arrayValue as Obj)
@@ -289,6 +294,7 @@ function decodeAnyValue(
 			}
 			case 6: {
 				expectWire(wireType, 2);
+				chargeEntry(budget);
 				const prev =
 					target.kvlistValue && typeof target.kvlistValue === "object"
 						? (target.kvlistValue as Obj)
@@ -322,6 +328,7 @@ function decodeKeyValue(bytes: Uint8Array, range: Range, depth: number, budget: 
 			key = r.readString();
 		} else if (fieldNumber === 2) {
 			expectWire(wireType, 2);
+			if (hasValue) chargeEntry(budget);
 			hasValue = true;
 			decodeAnyValue(bytes, r.readRange(), d, budget, value);
 		} else {
@@ -464,6 +471,7 @@ function decodeSpan(bytes: Uint8Array, range: Range, depth: number, budget: Budg
 				break;
 			case 15:
 				expectWire(wireType, 2);
+				if (status) chargeEntry(budget);
 				status = status ?? {};
 				decodeStatus(bytes, r.readRange(), d, status);
 				break;
@@ -491,6 +499,7 @@ function decodeScopeSpans(
 		const { fieldNumber, wireType } = r.readTag();
 		if (fieldNumber === 1) {
 			expectWire(wireType, 2);
+			chargeEntry(budget);
 			scope = scope ?? {};
 			decodeScope(bytes, r.readRange(), d, scope);
 		} else if (fieldNumber === 2) {
@@ -518,6 +527,7 @@ function decodeResourceSpans(
 		const { fieldNumber, wireType } = r.readTag();
 		if (fieldNumber === 1) {
 			expectWire(wireType, 2);
+			chargeEntry(budget);
 			resource = resource ?? {};
 			decodeResource(bytes, r.readRange(), d, budget, resource);
 		} else if (fieldNumber === 2) {
@@ -785,6 +795,7 @@ function decodeMetric(
 				break;
 			case 5: {
 				expectWire(wireType, 2);
+				chargeEntry(budget);
 				const prev = out.gauge && typeof out.gauge === "object" ? (out.gauge as Obj) : {};
 				delete out.sum;
 				delete out.histogram;
@@ -794,6 +805,7 @@ function decodeMetric(
 			}
 			case 7: {
 				expectWire(wireType, 2);
+				chargeEntry(budget);
 				const prev = out.sum && typeof out.sum === "object" ? (out.sum as Obj) : {};
 				delete out.gauge;
 				delete out.histogram;
@@ -803,6 +815,7 @@ function decodeMetric(
 			}
 			case 9: {
 				expectWire(wireType, 2);
+				chargeEntry(budget);
 				const prev =
 					out.histogram && typeof out.histogram === "object" ? (out.histogram as Obj) : {};
 				delete out.gauge;
@@ -814,6 +827,7 @@ function decodeMetric(
 			case 10:
 			case 11:
 				expectWire(wireType, 2);
+				chargeEntry(budget);
 				delete out.gauge;
 				delete out.sum;
 				delete out.histogram;
@@ -840,6 +854,7 @@ function decodeScopeMetrics(
 		const { fieldNumber, wireType } = r.readTag();
 		if (fieldNumber === 1) {
 			expectWire(wireType, 2);
+			chargeEntry(budget);
 			scope = scope ?? {};
 			decodeScope(bytes, r.readRange(), d, scope);
 		} else if (fieldNumber === 2) {
@@ -867,6 +882,7 @@ function decodeResourceMetrics(
 		const { fieldNumber, wireType } = r.readTag();
 		if (fieldNumber === 1) {
 			expectWire(wireType, 2);
+			chargeEntry(budget);
 			resource = resource ?? {};
 			decodeResource(bytes, r.readRange(), d, budget, resource);
 		} else if (fieldNumber === 2) {

@@ -116,11 +116,15 @@ tasks: {
 		env: ALSO_INSTALL: "projects/rawkode.tools/star-catcher"
 		inputs: list.Concat([_deployInputs, [
 			"test/**",
+			"tools/symbolicate/**",
 			schema.#ModuleFiles & {
 				paths: [
+					"infrastructure/bootstrap/infrastructure.cue",
+					"projects/rawkode.tools/observability-collector/infrastructure.cue",
 					"projects/rawkode.tools/star-catcher/package.json",
 					"projects/rawkode.tools/star-catcher/src/**",
 					"projects/rawkode.tools/star-catcher/tsconfig.json",
+					"projects/rawkode.tools/star-catcher/wrangler.jsonc",
 					"tools/telemetry-collector-monitor/monitor.ts",
 					"tools/telemetry-collector-monitor/monitor.test.ts",
 				]

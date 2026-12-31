@@ -68,6 +68,8 @@ _projectSecretPaths: {
 	collector:   "/projects/rawkode-tools/observability-collector"
 	// The telemetry lake's catalog and read tokens, written by its own infrastructure.cue.
 	telemetryCollector: "/projects/rawkode-tools/telemetry-collector"
+	// Read/write R2 S3 credentials for rawkode-telemetry-symbols (source maps and native .sym tables).
+	telemetrySymbols: "/projects/rawkode-tools/telemetry-symbols"
 	mcp:         "/projects/rawkode-tools/mcp"
 	website:     "/projects/rawkode-academy/website"
 	youtube:     "/projects/rawkode-academy/platform/youtube-control"
@@ -97,9 +99,9 @@ _tartanSecretPath: "/projects/tartan"
 // (youtube-control's verify tasks query Basin too).
 _basinWritePaths: [_projectSecretPaths.collector, _projectSecretPaths.mcp, _projectSecretPaths.website, _projectSecretPaths.youtube]
 // Every folder a project's infrastructure writes secrets into.
-_infrastructureWritePaths: list.Concat([_basinWritePaths, [_projectSecretPaths.collab, _tartanSecretPath, _projectSecretPaths.telemetryCollector]])
+_infrastructureWritePaths: list.Concat([_basinWritePaths, [_projectSecretPaths.collab, _tartanSecretPath, _projectSecretPaths.telemetryCollector, _projectSecretPaths.telemetrySymbols]])
 // What a plan reads of those: Tartan's are for applies only.
-_infrastructureReadPaths: list.Concat([_basinWritePaths, [_projectSecretPaths.collab, _projectSecretPaths.telemetryCollector]])
+_infrastructureReadPaths: list.Concat([_basinWritePaths, [_projectSecretPaths.collab, _projectSecretPaths.telemetryCollector, _projectSecretPaths.telemetrySymbols]])
 
 _github: {
 	issuer:     "https://token.actions.githubusercontent.com"
@@ -695,6 +697,14 @@ infrastructure: {
 				environment_slug: _infisical.environment
 				folder_path:      infrastructure.resources.projects_rawkode_tools_folder.outputs.path
 				name:             "telemetry-collector"
+			}
+		}
+		telemetry_symbols_folder: infisical_secret_folder.#Resource & {
+			configuration: {
+				project_id:       _infisical.projectId
+				environment_slug: _infisical.environment
+				folder_path:      infrastructure.resources.projects_rawkode_tools_folder.outputs.path
+				name:             "telemetry-symbols"
 			}
 		}
 

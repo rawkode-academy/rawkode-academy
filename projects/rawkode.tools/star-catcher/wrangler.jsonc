@@ -4,6 +4,7 @@
 	"main": "src/index.ts",
 	"compatibility_date": "2025-04-05",
 	"compatibility_flags": ["nodejs_compat"],
+	"upload_source_maps": true,
 	"observability": {
 		"traces": {
 			"enabled": true,

@@ -14,7 +14,9 @@ on:
     - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_pipeline_sink/resource.cue
     - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_pipeline_stream/resource.cue
     - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_bucket/resource.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_bucket_lifecycle/resource.cue
     - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_data_catalog/resource.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_managed_domain/resource.cue
     - cue.mod/gen/registry.terraform.io/infisical/infisical/provider.cue
     - cue.mod/gen/registry.terraform.io/infisical/infisical/resources/infisical_secret/resource.cue
     - cuenv.lock

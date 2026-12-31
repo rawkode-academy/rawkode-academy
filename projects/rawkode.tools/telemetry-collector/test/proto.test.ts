@@ -612,3 +612,137 @@ test("rejects pathological empty KeyValue and empty ResourceSpans floods with 41
 	}
 	expect(performance.now() - t3).toBeLessThan(20);
 });
+
+function repeatBytes(pattern: readonly number[], count: number): Uint8Array {
+	const out = new Uint8Array(pattern.length * count);
+	for (let i = 0; i < count; i++) out.set(pattern, i * pattern.length);
+	return out;
+}
+
+function expectProto413Fast(
+	bytes: Uint8Array,
+	fn: (b: Uint8Array, max: number) => unknown,
+	max: number,
+	label: string,
+	maxMs = 20,
+): void {
+	const t0 = performance.now();
+	try {
+		fn(bytes, max);
+		throw new Error(`expected Reject(413) for ${label}`);
+	} catch (e) {
+		expect(e).toBeInstanceOf(Reject);
+		expect((e as Reject).status).toBe(413);
+	}
+	expect(performance.now() - t0).toBeLessThan(maxMs);
+}
+
+test("rejects repeated singular embedded submessage merge floods with 413 in under 20ms", () => {
+	const n = 5_000;
+	const traceCases: Array<[string, Uint8Array]> = [
+		["ResourceSpans.resource", wrapField(1, repeatBytes([0x0a, 0x00], n))],
+		["ScopeSpans.scope", wrapField(1, wrapField(2, repeatBytes([0x0a, 0x00], n)))],
+		["Span.status", wrapField(1, wrapField(2, wrapField(2, repeatBytes([0x7a, 0x00], n))))],
+		[
+			"KeyValue.value",
+			wrapField(1, wrapField(2, wrapField(2, wrapField(9, repeatBytes([0x12, 0x00], n))))),
+		],
+		[
+			"AnyValue.arrayValue",
+			wrapField(
+				1,
+				wrapField(2, wrapField(2, wrapField(9, wrapField(2, repeatBytes([0x2a, 0x00], n))))),
+			),
+		],
+		[
+			"AnyValue.arrayValue+kvlistValue",
+			wrapField(
+				1,
+				wrapField(
+					2,
+					wrapField(2, wrapField(9, wrapField(2, repeatBytes([0x2a, 0x00, 0x32, 0x00], n / 2)))),
+				),
+			),
+		],
+	];
+	for (const [label, bytes] of traceCases) {
+		expectProto413Fast(bytes, decodeOtlpTracesProto, 64, label);
+	}
+
+	const metricCases: Array<[string, Uint8Array]> = [
+		["ResourceMetrics.resource", wrapField(1, repeatBytes([0x0a, 0x00], n))],
+		["ScopeMetrics.scope", wrapField(1, wrapField(2, repeatBytes([0x0a, 0x00], n)))],
+		["Metric.gauge", wrapField(1, wrapField(2, wrapField(2, repeatBytes([0x2a, 0x00], n))))],
+		["Metric.sum", wrapField(1, wrapField(2, wrapField(2, repeatBytes([0x3a, 0x00], n))))],
+		["Metric.histogram", wrapField(1, wrapField(2, wrapField(2, repeatBytes([0x4a, 0x00], n))))],
+		[
+			"Metric.gauge+sum+histogram",
+			wrapField(
+				1,
+				wrapField(2, wrapField(2, repeatBytes([0x2a, 0x00, 0x3a, 0x00, 0x4a, 0x00], Math.ceil(n / 3)))),
+			),
+		],
+		[
+			"Metric.exponential_histogram+summary",
+			wrapField(1, wrapField(2, wrapField(2, repeatBytes([0x52, 0x00, 0x5a, 0x00], n / 2)))),
+		],
+	];
+	for (const [label, bytes] of metricCases) {
+		expectProto413Fast(bytes, decodeOtlpMetricsProto, 64, label);
+	}
+});
+
+test("accepts exact-cap 2,000 x 32-attribute OIDC trace batch with status while still rejecting floods", () => {
+	const now = Date.now();
+	const startNs = BigInt(now - 1_000) * 1_000_000n;
+	const endNs = BigInt(now) * 1_000_000n;
+	const spanAttrs = Array.from({ length: 32 }, (_, i) => ({
+		key: `k${i}`,
+		value: { stringValue: `v${i}` },
+	}));
+	const makeSpans = (count: number) =>
+		Array.from({ length: count }, (_, i) => ({
+			traceId: "1".repeat(32),
+			spanId: (i + 1).toString(16).padStart(16, "0"),
+			name: "op",
+			startTimeUnixNano: startNs,
+			endTimeUnixNano: endNs,
+			attributes: spanAttrs,
+			status: { code: 1 },
+		}));
+	const payload = (count: number) =>
+		encodeOtlpTracesProto({
+			resourceSpans: [
+				{
+					resource: {
+						attributes: [
+							{ key: "service.name", value: { stringValue: "tartan-gateway" } },
+							{ key: "service.version", value: { stringValue: "1.2.3" } },
+							{ key: "service.instance.id", value: { stringValue: "m1" } },
+							{ key: "deployment.environment.name", value: { stringValue: "production" } },
+						],
+					},
+					scopeSpans: [
+						{
+							scope: { name: "exact-cap" },
+							spans: makeSpans(count),
+						},
+					],
+				},
+			],
+		});
+
+	const decoded = decodeOtlpTracesProto(payload(2_000), 2_000);
+	const result = spanRows(decoded, "tartan", now, { mode: "oidc", maxSpans: 2_000 });
+	expect(result.rows).toHaveLength(2_000);
+	expect(Object.keys(JSON.parse(result.rows[0]!.attributes))).toHaveLength(32);
+
+	expectProto413Fast(payload(2_001), decodeOtlpTracesProto, 2_000, "2001 spans", 200);
+	expectProto413Fast(
+		wrapField(1, wrapField(2, wrapField(2, repeatBytes([0x7a, 0x00], 66_000)))),
+		decodeOtlpTracesProto,
+		2_000,
+		"OIDC Span.status merge flood",
+		150,
+	);
+});

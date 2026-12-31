@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
-import { audience, type Issuer, type PublicProject } from "../src/auth";
+import { audience, validatePublicProjects, type Issuer, type PublicProject } from "../src/auth";
 import { ingest, ingestOtlp, type DiagnosticLog, type Env } from "../src/collector";
 import { parse, read, Reject } from "../src/envelope";
 import { errorRow, logRow } from "../src/rows";
@@ -1432,4 +1432,378 @@ test("Phase 4: public-key error intake, :id regex, auth grammar, 3 quotas, fail-
 			)
 		).status,
 	).toBe(413);
+});
+
+test("Task 7.1: public-key rotation, revocation, CF_WORKER_PROJECTS non-overlap, envelope media types, and browser 401 CORS", async () => {
+	const oldKey = "1".repeat(32);
+	const newKey = "2".repeat(32);
+	const webKey = "3".repeat(32);
+	const webOrigin = "https://docs.rawkode.academy";
+	const body = envelope([
+		[{ type: "event" }, { event_id: "f".repeat(32), message: "rotation check" }],
+	]);
+	const makePublicEnv = (oldActive: boolean) =>
+		fullEnv({
+			PUBLIC_PROJECTS: [
+				{
+					project: "desktop-app",
+					sentry_project_id: "2",
+					keys: [
+						{ id: "k-old", value: oldKey, active: oldActive },
+						{ id: "k-new", value: newKey, active: true },
+					],
+					signals: ["errors"],
+					allow_browser: false,
+					origins: [],
+				},
+				{
+					project: "docs-web",
+					sentry_project_id: "3",
+					keys: [{ id: "k-web", value: webKey, active: true }],
+					signals: ["errors"],
+					allow_browser: true,
+					origins: [webOrigin],
+				},
+			],
+			IP_HASH_SALT: "rotation-salt",
+			PUBLIC_IP_QUOTA: { limit: async () => ({ success: true }) },
+			PUBLIC_IP_GLOBAL_QUOTA: { limit: async () => ({ success: true }) },
+			PUBLIC_PROJECT_QUOTA: { limit: async () => ({ success: true }) },
+		});
+
+	// Both active keys work during rotation overlap.
+	const activeEnv = makePublicEnv(true);
+	for (const key of [oldKey, newKey]) {
+		const res = await ingestOtlp(
+			new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+				method: "POST",
+				headers: {
+					"x-sentry-auth": `Sentry sentry_key=${key}`,
+					"cf-connecting-ip": "198.51.100.12",
+				},
+				body,
+			}),
+			activeEnv,
+		);
+		expect(res.status).toBe(202);
+	}
+
+	// Revoking k-old cuts it off immediately while k-new stays accepted.
+	const rotatedEnv = makePublicEnv(false);
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+					method: "POST",
+					headers: {
+						"x-sentry-auth": `Sentry sentry_key=${oldKey}`,
+						"cf-connecting-ip": "198.51.100.12",
+					},
+					body,
+				}),
+				rotatedEnv,
+			)
+		).status,
+	).toBe(401);
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+					method: "POST",
+					headers: {
+						"x-sentry-auth": `Sentry sentry_key=${newKey}`,
+						"cf-connecting-ip": "198.51.100.12",
+					},
+					body,
+				}),
+				rotatedEnv,
+			)
+		).status,
+	).toBe(202);
+
+	// Non-overlapping project labels against CF_WORKER_PROJECTS fail closed with 503.
+	const colliding: PublicProject[] = [
+		{
+			project: "star-catcher",
+			sentry_project_id: "2",
+			keys: [{ id: "k", value: oldKey, active: true }],
+			signals: ["errors", "traces"],
+			allow_browser: false,
+			origins: [],
+		},
+	];
+	expect(validatePublicProjects(colliding, [], { "star-catcher": "star-catcher" })).toBeNull();
+	const collideEnv = fullEnv({
+		PUBLIC_PROJECTS: colliding,
+		CF_WORKER_PROJECTS: { "star-catcher": "star-catcher" },
+		IP_HASH_SALT: "salt",
+		PUBLIC_IP_QUOTA: { limit: async () => ({ success: true }) },
+		PUBLIC_IP_GLOBAL_QUOTA: { limit: async () => ({ success: true }) },
+		PUBLIC_PROJECT_QUOTA: { limit: async () => ({ success: true }) },
+	});
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+					method: "POST",
+					headers: {
+						"x-sentry-auth": `Sentry sentry_key=${oldKey}`,
+						"cf-connecting-ip": "198.51.100.12",
+					},
+					body,
+				}),
+				collideEnv,
+			)
+		).status,
+	).toBe(503);
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/v1/traces", {
+					method: "POST",
+					headers: {
+						"x-telemetry-key": oldKey,
+						"cf-connecting-ip": "198.51.100.12",
+						"content-type": "application/json",
+					},
+					body: "{}",
+				}),
+				collideEnv,
+			)
+		).status,
+	).toBe(503);
+
+	// Public-key envelope media types & encodings.
+	for (const req of [
+		new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+			method: "POST",
+			headers: {
+				"x-sentry-auth": `Sentry sentry_key=${newKey}`,
+				"cf-connecting-ip": "198.51.100.12",
+				"content-type": "application/x-sentry-envelope",
+			},
+			body,
+		}),
+		new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+			method: "POST",
+			headers: {
+				"x-sentry-auth": `Sentry sentry_key=${newKey}`,
+				"cf-connecting-ip": "198.51.100.12",
+				"content-type": "application/x-sentry-envelope; charset=utf-8",
+				"content-encoding": "gzip",
+			},
+			body: Bun.gzipSync(Buffer.from(body)),
+		}),
+		new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+			method: "POST",
+			headers: {
+				"x-sentry-auth": `Sentry sentry_key=${newKey}`,
+				"cf-connecting-ip": "198.51.100.12",
+				"content-type": "text/plain",
+			},
+			body,
+		}),
+		new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+			method: "POST",
+			headers: {
+				"x-sentry-auth": `Sentry sentry_key=${newKey}`,
+				"cf-connecting-ip": "198.51.100.12",
+			},
+			body,
+		}),
+	]) {
+		expect((await ingestOtlp(req, rotatedEnv)).status).toBe(202);
+	}
+	for (const badHeaders of [
+		{ "content-type": "application/json" },
+		{ "content-type": "application/x-sentry-envelope", "content-encoding": "br" },
+	] as Array<Record<string, string>>) {
+		expect(
+			(
+				await ingestOtlp(
+					new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+						method: "POST",
+						headers: {
+							"x-sentry-auth": `Sentry sentry_key=${newKey}`,
+							"cf-connecting-ip": "198.51.100.12",
+							...badHeaders,
+						},
+						body,
+					}),
+					rotatedEnv,
+				)
+			).status,
+		).toBe(415);
+	}
+
+	// Mixing Authorization: Bearer with ?sentry_key= on /api/1/envelope/ -> 401.
+	expect(
+		(
+			await ingestOtlp(
+				new Request(`https://telemetry.rawkode.tools/api/1/envelope/?sentry_key=${newKey}`, {
+					method: "POST",
+					headers: { authorization: "Bearer fake.jwt.token" },
+					body,
+				}),
+				rotatedEnv,
+			)
+		).status,
+	).toBe(401);
+
+	// Browser POST /api/3/envelope/ returning 401 still echoes exact ACAO + Vary: Origin.
+	const browser401 = await ingestOtlp(
+		new Request("https://telemetry.rawkode.tools/api/3/envelope/", {
+			method: "POST",
+			headers: { origin: webOrigin, "cf-connecting-ip": "198.51.100.12" },
+			body,
+		}),
+		rotatedEnv,
+	);
+	expect(browser401.status).toBe(401);
+	expect(browser401.headers.get("access-control-allow-origin")).toBe(webOrigin);
+	expect(browser401.headers.get("vary")).toBe("Origin");
+});
+
+test("Task 7.1: diagnostic logs force project unknown and omit keys/tokens/IPs on public-key and cf-otlp 401/403", async () => {
+	const revokedKey = "9".repeat(32);
+	const rawIp = "203.0.113.88";
+	const cfToken = "cf-secret-token-should-not-log";
+	const env = fullEnv({
+		PUBLIC_PROJECTS: [
+			{
+				project: "pub-cli",
+				sentry_project_id: "2",
+				keys: [{ id: "rev", value: revokedKey, active: false }],
+				signals: ["errors"],
+				allow_browser: false,
+				origins: [],
+			},
+			{
+				project: "pub-active",
+				sentry_project_id: "3",
+				keys: [{ id: "act", value: "8".repeat(32), active: true }],
+				signals: ["errors"],
+				allow_browser: false,
+				origins: [],
+			},
+		],
+		IP_HASH_SALT: "diag-salt",
+		PUBLIC_IP_QUOTA: { limit: async () => ({ success: true }) },
+		PUBLIC_IP_GLOBAL_QUOTA: { limit: async () => ({ success: true }) },
+		PUBLIC_PROJECT_QUOTA: { limit: async () => ({ success: true }) },
+		CF_WORKER_PROJECTS: { "star-catcher": "star-catcher" },
+		CF_OTLP_TOKENS: JSON.stringify([cfToken]),
+	});
+	const lines: string[] = [];
+	const infoSpy = spyOn(console, "info").mockImplementation((msg) => void lines.push(String(msg)));
+	try {
+		// Public revoked key -> 401.
+		expect(
+			(
+				await ingestOtlp(
+					new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+						method: "POST",
+						headers: { "x-sentry-auth": `Sentry sentry_key=${revokedKey}`, "cf-connecting-ip": rawIp },
+						body: "{}",
+					}),
+					env,
+				)
+			).status,
+		).toBe(401);
+		// Public wrong :id -> 403.
+		expect(
+			(
+				await ingestOtlp(
+					new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+						method: "POST",
+						headers: { "x-sentry-auth": `Sentry sentry_key=${"8".repeat(32)}`, "cf-connecting-ip": rawIp },
+						body: "{}",
+					}),
+					env,
+				)
+			).status,
+		).toBe(403);
+		// Public missing IP -> 403.
+		expect(
+			(
+				await ingestOtlp(
+					new Request("https://telemetry.rawkode.tools/api/3/envelope/", {
+						method: "POST",
+						headers: { "x-sentry-auth": `Sentry sentry_key=${"8".repeat(32)}` },
+						body: "{}",
+					}),
+					env,
+				)
+			).status,
+		).toBe(403);
+		// Public disallowed Origin -> 403.
+		expect(
+			(
+				await ingestOtlp(
+					new Request("https://telemetry.rawkode.tools/api/3/envelope/", {
+						method: "POST",
+						headers: {
+							"x-sentry-auth": `Sentry sentry_key=${"8".repeat(32)}`,
+							"cf-connecting-ip": rawIp,
+							origin: "https://evil.example",
+						},
+						body: "{}",
+					}),
+					env,
+				)
+			).status,
+		).toBe(403);
+		// cf-otlp bad token -> 401.
+		expect(
+			(
+				await ingestOtlp(
+					new Request("https://telemetry.rawkode.tools/v1/traces", {
+						method: "POST",
+						headers: { "x-cf-telemetry-token": "wrong-cf-token", "content-type": "application/json" },
+						body: '{"resourceSpans":[]}',
+					}),
+					env,
+				)
+			).status,
+		).toBe(401);
+		// cf-otlp all-unlisted -> 403.
+		expect(
+			(
+				await ingestOtlp(
+					new Request("https://telemetry.rawkode.tools/v1/traces", {
+						method: "POST",
+						headers: { "x-cf-telemetry-token": cfToken, "content-type": "application/json" },
+						body: JSON.stringify({
+							resourceSpans: [
+								{ resource: { attributes: [{ key: "service.name", value: { stringValue: "evil-worker" } }] }, scopeSpans: [] },
+							],
+						}),
+					}),
+					env,
+				)
+			).status,
+		).toBe(403);
+	} finally {
+		infoSpy.mockRestore();
+	}
+
+	const entries = lines.map((line) => JSON.parse(line) as DiagnosticLog);
+	expect(entries).toHaveLength(6);
+	for (const entry of entries) {
+		expect([401, 403]).toContain(entry.status);
+		expect(entry.project).toBe("unknown");
+	}
+	const joined = lines.join("\n");
+	for (const forbidden of [
+		revokedKey,
+		"8".repeat(32),
+		rawIp,
+		cfToken,
+		"wrong-cf-token",
+		"evil-worker",
+		"pub-cli",
+		"pub-active",
+	]) {
+		expect(joined).not.toContain(forbidden);
+	}
 });

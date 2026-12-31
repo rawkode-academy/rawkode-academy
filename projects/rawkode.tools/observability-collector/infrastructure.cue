@@ -9,6 +9,8 @@ import (
 	"registry.terraform.io/cloudflare/cloudflare:cloudflare_provider"
 	"registry.terraform.io/infisical/infisical:infisical_provider"
 	r2_bucket "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_bucket"
+	r2_bucket_lifecycle "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_bucket_lifecycle"
+	r2_managed_domain "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_managed_domain"
 	r2_data_catalog "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_data_catalog"
 	account_token "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_account_token"
 	pipeline_stream "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_pipeline_stream"
@@ -49,6 +51,22 @@ _bucketResources: json.Marshal({
 _accountResources: json.Marshal({
 	"com.cloudflare.api.account.\(_account)": "*"
 })
+
+// Private R2 bucket for read-time stack symbolication (JS/TS .map.gz and
+// Breakpad native .sym.gz). Never share lifecycle rules with rawkode-analytics.
+_symbolsBucket:        "rawkode-telemetry-symbols"
+_symbolsRetentionDays: 180
+_symbolsSecretFolder:  "/projects/rawkode-tools/telemetry-symbols"
+
+_symbolsBucketResources: json.Marshal({
+	"com.cloudflare.edge.r2.bucket.\(_account)_default_\(_symbolsBucket)": "*"
+})
+
+_symbolsSecret: {
+	workspace_id: _infisicalSecret.projectId
+	env_slug:     _infisicalSecret.environment
+	folder_path:  _symbolsSecretFolder
+}
 
 // Cloudflare API token permission groups, from the Basin Catalog and Basin SQL
 // docs, looked up by name so no ID is hardcoded. A lookup that matches
@@ -399,6 +417,103 @@ infrastructure: {
 					name:         "BASIN_SQL_TOKEN"
 					value:        infrastructure.resources.sql_read_token.outputs.value
 				}
+			}
+		}
+
+		// Dedicated private R2 bucket for source maps and Breakpad native .sym
+		// tables (180-day expiry matching telemetry.errors). Keep rawkode-analytics
+		// strictly free of R2 lifecycle rules.
+		telemetry_symbols_bucket: r2_bucket.#Resource & {
+			configuration: {
+				account_id: _account
+				name:       _symbolsBucket
+			}
+		}
+
+		// No public r2.dev URL. A new bucket has none; this keeps it that way.
+		telemetry_symbols_no_public_url: r2_managed_domain.#Resource & {
+			dependsOn: ["telemetry_symbols_bucket"]
+			configuration: {
+				account_id:  _account
+				bucket_name: _symbolsBucket
+				enabled:     false
+			}
+		}
+
+		telemetry_symbols_lifecycle: r2_bucket_lifecycle.#Resource & {
+			dependsOn: ["telemetry_symbols_bucket"]
+			configuration: {
+				account_id:  _account
+				bucket_name: _symbolsBucket
+				rules: [{
+					id:      "expire-telemetry-symbols"
+					enabled: true
+					conditions: prefix: ""
+					delete_objects_transition: condition: {
+						type:    "Age"
+						max_age: _symbolsRetentionDays * 24 * 60 * 60
+					}
+					abort_multipart_uploads_transition: condition: {
+						type:    "Age"
+						max_age: 24 * 60 * 60
+					}
+				}]
+			}
+		}
+
+		// Read-only token for operators running tools/symbolicate resolve.
+		telemetry_symbols_read_token: account_token.#Resource & {
+			configuration: {
+				account_id: _account
+				name:       "telemetry-symbols-read"
+				policies: [{
+					effect:    "allow"
+					resources: _symbolsBucketResources
+					permission_groups: [{id: _permissions.workersR2StorageBucketItemRead}]
+				}]
+			}
+		}
+
+		// Read/write token for CI uploading stripped .map.gz and .sym.gz artifacts.
+		telemetry_symbols_write_token: account_token.#Resource & {
+			configuration: {
+				account_id: _account
+				name:       "telemetry-symbols-write"
+				policies: [{
+					effect:    "allow"
+					resources: _symbolsBucketResources
+					permission_groups: [
+						{id: _permissions.workersR2StorageBucketItemWrite},
+						{id: _permissions.workersR2StorageBucketItemRead},
+					]
+				}]
+			}
+		}
+
+		// R2's S3 credentials derive from an API token: the access key is its
+		// ID, and the secret key is the SHA-256 of its value.
+		telemetry_symbols_read_access_key_id: infisical_secret.#Resource & {
+			configuration: _symbolsSecret & {
+				name:  "SYMBOLS_READ_ACCESS_KEY_ID"
+				value: infrastructure.resources.telemetry_symbols_read_token.outputs.id
+			}
+		}
+		telemetry_symbols_read_secret_access_key: infisical_secret.#Resource & {
+			configuration: _symbolsSecret & {
+				name:  "SYMBOLS_READ_SECRET_ACCESS_KEY"
+				value: schema.#Sha256 & {of: infrastructure.resources.telemetry_symbols_read_token.outputs.value}
+			}
+		}
+		telemetry_symbols_write_access_key_id: infisical_secret.#Resource & {
+			configuration: _symbolsSecret & {
+				name:  "SYMBOLS_WRITE_ACCESS_KEY_ID"
+				value: infrastructure.resources.telemetry_symbols_write_token.outputs.id
+			}
+		}
+		telemetry_symbols_write_secret_access_key: infisical_secret.#Resource & {
+			configuration: _symbolsSecret & {
+				name:  "SYMBOLS_WRITE_SECRET_ACCESS_KEY"
+				value: schema.#Sha256 & {of: infrastructure.resources.telemetry_symbols_write_token.outputs.value}
 			}
 		}
 	}

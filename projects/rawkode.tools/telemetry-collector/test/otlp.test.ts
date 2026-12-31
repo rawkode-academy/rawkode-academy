@@ -674,3 +674,66 @@ test("hostile ToPrimitive JSON objects never throw or trigger 503 in OTLP paths"
 	expect(cfSpanRows(body, { "star-catcher": "star-catcher" }, now).unlistedWorkers).toBe(1);
 	expect((await metricRows({ resourceMetrics: [{ resource: hostile, scopeMetrics: [{ scope: { name: hostile }, metrics: [{ name: hostile, sum: { dataPoints: [{ asInt: hostile, timeUnixNano: nullProto }] } }] }] }] }, "tartan", now)).dropped).toBe(1);
 });
+
+test("Task 7.1: /v1/metrics enforces mutual exclusivity and rejects cf-otlp tokens", async () => {
+	const cfToken = "cf-metrics-test-token";
+	const pubKey = "a".repeat(32);
+	const { env } = setup({
+		CF_WORKER_PROJECTS: { "star-catcher": "star-catcher" },
+		CF_OTLP_TOKENS: JSON.stringify([cfToken]),
+		PUBLIC_PROJECTS: [
+			{
+				project: "cuenv-cli",
+				sentry_project_id: "2",
+				keys: [{ id: "k", value: pubKey, active: true }],
+				signals: ["traces"],
+				allow_browser: false,
+				origins: [],
+			},
+		],
+	});
+	const oidcTok = await token();
+	const conflicts: Array<Record<string, string>> = [
+		{ authorization: `Bearer ${oidcTok}`, "x-cf-telemetry-token": cfToken },
+		{ authorization: `Bearer ${oidcTok}`, "x-telemetry-key": pubKey },
+		{ "x-cf-telemetry-token": cfToken, "x-telemetry-key": pubKey },
+	];
+	for (const headers of conflicts) {
+		expect(
+			(
+				await ingestOtlp(
+					new Request("https://telemetry.rawkode.tools/v1/metrics", {
+						method: "POST",
+						headers: { "content-type": "application/json", ...headers },
+						body: "{}",
+					}),
+					env,
+				)
+			).status,
+		).toBe(401);
+	}
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/v1/metrics", {
+					method: "POST",
+					headers: { "x-cf-telemetry-token": cfToken, "content-type": "application/json" },
+					body: "{}",
+				}),
+				env,
+			)
+		).status,
+	).toBe(403);
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/v1/metrics", {
+					method: "POST",
+					headers: { "x-cf-telemetry-token": "wrong-token", "content-type": "application/json" },
+					body: "{}",
+				}),
+				env,
+			)
+		).status,
+	).toBe(401);
+});
