@@ -1,63 +1,60 @@
 ## ADDED Requirements
 
 ### Requirement: Accept bounded OTLP protobuf and JSON
-The collector SHALL accept `application/json` and `application/x-protobuf` (`identity` or `gzip`) on `POST /v1/traces` (all permitted OTLP auth modes) and `POST /v1/metrics` (OIDC only). Responses on `200` SHALL return an empty `application/x-protobuf` body for protobuf requests or `{}` for JSON requests.
+The collector SHALL accept `application/json` and `application/x-protobuf` (`identity` or `gzip`) on `POST /v1/traces` (all OTLP auth modes) and `POST /v1/metrics` (OIDC only). Numeric batch caps SHALL be 10,000 metric data points and 2,000 spans per 4 MiB OIDC/CF batch (64 spans public). Responses on `200` SHALL return an empty `application/x-protobuf` body for protobuf or `{}` for JSON.
 
-#### Scenario: cuenv-style protobuf trace export
-- **WHEN** a caller sends a gzipped `ExportTraceServiceRequest` with `content-type: application/x-protobuf` and valid authentication to `/v1/traces`
-- **THEN** the collector decodes the spans with exact nanosecond timestamps and lowercase hex IDs, writes scrubbed rows to `SPANS`, and responds `200` with `content-type: application/x-protobuf` and an empty body
+#### Scenario: Uncompressed cuenv protobuf trace export
+- **WHEN** `cuenv` (`opentelemetry-otlp 0.33.1`, `http-proto`, no `gzip-http`) posts an uncompressed `ExportTraceServiceRequest` with `content-type: application/x-protobuf` and valid authentication to `/v1/traces`
+- **THEN** the collector decodes exact nanosecond timestamps and lowercase hex IDs, writes scrubbed spans, and returns `200` with `content-type: application/x-protobuf` and an empty body
 
-#### Scenario: Unsupported media type or encoding
-- **WHEN** a caller sends an unsupported `content-type` or `content-encoding` to `/v1/traces` or `/v1/metrics`
-- **THEN** the collector returns `415` and writes no row
+#### Scenario: Gzipped protobuf, unsupported media, or over-cap batch
+- **WHEN** a caller sends gzipped protobuf, an unsupported `content-type`/`content-encoding`, or 10,001 metric points / 2,001 spans
+- **THEN** valid gzipped protobuf returns `200`, unsupported media/encoding returns `415`, and over-cap batches return `413` with zero rows written
 
-### Requirement: Enforce safe protobuf decoding bounds
-The protobuf decoder SHALL be static, pure TypeScript with no `eval` or dynamic code generation. It SHALL accept only wire types `0`, `1`, `2`, and `5`, cap nesting depth at 16, cap varints at 10 bytes, validate slice bounds before reading, decode 64-bit timestamps with `BigInt`, and convert binary IDs to lowercase hex while dropping all-zero `trace_id` or `span_id`.
+### Requirement: Enforce complete safe proto3 decoding
+The protobuf decoder SHALL be static, zero-`eval` pure TypeScript supporting wire types `0`, `1`, `2`, and `5`, packed (`length % 8 === 0`) and unpacked `fixed64`/`double`, `sfixed64` `as_int`, and signed `int64` `AnyValue.int_value` normalized to JSON-safe values. It SHALL reject field `0`, truncated/overflowing varints, invalid UTF-8, and depth > 16, and compute span `duration_ms` via `BigInt` subtraction in both JSON and protobuf.
 
-#### Scenario: Malformed, deeply nested, or oversized protobuf payload
-- **WHEN** a caller sends a truncated protobuf buffer, deprecated wire types `3`/`4`, an 11-byte varint, nesting depth above 16, or a gzip stream exceeding compressed or unpacked byte caps
-- **THEN** the collector refuses with `400` (malformed/depth) or `413` (compressed/unpacked size) and writes no row
+#### Scenario: Packed histograms, negative values, and differential parity
+- **WHEN** a canonical protobuf encoder encodes packed `bucket_counts`/`explicit_bounds`, negative `sfixed64` `as_int`, negative `AnyValue.int_value`, and nanosecond span timestamps
+- **THEN** `metricRows` and `spanRows` produce identical output to equivalent OTLP/JSON without throwing on `BigInt` serialization in `point_id`
 
-### Requirement: Authenticate and scrub Cloudflare Workers OTLP traces
-The collector SHALL accept Cloudflare Workers Observability OTLP/JSON batches on `POST /v1/traces` with `X-CF-Telemetry-Token` verified in constant time (supporting dual-secret rotation). It SHALL map `resource.attributes["service.name"]` through `CF_WORKER_PROJECTS`, drop raw URL and IP attributes (`url.full`, `http.url`, `url.query`, `http.target`, `client.address`, `network.peer.address`, `net.peer.ip`, `http.client_ip`, `cloudflare.connecting_ip`), and template `url.path` and `http.route`.
+#### Scenario: Malformed protobuf or gzip bomb overflow
+- **WHEN** a caller sends field `0`, wire types `3`/`4`/`6`/`7`, a truncated or 10th-byte-overflow varint, packed `fixed64` with `length % 8 !== 0`, invalid UTF-8, depth > 16, or a gzip bomb expanding past the byte cap
+- **THEN** the collector returns `400` (malformed/depth/UTF-8) or `413` (preserving `Reject(413)` across `TransformStream` -> `DecompressionStream`) with zero rows written
 
-#### Scenario: Correlated Worker trace and error
-- **WHEN** Cloudflare exports a `star-catcher` OTLP/JSON trace batch with a valid `X-CF-Telemetry-Token` containing raw `url.full`, `client.address`, and `url.path` with a numeric ID and query string
-- **THEN** the collector maps the batch to project `star-catcher`, drops `url.full` and `client.address`, templates `url.path`, and stores a span whose `trace_id` matches the Worker's `telemetry.errors` row
+### Requirement: Ingest Cloudflare Workers native OTLP in two phases
+`cf-otlp` on `POST /v1/traces` SHALL verify constant-time `X-CF-Telemetry-Token`, `cf-otlp:ingest` quota, `application/json`, and streaming 4 MiB cap pre-body. Post-parse, it SHALL answer empty `{"resourceSpans": []}` with `200 {}` (handshake), map `project` per `resourceSpans` via `CF_WORKER_PROJECTS[service.name]`, drop unlisted entries with a counter (returning `403` only if all non-empty entries are unlisted), and apply an explicit span-attribute allowlist.
 
-#### Scenario: Unlisted Worker service name or bad token
-- **WHEN** a trace batch carries an invalid `X-CF-Telemetry-Token` or a `service.name` absent from `CF_WORKER_PROJECTS`
-- **THEN** the collector returns `401` (bad token) or `403` (unlisted Worker) and writes no row
+#### Scenario: Destination handshake and mixed multi-Worker batch
+- **WHEN** Cloudflare sends `{"resourceSpans": []}` during setup, or a batch containing one listed Worker and one unlisted Worker with a valid `X-CF-Telemetry-Token`
+- **THEN** the empty handshake returns `200 {}` with zero rows, and the mixed batch stores only the listed Worker's spans while counting and dropping the unlisted entry without poisoning the batch
 
-### Requirement: Configure Worker trace correlation and sampling
-`@rawkodeacademy/worker-telemetry` SHALL omit `tracesSampleRate` and `tracesSampler` so `@sentry/cloudflare` inherits Cloudflare's native invocation `trace_id`. Workers enabling native OTLP export SHALL set `persist: false` and an explicit `head_sampling_rate` (`0.1` default HTTP, `1.0` low-frequency cron/staging, `0.01`-`0.05` high-traffic edge).
+#### Scenario: Explicit CF span-attribute allowlist scrubbing
+- **WHEN** a Cloudflare span contains `http.request.header.cf-connecting-ip`, `http.request.header.referer`, `db.statement`, `kv.key`, `r2.key`, `url.full`, `client.address`, and `url.path` with IDs and query
+- **THEN** headers, SQL, KV/R2 keys, raw URLs, and IPs are dropped while `url.path` is templated (or derived from `url.full` when absent) and only `CF_ALLOWED_SPAN_ATTRS` survive
 
-#### Scenario: Worker inherits native invocation trace ID
-- **WHEN** a Worker uses `withTelemetry` alongside `observability.traces.enabled: true` and `destinations: ["basin-traces"]`
-- **THEN** the SDK emits errors carrying Cloudflare's invocation `trace_id` without starting a separate Sentry trace engine
+### Requirement: Configure Worker trace correlation and migration
+`@rawkodeacademy/worker-telemetry` SHALL omit `tracesSampleRate` and `tracesSampler` so `@sentry/cloudflare` inherits Cloudflare's invocation `trace_id`. Workers exporting traces SHALL set `persist: false` and explicit `head_sampling_rate` (`0.1` HTTP, `1.0` cron/staging, `0.01`-`0.05` edge). `star-catcher` SHALL retire `grafana-traces` and `grafana-logs` after a live staging correlation proof at `head_sampling_rate: 1.0`.
 
-### Requirement: Accept public-key OTLP traces
-The collector SHALL accept `POST /v1/traces` with `X-Telemetry-Key` matching an active `PUBLIC_PROJECTS` entry whose `signals` includes `"traces"`. It SHALL cap compressed bodies at 128 KiB, unpacked bodies at 256 KiB, spans at 64, attributes at 16 per span, and events at 4 per span, drop `service.instance.id` and `user_agent.original`, enforce quotas and CORS/Origin checks before reading the body, and refuse `/v1/metrics` with `403`.
+#### Scenario: Live Worker error-to-trace correlation
+- **WHEN** `star-catcher` triggers a staging error with `head_sampling_rate: 1.0` and `withTelemetry` omitting `tracesSampleRate`/`tracesSampler`
+- **THEN** `telemetry.errors.trace_id` matches `telemetry.spans.trace_id` for `project: "star-catcher"`
 
-#### Scenario: Valid public-key trace from CLI or browser
-- **WHEN** `cuenv` posts a protobuf trace batch with an active non-browser `X-Telemetry-Key` and no `Origin` header to `/v1/traces`
-- **THEN** the collector stores scrubbed spans with the configured `project`, empty `instance`, and no `user_agent.original`, and returns `200`
+### Requirement: Accept public-key OTLP traces with CORS and quotas
+`POST /v1/traces` SHALL accept `X-Telemetry-Key` (`^[a-z0-9]{32}$`) for active `PUBLIC_PROJECTS` entries with `"traces"` signal, capping at 128 KiB compressed, 256 KiB unpacked, 64 spans, 16 attributes, and 4 events, dropping `service.instance.id` and `user_agent.original`, enforcing all 3 public quotas and fail-closed `IP_HASH_SALT`/`cf-connecting-ip`, refusing `/v1/metrics` (`403`), and serving unauthenticated `OPTIONS /v1/traces` exact-origin CORS.
 
-#### Scenario: Public key attempts metrics or exceeds span caps
-- **WHEN** a caller presents `X-Telemetry-Key` on `POST /v1/metrics`, sends 65 spans on `POST /v1/traces`, or uses a revoked key
-- **THEN** the collector returns `403` (metrics forbidden), `413` (over span cap), or `401` (revoked key) and writes no row
+#### Scenario: Unauthenticated browser OPTIONS and valid public trace
+- **WHEN** a browser sends an unauthenticated `OPTIONS /v1/traces` (no `X-Telemetry-Key`) whose `Origin` matches the union of `origins` across `allow_browser: true` entries with `"traces"`, followed by a `POST /v1/traces` with its active key
+- **THEN** `OPTIONS` returns `204` with exact `Access-Control-Allow-Origin`, `Vary: Origin`, `Access-Control-Allow-Methods: POST, OPTIONS`, `Access-Control-Allow-Headers`, and `Access-Control-Max-Age: 600`
+- **AND** `POST` returns `200` with those CORS headers, empty `instance`, and no `user_agent.original`
 
-### Requirement: Refuse OTLP logs and isolate auth modes
-The public handler SHALL return `404` for `POST /v1/logs` regardless of credentials. On `POST /v1/traces`, `Authorization: Bearer`, `X-CF-Telemetry-Token`, and `X-Telemetry-Key` SHALL be mutually exclusive: multiple auth headers SHALL return `401`, and failed auth in one mode SHALL NOT fall back to another.
+#### Scenario: Public key attempts metrics, disallowed Origin, or exceeds caps
+- **WHEN** a caller uses `X-Telemetry-Key` on `POST /v1/metrics`, sends 65 spans, uses a revoked key, or sends a disallowed `Origin` on `OPTIONS`/`POST`
+- **THEN** the collector returns `403`, `413`, `401`, or `403` respectively with zero rows written
 
-#### Scenario: Logs route or conflicting auth headers
-- **WHEN** an authenticated caller posts to `/v1/logs` or sends both `Authorization: Bearer` and `X-Telemetry-Key` to `/v1/traces`
-- **THEN** the collector returns `404` (for `/v1/logs`) or `401` (for conflicting auth headers) and writes no row
+### Requirement: Refuse OTLP logs, isolate auth, and scope queries
+The public handler SHALL return `404` for `POST /v1/logs` regardless of credentials. On `POST /v1/traces`, `Authorization: Bearer`, `X-CF-Telemetry-Token`, and `X-Telemetry-Key` SHALL be mutually exclusive (`401` if multiple headers present; zero fallback). Trace queries in `basin/queries.sql` SHALL filter by `(project, trace_id)` so public-key traces cannot pollute trusted traces.
 
-#### Scenario: Point and span deduplication stability
-- **WHEN** identical metric points (including two differing only in a dropped attribute) or identical `(trace_id, span_id)` spans are delivered twice
-- **THEN** `point_id` remains identical on redelivery while staying distinct when dropped attributes differ, and `(trace_id, span_id)` stays identical for deduplication
-
-#### Scenario: Multi-tier verification across sender classes
-- **WHEN** CI runs unit, protobuf/gzip fuzz, property-based (allowlist, deduplication, templating, zero-PII), and `workerd` acceptance tests without production credentials
-- **THEN** Worker, public-key app/browser, and OIDC trace paths pass and adversarial inputs are refused with zero seeded PII
+#### Scenario: Logs route, conflicting headers, and dedup stability
+- **WHEN** a caller posts to `/v1/logs`, sends conflicting auth headers to `/v1/traces`, or redelivers identical metric points and `(trace_id, span_id)` spans
+- **THEN** `/v1/logs` returns `404`, conflicting auth returns `401`, `point_id` stays identical on redelivery (distinct when dropped attributes differ), and `(trace_id, span_id)` stays deterministic
