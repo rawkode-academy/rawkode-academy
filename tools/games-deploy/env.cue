@@ -5,6 +5,7 @@ import (
 
 	"github.com/cuenv/cuenv/schema"
 	"github.com/rawkode-academy/rawkode-academy/infrastructure/deploys"
+	achievements "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/games/secrets-of-kubernetes/achievements:cuenv"
 	share_cards "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/games/secrets-of-kubernetes/share-cards:cuenv"
 )
 
@@ -19,11 +20,15 @@ displayName: "Games deploy"
 // read; Tartan deploy tasks read Infisical with their own token instead
 // (deploys.#Worker).
 //
-// Starts with `share-cards` (`games-ski-share-cards-rpc`, stateless HTTP Worker
-// with R2 `rawkode-academy-ugc` and no D1 migrations) as a manual-only trial.
+// Manual-only trials cover:
+//  - `share-cards` (`games-ski-share-cards-rpc`, stateless HTTP Worker with R2
+//    `rawkode-academy-ugc` and no D1 migrations)
+//  - `achievements` (`games-ski-achievements-rpc`, HTTP Worker with remote D1
+//    migrations against `games-ski-achievements` / `e2bf9ae1-d84e-4b01-b3dc-5213299b9c3c`)
+//
 // No branch trigger and no schedule are enabled here, so landing this project
-// deploys nothing until a supervised manual run passes and cutover retires
-// rawkode-academy-game-sok-share-cards-default.yml in the same change.
+// deploys nothing until supervised manual runs pass and cutover retires the
+// corresponding GitHub Actions `*-default.yml` workflows in the same change.
 //
 // Each game service gets its own task and pipeline in this project so the
 // remaining Secrets of Kubernetes services can join without changing existing
@@ -33,8 +38,12 @@ displayName: "Games deploy"
 //  1. From `projects/rawkode.academy/games/secrets-of-kubernetes/share-cards`
 //     with CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set:
 //       bun x wrangler rollback --name games-ski-share-cards-rpc
-//  2. Or re-run `rawkode-academy-game-sok-share-cards-default.yml` while it
-//     remains active prior to cutover.
+//     Or from `projects/rawkode.academy/games/secrets-of-kubernetes/achievements`:
+//       bun x wrangler rollback --name games-ski-achievements-rpc
+//     (Note: D1 schema migrations applied by `wrangler d1 migrations apply` are
+//     forward-only and are not reverted by `wrangler rollback`.)
+//  2. Or re-run `rawkode-academy-game-sok-{share-cards,achievements}-default.yml`
+//     while they remain active prior to cutover.
 
 let _t = tasks
 
@@ -54,6 +63,13 @@ ci: pipelines: {
 		// Manual only for the trial: landing this change starts no deploy.
 		when: manual: true
 		tasks: [_t."share-cards"]
+	}
+	achievements: {
+		providers:   ["tartan"]
+		environment: "production"
+		// Manual only for the trial: landing this change starts no deploy.
+		when: manual: true
+		tasks: [_t.achievements]
 	}
 }
 
@@ -98,4 +114,51 @@ tasks: "share-cards": schema.#Task & {
 		CLOUDFLARE_CF_FETCH_ENABLED:           "false"
 	}
 	inputs: [_shareCardsInputs]
+}
+
+// Unify against achievements's generated deploy task so any migration or deploy
+// command change in platform-service.cue or achievements/service.cue fails `cue vet`.
+let _achievementsDeploy = achievements.tasks.ciDeploy & {
+	command: "sh"
+	args:    ["-c", "bun x wrangler d1 migrations apply DB --remote --config ./data-model/wrangler.jsonc\nbun x cf deploy -m http --no-provision"]
+}
+let _achievementsDeployCmd = _achievementsDeploy.args[1]
+
+// Every path or glob below matches tracked files only, avoiding gitignored
+// cue.mod/gen/**, data-model/wrangler.jsonc, http/main.ts, and node_modules/**.
+let _achievementsInputs = schema.#ModuleFiles & {
+	paths: list.Concat([deploys.#WorkspaceFiles, [
+		"cue.mod/module.cue",
+		"env.cue",
+		"infrastructure/deploys/deploys.cue",
+		"projects/rawkode.academy/codegen/platform-service.cue",
+		"projects/rawkode.academy/games/secrets-of-kubernetes/achievements/data-model/migrations/**",
+		"projects/rawkode.academy/games/secrets-of-kubernetes/achievements/data-model/schema.ts",
+		"projects/rawkode.academy/games/secrets-of-kubernetes/achievements/env.cue",
+		"projects/rawkode.academy/games/secrets-of-kubernetes/achievements/http/http-service.ts",
+		"projects/rawkode.academy/games/secrets-of-kubernetes/achievements/service.cue",
+		"tools/games-deploy/env.cue",
+	]])
+}
+
+tasks: achievements: schema.#Task & {
+	description: "Apply D1 migrations and deploy games-ski-achievements-rpc to Cloudflare Workers"
+	command:     "sh"
+	args: [
+		"-euc",
+		"""
+			root=$(git rev-parse --show-toplevel)
+			cd "$root/projects/rawkode.academy/games/secrets-of-kubernetes/achievements"
+			exec sh "$root/infrastructure/deploys/in-workspace.sh" sh -ec "$1"
+			""",
+		"achievements",
+		_achievementsDeployCmd,
+	]
+	env: {
+		WRANGLER_SEND_METRICS:                 "false"
+		WRANGLER_LOAD_DOT_ENV:                 "false"
+		CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: "false"
+		CLOUDFLARE_CF_FETCH_ENABLED:           "false"
+	}
+	inputs: [_achievementsInputs]
 }
