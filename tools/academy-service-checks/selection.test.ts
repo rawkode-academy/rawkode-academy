@@ -326,12 +326,22 @@ test("a patch or a package.json of any project selects everything that installs"
 }, 900_000);
 
 test("the CUE of any project selects the checks that sync all of them", () => {
-	for (const file of [
-		"infrastructure/dns/probe.cue",
-		"infrastructure/openclaw/kubernetes-ca.crt",
-		"projects/rawkode.tools/observability-collector/basin/typed.sql",
-	]) {
-		expect([file, selected(file)]).toEqual([file, selected("bun.lock")]);
+	const workspaceTasks = selected("bun.lock");
+	const fullCheckTasks = selected();
+	expect(workspaceTasks).not.toContain("websiteDeployMonitor");
+	expect(fullCheckTasks).toContain("websiteDeployMonitor");
+	for (const [file, expected] of [
+		["infrastructure/dns/probe.cue", workspaceTasks],
+		["infrastructure/openclaw/kubernetes-ca.crt", workspaceTasks],
+		// observability-collector embeds basin/typed.sql and is imported by
+		// bundles.cue in this same CUE package, so cuenv invalidates all 45
+		// check tasks (including standalone websiteDeployMonitor).
+		[
+			"projects/rawkode.tools/observability-collector/basin/typed.sql",
+			fullCheckTasks,
+		],
+	] as const) {
+		expect([file, selected(file)]).toEqual([file, expected]);
 		expect([
 			file,
 			selected(file, "projects/rawkode.arcade").length,
