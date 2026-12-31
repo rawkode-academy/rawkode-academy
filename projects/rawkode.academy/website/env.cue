@@ -7,10 +7,14 @@ schema.#Project
 name:        "rawkode-academy-website"
 displayName: "Website"
 
-// deploy.main and deploy.preview read BASIN_SQL_TOKEN from Infisical.
+// Only tasks.deploy.main (retained for CUE command unification with
+// tools/website-deploy/env.cue; no longer wired into a GitHub CI pipeline)
+// declares Infisical secrets. deploy.preview uses Cloudflare Turnstile test
+// keys and never reads Infisical.
 _ciInfisicalOidc: true
 
 let _t = tasks
+
 // CI tasks resolve their tools through Nix directly, the way the platform
 // services do, instead of relying on the Nix dev shell being materialised on
 // the runner. The explicit PATH exposes the runner's Nix profile and Bun.
@@ -32,20 +36,6 @@ env: {
 }
 
 ci: pipelines: {
-	default: {
-		environment: "production"
-		when: {
-			branch: ["main"]
-			defaultBranch: true
-			manual:        true
-			// Every day, so content that changed in the API gateway (a new video,
-			// a course, a changelog entry) reaches the static pages within a day.
-			// The tools/website-deploy-monitor project alerts when it fails; both move to Tartan with this deploy.
-			scheduled: "17 5 * * *"
-		}
-		tasks: [_t.deploy.main]
-	}
-
 	pullRequest: {
 		environment: "production"
 		when: {
@@ -60,7 +50,7 @@ tasks: {
 	dev: schema.#Task & {
 		hermetic: false
 		command:  "bun"
-		args: ["run", "dev"]
+		args:     ["run", "dev"]
 
 		inputs: [
 			"astro.config.mts",
@@ -77,7 +67,7 @@ tasks: {
 	build: schema.#Task & {
 		hermetic: false
 		command:  "sh"
-		args: ["-lc", "\(_toolchain) bun run build"]
+		args:     ["-lc", "\(_toolchain) bun run build"]
 		env: PATH: _taskPath
 
 		// env.cue is included so build-time env changes (e.g. DISABLE_GAME_AUTH)
@@ -90,12 +80,16 @@ tasks: {
 			"astro.config.mts",
 			"env.cue",
 			schema.#ModuleFiles & {paths: ["packages/design-system/**"]},
+			schema.#ModuleFiles & {paths: ["packages/guest-scope/**"]},
 			schema.#ModuleFiles & {paths: ["packages/rich-text/**"]},
 			"package.json",
 			schema.#ModuleFiles & {paths: ["bun.lock"]},
 			schema.#ModuleFiles & {paths: ["packages/live-viewer/**"]},
+			schema.#ModuleFiles & {paths: ["projects/rawkode.academy/games/secrets-of-kubernetes/constants/**"]},
 			"scripts/**",
+			"tsconfig.json",
 			"vitest.config.ts",
+			"worker-configuration.d.ts",
 			"public/**",
 			"src/**",
 			"wrangler.jsonc",
@@ -154,12 +148,16 @@ tasks: {
 				"astro.config.mts",
 				"env.cue",
 				schema.#ModuleFiles & {paths: ["packages/design-system/**"]},
+				schema.#ModuleFiles & {paths: ["packages/guest-scope/**"]},
 				schema.#ModuleFiles & {paths: ["packages/rich-text/**"]},
 				"package.json",
 				schema.#ModuleFiles & {paths: ["bun.lock"]},
 				schema.#ModuleFiles & {paths: ["packages/live-viewer/**"]},
+				schema.#ModuleFiles & {paths: ["projects/rawkode.academy/games/secrets-of-kubernetes/constants/**"]},
 				"scripts/**",
+				"tsconfig.json",
 				"vitest.config.ts",
+				"worker-configuration.d.ts",
 				"public/**",
 				"src/**",
 				"wrangler.jsonc",
@@ -168,7 +166,7 @@ tasks: {
 		preview: schema.#Task & {
 			hermetic: false
 			command:  "sh"
-			args: ["-lc", "\(_toolchain) bun scripts/wrangler-deploy.ts versions upload"]
+			args:     ["-lc", "\(_toolchain) bun scripts/wrangler-deploy.ts versions upload"]
 			env: {
 				PATH: _taskPath
 				// Pull request jobs never read Infisical (only main can), so a

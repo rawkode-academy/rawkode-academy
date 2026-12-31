@@ -135,7 +135,13 @@ test("the full check includes every generated platform service, game and content
 		.sort();
 	expect(services).toHaveLength(35);
 	expect(selected()).toEqual(
-		[...services, ...workers, "identityFlake", "apiGateway"].sort(),
+		[
+			...services,
+			...workers,
+			"identityFlake",
+			"apiGateway",
+			"websiteDeployMonitor",
+		].sort(),
 	);
 }, 130_000);
 
@@ -169,7 +175,7 @@ test("cuenv treats an inherited env.cue change as a full check", () => {
 	const tasks = selected(
 		"projects/rawkode.academy/games/secrets-of-kubernetes/env.cue",
 	);
-	expect(tasks).toHaveLength(44);
+	expect(tasks).toHaveLength(45);
 	expect(tasks.filter((task) => task.startsWith("game-"))).toEqual([
 		"game-achievements",
 		"game-leaderboard",
@@ -230,7 +236,7 @@ for (const file of ["read-model/schema.ts", "data-model/schema.ts"]) {
 
 test("imported service CUE selects the full pipeline, including the API", () => {
 	const tasks = selected("projects/rawkode.academy/platform/shows/service.cue");
-	expect(tasks).toHaveLength(44);
+	expect(tasks).toHaveLength(45);
 	expect(tasks).toContain("shows");
 	expect(tasks).toContain("apiGateway");
 }, 130_000);
@@ -365,6 +371,13 @@ test("the guests' scope selects the tools MCP", () => {
 		"standalone",
 	]);
 }, 130_000);
+
+test("websiteDeployMonitor selects only for monitor code changes", () => {
+	expect(selected("tools/website-deploy-monitor/monitor.ts")).toEqual([
+		"websiteDeployMonitor",
+	]);
+	expect(selected("tools/website-deploy-monitor/README.md")).toEqual([]);
+}, 240_000);
 
 test("a thumbnail test does not select another Worker", () => {
 	expect(

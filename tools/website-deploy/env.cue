@@ -14,24 +14,36 @@ schema.#Project
 name:        "rawkode-academy-website-deploy"
 displayName: "Website deploy"
 
-// A trial of the website's deploy on Tartan, and nothing else deploys from here
-// yet. A project of its own for now, because the website's env.cue drives the
-// GitHub deploy: its secrets come from 1Password and from Infisical with
-// GitHub's OIDC token, and a Tartan job has neither. A Tartan job reads
-// Infisical with its own token (deploys.#Secret), which fails on GitHub, so
-// one task can't serve both.
+// Production website deploy on Tartan, replacing GitHub Actions'
+// rawkode-academy-website-default.yml. Runs as a project of its own because
+// projects/rawkode.academy/website/env.cue retains the GitHub pull-request
+// preview (which reads its secrets from 1Password, unavailable to Tartan jobs),
+// while Tartan jobs read Infisical with their own token (deploys.#Secret).
 //
-// It runs the website's own build and deploy command (website.tasks.deploy.main),
-// so the two can't drift. The pull-request preview stays on GitHub with its
-// 1Password token, so the deploy can't move into website/env.cue. At cutover this
-// project gets the schedule and the main trigger, and website/env.cue loses
-// deploy.main, its schedule and the generated GitHub workflow for them.
+// Push deploys (`deploy`) and scheduled daily rebuilds (`daily`) are separate
+// pipelines sharing `tasks.deploy`: push deploys use Tartan's unaffected-skip
+// gate, while `daily` has no branch trigger so unrelated pushes to `main`
+// never overwrite its `/-/ci/checks` row with `passed_no_work` or auto-close a
+// `scheduleIssues` failure issue.
 //
-// Manual only: start `deploy` by hand right after a GitHub deploy has finished,
-// and check the live version afterwards. Nothing stops the two overlapping, so
-// it stays manual until the cutover. A failed run deploys nothing and shows in
-// the run list; to undo a bad deploy, run `wrangler rollback` for the website's
-// Worker or re-run GitHub's website deploy.
+// It runs website.tasks.deploy.main with the GitHub `nix shell nixpkgs#...`
+// wrapper stripped via CUE unification, so the inner build/deploy command
+// cannot drift. `scheduleIssues` in /tartan.cue opens, updates and closes an
+// issue if a scheduled `daily` run fails; tools/website-deploy-monitor alerts
+// if `daily` is missing, stale, failed, or skipped.
+//
+// Rollback:
+//  1. From `projects/rawkode.academy/website` with CLOUDFLARE_ACCOUNT_ID and
+//     CLOUDFLARE_API_TOKEN set, roll back to the known-good Tartan version:
+//       bun x wrangler rollback b1de7bad-7c15-46c8-a516-1d96b1aaa1b6 --name rawkode-academy-website
+//     Then purge the KV/edge cache (wrangler rollback does not clear it):
+//       POST https://rawkode.academy/api/cache/invalidate
+//       Authorization: Bearer $CACHE_INVALIDATION_TOKEN
+//       {"all": true}
+//  2. Or `git revert` the cutover commit (restoring
+//     rawkode-academy-website-default.yml) and trigger a manual GitHub deploy.
+//     Prerequisite: Tartan -> GitHub mirroring and GitHub production
+//     secrets/OIDC must still be intact.
 
 let _t = tasks
 
@@ -48,12 +60,30 @@ env: {
 	environment: production: deploys.#Worker
 }
 
-ci: pipelines: deploy: {
-	providers:   ["tartan"]
-	environment: "production"
-	// No branch trigger and no schedule, so landing this starts nothing.
-	when: manual: true
-	tasks: [_t.deploy]
+ci: pipelines: {
+	deploy: {
+		providers:   ["tartan"]
+		environment: "production"
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
+		tasks: [_t.deploy]
+	}
+	// Separate from `deploy` with no branch trigger so unrelated main pushes
+	// never overwrite this pipeline's `/-/ci/checks` row with `passed_no_work`
+	// or auto-close a `scheduleIssues` failure issue. Runs every day so content
+	// changed in the API gateway reaches static pages within a day.
+	daily: {
+		providers:   ["tartan"]
+		environment: "production"
+		when: {
+			scheduled: "17 5 * * *"
+			manual:    true
+		}
+		tasks: [_t.deploy]
+	}
 }
 
 tasks: [string]: hermetic: false
@@ -66,6 +96,7 @@ let _inputs = schema.#ModuleFiles & {
 		"content/articles/**",
 		"content/series/**",
 		"packages/design-system/**",
+		"packages/guest-scope/**",
 		"packages/rich-text/**",
 		"packages/live-viewer/**",
 		"tools/website-deploy/env.cue",
@@ -74,6 +105,7 @@ let _inputs = schema.#ModuleFiles & {
 		"projects/env.cue",
 		"projects/rawkode.academy/env.cue",
 		"projects/rawkode.academy/games/secrets-of-kubernetes/achievements/**",
+		"projects/rawkode.academy/games/secrets-of-kubernetes/constants/**",
 		"projects/rawkode.academy/games/secrets-of-kubernetes/leaderboard/**",
 		"projects/rawkode.academy/games/secrets-of-kubernetes/player-learned-phrases/**",
 		"projects/rawkode.academy/games/secrets-of-kubernetes/player-stats/**",
@@ -86,7 +118,9 @@ let _inputs = schema.#ModuleFiles & {
 		"projects/rawkode.academy/website/public/**",
 		"projects/rawkode.academy/website/scripts/**",
 		"projects/rawkode.academy/website/src/**",
+		"projects/rawkode.academy/website/tsconfig.json",
 		"projects/rawkode.academy/website/vitest.config.ts",
+		"projects/rawkode.academy/website/worker-configuration.d.ts",
 		"projects/rawkode.academy/website/wrangler.jsonc",
 	]])
 }

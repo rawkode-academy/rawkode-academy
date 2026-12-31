@@ -15,9 +15,9 @@ extensions: "issues.tartan.rawkode.academy": {
 	settings: properties: {
 		// What an issue is. No default: an issue without one has not been sorted yet.
 		type: {
-			name:  "type"
-			kind:  "select"
-			label: "Type"
+			name:    "type"
+			kind:    "select"
+			label:   "Type"
 			options: ["idea", "feature", "bug", "task"]
 			labels: {
 				idea:    "Idea"
@@ -71,7 +71,7 @@ projects: extensions: "issues.tartan.rawkode.academy": issues
 
 // Delivery follows the Issues installed here and the Reviews in approvals.cue.
 extensions: "delivery.tartan.rawkode.academy": {
-	version: "0.1.6"
+	version:  "0.1.6"
 	settings: {}
 }
 
@@ -81,7 +81,7 @@ extensions: "delivery.tartan.rawkode.academy": {
 extensions: "pulls.tartan.rawkode.academy": {
 	version: "0.8.3"
 	settings: {
-		protected: ["main"]
+		protected:  ["main"]
 		strategies: ["rebase", "squash", "fast_forward"]
 		// The services' tests and builds. It reports on every push, also when a change
 		// touches none of them.
@@ -91,7 +91,7 @@ extensions: "pulls.tartan.rawkode.academy": {
 
 // A pull request that touches a project's specifications opens on the specification.
 extensions: "openspec.tartan.rawkode.academy": {
-	version: "0.4.0"
+	version:  "0.4.0"
 	settings: {}
 }
 
@@ -118,7 +118,7 @@ extensions: "cuenv-build.tartan.rawkode.academy": {
 }
 
 projects: extensions: "cuenv-build.tartan.rawkode.academy": {
-	version: "0.12.1"
+	version:  "0.12.1"
 	settings: {}
 }
 
@@ -152,14 +152,14 @@ extensions: "environments.tartan.rawkode.academy": {
 		// Only the main-only pilot build fetches locked provider schemas.
 		// No production, infrastructure or Infisical grants.
 		"pilot-build": hosts: ["registry.terraform.io", "releases.hashicorp.com"]
-		// The scheduled monitors read the Workers' public /status pages and the website deploy's public GitHub run list, and nothing else. No secrets.
+		// The scheduled monitors read the Workers' public /status pages, the telemetry collector, and Tartan's public /-/ci/checks endpoint for the website deploy, and nothing else. No secrets.
 		monitoring: hosts: [
 			"rawkode-academy-youtube-analytics.rawkodeacademy.workers.dev",
 			"rawkode-academy-youtube-sync.rawkodeacademy.workers.dev",
 			"platform-video-updates.rawkodeacademy.workers.dev",
 			"telemetry.rawkode.tools",
-			// The website's daily deploy monitor reads the public run list of its workflow.
-			"api.github.com",
+			// The website's daily deploy monitor reads Tartan's public /-/ci/checks endpoint.
+			"code.rawkode.dev",
 		]
 		// The website build prerenders its pages from the API gateway and fetches its
 		// fonts from Google and Fontsource. No secrets. Pull requests may run it.
@@ -177,7 +177,7 @@ extensions: "environments.tartan.rawkode.academy": {
 		infrastructure: hosts: _infrastructureHosts
 		"infrastructure-plan": {
 			branches: ["*"]
-			hosts: _infrastructureHosts
+			hosts:    _infrastructureHosts
 		}
 	}
 }
@@ -197,7 +197,7 @@ extensions: "mirrors.tartan.rawkode.academy": {
 // Releases of the repository as a whole: a version, its notes and its Git tag (`v1.2.0`). A
 // project that releases on its own installs it in its own tartan.cue.
 extensions: "releases.tartan.rawkode.academy": {
-	version: "0.3.0"
+	version:  "0.3.0"
 	settings: {}
 }
 
@@ -207,7 +207,7 @@ access: {
 	roles: contributor: permissions: ["branches.push", "pulls.open", "builds.read"]
 	users: {
 		icepuma: roles: ["contributor"]
-		randax: roles: ["contributor"]
+		randax: roles:  ["contributor"]
 	}
 }
 

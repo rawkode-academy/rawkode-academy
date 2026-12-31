@@ -110,6 +110,7 @@ ci: pipelines: check: {
 		_t."video-updates",
 		_t.identityFlake,
 		_t.apiGateway,
+		_t.websiteDeployMonitor,
 	]
 }
 
@@ -121,9 +122,9 @@ _services: [string]: {
 	project:  string
 	root:     string
 	// Files of other projects that its tests or bundles import.
-	extra:    *[] | [...string]
-	test:     {command: "sh", args: ["-c", string]}
-	bundle:   {command: "sh", args: ["-c", =~"^bun x cf deploy -m (read-model|write-model|http) --dry-run(\\nbun x cf deploy -m (read-model|write-model|http) --dry-run)*$"]}
+	extra:  *[] | [...string]
+	test:   {command: "sh", args: ["-c", string]}
+	bundle: {command: "sh", args: ["-c", =~"^bun x cf deploy -m (read-model|write-model|http) --dry-run(\\nbun x cf deploy -m (read-model|write-model|http) --dry-run)*$"]}
 }
 _services: {
 	"content":                     {database: "none", root: "projects/rawkode.academy/content", project: content.name, test: content.tasks.ciTest, bundle: content.tasks.ciDryRun}
@@ -179,6 +180,20 @@ tasks: {
 				"tools/academy-service-checks/\(check_inputs.#Code)", "tools/check-inputs/**", "projects/rawkode.academy/codegen/**",
 				"cue.mod/**", "env.cue", "projects/env.cue", "projects/rawkode.academy/env.cue",
 				"cuenv.lock", "packages/\(check_inputs.#Code)", "flake.nix", "flake.lock", "flakes/**",
+			]
+		}]
+	}
+	websiteDeployMonitor: schema.#Task & {
+		description: "Run website deploy monitor unit tests"
+		hermetic:    false
+		dir: from: "module"
+		command: "sh"
+		args:    ["-eu", "-c", "cd \"$(git rev-parse --show-toplevel)\" && exec bun test tools/website-deploy-monitor/"]
+		inputs: [schema.#ModuleFiles & {
+			paths: [
+				"tools/website-deploy-monitor/\(check_inputs.#Code)",
+				"tools/academy-service-checks/env.cue",
+				"flake.nix", "flake.lock", "flakes/**",
 			]
 		}]
 	}
