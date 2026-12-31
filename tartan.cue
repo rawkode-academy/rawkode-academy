@@ -169,15 +169,24 @@ extensions: "environments.tartan.rawkode.academy": {
 			branches: ["*"]
 			hosts:    ["api.rawkode.academy", "content.rawkode.academy"]
 		}
-		infrastructure: hosts: _infrastructureHosts
+		infrastructure: {
+			branches: ["main"]
+			approval: true
+			hosts:    _infrastructureHosts
+		}
 		"infrastructure-plan": {
-			branches: ["*"]
+			branches: ["main"]
 			hosts:    _infrastructureHosts
 		}
 	}
 }
 
-_infrastructureHosts: ["api.cloudflare.com", "registry.terraform.io", "releases.hashicorp.com"]
+_infrastructureHosts: [
+	"api.cloudflare.com",
+	"0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com",
+	"registry.terraform.io",
+	"releases.hashicorp.com",
+]
 
 // Main, and the tags on it, are copied to GitHub after every push. A rebased main is copied too,
 // unless somebody else changed it on GitHub. The deploy key is in the repository's Settings.

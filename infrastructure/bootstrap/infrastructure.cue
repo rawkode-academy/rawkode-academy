@@ -25,11 +25,15 @@ import (
 
 // What CI needs before it can run infrastructure, and nothing more:
 //
-// - github-read-write, the Infisical identity infrastructure applies log in
-//   as. Its login only works from an apply workflow on main, in the
-//   `infrastructure` GitHub environment, where a reviewer approves each run.
+// - github-read-write, the Infisical identity GitHub Actions infrastructure
+//   applies log in as. Its login only works from an apply workflow on main, in
+//   the `infrastructure` GitHub environment, where a reviewer approves each run.
 //   It reads the github-read-write Cloudflare token (CLOUDFLARE_ROOT_TOKEN)
 //   and the state bucket credentials.
+// - tartan-read-write, the Infisical identity Tartan infrastructure applies
+//   log in as via OIDC Auth on main, in the approval-gated `infrastructure`
+//   environment. It shares `read_write_role` so existing GitHub Actions stacks
+//   keep using github-read-write untouched until retired.
 // - github-read-only, the identity for infrastructure plans. It reads
 //   /infrastructure/github-read-only: a Cloudflare token and a state key
 //   that can only read. It also reads the folders projects' infrastructure
@@ -50,7 +54,8 @@ import (
 // github-actions trusts two CIs: GitHub Actions over OIDC Auth, and Tartan over
 // JWT Auth, because an identity holds one configuration of each kind. The
 // GitHub half goes once the deploys have moved to Tartan. github-read-write
-// trusts GitHub Actions only, and the releases trust Tartan only.
+// trusts GitHub Actions only, tartan-read-write trusts Tartan OIDC only, and
+// the releases trust Tartan only.
 //
 // The DNSimple delegations live here too. DNSimple has no read-only tokens,
 // so its token stays in 1Password and only this project, run by hand, holds
@@ -68,14 +73,14 @@ _infisical: {
 // BASIN_SQL_TOKEN is written to each project that reads it, by the
 // collector's infrastructure.cue.
 _projectSecretPaths: {
-	collector:   "/projects/rawkode-tools/observability-collector"
+	collector: "/projects/rawkode-tools/observability-collector"
 	// The telemetry lake's catalog and read tokens, written by its own infrastructure.cue.
 	telemetryCollector: "/projects/rawkode-tools/telemetry-collector"
 	// Read/write R2 S3 credentials for rawkode-telemetry-symbols (source maps and native .sym tables).
 	telemetrySymbols: "/projects/rawkode-tools/telemetry-symbols"
-	mcp:         "/projects/rawkode-tools/mcp"
-	website:     "/projects/rawkode-academy/website"
-	youtube:     "/projects/rawkode-academy/platform/youtube-control"
+	mcp:              "/projects/rawkode-tools/mcp"
+	website:          "/projects/rawkode-academy/website"
+	youtube:          "/projects/rawkode-academy/platform/youtube-control"
 	// Write credential for the YouTube metadata sync; separate from youtube-control's read-only one.
 	youtubeSync: "/projects/rawkode-academy/platform/youtube-sync"
 	// The partner portal's S3 credentials for its private drafts bucket.
@@ -138,8 +143,8 @@ _tartan: {
 	// Apps with a repository of their own, and the folder each one's release reads.
 	apps: {
 		sough: {title: "Sough", repositoryId: "01mam6v8q8zcw14sj4xg6ewd9k", folder: _projectSecretPaths.sough}
-		dern: {title: "Dern", repositoryId: "01mam6vqbmsrwrbhzed2yszshz", folder: _projectSecretPaths.dern}
-		slog: {title: "Slog", repositoryId: "01maprnx9wcrxx6rd30cc1zzp8", folder: _projectSecretPaths.slog}
+		dern:  {title: "Dern", repositoryId: "01mam6vqbmsrwrbhzed2yszshz", folder: _projectSecretPaths.dern}
+		slog:  {title: "Slog", repositoryId: "01maprnx9wcrxx6rd30cc1zzp8", folder: _projectSecretPaths.slog}
 		// The token that publishes to ghcr.io, set by hand because only GitHub's website makes one.
 		// Not in _projectSecretPaths, so this repository's own deploys can't read it, and not in
 		// the forge's folder, so a release can't read the forge's keys.
@@ -162,7 +167,7 @@ _tartanLogin: infisical_identity_jwt_auth.#Resource & {
 		configuration_type: "jwks"
 		jwks_url:           _tartan.jwks
 		bound_issuer:       _tartan.issuer
-		bound_audiences: [_tartan.audience]
+		bound_audiences:    [_tartan.audience]
 		bound_claims: repository_id: string | *_tartan.repositoryId
 		access_token_ttl:     3600
 		access_token_max_ttl: 3600
@@ -173,22 +178,22 @@ _tartanLogin: infisical_identity_jwt_auth.#Resource & {
 // hardcoded. A lookup that matches nothing fails the plan.
 _permissionNames: {
 	workersR2StorageBucketItemWrite: "Workers R2 Storage Bucket Item Write"
-	workersR2StorageBucketItemRead: "Workers R2 Storage Bucket Item Read"
-	zoneRead: "Zone Read"
-	zoneSettingsRead: "Zone Settings Read"
-	dNSRead: "DNS Read"
-	sSLandCertificatesRead: "SSL and Certificates Read"
-	botManagementRead: "Bot Management Read"
-	workersR2StorageRead: "Workers R2 Storage Read"
-	workersR2DataCatalogRead: "Workers R2 Data Catalog Read"
-	pipelinesRead: "Pipelines Read"
-	accountAPITokensRead: "Account API Tokens Read"
-	massURLRedirectsRead: "Mass URL Redirects Read"
-	dynamicURLRedirectsRead: "Dynamic URL Redirects Read"
-	secretsStoreRead: "Secrets Store Read"
-	d1Read: "D1 Read"
-	workersScriptsRead: "Workers Scripts Read"
-	turnstileSitesRead: "Turnstile Sites Read"
+	workersR2StorageBucketItemRead:  "Workers R2 Storage Bucket Item Read"
+	zoneRead:                        "Zone Read"
+	zoneSettingsRead:                "Zone Settings Read"
+	dNSRead:                         "DNS Read"
+	sSLandCertificatesRead:          "SSL and Certificates Read"
+	botManagementRead:               "Bot Management Read"
+	workersR2StorageRead:            "Workers R2 Storage Read"
+	workersR2DataCatalogRead:        "Workers R2 Data Catalog Read"
+	pipelinesRead:                   "Pipelines Read"
+	accountAPITokensRead:            "Account API Tokens Read"
+	massURLRedirectsRead:            "Mass URL Redirects Read"
+	dynamicURLRedirectsRead:         "Dynamic URL Redirects Read"
+	secretsStoreRead:                "Secrets Store Read"
+	d1Read:                          "D1 Read"
+	workersScriptsRead:              "Workers Scripts Read"
+	turnstileSitesRead:              "Turnstile Sites Read"
 }
 
 // Permission group IDs by name, read from Cloudflare.
@@ -206,10 +211,10 @@ _stateBucket: "cuenv-state"
 
 infrastructure: {
 	state: s3: {
-		bucket:   _stateBucket
-		region:   "auto"
-		endpoint: "https://0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com"
-		accessKeyId: schema.#OnePasswordRef & {ref: "op://sa.rawkode.academy/cuenv-state/username"}
+		bucket:          _stateBucket
+		region:          "auto"
+		endpoint:        "https://0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com"
+		accessKeyId:     schema.#OnePasswordRef & {ref: "op://sa.rawkode.academy/cuenv-state/username"}
 		secretAccessKey: schema.#OnePasswordRef & {ref: "op://sa.rawkode.academy/cuenv-state/password"}
 	}
 
@@ -252,7 +257,7 @@ infrastructure: {
 		for slug, registered in {"rawko-de": "rawko.de", "rawkode-link": "rawkode.link"} {
 			"\(slug)_delegation": dnsimple_domain_delegation.#Resource & {
 				configuration: {
-					domain: registered
+					domain:       registered
 					name_servers: ["curt.ns.cloudflare.com", "miki.ns.cloudflare.com"]
 				}
 			}
@@ -269,7 +274,7 @@ infrastructure: {
 					// Each project's deploy reads its own folder.
 					for _name, path in _projectSecretPaths {
 						subject: "secrets"
-						action: ["describeSecret", "readValue"]
+						action:  ["describeSecret", "readValue"]
 						conditions: json.Marshal({
 							environment: "$eq": _infisical.environment
 							secretPath: "$eq":  path
@@ -283,7 +288,7 @@ infrastructure: {
 			configuration: {
 				project_id: _infisical.projectId
 				name:       "github-actions"
-				roles: [{role_slug: infrastructure.resources.ci_role.outputs.slug}]
+				roles:      [{role_slug: infrastructure.resources.ci_role.outputs.slug}]
 			}
 		}
 
@@ -292,7 +297,7 @@ infrastructure: {
 				identity_id:        infrastructure.resources.ci_identity.outputs.id
 				oidc_discovery_url: _github.issuer
 				bound_issuer:       _github.issuer
-				bound_audiences: [_github.audience]
+				bound_audiences:    [_github.audience]
 				// Claims rather than a subject, because a job in a GitHub environment
 				// has that environment as its subject instead of its branch.
 				// Infisical splits each value on commas and matches any part.
@@ -328,7 +333,7 @@ infrastructure: {
 					slug:       "\(app)-release"
 					permissions_v2: [{
 						subject: "secrets"
-						action: ["describeSecret", "readValue"]
+						action:  ["describeSecret", "readValue"]
 						conditions: json.Marshal({
 							environment: "$eq": _infisical.environment
 							secretPath: "$eq":  about.folder
@@ -341,7 +346,7 @@ infrastructure: {
 				configuration: {
 					project_id: _infisical.projectId
 					name:       "\(app)-release"
-					roles: [{role_slug: infrastructure.resources["\(app)_role"].outputs.slug}]
+					roles:      [{role_slug: infrastructure.resources["\(app)_role"].outputs.slug}]
 				}
 			}
 
@@ -367,7 +372,7 @@ infrastructure: {
 					// The Cloudflare token and the state credentials.
 					{
 						subject: "secrets"
-						action: ["describeSecret", "readValue"]
+						action:  ["describeSecret", "readValue"]
 						conditions: json.Marshal({
 							environment: "$eq": _infisical.environment
 							secretPath: "$eq":  "/infrastructure"
@@ -375,7 +380,7 @@ infrastructure: {
 					},
 					for path in _infrastructureWritePaths {
 						subject: "secrets"
-						action: ["describeSecret", "readValue", "create", "edit", "delete"]
+						action:  ["describeSecret", "readValue", "create", "edit", "delete"]
 						conditions: json.Marshal({
 							environment: "$eq": _infisical.environment
 							secretPath: "$eq":  path
@@ -389,7 +394,7 @@ infrastructure: {
 			configuration: {
 				project_id: _infisical.projectId
 				name:       "github-read-write"
-				roles: [{role_slug: infrastructure.resources.read_write_role.outputs.slug}]
+				roles:      [{role_slug: infrastructure.resources.read_write_role.outputs.slug}]
 			}
 		}
 
@@ -402,7 +407,7 @@ infrastructure: {
 				identity_id:        infrastructure.resources.read_write_identity.outputs.id
 				oidc_discovery_url: _github.issuer
 				bound_issuer:       _github.issuer
-				bound_audiences: [_github.audience]
+				bound_audiences:    [_github.audience]
 				bound_claims: {
 					repository:          _github.repo
 					repository_id:       _github.repositoryId
@@ -411,6 +416,42 @@ infrastructure: {
 					environment:         _github.infrastructureEnvironment
 					event_name:          "push,workflow_dispatch"
 					workflow_ref:        "\(_github.repo)/.github/workflows/*-infrastructure-apply.yml@refs/heads/main"
+				}
+				access_token_ttl:     3600
+				access_token_max_ttl: 3600
+			}
+		}
+
+		// Separate identity for Tartan infrastructure applies on main. Infisical
+		// allows one OIDC Auth configuration per identity, and both cuenv's
+		// Infisical secret resolver and the Infisical Terraform provider log in
+		// through OIDC Auth (INFISICAL_AUTH_JWT + INFISICAL_MACHINE_IDENTITY_ID).
+		// Its non-secret UUID is exposed via `tartan_read_write_identity.outputs.id`
+		// in cuenv state (`cuenv infrastructure state pull --path infrastructure/bootstrap`),
+		// matching the Tartan-only release identities above (cuenv's #Infrastructure
+		// schema has no top-level outputs block, and Tartan jobs do not use GitHub
+		// Actions repository variables).
+		tartan_read_write_identity: infisical_project_scoped_identity.#Resource & {
+			configuration: {
+				project_id: _infisical.projectId
+				name:       "tartan-read-write"
+				roles:      [{role_slug: infrastructure.resources.read_write_role.outputs.slug}]
+			}
+		}
+
+		// Only a Tartan run on main that passed the `infrastructure` environment
+		// approval gate in tartan.cue receives the `environment: "infrastructure"`
+		// claim and may log in here.
+		tartan_read_write_oidc_login: infisical_identity_oidc_auth.#Resource & {
+			configuration: {
+				identity_id:        infrastructure.resources.tartan_read_write_identity.outputs.id
+				oidc_discovery_url: _tartan.issuer
+				bound_issuer:       _tartan.issuer
+				bound_audiences:    [_tartan.audience]
+				bound_claims: {
+					repository_id: _tartan.repositoryId
+					ref:           "refs/heads/main"
+					environment:   _github.infrastructureEnvironment
 				}
 				access_token_ttl:     3600
 				access_token_max_ttl: 3600
@@ -426,7 +467,7 @@ infrastructure: {
 				permissions_v2: [
 					{
 						subject: "secrets"
-						action: ["describeSecret", "readValue"]
+						action:  ["describeSecret", "readValue"]
 						conditions: json.Marshal({
 							environment: "$eq": _infisical.environment
 							secretPath: "$eq":  "/infrastructure/github-read-only"
@@ -434,7 +475,7 @@ infrastructure: {
 					},
 					for path in _infrastructureReadPaths {
 						subject: "secrets"
-						action: ["describeSecret", "readValue"]
+						action:  ["describeSecret", "readValue"]
 						conditions: json.Marshal({
 							environment: "$eq": _infisical.environment
 							secretPath: "$eq":  path
@@ -448,7 +489,7 @@ infrastructure: {
 			configuration: {
 				project_id: _infisical.projectId
 				name:       "github-read-only"
-				roles: [{role_slug: infrastructure.resources.read_only_role.outputs.slug}]
+				roles:      [{role_slug: infrastructure.resources.read_only_role.outputs.slug}]
 			}
 		}
 
@@ -469,7 +510,7 @@ infrastructure: {
 				repository:        _github.repository
 				environment:       _github.infrastructureEnvironment
 				can_admins_bypass: false
-				reviewers: [{users: [_github.reviewerId]}]
+				reviewers:         [{users: [_github.reviewerId]}]
 				deployment_branch_policy: [{
 					protected_branches:     false
 					custom_branch_policies: true
@@ -756,7 +797,7 @@ infrastructure: {
 				account_id: _account
 				name:       "infrastructure-ci-state"
 				policies: [{
-					effect: "allow"
+					effect:    "allow"
 					resources: json.Marshal({"com.cloudflare.edge.r2.bucket.\(_account)_default_\(_stateBucket)": "*"})
 					permission_groups: [
 						{id: _permissions.workersR2StorageBucketItemWrite},
@@ -796,7 +837,7 @@ infrastructure: {
 				account_id: _account
 				name:       "infrastructure-ci-read-only"
 				policies: [{
-					effect: "allow"
+					effect:    "allow"
 					resources: json.Marshal({"com.cloudflare.api.account.\(_account)": "*"})
 					permission_groups: [
 						{id: _permissions.zoneRead},
@@ -836,8 +877,8 @@ infrastructure: {
 				account_id: _account
 				name:       "infrastructure-ci-state-read-only"
 				policies: [{
-					effect: "allow"
-					resources: json.Marshal({"com.cloudflare.edge.r2.bucket.\(_account)_default_\(_stateBucket)": "*"})
+					effect:            "allow"
+					resources:         json.Marshal({"com.cloudflare.edge.r2.bucket.\(_account)_default_\(_stateBucket)": "*"})
 					permission_groups: [{id: _permissions.workersR2StorageBucketItemRead}]
 				}]
 			}
