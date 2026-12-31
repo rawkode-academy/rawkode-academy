@@ -2,7 +2,7 @@
 // in workerd. A Worker throws and logs with seeded personal data; every row
 // that reaches the sink is checked for it.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { build } from "esbuild";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
@@ -13,15 +13,53 @@ assert.equal(config.workers_dev, false);
 assert.equal(config.preview_urls, false);
 assert.deepEqual(config.routes, [{ pattern: "telemetry.rawkode.tools", custom_domain: true }]);
 
+// Task 2.1: anti-recursion and bounded self-observability checks.
+const serviceBindings = config.services ?? [];
+assert(
+	!serviceBindings.some((s) => s.binding === "TELEMETRY"),
+	"collector must not declare a TELEMETRY service binding",
+);
+assert.equal(config.observability?.enabled, true);
+assert.equal(config.observability?.logs?.enabled, true);
+assert.equal(config.observability?.logs?.persist, true);
+assert.equal(config.observability?.logs?.invocation_logs, false);
+assert.deepEqual(config.observability?.logs?.destinations, []);
+assert.equal(config.observability?.traces?.enabled, true);
+assert.equal(config.observability?.traces?.persist, true);
+assert(
+	config.observability?.traces?.head_sampling_rate > 0 &&
+		config.observability?.traces?.head_sampling_rate <= 0.05,
+	"collector trace head_sampling_rate must be bounded (<= 0.05)",
+);
+assert.deepEqual(config.observability?.traces?.destinations, []);
+assert.equal(config.observability?.issues?.enabled, true);
+for (const file of readdirSync("src")) {
+	if (!file.endsWith(".ts")) continue;
+	const source = readFileSync(`src/${file}`, "utf8");
+	assert(!source.includes("withTelemetry"), `${file} must not import or use withTelemetry`);
+	assert(
+		!/from\s+["']@rawkodeacademy\/worker-telemetry["']/.test(source),
+		`${file} may only import @rawkodeacademy/worker-telemetry/scrub`,
+	);
+}
+
 const secrets = [
 	"jane.doe@example.com",
 	"203.0.113.77",
 	"hunter2hunter2",
 	"s3cr3t-session-cookie",
+	"super-secret-jwt-token-xyz",
 ];
 const rows = { errors: [], logs: [], metrics: [], spans: [] };
 const outbound = [];
-const wire = [];
+const runtimeLogs = [];
+let starsMode = "rate-limit";
+
+const ERROR_COLUMNS = [
+	"event_id", "project", "environment", "release", "platform", "level", "handled",
+	"occurred_at", "received_at", "exception_type", "exception_value", "fingerprint",
+	"trace_id", "span_id", "service", "http_status", "method", "url_path", "frames",
+].sort();
 
 async function bundle(contents, resolveDir) {
 	return (
@@ -58,6 +96,19 @@ const starsScript = await bundle(
 	`import stars from "${new URL("../star-catcher/src/index.ts", `file://${process.cwd()}/`).pathname}";
 export default {
 	fetch: async (request, env, ctx) => {
+		const failMode = request.headers.get("x-test-fail");
+		if (failMode === "fetch-reject") {
+			const origFetch = globalThis.fetch;
+			globalThis.fetch = async () => {
+				throw new Error("fetch failed for ${secrets[0]} from ${secrets[1]} password=${secrets[2]}");
+			};
+			try {
+				await stars.scheduled({ scheduledTime: Date.now(), cron: "0 6 * * *" }, env, ctx);
+			} finally {
+				globalThis.fetch = origFetch;
+			}
+			return new Response("done");
+		}
 		await stars.scheduled({ scheduledTime: Date.now(), cron: "0 6 * * *" }, env, ctx);
 		return new Response("done");
 	},
@@ -82,6 +133,25 @@ const props = (project) => ({
 });
 
 const mf = new Miniflare({
+	handleRuntimeStdio: (stdout, stderr) => {
+		const collect = (stream) => {
+			let buf = "";
+			stream.setEncoding("utf8");
+			stream.on("data", (chunk) => {
+				buf += chunk;
+				const lines = buf.split("\n");
+				buf = lines.pop() ?? "";
+				for (const line of lines) {
+					if (line.trim()) runtimeLogs.push(line);
+				}
+			});
+			stream.on("end", () => {
+				if (buf.trim()) runtimeLogs.push(buf);
+			});
+		};
+		collect(stdout);
+		collect(stderr);
+	},
 	workers: [
 		{
 			name: "boom",
@@ -111,7 +181,13 @@ const mf = new Miniflare({
 				TELEMETRY: props("star-catcher"),
 				ANALYTICS: async () => new Response("{}"),
 			},
-			outboundService: async () => new Response("rate limited", { status: 403 }),
+			outboundService: async () =>
+				starsMode === "invalid-json"
+					? new Response("not-json", {
+							status: 200,
+							headers: { "content-type": "application/json" },
+						})
+					: new Response("rate limited", { status: 403 }),
 		},
 		{
 			name: "collector",
@@ -159,6 +235,87 @@ async function until(check) {
 }
 
 try {
+	// Run star-catcher, /status, and OTLP BEFORE boom (whose own console.error
+	// intentionally logs raw secrets[0..2] to workerd stdio) so we can assert
+	// zero seeded secrets appear anywhere in raw runtime stdio for those flows.
+	const stars = await mf.getWorker("stars");
+	await stars.fetch("https://local.invalid/").then((r) => r.text()).catch((e) => console.log("STARS", e.stack));
+	await until(() => rows.logs.some((r) => r.value.project === "star-catcher"));
+
+	// Task 1.2a: genuine uncaught SyntaxError in unmodified star-catcher via invalid JSON outboundService.
+	starsMode = "invalid-json";
+	await stars.fetch("https://local.invalid/").then(
+		() => assert.fail("star-catcher should have thrown on invalid JSON"),
+		() => {},
+	);
+	await until(() =>
+		rows.errors.some((r) => r.value.project === "star-catcher" && r.value.exception_type === "SyntaxError"),
+	);
+
+	// Task 1.2b: uncaught fetch rejection carrying seeded secrets[0..2] straight through
+	// unmodified star-catcher -> scrubEvent -> collector errorRow.
+	starsMode = "rate-limit";
+	await stars.fetch("https://local.invalid/", { headers: { "x-test-fail": "fetch-reject" } }).then(
+		() => assert.fail("star-catcher should have thrown on fetch rejection"),
+		() => {},
+	);
+	await until(() => rows.errors.filter((r) => r.value.project === "star-catcher").length >= 2);
+
+	// 3. The collector rejects callers without a project and public paths.
+	const collector = await mf.getWorker("collector");
+	assert.equal((await collector.fetch("https://c.invalid/api/1/envelope/", { method: "POST", body: "{}" })).status, 404);
+
+	// Task 2.1: live /status check in workerd.
+	const statusRes = await collector.fetch("https://telemetry.rawkode.tools/status");
+	assert.equal(statusRes.status, 200);
+	assert.equal(statusRes.headers.get("content-type"), "application/json");
+	assert.equal(statusRes.headers.get("cache-control"), "no-store");
+	assert.deepEqual(await statusRes.json(), { status: "ok" });
+	assert.equal((await collector.fetch("https://telemetry.rawkode.tools/status", { method: "POST" })).status, 405);
+
+	// 4. OpenTelemetry comes in with the forge's own token, and not without.
+	const token = await new SignJWT({})
+		.setProtectedHeader({ alg: "ES256", kid: "k" })
+		.setIssuer(issuer.issuer)
+		.setSubject(issuer.subjects[0])
+		.setAudience("https://telemetry.rawkode.tools")
+		.setIssuedAt()
+		.setExpirationTime("5m")
+		.sign(signing.privateKey);
+	const post = (authorization, extraHeaders = {}) =>
+		collector.fetch("https://telemetry.rawkode.tools/v1/metrics", {
+			method: "POST",
+			headers: { authorization, "content-type": "application/json", "content-encoding": "gzip", ...extraHeaders },
+			body: gzipSync(
+				JSON.stringify({
+					resourceMetrics: [
+						{
+							scopeMetrics: [
+								{
+									metrics: [
+										{ name: "up", gauge: { dataPoints: [{ asInt: "1", timeUnixNano: `${Date.now()}000000` }] } },
+									],
+								},
+							],
+						},
+					],
+				}),
+			),
+		});
+	assert.equal(
+		(await post(`Bearer ${secrets[4]}`, { cookie: `sid=${secrets[3]}` })).status,
+		401,
+	);
+	assert.equal((await post(`Bearer ${token}`)).status, 200);
+	assert.equal(rows.metrics.length, 1);
+	assert.equal(rows.metrics[0].value.project, "tartan");
+
+	await until(() => runtimeLogs.some((l) => l.includes('"reason":"unauthorized"')));
+	const preBoomStdio = runtimeLogs.join("\n");
+	for (const secret of [...secrets, token]) {
+		assert(!preBoomStdio.includes(secret), `${secret} leaked into star-catcher/collector runtime stdio`);
+	}
+
 	const boom = await mf.getWorker("boom");
 	await boom
 		.fetch("https://local.invalid/boom/12345?email=jane.doe@example.com")
@@ -166,16 +323,27 @@ try {
 			() => assert.fail("the Worker should have thrown"),
 			() => {},
 		);
-	await until(() => rows.errors.length >= 1 && rows.logs.length >= 1);
+	await until(
+		() =>
+			rows.errors.some((r) => r.value.project === "boom-test") &&
+			rows.logs.some((r) => r.value.project === "boom-test"),
+	);
 
-	const stars = await mf.getWorker("stars");
-	await stars.fetch("https://local.invalid/").then((r) => r.text()).catch((e) => console.log("STARS", e.stack));
-	await until(() => rows.logs.some((r) => r.value.project === "star-catcher"));
-
-	// 1. An uncaught exception became one error row with its real message shape.
-	assert.equal(rows.errors.length, 1, JSON.stringify(rows.errors));
-	const error = rows.errors[0].value;
-	assert.equal(error.project, "boom-test");
+	// 1. boom-test and both star-catcher throws produced exact 19-column error rows.
+	assert.equal(rows.errors.length, 3, JSON.stringify(rows.errors));
+	const error = rows.errors.find((r) => r.value.project === "boom-test")?.value;
+	const starJsonError = rows.errors.find(
+		(r) => r.value.project === "star-catcher" && r.value.exception_type === "SyntaxError",
+	)?.value;
+	const starFetchError = rows.errors.find(
+		(r) => r.value.project === "star-catcher" && r.value.exception_type === "Error",
+	)?.value;
+	assert(error, "missing boom-test error row");
+	assert(starJsonError, "missing star-catcher SyntaxError row");
+	assert(starFetchError, "missing star-catcher fetch-rejection Error row");
+	assert.deepEqual(Object.keys(error).sort(), ERROR_COLUMNS);
+	assert.deepEqual(Object.keys(starJsonError).sort(), ERROR_COLUMNS);
+	assert.deepEqual(Object.keys(starFetchError).sort(), ERROR_COLUMNS);
 	assert.equal(error.exception_type, "TypeError");
 	assert.equal(error.environment, "staging");
 	assert.equal(error.release, "0f9e8d7c-1111-4222-8333-444455556666");
@@ -183,6 +351,16 @@ try {
 	assert.match(error.fingerprint, /^[0-9a-f]{32}$/);
 	assert.equal(error.url_path, "/boom/:id");
 	assert(JSON.parse(error.frames).length > 0);
+	for (const row of [starJsonError, starFetchError]) {
+		assert.equal(row.handled, false);
+		assert.equal(row.http_status, "");
+		assert.equal(row.platform, "javascript");
+		assert.equal(row.service, "");
+		assert(JSON.parse(row.frames).length > 0);
+	}
+	assert(starFetchError.exception_value.includes("[email]"), starFetchError.exception_value);
+	assert(starFetchError.exception_value.includes("[ip]"), starFetchError.exception_value);
+	assert(starFetchError.exception_value.includes("password=[redacted]"), starFetchError.exception_value);
 
 	// 2. console.error became log rows, for both Workers.
 	const logs = rows.logs.map((r) => r.value);
@@ -202,53 +380,45 @@ try {
 		JSON.stringify(logs),
 	);
 
-	// 3. Nothing seeded reached the sink.
+	// Allow workerd stdio buffers to flush before inspecting diagnostic logs.
+	await until(() => runtimeLogs.some((l) => l.includes('"project":"boom-test"')));
+	const diagnosticLogs = [];
+	for (const line of runtimeLogs) {
+		try {
+			const parsed = JSON.parse(line);
+			if (parsed && typeof parsed === "object" && "surface" in parsed && "reason" in parsed) {
+				diagnosticLogs.push(parsed);
+			}
+		} catch {
+			// Ignore non-JSON runtime chatter.
+		}
+	}
+	assert(diagnosticLogs.length > 0, `expected captured JSON diagnostic logs, got: ${runtimeLogs.join(" | ")}`);
+	assert(
+		diagnosticLogs.some((l) => l.project === "star-catcher" && l.status === 202),
+		`missing star-catcher 202 diagnostic log: ${JSON.stringify(diagnosticLogs)}`,
+	);
+	assert(
+		diagnosticLogs.some((l) => l.project === "unknown" && l.status === 401 && l.reason === "unauthorized"),
+		`missing 401 unknown-project diagnostic log: ${JSON.stringify(diagnosticLogs)}`,
+	);
+
+	// 5. Nothing seeded (or JWT) reached the sink or any collector diagnostic log.
 	const stored = JSON.stringify(rows);
-	for (const secret of secrets) assert(!stored.includes(secret), `${secret} leaked`);
-
-	// 4. The collector rejects callers without a project and public paths.
-	const collector = await mf.getWorker("collector");
-	assert.equal((await collector.fetch("https://c.invalid/api/1/envelope/", { method: "POST", body: "{}" })).status, 404);
-
-	// 5. OpenTelemetry comes in with the forge's own token, and not without.
-	const token = await new SignJWT({})
-		.setProtectedHeader({ alg: "ES256", kid: "k" })
-		.setIssuer(issuer.issuer)
-		.setSubject(issuer.subjects[0])
-		.setAudience("https://telemetry.rawkode.tools")
-		.setIssuedAt()
-		.setExpirationTime("5m")
-		.sign(signing.privateKey);
-	const post = (authorization) =>
-		collector.fetch("https://telemetry.rawkode.tools/v1/metrics", {
-			method: "POST",
-			headers: { authorization, "content-type": "application/json", "content-encoding": "gzip" },
-			body: gzipSync(
-				JSON.stringify({
-					resourceMetrics: [
-						{
-							scopeMetrics: [
-								{
-									metrics: [
-										{ name: "up", gauge: { dataPoints: [{ asInt: "1", timeUnixNano: `${Date.now()}000000` }] } },
-									],
-								},
-							],
-						},
-					],
-				}),
-			),
-		});
-	assert.equal((await post("Bearer nope")).status, 401);
-	assert.equal((await post(`Bearer ${token}`)).status, 200);
-	assert.equal(rows.metrics.length, 1);
-	assert.equal(rows.metrics[0].value.project, "tartan");
+	const collectorLogged = diagnosticLogs.map((l) => JSON.stringify(l)).join("\n");
+	const allStdio = runtimeLogs.join("\n");
+	for (const secret of [...secrets, token]) {
+		assert(!stored.includes(secret), `${secret} leaked into rows`);
+		assert(!collectorLogged.includes(secret), `${secret} leaked into collector diagnostic logs`);
+	}
+	for (const credential of [secrets[3], secrets[4], token]) {
+		assert(!allStdio.includes(credential), `${credential} leaked into runtime stdio`);
+	}
 
 	console.log(
-		`End to end: ${rows.errors.length} error and ${logs.length} log rows, no seeded data stored.`,
+		`End to end: ${rows.errors.length} error, ${logs.length} log, ${rows.metrics.length} metric rows, ${diagnosticLogs.length} diagnostic logs, no seeded data stored or logged.`,
 	);
 } finally {
 	await mf.dispose();
-	void wire;
 	void outbound;
 }

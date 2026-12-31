@@ -6,6 +6,7 @@ alone, and that appends and reads continue afterwards. Snapshot expiry and
 file cleanup are Cloudflare's and are checked on telemetry, not here. The other
 tests prove that no listed metric is deleted before its summary was checked.
 """
+import re
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -25,6 +26,68 @@ SCHEMA = pa.schema([
     ("received_at", pa.timestamp("us", tz="UTC")),
 ])
 
+ERRORS_SCHEMA = pa.schema([
+    ("event_id", pa.string()),
+    ("project", pa.string()),
+    ("environment", pa.string()),
+    ("release", pa.string()),
+    ("platform", pa.string()),
+    ("level", pa.string()),
+    ("handled", pa.bool_()),
+    ("occurred_at", pa.timestamp("us", tz="UTC")),
+    ("received_at", pa.timestamp("us", tz="UTC")),
+    ("exception_type", pa.string()),
+    ("exception_value", pa.string()),
+    ("fingerprint", pa.string()),
+    ("trace_id", pa.string()),
+    ("span_id", pa.string()),
+    ("service", pa.string()),
+    ("http_status", pa.int32()),
+    ("method", pa.string()),
+    ("url_path", pa.string()),
+    ("frames", pa.string()),
+])
+
+LOGS_COLUMNS = (
+    "log_id", "project", "environment", "release", "level",
+    "logged_at", "received_at", "message", "trace_id", "attributes",
+)
+METRICS_COLUMNS = (
+    "point_id", "project", "service", "instance", "environment", "release",
+    "metric", "kind", "unit", "temporality", "started_at", "observed_at",
+    "received_at", "value", "count", "total", "min", "max", "bounds",
+    "buckets", "attributes",
+)
+SPANS_COLUMNS = (
+    "trace_id", "span_id", "parent_span_id", "project", "service", "instance",
+    "environment", "release", "name", "kind", "started_at", "received_at",
+    "duration_ms", "status", "status_message", "attributes", "events",
+)
+
+
+def error_row(event_id, received_at, *, platform="javascript", service="", http_status=None, span_id=""):
+    return {
+        "event_id": event_id,
+        "project": "tartan" if http_status is not None else "star-catcher",
+        "environment": "production",
+        "release": "1.0.0+abc123",
+        "platform": platform,
+        "level": "error",
+        "handled": http_status is not None,
+        "occurred_at": received_at,
+        "received_at": received_at,
+        "exception_type": "BadGateway" if http_status == 502 else "TypeError",
+        "exception_value": "synthetic error",
+        "fingerprint": "a" * 32,
+        "trace_id": "b" * 32,
+        "span_id": span_id,
+        "service": service,
+        "http_status": http_status,
+        "method": "GET",
+        "url_path": "/api/:id",
+        "frames": "[]",
+    }
+
 
 def table_ids(catalog, name):
     table = catalog.load_table(name)
@@ -32,6 +95,13 @@ def table_ids(catalog, name):
 
 
 def append(catalog, name, rows):
+    if name == "telemetry.errors":
+        records = [
+            error_row(r[0], r[1], **(r[2] if len(r) > 2 else {}))
+            for r in rows
+        ]
+        catalog.load_table(name).append(pa.Table.from_pylist(records, schema=ERRORS_SCHEMA))
+        return
     catalog.load_table(name).append(pa.table({
         "event_id": [r[0] for r in rows],
         "received_at": [r[1] for r in rows],
@@ -39,25 +109,40 @@ def append(catalog, name, rows):
 
 
 def verify(root: Path):
+    assert len(ERRORS_SCHEMA.names) == 19
     catalog = SqlCatalog("test", uri="sqlite:///:memory:", warehouse=root.as_uri())
     catalog.create_namespace("telemetry")
     for name in retention.DAYS:
-        catalog.create_table(f"telemetry.{name}", schema=SCHEMA)
+        schema = ERRORS_SCHEMA if name == "errors" else SCHEMA
+        catalog.create_table(f"telemetry.{name}", schema=schema)
     now = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
     second = timedelta(seconds=1)
 
     # Mixed ages in one file, so the delete has to rewrite it.
     for name, days in retention.DAYS.items():
         cutoff = now - timedelta(days=days)
-        append(catalog, f"telemetry.{name}", [
-            ("old", cutoff - second),
-            ("edge", cutoff),
-            ("new", now - second),
-        ])
+        if name == "errors":
+            append(catalog, "telemetry.errors", [
+                ("old", cutoff - second, {"platform": "rust", "service": "tartan-gateway", "http_status": 500, "span_id": "1" * 16}),
+                ("edge", cutoff, {"platform": "rust", "service": "tartan-gateway", "http_status": 502, "span_id": "2" * 16}),
+                ("new", now - second, {"platform": "javascript", "service": "", "http_status": None, "span_id": ""}),
+            ])
+        else:
+            append(catalog, f"telemetry.{name}", [
+                ("old", cutoff - second),
+                ("edge", cutoff),
+                ("new", now - second),
+            ])
 
     for name, days in retention.DAYS.items():
         assert retention.purge(catalog, "telemetry", name, days, now) == now - timedelta(days=days)
         assert table_ids(catalog, f"telemetry.{name}") == ["edge", "new"]
+
+    errors_arrow = catalog.load_table("telemetry.errors").scan().to_arrow()
+    assert errors_arrow.schema.names == ERRORS_SCHEMA.names
+    by_id = {row["event_id"]: row for row in errors_arrow.to_pylist()}
+    assert by_id["edge"]["http_status"] == 502 and by_id["edge"]["service"] == "tartan-gateway" and by_id["edge"]["span_id"] == "2" * 16
+    assert by_id["new"]["http_status"] is None and by_id["new"]["service"] == "" and by_id["new"]["platform"] == "javascript"
 
     # Nothing left to delete: a second run changes nothing.
     snapshots = len(catalog.load_table("telemetry.logs").snapshots())
@@ -70,13 +155,171 @@ def verify(root: Path):
     assert table_ids(catalog, "telemetry.logs") == ["edge", "later", "new"]
 
     # The 180 day table is not touched by the 7 day cutoff.
-    append(catalog, "telemetry.errors", [("eight-days", now - timedelta(days=8))])
+    append(catalog, "telemetry.errors", [("eight-days", now - timedelta(days=8), {"http_status": 502, "service": "tartan-gateway", "platform": "rust"})])
     retention.purge(catalog, "telemetry", "logs", 7, now)
     assert "eight-days" in table_ids(catalog, "telemetry.errors")
 
     assert retention.NAMESPACE == "telemetry" and retention.BUCKET == "rawkode-analytics"
     assert retention.DAYS == {"errors": 180, "logs": 7, "metrics": 90, "spans": 14}
-    print("PASS: the cutoff of every table, boundary row kept, idempotent, writes continue")
+    print("PASS: the cutoff of every table, 19-column errors schema, boundary row kept, idempotent, writes continue")
+
+
+SQL_KEYWORDS = {
+    "ALL", "AND", "AS", "ASC", "BY", "CASE", "CAST", "CROSS", "CURRENT_TIMESTAMP",
+    "DATE", "DAY", "DESC", "DISTINCT", "ELSE", "END", "FROM", "GROUP", "HAVING",
+    "IN", "INT", "INTERVAL", "IS", "JOIN", "LEFT", "LIKE", "LIMIT", "MINUTE", "NOT", "NULL",
+    "ON", "OR", "ORDER", "OVER", "PARTITION", "QUALIFY", "SELECT", "THEN", "UNION",
+    "USING", "VARCHAR", "WHEN", "WHERE", "WITH",
+}
+
+
+def _strip_sql(text: str) -> str:
+    without_comments = re.sub(r"--[^\n]*", "", text)
+    return re.sub(r"'(?:''|[^'])*'", "''", without_comments)
+
+
+def _find_matching_paren(sql: str, open_idx: int) -> int:
+    depth = 0
+    for idx in range(open_idx, len(sql)):
+        if sql[idx] == "(":
+            depth += 1
+        elif sql[idx] == ")":
+            depth -= 1
+            if depth == 0:
+                return idx
+    raise AssertionError("Unmatched parenthesis in SQL")
+
+
+def _mask_nested_parens(block: str) -> tuple[str, set[str]]:
+    """Replaces nested parenthesized subqueries (SELECT ...) with spaces and extracts their AS aliases."""
+    out = list(block)
+    nested_aliases: set[str] = set()
+    idx = 0
+    while idx < len(block):
+        if block[idx] == "(":
+            end = _find_matching_paren(block, idx)
+            inner = block[idx + 1:end]
+            if re.match(r"^\s*SELECT\b", inner, re.I):
+                for match in re.finditer(r"\bAS\s+([A-Za-z_][A-Za-z0-9_]*)", inner, re.I):
+                    nested_aliases.add(match.group(1).lower())
+                for pos in range(idx + 1, end):
+                    out[pos] = " "
+                idx = end + 1
+                continue
+        idx += 1
+    return "".join(out), nested_aliases
+
+
+def validate_queries_sql(sql_text: str, table_columns: dict[str, set[str]]) -> None:
+    cleaned = _strip_sql(sql_text)
+    for raw_stmt in cleaned.split(";"):
+        stmt = raw_stmt.strip()
+        if not stmt:
+            continue
+        # Validate every SELECT block whose own FROM references telemetry.<table>.
+        for select_match in re.finditer(r"\bSELECT\b", stmt, re.I):
+            start = select_match.start()
+            depth = 0
+            end = len(stmt)
+            for pos in range(start, len(stmt)):
+                ch = stmt[pos]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    if depth == 0:
+                        end = pos
+                        break
+                    depth -= 1
+                elif depth == 0 and pos > start and re.match(r"\bUNION\b", stmt[pos:], re.I):
+                    end = pos
+                    break
+            raw_block = stmt[start:end]
+            block, nested_aliases = _mask_nested_parens(raw_block)
+            from_match = re.search(r"\bFROM\s+telemetry\.([A-Za-z_][A-Za-z0-9_]*)", block, re.I)
+            if not from_match:
+                continue
+            table = from_match.group(1).lower()
+            assert table in table_columns, f"Unknown table telemetry.{table}"
+            allowed_cols = table_columns[table]
+
+            # Explicit check on json_get_* column arguments.
+            for match in re.finditer(r"\bjson_get_\w+\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,", block, re.I):
+                col = match.group(1).lower()
+                assert col in allowed_cols, f"Unknown JSON column {col} on telemetry.{table}"
+
+            # Collect column/subquery aliases declared in this SELECT block.
+            aliases = set(nested_aliases)
+            for match in re.finditer(r"\bAS\s+([A-Za-z_][A-Za-z0-9_]*)", block, re.I):
+                aliases.add(match.group(1).lower())
+            # Strip the FROM telemetry.<table> clause target so table name isn't checked as a column.
+            scrubbed = re.sub(
+                r"\bFROM\s+telemetry\.[A-Za-z_][A-Za-z0-9_]*",
+                "FROM ",
+                block,
+                count=1,
+                flags=re.I,
+            )
+            # Check bare identifiers (skip function names followed by '(' and qualified names).
+            for match in re.finditer(r"(?<![.\w])([A-Za-z_][A-Za-z0-9_]*)(?![\w]|\s*\()", scrubbed):
+                ident = match.group(1)
+                upper = ident.upper()
+                lower = ident.lower()
+                if upper in SQL_KEYWORDS or lower in aliases or lower == table:
+                    continue
+                assert lower in allowed_cols, f"Unknown column '{ident}' in query on telemetry.{table}"
+
+            # Enforce (project, trace_id) scoping on trace lookups.
+            where_match = re.search(
+                r"\bWHERE\b(.*?)(?:\bGROUP\s+BY\b|\bHAVING\b|\bQUALIFY\b|\bORDER\s+BY\b|\bLIMIT\b|$)",
+                block,
+                re.I | re.S,
+            )
+            if where_match and table in {"spans", "errors", "logs"}:
+                where_clause = where_match.group(1)
+                if re.search(r"\btrace_id\s*=", where_clause, re.I):
+                    assert re.search(r"\bproject\s*=", where_clause, re.I), (
+                        f"trace_id filter on telemetry.{table} must also scope by project"
+                    )
+
+
+def verify_sql_schema_and_query_contracts():
+    basin_dir = Path(__file__).resolve().parent
+    obs_basin = basin_dir.parents[1] / "observability-collector" / "basin"
+    expected_sql_cols = {
+        "errors": list(ERRORS_SCHEMA.names),
+        "logs": list(LOGS_COLUMNS),
+        "metrics": list(METRICS_COLUMNS),
+        "spans": list(SPANS_COLUMNS),
+    }
+    for name, expected in expected_sql_cols.items():
+        sql = (obs_basin / f"telemetry_{name}.sql").read_text()
+        actual = re.findall(r"\bAS\s+([a-z_][a-z0-9_]*)\s*(?:,|\n)", sql)
+        assert actual == expected, f"telemetry_{name}.sql columns mismatch: {actual} != {expected}"
+    errors_sql = (obs_basin / "telemetry_errors.sql").read_text()
+    assert "CAST(NULLIF(json_get_str(value, 'http_status'), '') AS INT) AS http_status" in errors_sql
+
+    table_columns = {
+        **{name: {c.lower() for c in cols} for name, cols in expected_sql_cols.items()},
+        "metrics_daily": {c.lower() for c in summarise.DAILY_SCHEMA.names},
+        "metrics_days": {c.lower() for c in summarise.DAYS_SCHEMA.names},
+    }
+
+    # Negative self-tests ensure the static contract checker catches real drift.
+    for label, bad_sql in [
+        ("unknown column", "SELECT nonexistent_col FROM telemetry.errors;"),
+        ("unscoped trace_id", "SELECT span_id FROM telemetry.spans WHERE trace_id = 'abc';"),
+        ("unknown table", "SELECT x FROM telemetry.bogus;"),
+    ]:
+        try:
+            validate_queries_sql(bad_sql, table_columns)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(f"Expected validator to reject {label}")
+
+    queries_sql = (basin_dir / "queries.sql").read_text()
+    validate_queries_sql(queries_sql, table_columns)
+    print("PASS: SQL sink column contracts (19-column errors) and queries.sql (project, trace_id) scoping")
 
 
 # The rest is about metrics with a daily summary.
@@ -347,6 +590,7 @@ def test_five_years(world):
 
 
 if __name__ == "__main__":
+    verify_sql_schema_and_query_contracts()
     with TemporaryDirectory() as directory:
         verify(Path(directory))
     for name, test in list(globals().items()):

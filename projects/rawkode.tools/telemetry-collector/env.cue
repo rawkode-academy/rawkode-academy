@@ -25,11 +25,13 @@ let _deployInputs = [
 	"src/**",
 	"tsconfig.json",
 	"wrangler.jsonc",
-	schema.#ModuleFiles & {paths: list.Concat([deploys.#WorkspaceFiles, [
-		"packages/worker-telemetry/package.json",
-		"packages/worker-telemetry/src/**",
-		"packages/worker-telemetry/tsconfig.json",
-	]])},
+	schema.#ModuleFiles & {
+		paths: list.Concat([deploys.#WorkspaceFiles, [
+			"packages/worker-telemetry/package.json",
+			"packages/worker-telemetry/src/**",
+			"packages/worker-telemetry/tsconfig.json",
+		]])
+	},
 ]
 
 // Deployed by Tartan: the secrets come from Infisical, not 1Password. Each task
@@ -50,10 +52,10 @@ env: {
 
 ci: pipelines: {
 	default: {
-		providers: ["tartan"]
+		providers:   ["tartan"]
 		environment: "production"
 		when: {
-			branch: ["main"]
+			branch:        ["main"]
 			defaultBranch: true
 			manual:        true
 		}
@@ -71,11 +73,11 @@ ci: pipelines: {
 
 	// Daily summaries of the metrics in basin/listed.py, an hour before retention. Daily, plus manual.
 	summaries: {
-		providers: ["tartan"]
+		providers:   ["tartan"]
 		environment: "production"
 		when: {
 			scheduled: "23 2 * * *"
-			manual:   true
+			manual:    true
 		}
 		tasks: [_t.summaries]
 	}
@@ -83,11 +85,11 @@ ci: pipelines: {
 	// Deletes expired rows, as set by DAYS in basin/retention.py, and metrics that have a daily summary
 	// only once it has been checked. Daily, plus manual.
 	retention: {
-		providers: ["tartan"]
+		providers:   ["tartan"]
 		environment: "production"
 		when: {
 			scheduled: "23 3 * * *"
-			manual:   true
+			manual:    true
 		}
 		tasks: [_t.retention]
 	}
@@ -97,55 +99,77 @@ tasks: {
 	dev: schema.#Task & {
 		hermetic: false
 		command:  "bun"
-		args: ["x", "wrangler", "dev"]
+		args:     ["x", "wrangler", "dev"]
 	}
 
 	test: schema.#Task & {
 		hermetic: false
 		command:  "sh"
-		args: [_inWorkspace, "bun", "run", "test"]
+		args: [
+			_inWorkspace,
+			"sh",
+			"-eu",
+			"-c",
+			"(cd ../../../packages/worker-telemetry && bun run check && bun run test) && (cd ../../../tools/telemetry-collector-monitor && bun test monitor.test.ts) && bun run test",
+		]
 		// test/e2e.mjs sends its events through Star Catcher.
 		env: ALSO_INSTALL: "projects/rawkode.tools/star-catcher"
 		inputs: list.Concat([_deployInputs, [
 			"test/**",
-			schema.#ModuleFiles & {paths: [
-				"projects/rawkode.tools/star-catcher/package.json",
-				"projects/rawkode.tools/star-catcher/src/**",
-				"projects/rawkode.tools/star-catcher/tsconfig.json",
-			]},
+			schema.#ModuleFiles & {
+				paths: [
+					"projects/rawkode.tools/star-catcher/package.json",
+					"projects/rawkode.tools/star-catcher/src/**",
+					"projects/rawkode.tools/star-catcher/tsconfig.json",
+					"tools/telemetry-collector-monitor/monitor.ts",
+					"tools/telemetry-collector-monitor/monitor.test.ts",
+				]
+			},
 		]])
 	}
 
 	"retention-test": schema.#Task & {
 		hermetic: false
 		command:  "python3"
-		args: ["basin/test_retention.py"]
-		inputs: ["basin/**", "flake.nix", "flake.lock"]
+		args:     ["basin/test_retention.py"]
+		inputs: [
+			"basin/**",
+			"flake.nix",
+			"flake.lock",
+			schema.#ModuleFiles & {
+				paths: [
+					"projects/rawkode.tools/observability-collector/basin/telemetry_errors.sql",
+					"projects/rawkode.tools/observability-collector/basin/telemetry_logs.sql",
+					"projects/rawkode.tools/observability-collector/basin/telemetry_metrics.sql",
+					"projects/rawkode.tools/observability-collector/basin/telemetry_spans.sql",
+				]
+			},
+		]
 	}
 
 	"summaries-test": schema.#Task & {
 		hermetic: false
 		command:  "python3"
-		args: ["basin/test_summarise.py"]
-		inputs: ["basin/**", "flake.nix", "flake.lock"]
+		args:     ["basin/test_summarise.py"]
+		inputs:   ["basin/**", "flake.nix", "flake.lock"]
 	}
 
 	deploy: schema.#Task & {
-		hermetic: false
-		command:  "sh"
-		args: [_inWorkspace, "bun", "x", "wrangler", "deploy"]
+		hermetic:  false
+		command:   "sh"
+		args:      [_inWorkspace, "bun", "x", "wrangler", "deploy"]
 		dependsOn: [_t.test]
-		inputs: _deployInputs
+		inputs:    _deployInputs
 		env: CLOUDFLARE_API_TOKEN: deploys.#Worker.CLOUDFLARE_API_TOKEN
 	}
 
 	"deploy-dry-run": schema.#Task & {
 		hermetic: false
 		command:  "sh"
-		args: [_inWorkspace, "bun", "x", "wrangler", "deploy", "--dry-run", "--outdir", "/tmp/telemetry-collector-build"]
+		args:     [_inWorkspace, "bun", "x", "wrangler", "deploy", "--dry-run", "--outdir", "/tmp/telemetry-collector-build"]
 		// Both install the workspace, so not at the same time.
 		dependsOn: [_t.test]
-		inputs: _deployInputs
+		inputs:    _deployInputs
 	}
 
 	// Secrets for these tasks are scoped here, not to the environment, so
@@ -153,22 +177,22 @@ tasks: {
 	retention: schema.#Task & {
 		hermetic: false
 		command:  "python3"
-		args: ["basin/retention.py"]
-		inputs: ["basin/retention.py", "basin/summarise.py", "basin/listed.py"]
+		args:     ["basin/retention.py"]
+		inputs:   ["basin/retention.py", "basin/summarise.py", "basin/listed.py"]
 		env: BASIN_CATALOG_TOKEN: _catalogToken
 	}
 
 	summaries: schema.#Task & {
 		hermetic: false
 		command:  "python3"
-		args: ["basin/summarise.py"]
-		inputs: ["basin/summarise.py", "basin/listed.py"]
+		args:     ["basin/summarise.py"]
+		inputs:   ["basin/summarise.py", "basin/listed.py"]
 		env: BASIN_CATALOG_TOKEN: _catalogToken
 	}
 
 	typegen: schema.#Task & {
 		hermetic: false
 		command:  "bun"
-		args: ["x", "wrangler", "types", "--env-interface", "CloudflareBindings"]
+		args:     ["x", "wrangler", "types", "--env-interface", "CloudflareBindings"]
 	}
 }

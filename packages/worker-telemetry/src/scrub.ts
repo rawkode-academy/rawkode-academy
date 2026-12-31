@@ -36,6 +36,22 @@ export function scrubText(value: unknown, max = 1024): string {
 }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const debugIdUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-[0-9a-f]{1,8})?$/;
+const debugIdHex = /^[0-9a-f]{16,64}$/;
+
+// Validates and lowercases a Sentry/Breakpad debug_id. Rejects all-zero values,
+// whitespace, separators, and path traversal characters.
+export function normalizeDebugId(value: unknown): string | undefined {
+	if (typeof value !== "string" || value.length < 16 || value.length > 64) return undefined;
+	const lower = value.toLowerCase();
+	if (debugIdUuid.test(lower)) {
+		return /^0+$/.test(lower.slice(0, 36).replace(/-/g, "")) ? undefined : lower;
+	}
+	if (debugIdHex.test(lower)) {
+		return /^0+$/.test(lower) ? undefined : lower;
+	}
+	return undefined;
+}
 
 // A path with every segment that looks like an identifier replaced by :id,
 // and no host, query or fragment.

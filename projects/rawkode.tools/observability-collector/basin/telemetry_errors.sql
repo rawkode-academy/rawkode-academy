@@ -13,6 +13,9 @@ SELECT
 	json_get_str(value, 'exception_value') AS exception_value,
 	json_get_str(value, 'fingerprint') AS fingerprint,
 	json_get_str(value, 'trace_id') AS trace_id,
+	json_get_str(value, 'span_id') AS span_id,
+	json_get_str(value, 'service') AS service,
+	CAST(NULLIF(json_get_str(value, 'http_status'), '') AS INT) AS http_status,
 	json_get_str(value, 'method') AS method,
 	json_get_str(value, 'url_path') AS url_path,
 	json_get_str(value, 'frames') AS frames

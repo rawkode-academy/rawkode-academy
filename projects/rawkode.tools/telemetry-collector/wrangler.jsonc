@@ -70,8 +70,21 @@
 	],
 	"observability": {
 		"enabled": true,
-		"logs": { "enabled": true, "invocation_logs": false },
-		"traces": { "enabled": false }
+		"logs": {
+			"enabled": true,
+			"persist": true,
+			"invocation_logs": false,
+			"destinations": []
+		},
+		"traces": {
+			"enabled": true,
+			"persist": true,
+			"head_sampling_rate": 0.05,
+			"destinations": []
+		},
+		"issues": {
+			"enabled": true
+		}
 	},
 	"ratelimits": [
 		{

@@ -1,6 +1,6 @@
 import * as Sentry from "@sentry/cloudflare";
 import type { ErrorEvent, Log } from "@sentry/cloudflare";
-import { safeAttributes, scrubText, templatePath } from "./scrub";
+import { normalizeDebugId, safeAttributes, scrubText, templatePath } from "./scrub";
 
 // Needs a service binding named TELEMETRY to the collector, with the project
 // name in its props:
@@ -18,10 +18,24 @@ export interface TelemetryOptions {
 	consoleLevels?: Array<"log" | "info" | "warn" | "error" | "debug">;
 }
 
+const maxDebugImages = 512;
+
 // Drops everything an event carries except what the collector stores: the
 // exception, a path template, the method and the trace. The collector applies
 // the same rules again and rebuilds the row from an allowlist.
 export function scrubEvent(event: ErrorEvent): ErrorEvent {
+	const debugIdsByCodeFile = new Map<string, string>();
+	const rawImages = (event as ErrorEvent & { debug_meta?: { images?: unknown } }).debug_meta?.images;
+	if (Array.isArray(rawImages)) {
+		for (const rawImg of rawImages.slice(0, maxDebugImages)) {
+			if (!rawImg || typeof rawImg !== "object" || Array.isArray(rawImg)) continue;
+			const img = rawImg as { code_file?: unknown; debug_id?: unknown };
+			const debugId = normalizeDebugId(img.debug_id);
+			if (debugId && typeof img.code_file === "string" && img.code_file.length > 0) {
+				debugIdsByCodeFile.set(img.code_file, debugId);
+			}
+		}
+	}
 	const scrubbed: ErrorEvent = { ...event };
 	delete scrubbed.user;
 	delete scrubbed.server_name;
@@ -29,6 +43,7 @@ export function scrubEvent(event: ErrorEvent): ErrorEvent {
 	delete scrubbed.extra;
 	delete scrubbed.modules;
 	delete scrubbed.tags;
+	delete scrubbed.debug_meta;
 	scrubbed.contexts = event.contexts?.trace
 		? { trace: event.contexts.trace }
 		: undefined;
@@ -46,14 +61,46 @@ export function scrubEvent(event: ErrorEvent): ErrorEvent {
 				value: scrubText(entry.value),
 				stacktrace: entry.stacktrace && {
 					frames: entry.stacktrace.frames?.map((frame) => {
-						const { vars: _vars, pre_context: _pre, post_context: _post, context_line: _line, ...rest } = frame;
-						return { ...rest, filename: templatePath(frame.filename ?? frame.abs_path), abs_path: undefined };
+						const {
+							vars: _vars,
+							pre_context: _pre,
+							post_context: _post,
+							context_line: _line,
+							debug_id: rawDebugId,
+							...rest
+						} = frame as typeof frame & { debug_id?: unknown };
+						// Match debug_meta code_file before templating filename or clearing abs_path.
+						const debugId =
+							(typeof frame.abs_path === "string"
+								? debugIdsByCodeFile.get(frame.abs_path)
+								: undefined) ??
+							(typeof frame.filename === "string"
+								? debugIdsByCodeFile.get(frame.filename)
+								: undefined) ??
+							normalizeDebugId(rawDebugId);
+						return {
+							...rest,
+							filename: templatePath(frame.filename ?? frame.abs_path),
+							abs_path: undefined,
+							...(debugId ? { debug_id: debugId } : {}),
+						};
 					}),
 				},
 			})),
 		};
 	}
 	return scrubbed;
+}
+
+function safeLogMessage(value: unknown): string {
+	if (typeof value === "string") return value;
+	if (typeof value === "number" || typeof value === "boolean") return String(value);
+	if (value === null || value === undefined) return "";
+	try {
+		return JSON.stringify(value) ?? "";
+	} catch {
+		return "";
+	}
 }
 
 // Logs have no release or environment of their own, so they ride along as
@@ -64,7 +111,7 @@ export function scrubLog(
 ): Log {
 	return {
 		...log,
-		message: scrubText(typeof log.message === "string" ? log.message : String(log.message)),
+		message: scrubText(safeLogMessage(log.message)),
 		attributes: {
 			...safeAttributes(log.attributes),
 			...(origin.release && { release: origin.release }),

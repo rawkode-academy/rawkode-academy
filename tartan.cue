@@ -157,6 +157,7 @@ extensions: "environments.tartan.rawkode.academy": {
 			"rawkode-academy-youtube-analytics.rawkodeacademy.workers.dev",
 			"rawkode-academy-youtube-sync.rawkodeacademy.workers.dev",
 			"platform-video-updates.rawkodeacademy.workers.dev",
+			"telemetry.rawkode.tools",
 			// The website's daily deploy monitor reads the public run list of its workflow.
 			"api.github.com",
 		]

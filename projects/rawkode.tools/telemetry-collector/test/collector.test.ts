@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
-import { ingest, type Env } from "../src/collector";
+import { expect, spyOn, test } from "bun:test";
+import { ingest, ingestOtlp, type DiagnosticLog, type Env } from "../src/collector";
+import { errorRow, logRow } from "../src/rows";
 
 const event_id = "b".repeat(32);
 const trace_id = "c".repeat(32);
@@ -99,9 +100,13 @@ test("stores one error row from an allowlist and nothing else", async () => {
 		[
 			"event_id", "project", "environment", "release", "platform", "level", "handled",
 			"occurred_at", "received_at", "exception_type", "exception_value", "fingerprint",
-			"trace_id", "method", "url_path", "frames",
+			"trace_id", "span_id", "service", "http_status", "method", "url_path", "frames",
 		].sort(),
 	);
+	expect(row.span_id).toBe("d".repeat(16));
+	expect(row.service).toBe("");
+	expect(row.http_status).toBe("");
+	expect(row.platform).toBe("javascript");
 });
 
 test("a forged envelope cannot smuggle fields, types or odd labels", async () => {
@@ -224,4 +229,541 @@ test("same error groups together, different message does not", async () => {
 	const [a, b, c] = rows.errors.map((r) => r.value.fingerprint);
 	expect(a).toBe(b);
 	expect(a).not.toBe(c);
+});
+
+test("normalizes 19-column fields, UUIDs, platform, service, http_status, and release", async () => {
+	const received = Date.now();
+	const row = await errorRow(
+		{
+			event_id: "0F9E8D7C-1111-4222-8333-444455556666",
+			platform: "rust",
+			release: "cuenv@0.94.0+deadbeef",
+			environment: "staging",
+			contexts: {
+				trace: {
+					trace_id: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+					span_id: "0123456789ABCDEF",
+				},
+				service: { name: "tartan-gateway" },
+				response: { status_code: 502 },
+			},
+			exception: { values: [{ type: "BadGateway", value: "upstream 502" }] },
+		},
+		"tartan",
+		received,
+	);
+	expect(row).not.toBeNull();
+	expect(row).toMatchObject({
+		event_id: "0f9e8d7c111142228333444455556666",
+		trace_id: "aaaaaaaabbbbccccddddeeeeeeeeeeee",
+		span_id: "0123456789abcdef",
+		platform: "rust",
+		release: "cuenv@0.94.0+deadbeef",
+		environment: "staging",
+		service: "tartan-gateway",
+		http_status: "502",
+	});
+
+	// All-zero event_id rejected; all-zero trace_id/span_id normalized to "".
+	expect(
+		await errorRow(
+			{ event_id: "00000000-0000-0000-0000-000000000000", message: "zero" },
+			"tartan",
+			received,
+		),
+	).toBeNull();
+	const zeroes = await errorRow(
+		{
+			event_id: "1".repeat(32),
+			platform: "unknown-lang",
+			release: "1.0..2",
+			contexts: {
+				trace: { trace_id: "0".repeat(32), span_id: "0".repeat(16) },
+				service: { name: "BAD SERVICE" },
+				response: { status_code: 99 },
+			},
+			message: "check",
+		},
+		"tartan",
+		received,
+	);
+	expect(zeroes).toMatchObject({
+		trace_id: "",
+		span_id: "",
+		platform: "other",
+		release: "unknown",
+		service: "",
+		http_status: "",
+	});
+
+	for (const badStatus of [99, 600, 502.5, "502", null, undefined]) {
+		const res = await errorRow(
+			{ event_id: "1".repeat(32), contexts: { response: { status_code: badStatus } }, message: "x" },
+			"tartan",
+			received,
+		);
+		expect(res?.http_status).toBe("");
+	}
+	for (const okStatus of [100, 502, 599]) {
+		const res = await errorRow(
+			{ event_id: "1".repeat(32), contexts: { response: { status_code: okStatus } }, message: "x" },
+			"tartan",
+			received,
+		);
+		expect(res?.http_status).toBe(String(okStatus));
+	}
+	for (const badRelease of ["..", "../etc", "a..b", "a/b", ".hidden", "a".repeat(65)]) {
+		const res = await errorRow(
+			{ event_id: "1".repeat(32), release: badRelease, message: "x" },
+			"tartan",
+			received,
+		);
+		expect(res?.release).toBe("unknown");
+	}
+});
+
+test("preserves Rust/JS frame names and applies deterministic scrubText rules", async () => {
+	const longIdent = "a_very_long_snake_case_rust_function_identifier_1234";
+	const row = await errorRow(
+		{
+			event_id: "1".repeat(32),
+			platform: "rust",
+			exception: {
+				values: [
+					{
+						type: "Panic",
+						value: "boom",
+						stacktrace: {
+							frames: [
+								{ function: "<tartan::Layer as tower::Service<Req>>::call" },
+								{ function: "render::{{closure}}" },
+								{ function: "async fetch" },
+								{ function: "Object.<anonymous>" },
+								{ function: "[native code]" },
+								{ function: longIdent },
+								{ function: "dead::beef" },
+								{ function: "call jane.doe@example.com" },
+								{ function: "bad\nline" },
+								{ function: "bad\x00nul" },
+								{ function: "x".repeat(257) },
+							],
+						},
+					},
+				],
+			},
+		},
+		"tartan",
+		Date.now(),
+	);
+	const fns = JSON.parse(row!.frames).map((f: { fn: string }) => f.fn);
+	expect(fns).toEqual([
+		"<tartan::Layer as tower::Service<Req>>::call",
+		"render::{{closure}}",
+		"async fetch",
+		"Object.<anonymous>",
+		"[native code]",
+		"[token]",
+		"[ip]",
+		"call [email]",
+		"",
+		"",
+		"",
+	]);
+});
+
+test("normalizes native ASLR rel_addr with BigInt and resolves JS debug_meta before templating", async () => {
+	const rawJsPath = "/app/build/99999/worker.js";
+	const row = await errorRow(
+		{
+			event_id: "2".repeat(32),
+			platform: "rust",
+			debug_meta: {
+				images: [
+					{
+						debug_id: "ABCDEF01-2345-6789-ABCD-EF0123456789-1A",
+						image_addr: "0x55a000",
+						image_size: 1048576,
+					},
+					{
+						debug_id: "0123456789ABCDEF",
+						image_addr: "0x7fff000000000000",
+						image_size: "0x100000",
+					},
+					{
+						debug_id: "11111111-2222-3333-4444-555555555555",
+						code_file: rawJsPath,
+					},
+				],
+			},
+			exception: {
+				values: [
+					{
+						type: "Error",
+						value: "boom",
+						stacktrace: {
+							frames: [
+								{
+									instruction_addr: "0x55c420",
+									function: "main",
+									vars: { secret: "SECRET" },
+								},
+								{
+									instruction_addr: "0x7fff000000001234",
+									function: "high_addr",
+								},
+								{
+									instruction_addr: "0x999999",
+									rel_addr: "0xdead",
+									function: "out_of_range",
+								},
+								{
+									abs_path: rawJsPath,
+									filename: "worker.js",
+								},
+								{
+									filename: "pre.js",
+									debug_id: "DEADBEEFDEADBEEF",
+								},
+								{
+									filename: "bad.js",
+									debug_id: "../etc/passwd",
+								},
+							],
+						},
+					},
+				],
+			},
+		},
+		"tartan",
+		Date.now(),
+	);
+	const serialized = JSON.stringify(row);
+	expect(serialized).not.toContain("0x55c420");
+	expect(serialized).not.toContain("0xdead");
+	expect(serialized).not.toContain("SECRET");
+	expect(serialized).not.toContain(rawJsPath);
+	expect(serialized).not.toContain("etc/passwd");
+
+	const frames = JSON.parse(row!.frames) as Array<Record<string, unknown>>;
+	expect(frames[0]).toMatchObject({
+		debug_id: "abcdef01-2345-6789-abcd-ef0123456789-1a",
+		rel_addr: "0x2420",
+	});
+	expect(frames[1]).toMatchObject({
+		debug_id: "0123456789abcdef",
+		rel_addr: "0x1234",
+	});
+	expect(frames[2]?.rel_addr).toBeUndefined();
+	expect(frames[2]?.debug_id).toBeUndefined();
+	expect(frames[3]?.debug_id).toBe("11111111-2222-3333-4444-555555555555");
+	expect(frames[4]?.debug_id).toBe("deadbeefdeadbeef");
+	expect(frames[5]?.debug_id).toBeUndefined();
+});
+
+function fullEnv(overrides: Partial<Env> = {}): Env {
+	return {
+		ERRORS: { send: async () => {} },
+		LOGS: { send: async () => {} },
+		METRICS: { send: async () => {} },
+		SPANS: { send: async () => {} },
+		QUOTA: { limit: async () => ({ success: true }) },
+		...overrides,
+	};
+}
+
+test("GET /status validates core and conditional bindings/secrets with no-store", async () => {
+	const getStatus = (env: Env, method = "GET") =>
+		ingestOtlp(new Request("https://telemetry.rawkode.tools/status", { method }), env);
+
+	const ok = await getStatus(fullEnv());
+	expect(ok.status).toBe(200);
+	expect(ok.headers.get("content-type")).toBe("application/json");
+	expect(ok.headers.get("cache-control")).toBe("no-store");
+	expect(await ok.json()).toEqual({ status: "ok" });
+
+	// Empty PUBLIC_PROJECTS and CF_WORKER_PROJECTS do not require extra bindings/secrets.
+	expect((await getStatus(fullEnv({ PUBLIC_PROJECTS: [], CF_WORKER_PROJECTS: {} }))).status).toBe(200);
+
+	// Missing any core binding yields degraded 503 with no binding names leaked.
+	for (const key of ["ERRORS", "LOGS", "METRICS", "SPANS", "QUOTA"] as const) {
+		const res = await getStatus(fullEnv({ [key]: undefined }));
+		expect(res.status).toBe(503);
+		expect(res.headers.get("cache-control")).toBe("no-store");
+		const text = await res.text();
+		expect(text).toBe('{"status":"degraded"}');
+		expect(text).not.toContain(key);
+	}
+
+	// Non-empty PUBLIC_PROJECTS gates public quotas and IP_HASH_SALT.
+	const pubEnv = {
+		PUBLIC_PROJECTS: [{ project: "cuenv-cli" }],
+		PUBLIC_IP_QUOTA: { limit: async () => ({ success: true }) },
+		PUBLIC_IP_GLOBAL_QUOTA: { limit: async () => ({ success: true }) },
+		PUBLIC_PROJECT_QUOTA: { limit: async () => ({ success: true }) },
+		IP_HASH_SALT: "salt-value",
+	};
+	expect((await getStatus(fullEnv(pubEnv))).status).toBe(200);
+	for (const missing of [
+		{ PUBLIC_IP_QUOTA: undefined },
+		{ PUBLIC_IP_GLOBAL_QUOTA: undefined },
+		{ PUBLIC_PROJECT_QUOTA: undefined },
+		{ IP_HASH_SALT: undefined },
+		{ IP_HASH_SALT: "   " },
+	]) {
+		const res = await getStatus(fullEnv({ ...pubEnv, ...missing }));
+		expect(res.status).toBe(503);
+		expect(await res.json()).toEqual({ status: "degraded" });
+	}
+
+	// Non-empty CF_WORKER_PROJECTS gates valid CF_OTLP_TOKENS JSON array.
+	expect(
+		(await getStatus(fullEnv({ CF_WORKER_PROJECTS: { "star-catcher": "star-catcher" }, CF_OTLP_TOKENS: '["tok1","tok2"]' }))).status,
+	).toBe(200);
+	for (const badTokens of [undefined, "not-json", "{}", "[]", '[""]', "[123]"]) {
+		const res = await getStatus(
+			fullEnv({ CF_WORKER_PROJECTS: { "star-catcher": "star-catcher" }, CF_OTLP_TOKENS: badTokens }),
+		);
+		expect(res.status).toBe(503);
+		expect(await res.json()).toEqual({ status: "degraded" });
+	}
+
+	// Non-GET methods return 405.
+	for (const method of ["POST", "PUT", "DELETE"]) {
+		expect((await getStatus(fullEnv(), method)).status).toBe(405);
+	}
+});
+
+test("diagnostic logs are structured JSON, zero-PII, and force project unknown on 401/403", async () => {
+	const infoLines: string[] = [];
+	const errorLines: string[] = [];
+	const infoSpy = spyOn(console, "info").mockImplementation((msg) => {
+		infoLines.push(String(msg));
+	});
+	const errorSpy = spyOn(console, "error").mockImplementation((msg) => {
+		errorLines.push(String(msg));
+	});
+	try {
+		await ingest(
+			new Request("https://telemetry.invalid/api/1/envelope/", {
+				method: "POST",
+				headers: { cookie: "sid=SUPERSECRETCOOKIE" },
+				body: "jane.doe@example.com 203.0.113.77",
+			}),
+			fullEnv(),
+			"Untrusted Caller!",
+		);
+		await ingestOtlp(
+			new Request("https://telemetry.rawkode.tools/v1/traces", {
+				method: "POST",
+				headers: {
+					authorization: "Bearer SUPERSECRETTOKEN",
+					cookie: "sid=SUPERSECRETCOOKIE",
+					"content-type": "application/json",
+				},
+				body: JSON.stringify({ resourceSpans: [{ resource: { attributes: [{ key: "service.name", value: { stringValue: "evil-service" } }] } }] }),
+			}),
+			fullEnv(),
+		);
+		await ingestOtlp(new Request("https://telemetry.rawkode.tools/status"), fullEnv({ ERRORS: undefined }));
+	} finally {
+		infoSpy.mockRestore();
+		errorSpy.mockRestore();
+	}
+
+	const parsedInfo = infoLines.map((line) => JSON.parse(line) as DiagnosticLog);
+	const parsedError = errorLines.map((line) => JSON.parse(line) as DiagnosticLog);
+	expect(parsedInfo).toHaveLength(2);
+	expect(parsedError).toHaveLength(1);
+
+	for (const entry of [...parsedInfo, ...parsedError]) {
+		expect(Object.keys(entry).sort()).toEqual([
+			"dropped", "duration_ms", "project", "reason", "rows", "signal", "status", "surface",
+		]);
+	}
+	expect(parsedInfo[0]).toMatchObject({ surface: "binding", signal: "envelope", project: "unknown", status: 403 });
+	expect(parsedInfo[1]).toMatchObject({ surface: "public", signal: "traces", project: "unknown", status: 401 });
+	expect(parsedError[0]).toMatchObject({ surface: "public", signal: "status", project: "unknown", status: 503, reason: "degraded" });
+
+	const allLogs = [...infoLines, ...errorLines].join("\n");
+	for (const forbidden of [
+		"SUPERSECRETTOKEN",
+		"SUPERSECRETCOOKIE",
+		"jane.doe@example.com",
+		"203.0.113.77",
+		"Untrusted Caller!",
+		"evil-service",
+		"ERRORS",
+	]) {
+		expect(allLogs).not.toContain(forbidden);
+	}
+});
+
+test("hostile non-primitive request.method does not throw or trigger 503", async () => {
+	const hostileNull = Object.create(null) as Record<string, unknown>;
+	hostileNull.a = 1;
+	for (const badMethod of [{ toString: 1, valueOf: 2 }, hostileNull, 123, ["GET"]]) {
+		const row = await errorRow(
+			{
+				event_id: "1".repeat(32),
+				message: "hi",
+				request: { method: badMethod, url: "https://example.com/a/123" },
+			},
+			"tartan",
+			Date.now(),
+		);
+		expect(row).not.toBeNull();
+		expect(row?.method).toBe("");
+
+		const { rows, post } = setup();
+		const res = await post(
+			envelope([
+				[
+					{ type: "event" },
+					{
+						event_id: "1".repeat(32),
+						message: "hi",
+						request: { method: badMethod },
+					},
+				],
+			]),
+		);
+		expect(res.status).toBe(202);
+		expect(rows.errors[0]?.value.method).toBe("");
+	}
+});
+
+test("logRow preserves @ and 40-hex releases from raw attributes before scrubbing", async () => {
+	const sha40 = "0123456789abcdef0123456789abcdef01234567";
+	const atRelease = await logRow(
+		{
+			body: "hello",
+			attributes: {
+				release: { value: "cuenv@0.94.0+deadbeef", type: "string" },
+				environment: { value: "staging", type: "string" },
+				repository: { value: "cuenv/cuenv", type: "string" },
+			},
+		},
+		"cuenv-cli",
+		Date.now(),
+	);
+	expect(atRelease).toMatchObject({
+		release: "cuenv@0.94.0+deadbeef",
+		environment: "staging",
+		attributes: json({ repository: "cuenv/cuenv" }),
+	});
+	const shaRelease = await logRow(
+		{
+			body: "hello",
+			attributes: {
+				release: sha40,
+				environment: "production",
+			},
+		},
+		"tartan",
+		Date.now(),
+	);
+	expect(shaRelease).toMatchObject({
+		release: sha40,
+		environment: "production",
+		attributes: "{}",
+	});
+});
+
+test("GET /status rejects malformed env shapes, >2 CF tokens, and HEAD", async () => {
+	const getStatus = (env: Env, method = "GET") =>
+		ingestOtlp(new Request("https://telemetry.rawkode.tools/status", { method }), env);
+
+	for (const badPublic of ["[]", null, {}]) {
+		const res = await getStatus(fullEnv({ PUBLIC_PROJECTS: badPublic as unknown as readonly unknown[] }));
+		expect(res.status).toBe(503);
+		expect(res.headers.get("cache-control")).toBe("no-store");
+		expect(await res.json()).toEqual({ status: "degraded" });
+	}
+	for (const badCf of ["{}", null, []]) {
+		const res = await getStatus(fullEnv({ CF_WORKER_PROJECTS: badCf as unknown as Readonly<Record<string, string>> }));
+		expect(res.status).toBe(503);
+		expect(res.headers.get("cache-control")).toBe("no-store");
+		expect(await res.json()).toEqual({ status: "degraded" });
+	}
+	const tooManyTokens = await getStatus(
+		fullEnv({
+			CF_WORKER_PROJECTS: { "star-catcher": "star-catcher" },
+			CF_OTLP_TOKENS: '["tok1","tok2","tok3"]',
+		}),
+	);
+	expect(tooManyTokens.status).toBe(503);
+	expect(await tooManyTokens.json()).toEqual({ status: "degraded" });
+
+	const headRes = await getStatus(fullEnv(), "HEAD");
+	expect(headRes.status).toBe(405);
+	expect(headRes.headers.get("cache-control")).toBe("no-store");
+});
+
+test("native ASLR rel_addr enforces half-open intervals, valid sizes/addrs, and 64-bit max", async () => {
+	const row = await errorRow(
+		{
+			event_id: "3".repeat(32),
+			platform: "rust",
+			debug_meta: {
+				images: [
+					{ debug_id: "ABCDEF01-2345-6789-ABCD-EF0123456789", image_addr: "0x55a000", image_size: 16 },
+					{ debug_id: "1111111111111111", image_addr: "0x700000", image_size: 0 },
+					{ debug_id: "2222222222222222", image_addr: "0x700000", image_size: -16 },
+					{ debug_id: "3333333333333333", image_addr: "0x700000", image_size: "0x0" },
+					{ debug_id: "4444444444444444", image_addr: "0x700000", image_size: 16.5 },
+					{ debug_id: "5555555555555555", image_addr: "0x700000", image_size: Number.NaN },
+					{ debug_id: "6666666666666666", image_addr: "0x700000", image_size: "123" },
+					{ debug_id: "7777777777777777", image_addr: "0x700000", image_size: "0xgg" },
+					{ debug_id: "8888888888888888", image_addr: "55a000", image_size: 16 },
+					{ debug_id: "9999999999999999", image_addr: "0x", image_size: 16 },
+					{ debug_id: "aaaaaaaaaaaaaaaa", image_addr: `0x${"f".repeat(17)}`, image_size: 16 },
+					{ debug_id: "bbbbbbbbbbbbbbbb", image_addr: 123, image_size: 16 },
+					{ debug_id: "cccccccccccccccc", image_addr: "0xfffffffffffffff0", image_size: 16 },
+				],
+			},
+			exception: {
+				values: [
+					{
+						type: "Panic",
+						value: "boom",
+						stacktrace: {
+							frames: [
+								{ instruction_addr: "0x55a000" },
+								{ instruction_addr: "0x55a00f" },
+								{ instruction_addr: "0x55a010" },
+								{ instruction_addr: "0x700004" },
+								{ instruction_addr: "0xffffffffffffffff" },
+							],
+						},
+					},
+				],
+			},
+		},
+		"tartan",
+		Date.now(),
+	);
+	const frames = JSON.parse(row!.frames) as Array<Record<string, unknown>>;
+	expect(frames[0]).toMatchObject({ rel_addr: "0x0", debug_id: "abcdef01-2345-6789-abcd-ef0123456789" });
+	expect(frames[1]).toMatchObject({ rel_addr: "0xf", debug_id: "abcdef01-2345-6789-abcd-ef0123456789" });
+	expect(frames[2]?.rel_addr).toBeUndefined();
+	expect(frames[2]?.debug_id).toBeUndefined();
+	expect(frames[3]?.rel_addr).toBeUndefined();
+	expect(frames[3]?.debug_id).toBeUndefined();
+	expect(frames[4]).toMatchObject({ rel_addr: "0xf", debug_id: "cccccccccccccccc" });
+
+	const exactMax = await errorRow(
+		{
+			event_id: "4".repeat(32),
+			platform: "rust",
+			debug_meta: {
+				images: [{ debug_id: "dddddddddddddddd", image_addr: "0xffffffffffffffff", image_size: 1 }],
+			},
+			exception: {
+				values: [{ type: "Panic", value: "max", stacktrace: { frames: [{ instruction_addr: "0xffffffffffffffff" }] } }],
+			},
+		},
+		"tartan",
+		Date.now(),
+	);
+	expect(JSON.parse(exactMax!.frames)[0]).toMatchObject({ rel_addr: "0x0", debug_id: "dddddddddddddddd" });
 });

@@ -1,14 +1,28 @@
-import { safeAttributes, scrubText, templatePath } from "@rawkodeacademy/worker-telemetry/scrub";
+import {
+	normalizeDebugId,
+	safeAttributes,
+	scrubText,
+	templatePath,
+} from "@rawkodeacademy/worker-telemetry/scrub";
 
 // Rows are rebuilt field by field from an allowlist. Nothing from the envelope
 // is copied through, so a field the SDK or a Worker adds is never stored.
 
 const day = 86_400_000;
 const hex32 = /^[0-9a-f]{32}$/;
+const hex16 = /^[0-9a-f]{16}$/i;
+const dashedUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const hexAddr = /^0x[0-9a-f]{1,16}$/i;
+const envPattern = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const releasePattern = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}$/;
+const servicePattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const printableAscii256 = /^[\x20-\x7e]{1,256}$/;
 const levels = ["debug", "info", "warning", "error", "fatal"] as const;
+const platforms = ["javascript", "rust", "native", "node", "python", "go", "other"] as const;
 const logLevels = ["trace", "debug", "info", "warn", "error", "fatal"] as const;
 const methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 const maxFrames = 50;
+const maxDebugImages = 512;
 
 export interface ErrorRow {
 	event_id: string;
@@ -24,6 +38,9 @@ export interface ErrorRow {
 	exception_value: string;
 	fingerprint: string;
 	trace_id: string;
+	span_id: string;
+	service: string;
+	http_status: string;
 	method: string;
 	url_path: string;
 	frames: string;
@@ -52,6 +69,85 @@ const name = (value: unknown, fallback: string, max = 64) =>
 		? value
 		: fallback;
 
+function normalizeEventId(value: unknown): string | null {
+	if (typeof value !== "string") return null;
+	let lower: string;
+	if (dashedUuid.test(value)) lower = value.toLowerCase().replace(/-/g, "");
+	else if (/^[0-9a-f]{32}$/i.test(value)) lower = value.toLowerCase();
+	else return null;
+	return /^0+$/.test(lower) ? null : lower;
+}
+
+function normalizeTraceId(value: unknown): string {
+	return normalizeEventId(value) ?? "";
+}
+
+function normalizeSpanId(value: unknown): string {
+	if (typeof value !== "string" || !hex16.test(value)) return "";
+	const lower = value.toLowerCase();
+	return /^0+$/.test(lower) ? "" : lower;
+}
+
+export function normalizeRelease(value: unknown, fallback = "unknown"): string {
+	if (typeof value !== "string") return fallback;
+	return releasePattern.test(value) && !value.includes("..") ? value : fallback;
+}
+
+function normalizeEnvironment(value: unknown, fallback = "unknown"): string {
+	return typeof value === "string" && envPattern.test(value) ? value : fallback;
+}
+
+function normalizeService(value: unknown): string {
+	return typeof value === "string" && servicePattern.test(value) ? value : "";
+}
+
+function normalizeHttpStatus(value: unknown): string {
+	return typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599
+		? String(value)
+		: "";
+}
+
+function frameFn(value: unknown): string {
+	return typeof value === "string" && printableAscii256.test(value) ? scrubText(value, 256) : "";
+}
+
+interface NativeImage {
+	start: bigint;
+	end: bigint;
+	debug_id: string;
+}
+
+function parseDebugImages(event: Obj): {
+	nativeImages: NativeImage[];
+	jsImages: Map<string, string>;
+} {
+	const nativeImages: NativeImage[] = [];
+	const jsImages = new Map<string, string>();
+	const rawImages = obj(event.debug_meta).images;
+	if (!Array.isArray(rawImages)) return { nativeImages, jsImages };
+	for (const rawImg of rawImages.slice(0, maxDebugImages)) {
+		const img = obj(rawImg);
+		const debug_id = normalizeDebugId(img.debug_id);
+		if (!debug_id) continue;
+		if (typeof img.image_addr === "string" && hexAddr.test(img.image_addr)) {
+			let size: bigint | null = null;
+			if (typeof img.image_size === "number" && Number.isSafeInteger(img.image_size) && img.image_size > 0) {
+				size = BigInt(img.image_size);
+			} else if (typeof img.image_size === "string" && hexAddr.test(img.image_size)) {
+				const parsed = BigInt(img.image_size);
+				if (parsed > 0n) size = parsed;
+			}
+			if (size !== null) {
+				const start = BigInt(img.image_addr);
+				nativeImages.push({ start, end: start + size, debug_id });
+			}
+		} else if (typeof img.code_file === "string" && img.code_file.length > 0) {
+			jsImages.set(img.code_file, debug_id);
+		}
+	}
+	return { nativeImages, jsImages };
+}
+
 export async function digest(text: string) {
 	const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
 	return [...new Uint8Array(hash)]
@@ -72,21 +168,40 @@ export async function errorRow(
 	project: string,
 	received: number,
 ): Promise<ErrorRow | null> {
-	const event_id = event.event_id;
-	if (typeof event_id !== "string" || !hex32.test(event_id)) return null;
+	const event_id = normalizeEventId(event.event_id);
+	if (!event_id || !hex32.test(event_id)) return null;
 	const values = obj(event.exception).values;
 	const entry = Array.isArray(values) ? obj(values[values.length - 1]) : {};
 	const message = typeof event.message === "string" ? event.message : obj(event.logentry).formatted;
 	if (!Object.keys(entry).length && typeof message !== "string") return null;
+	const { nativeImages, jsImages } = parseDebugImages(event);
 	const rawFrames = obj(entry.stacktrace).frames;
 	const frames = (Array.isArray(rawFrames) ? rawFrames : []).slice(-maxFrames).map((raw) => {
 		const frame = obj(raw);
+		let debug_id: string | undefined;
+		let rel_addr: string | undefined;
+		if (typeof frame.instruction_addr === "string" && hexAddr.test(frame.instruction_addr)) {
+			const instr = BigInt(frame.instruction_addr);
+			const matched = nativeImages.find((img) => instr >= img.start && instr < img.end);
+			if (matched) {
+				debug_id = matched.debug_id;
+				rel_addr = `0x${(instr - matched.start).toString(16)}`;
+			}
+		}
+		if (!debug_id) {
+			debug_id =
+				(typeof frame.abs_path === "string" ? jsImages.get(frame.abs_path) : undefined) ??
+				(typeof frame.filename === "string" ? jsImages.get(frame.filename) : undefined) ??
+				normalizeDebugId(frame.debug_id);
+		}
 		return {
 			file: templatePath(frame.filename ?? frame.abs_path, 200),
-			fn: name(frame.function, "", 128),
+			fn: frameFn(frame.function),
 			line: Number.isSafeInteger(frame.lineno) ? frame.lineno : null,
 			col: Number.isSafeInteger(frame.colno) ? frame.colno : null,
 			in_app: frame.in_app === true,
+			...(debug_id ? { debug_id } : {}),
+			...(rel_addr ? { rel_addr } : {}),
 		};
 	});
 	const exception_type = entry.type === undefined ? "Message" : name(entry.type, "Error");
@@ -98,14 +213,15 @@ export async function errorRow(
 	const top = frames.filter((f) => f.in_app).slice(-3);
 	const key = (top.length ? top : frames.slice(-3)).map((f) => f.fn).join("|");
 	const request = obj(event.request);
-	const method = String(request.method ?? "").toUpperCase();
-	const trace = obj(obj(event.contexts).trace).trace_id;
+	const method = typeof request.method === "string" ? request.method.toUpperCase() : "";
+	const contexts = obj(event.contexts);
+	const trace = obj(contexts.trace);
 	return {
 		event_id,
 		project,
-		environment: name(event.environment, "unknown", 32),
-		release: name(event.release, "unknown"),
-		platform: "javascript",
+		environment: normalizeEnvironment(event.environment),
+		release: normalizeRelease(event.release),
+		platform: pick(event.platform, platforms, "other"),
 		level: pick(event.level, levels, "error"),
 		handled: obj(entry.mechanism).handled === true,
 		occurred_at: instant(event.timestamp, received).toISOString(),
@@ -115,7 +231,10 @@ export async function errorRow(
 		fingerprint: await digest(
 			`${project}|${exception_type}|${exception_value.replace(/[0-9a-f]*\d[0-9a-f]*/gi, "#")}|${key}`,
 		),
-		trace_id: typeof trace === "string" && hex32.test(trace) ? trace : "",
+		trace_id: normalizeTraceId(trace.trace_id),
+		span_id: normalizeSpanId(trace.span_id),
+		service: normalizeService(obj(contexts.service).name),
+		http_status: normalizeHttpStatus(obj(contexts.response).status_code),
 		method: methods.includes(method) ? method : "",
 		url_path: templatePath(request.url),
 		frames: JSON.stringify(frames),
@@ -129,15 +248,21 @@ export async function logRow(
 	fallback?: { release: string; environment: string },
 ): Promise<LogRow | null> {
 	if (typeof raw.body !== "string") return null;
-	const attributes = safeAttributes(raw.attributes);
-	const release = name(attributes.release, fallback?.release ?? "unknown");
-	const environment = name(attributes.environment, fallback?.environment ?? "unknown", 32);
-	delete attributes.release;
-	delete attributes.environment;
+	const rawAttributes = obj(raw.attributes);
+	const unwrap = (entry: unknown) =>
+		entry && typeof entry === "object" && !Array.isArray(entry) && "value" in entry
+			? (entry as { value: unknown }).value
+			: entry;
+	const { release: rawRelease, environment: rawEnvironment, ...restAttributes } = rawAttributes;
+	const attributes = safeAttributes(restAttributes);
+	const release = normalizeRelease(unwrap(rawRelease), fallback?.release ?? "unknown");
+	const environment = normalizeEnvironment(
+		unwrap(rawEnvironment),
+		fallback?.environment ?? "unknown",
+	);
 	const at = instant(raw.timestamp, received);
 	const level = pick(raw.level, logLevels, "info");
 	const message = scrubText(raw.body, 2048);
-	const trace = raw.trace_id;
 	return {
 		log_id: await digest(`${project}|${release}|${at.getTime()}|${level}|${raw.body}`),
 		project,
@@ -147,7 +272,7 @@ export async function logRow(
 		logged_at: at.toISOString(),
 		received_at: new Date(received).toISOString(),
 		message,
-		trace_id: typeof trace === "string" && hex32.test(trace) ? trace : "",
+		trace_id: normalizeTraceId(raw.trace_id),
 		attributes: JSON.stringify(attributes),
 	};
 }

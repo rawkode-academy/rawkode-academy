@@ -79,7 +79,7 @@ ORDER BY engine_s DESC LIMIT 20;
 -- One slow request, span by span (take a trace_id from telemetry.spans)
 SELECT started_at, duration_ms, name, status, span_id, parent_span_id, attributes
 FROM telemetry.spans
-WHERE trace_id = '00000000000000000000000000000000'
+WHERE project = 'tartan' AND trace_id = '00000000000000000000000000000000'
 ORDER BY started_at LIMIT 500;
 
 -- Rows a day in each OpenTelemetry table, to keep an eye on the volume
