@@ -8,10 +8,25 @@ import { build } from "esbuild";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { Miniflare } from "miniflare";
 
+import { buildCloudflareOtlpFixture, buildCuenvTraceFixture } from "./otlp-proto-encoder.ts";
+
 const config = JSON.parse(readFileSync("wrangler.jsonc", "utf8").replace(/^\s*\/\/.*$/gm, ""));
 assert.equal(config.workers_dev, false);
 assert.equal(config.preview_urls, false);
 assert.deepEqual(config.routes, [{ pattern: "telemetry.rawkode.tools", custom_domain: true }]);
+
+// Phase 3/4 config invariants: 4 unique ratelimit namespace IDs and dedicated tartan-errors issuer.
+const rateLimitIds = (config.ratelimits ?? []).map((r) => r.namespace_id);
+assert.equal(rateLimitIds.length, 4, "expected 4 ratelimit bindings");
+assert.equal(new Set(rateLimitIds).size, 4, "ratelimit namespace_ids must be unique");
+assert.deepEqual(
+	config.ratelimits.map((r) => r.name),
+	["QUOTA", "PUBLIC_IP_QUOTA", "PUBLIC_PROJECT_QUOTA", "PUBLIC_IP_GLOBAL_QUOTA"],
+);
+const tartanTelemetryIssuer = config.vars.OTLP_ISSUERS.find((i) => i.subjects.includes("tartan-telemetry"));
+const tartanErrorsIssuer = config.vars.OTLP_ISSUERS.find((i) => i.subjects.includes("tartan-errors"));
+assert(tartanTelemetryIssuer && !tartanTelemetryIssuer.signals?.includes("errors"));
+assert(tartanErrorsIssuer && tartanErrorsIssuer.signals?.includes("errors"));
 
 // Task 2.1: anti-recursion and bounded self-observability checks.
 const serviceBindings = config.services ?? [];
@@ -125,6 +140,34 @@ const collectorScript = await bundle(
 const signing = await generateKeyPair("ES256");
 const [issuer] = config.vars.OTLP_ISSUERS;
 const jwks = { keys: [{ ...(await exportJWK(signing.publicKey)), kid: "k", alg: "ES256" }] };
+const cuenvKey = "a".repeat(32);
+const browserKey = "b".repeat(32);
+const browserOrigin = "https://app.rawkode.academy";
+const cfToken = "cf-e2e-test-token-value";
+const collectorBindings = {
+	...config.vars,
+	PUBLIC_PROJECTS: [
+		{
+			project: "cuenv-cli",
+			sentry_project_id: "2",
+			keys: [{ id: "cuenv-1", value: cuenvKey, active: true }],
+			signals: ["traces"],
+			allow_browser: false,
+			origins: [],
+		},
+		{
+			project: "academy-web",
+			sentry_project_id: "3",
+			keys: [{ id: "web-1", value: browserKey, active: true }],
+			signals: ["errors", "traces"],
+			allow_browser: true,
+			origins: [browserOrigin],
+		},
+	],
+	IP_HASH_SALT: "e2e-ip-hash-salt",
+	CF_WORKER_PROJECTS: { "star-catcher": "star-catcher" },
+	CF_OTLP_TOKENS: JSON.stringify([cfToken]),
+};
 
 const props = (project) => ({
 	name: "collector",
@@ -197,6 +240,9 @@ const mf = new Miniflare({
 			script: collectorScript,
 			ratelimits: {
 				QUOTA: { namespace_id: "1234", simple: { limit: 100, period: 60 } },
+				PUBLIC_IP_QUOTA: { namespace_id: "1235", simple: { limit: 20, period: 60 } },
+				PUBLIC_PROJECT_QUOTA: { namespace_id: "1236", simple: { limit: 60, period: 60 } },
+				PUBLIC_IP_GLOBAL_QUOTA: { namespace_id: "1237", simple: { limit: 40, period: 60 } },
 			},
 			serviceBindings: {
 				ERRORS: { name: "sink", entrypoint: "Errors" },
@@ -204,9 +250,30 @@ const mf = new Miniflare({
 				METRICS: { name: "sink", entrypoint: "Metrics" },
 				SPANS: { name: "sink", entrypoint: "Spans" },
 			},
-			bindings: config.vars,
+			bindings: collectorBindings,
 			outboundService: async (request) =>
 				request.url === issuer.jwks_uri ? Response.json(jwks) : new Response(null, { status: 404 }),
+		},
+		{
+			name: "browser-client",
+			modules: true,
+			compatibilityDate: date,
+			script: `export default {
+				fetch(request, env) {
+					const headers = new Headers(request.headers);
+					const testOrigin = headers.get("x-test-origin");
+					if (testOrigin) {
+						headers.delete("x-test-origin");
+						headers.set("origin", testOrigin);
+					}
+					return env.COLLECTOR.fetch(new Request(request.url, {
+						method: request.method,
+						headers,
+						body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+					}));
+				}
+			}`,
+			serviceBindings: { COLLECTOR: "collector" },
 		},
 		{
 			name: "sink",
@@ -261,9 +328,13 @@ try {
 	);
 	await until(() => rows.errors.filter((r) => r.value.project === "star-catcher").length >= 2);
 
-	// 3. The collector rejects callers without a project and public paths.
+	// 3. The collector rejects unauthenticated, malformed :id, and /v1/logs requests.
 	const collector = await mf.getWorker("collector");
-	assert.equal((await collector.fetch("https://c.invalid/api/1/envelope/", { method: "POST", body: "{}" })).status, 404);
+	assert.equal((await collector.fetch("https://c.invalid/api/1/envelope/", { method: "POST", body: "{}" })).status, 401);
+	assert.equal((await collector.fetch("https://c.invalid/api/0/envelope/", { method: "POST", body: "{}" })).status, 404);
+	assert.equal((await collector.fetch("https://c.invalid/api/02/envelope/", { method: "POST", body: "{}" })).status, 404);
+	assert.equal((await collector.fetch("https://c.invalid/api/abc/envelope/", { method: "POST", body: "{}" })).status, 404);
+	assert.equal((await collector.fetch("https://telemetry.rawkode.tools/v1/logs", { method: "POST", body: "{}" })).status, 404);
 
 	// Task 2.1: live /status check in workerd.
 	const statusRes = await collector.fetch("https://telemetry.rawkode.tools/status");
@@ -278,6 +349,14 @@ try {
 		.setProtectedHeader({ alg: "ES256", kid: "k" })
 		.setIssuer(issuer.issuer)
 		.setSubject(issuer.subjects[0])
+		.setAudience("https://telemetry.rawkode.tools")
+		.setIssuedAt()
+		.setExpirationTime("5m")
+		.sign(signing.privateKey);
+	const errorsToken = await new SignJWT({})
+		.setProtectedHeader({ alg: "ES256", kid: "k" })
+		.setIssuer(issuer.issuer)
+		.setSubject("tartan-errors")
 		.setAudience("https://telemetry.rawkode.tools")
 		.setIssuedAt()
 		.setExpirationTime("5m")
@@ -310,9 +389,222 @@ try {
 	assert.equal(rows.metrics.length, 1);
 	assert.equal(rows.metrics[0].value.project, "tartan");
 
+	// Phase 3 in workerd: OIDC tartan-errors (502, span_id, service, Rust frames) joined to OIDC trace.
+	const joinedTraceId = "55556666777788889999aaaabbbbcccc";
+	const joinedSpanId = "1234567890abcdef";
+	const oidcTraceRes = await collector.fetch("https://telemetry.rawkode.tools/v1/traces", {
+		method: "POST",
+		headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+		body: JSON.stringify({
+			resourceSpans: [
+				{
+					resource: { attributes: [{ key: "service.name", value: { stringValue: "tartan-gateway" } }] },
+					scopeSpans: [
+						{
+							spans: [
+								{
+									traceId: joinedTraceId,
+									spanId: joinedSpanId,
+									name: "GET /api/check",
+									startTimeUnixNano: `${Date.now() - 100}000000`,
+									endTimeUnixNano: `${Date.now() - 50}000000`,
+									status: { code: 2 },
+								},
+							],
+						},
+					],
+				},
+			],
+		}),
+	});
+	assert.equal(oidcTraceRes.status, 200);
+	const oidcErrId = "777788889999aaaabbbbccccddddeeee";
+	const oidcErrEnv =
+		JSON.stringify({ event_id: oidcErrId }) +
+		"\n" +
+		JSON.stringify({ type: "event" }) +
+		"\n" +
+		JSON.stringify({
+			event_id: oidcErrId,
+			platform: "rust",
+			environment: "staging",
+			contexts: {
+				service: { name: "tartan-gateway" },
+				response: { status_code: 502 },
+				trace: { trace_id: joinedTraceId, span_id: joinedSpanId },
+			},
+			exception: {
+				values: [
+					{
+						type: "BadGateway",
+						value: `upstream failed for ${secrets[0]}`,
+						stacktrace: { frames: [{ function: "<tartan::Layer as tower::Service<Req>>::call", in_app: true }] },
+					},
+				],
+			},
+		});
+	assert.equal(
+		(
+			await collector.fetch("https://telemetry.rawkode.tools/api/1/envelope/", {
+				method: "POST",
+				headers: { authorization: `Bearer ${token}`, "content-type": "text/plain" },
+				body: oidcErrEnv,
+			})
+		).status,
+		403,
+	);
+	const oidcErrRes = await collector.fetch("https://telemetry.rawkode.tools/api/1/envelope/", {
+		method: "POST",
+		headers: {
+			authorization: `Bearer ${errorsToken}`,
+			"content-type": "application/x-sentry-envelope",
+			"content-encoding": "gzip",
+		},
+		body: gzipSync(oidcErrEnv),
+	});
+	assert.equal(oidcErrRes.status, 202);
+	assert.deepEqual(await oidcErrRes.json(), { id: oidcErrId });
+
+	// Phase 4 in workerd: uncompressed cuenv protobuf trace + browser OPTIONS/POST CORS.
+	const cuenv = buildCuenvTraceFixture(Date.now());
+	const cuenvRes = await collector.fetch("https://telemetry.rawkode.tools/v1/traces", {
+		method: "POST",
+		headers: {
+			"x-telemetry-key": cuenvKey,
+			"cf-connecting-ip": secrets[1],
+			"content-type": "application/x-protobuf",
+		},
+		body: cuenv.bytes,
+	});
+	assert.equal(cuenvRes.status, 200);
+	assert.equal(cuenvRes.headers.get("content-type"), "application/x-protobuf");
+	assert.equal((await cuenvRes.arrayBuffer()).byteLength, 0);
+
+	// Use an in-workerd caller worker for Origin requests so Miniflare's
+	// loopback CSRF proxy does not intercept browser Origin headers.
+	const browserClient = await mf.getWorker("browser-client");
+	const corsErrOpt = await browserClient.fetch("https://telemetry.rawkode.tools/api/3/envelope/", {
+		method: "OPTIONS",
+		headers: { "x-test-origin": browserOrigin },
+	});
+	assert.equal(corsErrOpt.status, 204);
+	assert.equal(corsErrOpt.headers.get("access-control-allow-origin"), browserOrigin);
+	assert.equal(corsErrOpt.headers.get("vary"), "Origin");
+
+	const corsTraceOpt = await browserClient.fetch("https://telemetry.rawkode.tools/v1/traces", {
+		method: "OPTIONS",
+		headers: { "x-test-origin": browserOrigin },
+	});
+	assert.equal(corsTraceOpt.status, 204);
+	assert.equal(corsTraceOpt.headers.get("access-control-allow-origin"), browserOrigin);
+
+	const webErrId = "88889999aaaabbbbccccddddeeeeffff";
+	const webErrRes = await browserClient.fetch("https://telemetry.rawkode.tools/api/3/envelope/", {
+		method: "POST",
+		headers: {
+			"x-sentry-auth": `Sentry sentry_key=${browserKey}`,
+			"cf-connecting-ip": secrets[1],
+			"x-test-origin": browserOrigin,
+			"content-type": "text/plain",
+		},
+		body:
+			JSON.stringify({}) +
+			"\n" +
+			JSON.stringify({ type: "event" }) +
+			"\n" +
+			JSON.stringify({
+				event_id: webErrId,
+				exception: { values: [{ type: "Error", value: `browser fail ${secrets[0]}` }] },
+			}),
+	});
+	assert.equal(webErrRes.status, 202);
+	assert.equal(webErrRes.headers.get("access-control-allow-origin"), browserOrigin);
+	assert.equal(webErrRes.headers.get("vary"), "Origin");
+
+	// Phase 4 refusals in workerd: public /v1/metrics 403, missing IP 403, gzip bomb 413, compressed-over-cap 413.
+	assert.equal(
+		(
+			await collector.fetch("https://telemetry.rawkode.tools/v1/metrics", {
+				method: "POST",
+				headers: { "x-telemetry-key": cuenvKey, "content-type": "application/json" },
+				body: "{}",
+			})
+		).status,
+		403,
+	);
+	assert.equal(
+		(
+			await collector.fetch("https://telemetry.rawkode.tools/v1/traces", {
+				method: "POST",
+				headers: { "x-telemetry-key": cuenvKey, "content-type": "application/json" },
+				body: "{}",
+			})
+		).status,
+		403,
+	);
+	const gzBomb = gzipSync(Buffer.alloc(300 * 1024, 65));
+	assert.equal(
+		(
+			await collector.fetch("https://telemetry.rawkode.tools/v1/traces", {
+				method: "POST",
+				headers: {
+					"x-telemetry-key": cuenvKey,
+					"cf-connecting-ip": secrets[1],
+					"content-type": "application/json",
+					"content-encoding": "gzip",
+				},
+				body: gzBomb,
+			})
+		).status,
+		413,
+	);
+	const rawNoisy = new Uint8Array(140 * 1024);
+	for (let off = 0; off < rawNoisy.byteLength; off += 65536) {
+		crypto.getRandomValues(rawNoisy.subarray(off, Math.min(off + 65536, rawNoisy.byteLength)));
+	}
+	const noisy = gzipSync(Buffer.from(rawNoisy));
+	assert.equal(
+		(
+			await collector.fetch("https://telemetry.rawkode.tools/v1/traces", {
+				method: "POST",
+				headers: {
+					"x-telemetry-key": cuenvKey,
+					"cf-connecting-ip": secrets[1],
+					"content-type": "application/json",
+					"content-encoding": "gzip",
+				},
+				body: noisy,
+			})
+		).status,
+		413,
+	);
+
+	// Phase 5 in workerd: cf-otlp handshake + mixed listed/unlisted batch + allowlist scrubbing.
+	const cfHandshake = await collector.fetch("https://telemetry.rawkode.tools/v1/traces", {
+		method: "POST",
+		headers: { "x-cf-telemetry-token": cfToken, "content-type": "application/json" },
+		body: JSON.stringify({ resourceSpans: [] }),
+	});
+	assert.equal(cfHandshake.status, 200);
+	assert.deepEqual(await cfHandshake.json(), {});
+	const cfListed = buildCloudflareOtlpFixture(Date.now(), {
+		serviceName: "star-catcher",
+		email: secrets[0],
+		clientIp: secrets[1],
+		cookie: secrets[3],
+		secret: secrets[2],
+	});
+	const cfUnlisted = buildCloudflareOtlpFixture(Date.now(), { serviceName: "rogue-unlisted-worker" });
+	const cfMixedRes = await collector.fetch("https://telemetry.rawkode.tools/v1/traces", {
+		method: "POST",
+		headers: { "x-cf-telemetry-token": cfToken, "content-type": "application/json" },
+		body: JSON.stringify({ resourceSpans: [...cfListed.payload.resourceSpans, ...cfUnlisted.payload.resourceSpans] }),
+	});
+	assert.equal(cfMixedRes.status, 200);
+
 	await until(() => runtimeLogs.some((l) => l.includes('"reason":"unauthorized"')));
 	const preBoomStdio = runtimeLogs.join("\n");
-	for (const secret of [...secrets, token]) {
+	for (const secret of [...secrets, token, errorsToken, cfToken, "rogue-unlisted-worker"]) {
 		assert(!preBoomStdio.includes(secret), `${secret} leaked into star-catcher/collector runtime stdio`);
 	}
 
@@ -329,8 +621,8 @@ try {
 			rows.logs.some((r) => r.value.project === "boom-test"),
 	);
 
-	// 1. boom-test and both star-catcher throws produced exact 19-column error rows.
-	assert.equal(rows.errors.length, 3, JSON.stringify(rows.errors));
+	// 1. boom-test, star-catcher (x2), tartan-errors, and academy-web produced exact 19-column error rows.
+	assert.equal(rows.errors.length, 5, JSON.stringify(rows.errors));
 	const error = rows.errors.find((r) => r.value.project === "boom-test")?.value;
 	const starJsonError = rows.errors.find(
 		(r) => r.value.project === "star-catcher" && r.value.exception_type === "SyntaxError",
@@ -338,9 +630,20 @@ try {
 	const starFetchError = rows.errors.find(
 		(r) => r.value.project === "star-catcher" && r.value.exception_type === "Error",
 	)?.value;
+	const tartanError = rows.errors.find((r) => r.value.project === "tartan")?.value;
+	const webError = rows.errors.find((r) => r.value.project === "academy-web")?.value;
 	assert(error, "missing boom-test error row");
 	assert(starJsonError, "missing star-catcher SyntaxError row");
 	assert(starFetchError, "missing star-catcher fetch-rejection Error row");
+	assert(tartanError, "missing tartan OIDC error row");
+	assert(webError, "missing academy-web public error row");
+	assert.equal(tartanError.http_status, "502");
+	assert.equal(tartanError.service, "tartan-gateway");
+	assert.equal(tartanError.span_id, joinedSpanId);
+	assert(rows.spans.some((s) => s.value.project === "tartan" && s.value.trace_id === tartanError.trace_id));
+	assert(rows.spans.some((s) => s.value.project === "cuenv-cli" && s.value.trace_id === cuenv.traceId));
+	assert(rows.spans.some((s) => s.value.project === "star-catcher" && JSON.parse(s.value.attributes)["network.protocol.name"] === "http"));
+	assert(!rows.spans.some((s) => s.value.service === "rogue-unlisted-worker"));
 	assert.deepEqual(Object.keys(error).sort(), ERROR_COLUMNS);
 	assert.deepEqual(Object.keys(starJsonError).sort(), ERROR_COLUMNS);
 	assert.deepEqual(Object.keys(starFetchError).sort(), ERROR_COLUMNS);

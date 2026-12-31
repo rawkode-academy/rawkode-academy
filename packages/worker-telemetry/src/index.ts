@@ -1,5 +1,5 @@
 import * as Sentry from "@sentry/cloudflare";
-import type { ErrorEvent, Log } from "@sentry/cloudflare";
+import type { ErrorEvent, ExhaustiveDataCollection, Log } from "@sentry/cloudflare";
 import { normalizeDebugId, safeAttributes, scrubText, templatePath } from "./scrub";
 
 // Needs a service binding named TELEMETRY to the collector, with the project
@@ -120,37 +120,60 @@ export function scrubLog(
 	};
 }
 
+const noPiiDataCollection = {
+	userInfo: false,
+	cookies: false,
+	httpHeaders: false,
+	httpBodies: [],
+	urlQueryParams: false,
+	graphQL: { document: false, variables: false },
+	genAI: { inputs: false, outputs: false },
+	mcp: { inputs: false, outputs: false },
+	databaseQueryData: false,
+	queues: false,
+	stackFrameVariables: false,
+	frameContextLines: 0,
+} satisfies ExhaustiveDataCollection;
+
+export function buildTelemetryOptions(
+	env: TelemetryEnv,
+	options: TelemetryOptions = {},
+): Sentry.CloudflareOptions | undefined {
+	const binding = env.TELEMETRY;
+	// Without the binding the SDK stays off, so a Worker deploys safely first.
+	if (!binding) return undefined;
+	const release = env.CF_VERSION_METADATA?.id;
+	const environment = env.ENVIRONMENT ?? "production";
+	// Omit both tracesSampleRate and tracesSampler so @sentry/cloudflare
+	// inherits Cloudflare's native invocation trace_id.
+	return {
+		// Never contacted: the transport below sends over the binding. The path
+		// is what the collector checks.
+		dsn: "https://public@telemetry.invalid/1",
+		transportOptions: {
+			fetch: ((input: RequestInfo | URL, init?: RequestInit) =>
+				binding.fetch(input, init)) as typeof fetch,
+		},
+		release,
+		environment,
+		dataCollection: noPiiDataCollection,
+		maxBreadcrumbs: 0,
+		integrations: [
+			Sentry.consoleLoggingIntegration({
+				levels: options.consoleLevels ?? ["info", "warn", "error"],
+			}),
+		],
+		beforeSend: scrubEvent,
+		beforeSendLog: (log) => scrubLog(log, { release, environment }),
+	};
+}
+
 export function withTelemetry<Env extends TelemetryEnv, T extends ExportedHandler<Env>>(
 	handler: T,
 	options: TelemetryOptions = {},
 ): T {
-	return Sentry.withSentry<Env>((env) => {
-		const binding = env.TELEMETRY;
-		// Without the binding the SDK stays off, so a Worker deploys safely first.
-		if (!binding) return undefined;
-		const release = env.CF_VERSION_METADATA?.id;
-		const environment = env.ENVIRONMENT ?? "production";
-		return {
-			// Never contacted: the transport below sends over the binding. The path
-			// is what the collector checks.
-			dsn: "https://public@telemetry.invalid/1",
-			transportOptions: {
-				fetch: ((input: RequestInfo | URL, init?: RequestInit) =>
-					binding.fetch(input, init)) as typeof fetch,
-			},
-			release,
-			environment,
-			sendDefaultPii: false,
-			tracesSampleRate: 0,
-			maxBreadcrumbs: 0,
-			enableLogs: true,
-			integrations: [
-				Sentry.consoleLoggingIntegration({
-					levels: options.consoleLevels ?? ["info", "warn", "error"],
-				}),
-			],
-			beforeSend: scrubEvent,
-			beforeSendLog: (log) => scrubLog(log, { release, environment }),
-		};
-	}, handler as never) as T;
+	return Sentry.withSentry<Env>(
+		(env) => buildTelemetryOptions(env, options),
+		handler as never,
+	) as T;
 }

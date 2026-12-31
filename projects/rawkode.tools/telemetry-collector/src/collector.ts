@@ -1,7 +1,19 @@
-import { authenticate, type Issuer } from "./auth";
-import { parse, read, Reject } from "./envelope";
-import { metricRows, spanRows, type MetricRow, type SpanRow } from "./otlp";
-import { errorRow, logRow, type ErrorRow, type LogRow } from "./rows";
+import {
+	authenticateOidc,
+	authenticatePublicKey,
+	corsOriginForErrorProject,
+	corsOriginForTraces,
+	parseCfOtlpTokens,
+	parseSentryPublicKey,
+	validatePublicProjects,
+	verifyCfOtlpToken,
+	type Issuer,
+	type PublicProject,
+} from "./auth";
+import { limit as envelopeLimit, parse, read, Reject } from "./envelope";
+import { cfSpanRows, metricRows, spanRows, type MetricRow, type SpanRow } from "./otlp";
+import { decodeOtlpMetricsProto, decodeOtlpTracesProto } from "./otlp-proto";
+import { digest, errorRow, logRow, type ErrorRow, type LogRow } from "./rows";
 
 interface Sink<T> {
 	send(rows: { value: T }[]): Promise<void>;
@@ -18,7 +30,7 @@ export interface Env {
 	SPANS?: Sink<SpanRow>;
 	OTLP_ISSUERS?: readonly Issuer[];
 	QUOTA?: Quota;
-	PUBLIC_PROJECTS?: readonly unknown[];
+	PUBLIC_PROJECTS?: readonly PublicProject[];
 	PUBLIC_IP_QUOTA?: Quota;
 	PUBLIC_IP_GLOBAL_QUOTA?: Quota;
 	PUBLIC_PROJECT_QUOTA?: Quota;
@@ -38,6 +50,24 @@ export interface DiagnosticLog {
 	duration_ms: number;
 }
 
+const maxLogs = 200;
+const maxOtlp = 4 * 1024 * 1024;
+const maxSend = 1024 * 1024;
+const maxOidcErrorDropped = 15;
+const maxOidcErrorFrames = 50;
+const publicErrorLimit = 64 * 1024;
+const maxPublicErrorDropped = 5;
+const maxPublicErrorFrames = 30;
+const publicTraceCompressedLimit = 128 * 1024;
+const publicTraceUnpackedLimit = 256 * 1024;
+const maxMetricPoints = 10_000;
+const maxOidcSpans = 2_000;
+const maxPublicSpans = 64;
+const projectPattern = /^[a-z0-9][a-z0-9-]{1,62}$/;
+const publicSentryIdPattern = /^(?:[2-9]|[1-9]\d+)$/;
+const envelopePathPattern = /^\/api\/([^/]+)\/envelope\/?$/;
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 // Emits a structured PII-free diagnostic log. Every 401/403 rejection always
 // records project: "unknown" so untrusted caller identities never leak.
 function emitDiagnostic(entry: DiagnosticLog): void {
@@ -56,59 +86,43 @@ function emitDiagnostic(entry: DiagnosticLog): void {
 	else console.info(line);
 }
 
-function hasValidCfOtlpTokens(raw: unknown): boolean {
-	if (typeof raw !== "string") return false;
-	try {
-		const parsed: unknown = JSON.parse(raw);
-		return (
-			Array.isArray(parsed) &&
-			parsed.length >= 1 &&
-			parsed.length <= 2 &&
-			parsed.every((token) => typeof token === "string" && token.trim().length > 0)
-		);
-	} catch {
-		return false;
-	}
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function isCollectorHealthy(env: Env): boolean {
 	if (!env.ERRORS || !env.LOGS || !env.METRICS || !env.SPANS || !env.QUOTA) return false;
-	if (env.PUBLIC_PROJECTS !== undefined) {
-		if (!Array.isArray(env.PUBLIC_PROJECTS)) return false;
-		if (env.PUBLIC_PROJECTS.length > 0) {
-			if (
-				!env.PUBLIC_IP_QUOTA ||
-				!env.PUBLIC_IP_GLOBAL_QUOTA ||
-				!env.PUBLIC_PROJECT_QUOTA ||
-				typeof env.IP_HASH_SALT !== "string" ||
-				env.IP_HASH_SALT.trim().length === 0
-			) {
-				return false;
-			}
-		}
-	}
-	if (env.CF_WORKER_PROJECTS !== undefined) {
+	const publicProjects = validatePublicProjects(
+		env.PUBLIC_PROJECTS,
+		env.OTLP_ISSUERS,
+		env.CF_WORKER_PROJECTS,
+	);
+	if (publicProjects === null) return false;
+	if (publicProjects.length > 0) {
 		if (
-			!env.CF_WORKER_PROJECTS ||
-			typeof env.CF_WORKER_PROJECTS !== "object" ||
-			Array.isArray(env.CF_WORKER_PROJECTS)
+			!env.PUBLIC_IP_QUOTA ||
+			!env.PUBLIC_IP_GLOBAL_QUOTA ||
+			!env.PUBLIC_PROJECT_QUOTA ||
+			typeof env.IP_HASH_SALT !== "string" ||
+			env.IP_HASH_SALT.trim().length === 0
 		) {
 			return false;
 		}
+	}
+	if (env.CF_WORKER_PROJECTS !== undefined) {
+		if (!isPlainObject(env.CF_WORKER_PROJECTS)) return false;
 		if (Object.keys(env.CF_WORKER_PROJECTS).length > 0) {
-			if (!hasValidCfOtlpTokens(env.CF_OTLP_TOKENS)) return false;
+			if (parseCfOtlpTokens(env.CF_OTLP_TOKENS) === null) return false;
 		}
 	}
 	return true;
 }
 
-const maxLogs = 200;
-const project = /^[a-z0-9][a-z0-9-]{1,62}$/;
-
 function reasonForStatus(status: number): string {
 	switch (status) {
 		case 200:
 		case 202:
+		case 204:
 			return "ok";
 		case 400:
 			return "bad_request";
@@ -135,12 +149,88 @@ function reasonForStatus(status: number): string {
 	}
 }
 
+function mediaTypeOf(request: Request): string {
+	const raw = request.headers.get("content-type");
+	if (raw === null) return "";
+	return raw.split(";", 1)[0]!.trim().toLowerCase();
+}
+
+function isValidSentryContentType(request: Request): boolean {
+	const media = mediaTypeOf(request);
+	return media === "" || media === "application/x-sentry-envelope" || media === "text/plain";
+}
+
+function parseOtlpMediaType(request: Request): "json" | "proto" | null {
+	const media = mediaTypeOf(request);
+	if (media === "application/json") return "json";
+	if (media === "application/x-protobuf") return "proto";
+	return null;
+}
+
+function parseEncoding(request: Request): "identity" | "gzip" | null {
+	const raw = request.headers.get("content-encoding");
+	if (raw === null || raw.trim() === "") return "identity";
+	const enc = raw.trim().toLowerCase();
+	return enc === "identity" || enc === "gzip" ? enc : null;
+}
+
+function preflightHeaders(origin: string): Record<string, string> {
+	return {
+		"access-control-allow-origin": origin,
+		vary: "Origin",
+		"access-control-allow-methods": "POST, OPTIONS",
+		"access-control-allow-headers":
+			"Content-Type, Content-Encoding, X-Telemetry-Key, X-Sentry-Auth",
+		"access-control-max-age": "600",
+	};
+}
+
+function corsHeaders(origin: string | undefined): Record<string, string> {
+	return origin ? { "access-control-allow-origin": origin, vary: "Origin" } : {};
+}
+
+function parseJsonObject(bytes: Uint8Array): Record<string, unknown> {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(utf8.decode(bytes));
+	} catch {
+		throw new Reject(400);
+	}
+	if (!isPlainObject(parsed)) throw new Reject(400);
+	return parsed;
+}
+
+function hasPublicBindings(env: Env): boolean {
+	return Boolean(
+		env.PUBLIC_IP_QUOTA &&
+			env.PUBLIC_IP_GLOBAL_QUOTA &&
+			env.PUBLIC_PROJECT_QUOTA &&
+			typeof env.IP_HASH_SALT === "string" &&
+			env.IP_HASH_SALT.trim().length > 0,
+	);
+}
+
+async function checkPublicQuotas(
+	env: Env,
+	clientIp: string,
+	label: string,
+	signal: "errors" | "traces",
+): Promise<boolean> {
+	const ipHash = await digest(`${env.IP_HASH_SALT!}:${clientIp}`);
+	const global = await env.PUBLIC_IP_GLOBAL_QUOTA!.limit({ key: `ipg:${ipHash}` });
+	if (!global.success) return false;
+	const perIp = await env.PUBLIC_IP_QUOTA!.limit({ key: `ip:${ipHash}:${label}:${signal}` });
+	if (!perIp.success) return false;
+	const perProject = await env.PUBLIC_PROJECT_QUOTA!.limit({ key: `pub:${label}:${signal}` });
+	return perProject.success;
+}
+
 // The Worker's identity is the `props` on its service binding, set in its own
 // wrangler config. Any Worker in the account can claim any name there. That is
 // accepted: the binding is private and the name is only a label.
 export async function ingest(request: Request, env: Env, name: unknown) {
 	const startedAt = Date.now();
-	const label = typeof name === "string" && project.test(name) ? name : "unknown";
+	const label = typeof name === "string" && projectPattern.test(name) ? name : "unknown";
 	function reply(status: number, reason = reasonForStatus(status), rows = 0, dropped = 0) {
 		emitDiagnostic({
 			surface: "binding",
@@ -199,11 +289,6 @@ export async function ingest(request: Request, env: Env, name: unknown) {
 	}
 }
 
-// OpenTelemetry batches are larger than one Worker's envelope.
-const maxOtlp = 4 * 1024 * 1024;
-// A stream takes 5 MB a request.
-const maxSend = 1024 * 1024;
-
 async function sendAll<T>(sink: Sink<T>, rows: T[]) {
 	let batch: { value: T }[] = [];
 	let size = 0;
@@ -220,11 +305,15 @@ async function sendAll<T>(sink: Sink<T>, rows: T[]) {
 	if (batch.length) await sink.send(batch);
 }
 
-// OTLP/HTTP with JSON bodies, from services outside Cloudflare, plus the
-// unauthenticated /status readiness probe. Nothing is read before auth.
+// Public handler for telemetry.rawkode.tools: OIDC error envelopes, public-key
+// error envelopes and traces, OIDC OTLP JSON/protobuf metrics and traces,
+// two-phase Cloudflare native OTLP traces, and unauthenticated GET /status.
 export async function ingestOtlp(request: Request, env: Env, now = Date.now()) {
 	const startedAt = Date.now();
-	const path = new URL(request.url).pathname;
+	const url = new URL(request.url);
+	const path = url.pathname;
+	const origin = request.headers.get("origin");
+
 	if (path === "/status") {
 		if (request.method !== "GET") {
 			emitDiagnostic({
@@ -260,10 +349,25 @@ export async function ingestOtlp(request: Request, env: Env, now = Date.now()) {
 			},
 		});
 	}
-	const signal: DiagnosticLog["signal"] =
-		path === "/v1/metrics" ? "metrics" : path === "/v1/traces" ? "traces" : "unknown";
+
+	const envelopeMatch = envelopePathPattern.exec(path);
+	const signal: DiagnosticLog["signal"] = envelopeMatch
+		? "envelope"
+		: path === "/v1/metrics"
+			? "metrics"
+			: path === "/v1/traces"
+				? "traces"
+				: "unknown";
 	let label = "unknown";
-	function reply(status: number, reason = reasonForStatus(status), rows = 0, dropped = 0) {
+	let allowedCorsOrigin: string | undefined;
+
+	function reply(
+		status: number,
+		reason = reasonForStatus(status),
+		rows = 0,
+		dropped = 0,
+		options: { body?: BodyInit | null; contentType?: string; headers?: Record<string, string> } = {},
+	) {
 		emitDiagnostic({
 			surface: "public",
 			signal,
@@ -274,39 +378,384 @@ export async function ingestOtlp(request: Request, env: Env, now = Date.now()) {
 			dropped,
 			duration_ms: Date.now() - startedAt,
 		});
-		return new Response(status === 200 ? "{}" : null, {
+		return new Response(options.body ?? null, {
 			status,
 			headers: {
-				...(status === 200 ? { "content-type": "application/json" } : {}),
+				...(options.contentType ? { "content-type": options.contentType } : {}),
 				...(status === 429 || status === 503 ? { "retry-after": "60" } : {}),
+				...corsHeaders(allowedCorsOrigin),
+				...options.headers,
 			},
 		});
 	}
-	if (path !== "/v1/metrics" && path !== "/v1/traces") return reply(404);
-	if (request.method !== "POST") return reply(405);
+
 	try {
-		const project = await authenticate(request, env.OTLP_ISSUERS ?? []);
-		if (!project) return reply(401, "unauthorized");
-		label = project;
-		if (!/^application\/json\b/.test(request.headers.get("content-type") ?? "")) return reply(415);
-		const encoding = request.headers.get("content-encoding") ?? "identity";
-		if (encoding !== "identity" && encoding !== "gzip") return reply(415);
-		if (!env.METRICS || !env.SPANS || !env.QUOTA) return reply(503, "missing_binding");
-		if (!(await env.QUOTA.limit({ key: `otlp:${label}` })).success) return reply(429);
-		let body: unknown;
-		try {
-			body = JSON.parse(new TextDecoder().decode(await read(request, maxOtlp, encoding === "gzip")));
-		} catch (e) {
-			return reply(e instanceof Reject ? e.status : 400);
+		if (envelopeMatch) {
+			const sentryId = envelopeMatch[1]!;
+			if (sentryId === "1") {
+				// OIDC external error intake (e.g. tartan-errors).
+				if (request.method !== "POST") return reply(405);
+				const hasPubSentry =
+					request.headers.has("x-sentry-auth") || url.searchParams.has("sentry_key");
+				if (hasPubSentry) return reply(401, "conflicting_auth");
+				const auth = await authenticateOidc(request, env.OTLP_ISSUERS ?? [], "errors");
+				if (!auth.ok) return reply(auth.status, auth.reason);
+				label = auth.project;
+				if (!isValidSentryContentType(request)) return reply(415);
+				const encoding = parseEncoding(request);
+				if (!encoding) return reply(415);
+				if (!env.ERRORS || !env.QUOTA) return reply(503, "missing_binding");
+				if (!(await env.QUOTA.limit({ key: `oidc-errors:${label}` })).success) return reply(429);
+				let parsed;
+				try {
+					const bytes = await read(request, envelopeLimit, encoding === "gzip", envelopeLimit);
+					parsed = parse(bytes, { allowLogs: false, maxDropped: maxOidcErrorDropped });
+				} catch (e) {
+					return e instanceof Reject
+						? reply(e.status, reasonForStatus(e.status), 0, e.dropped)
+						: reply(400);
+				}
+				const errors: { value: ErrorRow }[] = [];
+				for (const event of parsed.events) {
+					const row = await errorRow(event, label, now, {
+						maxFrames: maxOidcErrorFrames,
+						allowCustomFingerprint: true,
+					});
+					if (row) errors.push({ value: row });
+				}
+				if (!errors.length) return reply(422, "unprocessable", 0, parsed.dropped);
+				await env.ERRORS.send(errors);
+				return reply(202, "ok", errors.length, parsed.dropped, {
+					body: JSON.stringify({ id: errors[0]!.value.event_id }),
+					contentType: "application/json",
+				});
+			}
+
+			if (!publicSentryIdPattern.test(sentryId)) return reply(404);
+
+			// Public-key error intake (:id >= 2).
+			const publicProjects = validatePublicProjects(
+				env.PUBLIC_PROJECTS,
+				env.OTLP_ISSUERS,
+				env.CF_WORKER_PROJECTS,
+			);
+			if (request.method === "OPTIONS") {
+				if (publicProjects === null) return reply(503, "invalid_config");
+				const matchedOrigin = corsOriginForErrorProject(origin, publicProjects, sentryId);
+				if (!matchedOrigin) return reply(403, "origin_forbidden");
+				return reply(204, "ok", 0, 0, { headers: preflightHeaders(matchedOrigin) });
+			}
+			if (request.method !== "POST") return reply(405);
+			if (publicProjects === null) return reply(503, "invalid_config");
+			allowedCorsOrigin = corsOriginForErrorProject(origin, publicProjects, sentryId);
+			if (request.headers.has("authorization")) return reply(401, "conflicting_auth");
+			const parsedKey = parseSentryPublicKey(request);
+			if (parsedKey.invalid || !parsedKey.present) return reply(401, "unauthorized");
+			const auth = authenticatePublicKey(parsedKey.key, publicProjects, "errors", sentryId);
+			if (!auth.ok) return reply(auth.status, auth.reason);
+			label = auth.entry.project;
+			if (origin !== null && (!auth.entry.allow_browser || !auth.entry.origins.includes(origin))) {
+				allowedCorsOrigin = undefined;
+				return reply(403, "origin_forbidden");
+			}
+			if (!env.ERRORS || !hasPublicBindings(env)) return reply(503, "missing_binding");
+			const clientIp = request.headers.get("cf-connecting-ip")?.trim() ?? "";
+			if (!clientIp) return reply(403, "missing_client_ip");
+			if (!(await checkPublicQuotas(env, clientIp, label, "errors"))) return reply(429);
+			if (!isValidSentryContentType(request)) return reply(415);
+			const encoding = parseEncoding(request);
+			if (!encoding) return reply(415);
+			let parsed;
+			try {
+				const bytes = await read(
+					request,
+					publicErrorLimit,
+					encoding === "gzip",
+					publicErrorLimit,
+				);
+				parsed = parse(bytes, { allowLogs: false, maxDropped: maxPublicErrorDropped });
+			} catch (e) {
+				return e instanceof Reject
+					? reply(e.status, reasonForStatus(e.status), 0, e.dropped)
+					: reply(400);
+			}
+			const errors: { value: ErrorRow }[] = [];
+			for (const event of parsed.events) {
+				const row = await errorRow(event, label, now, {
+					maxFrames: maxPublicErrorFrames,
+					allowCustomFingerprint: false,
+				});
+				if (row) errors.push({ value: row });
+			}
+			if (!errors.length) return reply(422, "unprocessable", 0, parsed.dropped);
+			await env.ERRORS.send(errors);
+			return reply(202, "ok", errors.length, parsed.dropped, {
+				body: JSON.stringify({ id: errors[0]!.value.event_id }),
+				contentType: "application/json",
+			});
 		}
+
+		if (path === "/v1/traces") {
+			if (request.method === "OPTIONS") {
+				const publicProjects = validatePublicProjects(
+					env.PUBLIC_PROJECTS,
+					env.OTLP_ISSUERS,
+					env.CF_WORKER_PROJECTS,
+				);
+				if (publicProjects === null) return reply(503, "invalid_config");
+				const matchedOrigin = corsOriginForTraces(origin, publicProjects);
+				if (!matchedOrigin) return reply(403, "origin_forbidden");
+				return reply(204, "ok", 0, 0, { headers: preflightHeaders(matchedOrigin) });
+			}
+			if (request.method !== "POST") return reply(405);
+
+			const hasAuth = request.headers.has("authorization");
+			const hasCfToken = request.headers.has("x-cf-telemetry-token");
+			const hasPubKey = request.headers.has("x-telemetry-key");
+			const authCount = Number(hasAuth) + Number(hasCfToken) + Number(hasPubKey);
+			if (authCount !== 1) {
+				if (origin !== null) {
+					const validPublicProjects = validatePublicProjects(
+						env.PUBLIC_PROJECTS,
+						env.OTLP_ISSUERS,
+						env.CF_WORKER_PROJECTS,
+					);
+					if (validPublicProjects !== null) {
+						allowedCorsOrigin = corsOriginForTraces(origin, validPublicProjects);
+					}
+				}
+				return reply(401, authCount > 1 ? "conflicting_auth" : "unauthorized");
+			}
+
+			if (hasAuth) {
+				const auth = await authenticateOidc(request, env.OTLP_ISSUERS ?? [], "traces");
+				if (!auth.ok) return reply(auth.status, auth.reason);
+				label = auth.project;
+				const media = parseOtlpMediaType(request);
+				if (!media) return reply(415);
+				const encoding = parseEncoding(request);
+				if (!encoding) return reply(415);
+				if (!env.SPANS || !env.QUOTA) return reply(503, "missing_binding");
+				if (!(await env.QUOTA.limit({ key: `otlp:${label}` })).success) return reply(429);
+				let rows: SpanRow[];
+				let dropped: number;
+				try {
+					const bytes = await read(request, maxOtlp, encoding === "gzip", maxOtlp);
+					const body =
+						media === "proto"
+							? decodeOtlpTracesProto(bytes, maxOidcSpans)
+							: parseJsonObject(bytes);
+					const result = spanRows(body, label, now, { mode: "oidc", maxSpans: maxOidcSpans });
+					rows = result.rows;
+					dropped = result.dropped;
+				} catch (e) {
+					return e instanceof Reject
+						? reply(e.status, reasonForStatus(e.status), 0, e.dropped)
+						: reply(400);
+				}
+				await sendAll(env.SPANS, rows);
+				return reply(200, "ok", rows.length, dropped, {
+					body: media === "proto" ? new Uint8Array(0) : "{}",
+					contentType: media === "proto" ? "application/x-protobuf" : "application/json",
+				});
+			}
+
+			if (hasCfToken) {
+				if (env.CF_WORKER_PROJECTS !== undefined && !isPlainObject(env.CF_WORKER_PROJECTS)) {
+					return reply(503, "invalid_config");
+				}
+				const workerProjects = env.CF_WORKER_PROJECTS ?? {};
+				const tokens = parseCfOtlpTokens(env.CF_OTLP_TOKENS);
+				if (!tokens) {
+					if (Object.keys(workerProjects).length > 0 || env.CF_OTLP_TOKENS !== undefined) {
+						return reply(503, "invalid_config");
+					}
+					return reply(401, "unauthorized");
+				}
+				const candidate = request.headers.get("x-cf-telemetry-token") ?? "";
+				if (!(await verifyCfOtlpToken(candidate, tokens))) return reply(401, "unauthorized");
+				if (parseOtlpMediaType(request) !== "json") return reply(415);
+				const encoding = parseEncoding(request);
+				if (!encoding) return reply(415);
+				if (!env.SPANS || !env.QUOTA) return reply(503, "missing_binding");
+				if (!(await env.QUOTA.limit({ key: "cf-otlp:ingest" })).success) return reply(429);
+				let body: Record<string, unknown>;
+				try {
+					const bytes = await read(request, maxOtlp, encoding === "gzip", maxOtlp);
+					body = parseJsonObject(bytes);
+					if (!Array.isArray(body.resourceSpans)) throw new Reject(400);
+				} catch (e) {
+					return e instanceof Reject
+						? reply(e.status, reasonForStatus(e.status), 0, e.dropped)
+						: reply(400);
+				}
+				if (body.resourceSpans.length === 0) {
+					label = "cf-otlp";
+					return reply(200, "handshake", 0, 0, {
+						body: "{}",
+						contentType: "application/json",
+					});
+				}
+				let result;
+				try {
+					result = cfSpanRows(body, workerProjects, now, maxOidcSpans);
+				} catch (e) {
+					return e instanceof Reject
+						? reply(e.status, reasonForStatus(e.status), 0, e.dropped)
+						: reply(400);
+				}
+				if (result.listedWorkers === 0) {
+					return reply(403, "unlisted_worker", 0, result.dropped);
+				}
+				await sendAll(env.SPANS, result.rows);
+				if (result.unlistedWorkers > 0) {
+					emitDiagnostic({
+						surface: "public",
+						signal: "traces",
+						project: "unknown",
+						status: 200,
+						reason: "unlisted_worker",
+						rows: 0,
+						dropped: result.unlistedWorkers,
+						duration_ms: Date.now() - startedAt,
+					});
+				}
+				label =
+					result.matchedProjects.size === 1 ? [...result.matchedProjects][0]! : "cf-otlp";
+				return reply(200, "ok", result.rows.length, result.dropped, {
+					body: "{}",
+					contentType: "application/json",
+				});
+			}
+
+			// Public-key traces (X-Telemetry-Key).
+			const publicProjects = validatePublicProjects(
+				env.PUBLIC_PROJECTS,
+				env.OTLP_ISSUERS,
+				env.CF_WORKER_PROJECTS,
+			);
+			if (publicProjects === null) return reply(503, "invalid_config");
+			allowedCorsOrigin = corsOriginForTraces(origin, publicProjects);
+			const auth = authenticatePublicKey(
+				request.headers.get("x-telemetry-key"),
+				publicProjects,
+				"traces",
+			);
+			if (!auth.ok) return reply(auth.status, auth.reason);
+			label = auth.entry.project;
+			if (origin !== null && (!auth.entry.allow_browser || !auth.entry.origins.includes(origin))) {
+				allowedCorsOrigin = undefined;
+				return reply(403, "origin_forbidden");
+			}
+			if (!env.SPANS || !hasPublicBindings(env)) return reply(503, "missing_binding");
+			const clientIp = request.headers.get("cf-connecting-ip")?.trim() ?? "";
+			if (!clientIp) return reply(403, "missing_client_ip");
+			if (!(await checkPublicQuotas(env, clientIp, label, "traces"))) return reply(429);
+			const media = parseOtlpMediaType(request);
+			if (!media) return reply(415);
+			const encoding = parseEncoding(request);
+			if (!encoding) return reply(415);
+			let rows: SpanRow[];
+			let dropped: number;
+			try {
+				const bytes = await read(
+					request,
+					publicTraceUnpackedLimit,
+					encoding === "gzip",
+					publicTraceCompressedLimit,
+				);
+				const body =
+					media === "proto"
+						? decodeOtlpTracesProto(bytes, maxPublicSpans)
+						: parseJsonObject(bytes);
+				const result = spanRows(body, label, now, { mode: "public", maxSpans: maxPublicSpans });
+				rows = result.rows;
+				dropped = result.dropped;
+			} catch (e) {
+				return e instanceof Reject
+					? reply(e.status, reasonForStatus(e.status), 0, e.dropped)
+					: reply(400);
+			}
+			await sendAll(env.SPANS, rows);
+			return reply(200, "ok", rows.length, dropped, {
+				body: media === "proto" ? new Uint8Array(0) : "{}",
+				contentType: media === "proto" ? "application/x-protobuf" : "application/json",
+			});
+		}
+
 		if (path === "/v1/metrics") {
-			const { rows, dropped } = await metricRows(body, label, now);
+			if (request.method !== "POST") return reply(405);
+			const hasAuth = request.headers.has("authorization");
+			const hasCfToken = request.headers.has("x-cf-telemetry-token");
+			const hasPubKey = request.headers.has("x-telemetry-key");
+			const authCount = Number(hasAuth) + Number(hasCfToken) + Number(hasPubKey);
+			if (authCount !== 1) {
+				return reply(401, authCount > 1 ? "conflicting_auth" : "unauthorized");
+			}
+			if (hasPubKey) {
+				const publicProjects = validatePublicProjects(
+					env.PUBLIC_PROJECTS,
+					env.OTLP_ISSUERS,
+					env.CF_WORKER_PROJECTS,
+				);
+				if (publicProjects === null) return reply(503, "invalid_config");
+				const auth = authenticatePublicKey(
+					request.headers.get("x-telemetry-key"),
+					publicProjects,
+					"metrics",
+				);
+				return auth.ok ? reply(403, "signal_forbidden") : reply(auth.status, auth.reason);
+			}
+			if (hasCfToken) {
+				if (env.CF_WORKER_PROJECTS !== undefined && !isPlainObject(env.CF_WORKER_PROJECTS)) {
+					return reply(503, "invalid_config");
+				}
+				const tokens = parseCfOtlpTokens(env.CF_OTLP_TOKENS);
+				if (!tokens) {
+					if (
+						(env.CF_WORKER_PROJECTS && Object.keys(env.CF_WORKER_PROJECTS).length > 0) ||
+						env.CF_OTLP_TOKENS !== undefined
+					) {
+						return reply(503, "invalid_config");
+					}
+					return reply(401, "unauthorized");
+				}
+				const ok = await verifyCfOtlpToken(request.headers.get("x-cf-telemetry-token") ?? "", tokens);
+				return ok ? reply(403, "signal_forbidden") : reply(401, "unauthorized");
+			}
+			const auth = await authenticateOidc(request, env.OTLP_ISSUERS ?? [], "metrics");
+			if (!auth.ok) return reply(auth.status, auth.reason);
+			label = auth.project;
+			const media = parseOtlpMediaType(request);
+			if (!media) return reply(415);
+			const encoding = parseEncoding(request);
+			if (!encoding) return reply(415);
+			if (!env.METRICS || !env.QUOTA) return reply(503, "missing_binding");
+			if (!(await env.QUOTA.limit({ key: `otlp:${label}` })).success) return reply(429);
+			let rows: MetricRow[];
+			let dropped: number;
+			try {
+				const bytes = await read(request, maxOtlp, encoding === "gzip", maxOtlp);
+				const body =
+					media === "proto"
+						? decodeOtlpMetricsProto(bytes, maxMetricPoints)
+						: parseJsonObject(bytes);
+				const result = await metricRows(body, label, now, maxMetricPoints);
+				rows = result.rows;
+				dropped = result.dropped;
+			} catch (e) {
+				return e instanceof Reject
+					? reply(e.status, reasonForStatus(e.status), 0, e.dropped)
+					: reply(400);
+			}
 			await sendAll(env.METRICS, rows);
-			return reply(200, "ok", rows.length, dropped);
+			return reply(200, "ok", rows.length, dropped, {
+				body: media === "proto" ? new Uint8Array(0) : "{}",
+				contentType: media === "proto" ? "application/x-protobuf" : "application/json",
+			});
 		}
-		const { rows, dropped } = spanRows(body, label, now);
-		await sendAll(env.SPANS, rows);
-		return reply(200, "ok", rows.length, dropped);
+
+		return reply(404);
 	} catch {
 		return reply(503, "internal_error");
 	}

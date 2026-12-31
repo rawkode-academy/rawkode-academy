@@ -1,7 +1,9 @@
-import { beforeAll, expect, test } from "bun:test";
+import { beforeAll, expect, spyOn, test } from "bun:test";
 import { exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
-import { audience, type Issuer } from "../src/auth";
-import { ingestOtlp, type Env } from "../src/collector";
+import { audience, type Issuer, type PublicProject } from "../src/auth";
+import { ingestOtlp, type DiagnosticLog, type Env } from "../src/collector";
+import { cfSpanRows, metricRows, spanRows } from "../src/otlp";
+import { buildCloudflareOtlpFixture, buildCuenvTraceFixture } from "./otlp-proto-encoder";
 
 const issuer = "https://forge.test";
 const subject = "tartan-telemetry";
@@ -256,7 +258,7 @@ test("answers like a collector", async () => {
 	const { send, env } = setup();
 	expect((await send("/v1/logs", {})).status).toBe(404);
 	expect((await ingestOtlp(new Request("https://t.test/v1/metrics"), env)).status).toBe(405);
-	expect((await send("/v1/metrics", body, { headers: { "content-type": "application/x-protobuf" } })).status).toBe(415);
+	expect((await send("/v1/metrics", body, { headers: { "content-type": "text/plain" } })).status).toBe(415);
 	expect((await send("/v1/metrics", body, { headers: { "content-encoding": "br" } })).status).toBe(415);
 	expect((await send("/v1/metrics", null, { raw: "{" })).status).toBe(400);
 	expect((await send("/v1/metrics", null, { raw: "x", headers: { "content-encoding": "gzip" } })).status).toBe(400);
@@ -266,4 +268,409 @@ test("answers like a collector", async () => {
 	const busy = await setup({ QUOTA: { limit: async () => ({ success: false }) } }).send("/v1/metrics", body);
 	expect([busy.status, busy.headers.get("retry-after")]).toEqual([429, "60"]);
 	expect((await setup({ METRICS: undefined }).send("/v1/metrics", body)).status).toBe(503);
+});
+
+test("Phase 4: public-key traces enforce CORS, caps, instance/user_agent drop, /v1/metrics 403, and mutual exclusivity", async () => {
+	const cliKey = "1".repeat(32);
+	const webKey = "2".repeat(32);
+	const errOnlyKey = "3".repeat(32);
+	const revokedKey = "4".repeat(32);
+	const originA = "https://web-a.rawkode.academy";
+	const originB = "https://web-b.rawkode.academy";
+	const publicProjects: PublicProject[] = [
+		{
+			project: "cuenv-cli",
+			sentry_project_id: "2",
+			keys: [
+				{ id: "k1", value: cliKey, active: true },
+				{ id: "k-rev", value: revokedKey, active: false },
+			],
+			signals: ["traces"],
+			allow_browser: false,
+			origins: [],
+		},
+		{
+			project: "web-app",
+			sentry_project_id: "3",
+			keys: [{ id: "k2", value: webKey, active: true }],
+			signals: ["traces"],
+			allow_browser: true,
+			origins: [originA, originB],
+		},
+		{
+			project: "err-only",
+			sentry_project_id: "4",
+			keys: [{ id: "k3", value: errOnlyKey, active: true }],
+			signals: ["errors"],
+			allow_browser: true,
+			origins: ["https://err-only.rawkode.academy"],
+		},
+	];
+	const { spans, env } = setup({
+		PUBLIC_PROJECTS: publicProjects,
+		IP_HASH_SALT: "trace-salt",
+		PUBLIC_IP_QUOTA: { limit: async () => ({ success: true }) },
+		PUBLIC_IP_GLOBAL_QUOTA: { limit: async () => ({ success: true }) },
+		PUBLIC_PROJECT_QUOTA: { limit: async () => ({ success: true }) },
+	});
+
+	// OPTIONS /v1/traces uses union of origins for allow_browser && traces only.
+	const optOk = await ingestOtlp(
+		new Request("https://telemetry.rawkode.tools/v1/traces", {
+			method: "OPTIONS",
+			headers: { origin: originB },
+		}),
+		env,
+	);
+	expect(optOk.status).toBe(204);
+	expect(optOk.headers.get("access-control-allow-origin")).toBe(originB);
+	expect(optOk.headers.get("vary")).toBe("Origin");
+	expect(optOk.headers.get("access-control-max-age")).toBe("600");
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/v1/traces", {
+					method: "OPTIONS",
+					headers: { origin: "https://err-only.rawkode.academy" },
+				}),
+				env,
+			)
+		).status,
+	).toBe(403);
+
+	// Uncompressed cuenv protobuf trace drops instance and user_agent.original.
+	const cuenv = buildCuenvTraceFixture(Date.now());
+	const cliRes = await ingestOtlp(
+		new Request("https://telemetry.rawkode.tools/v1/traces", {
+			method: "POST",
+			headers: {
+				"x-telemetry-key": cliKey,
+				"cf-connecting-ip": "198.51.100.55",
+				"content-type": "application/x-protobuf",
+			},
+			body: cuenv.bytes,
+		}),
+		env,
+	);
+	expect(cliRes.status).toBe(200);
+	expect(cliRes.headers.get("content-type")).toBe("application/x-protobuf");
+	expect(spans).toHaveLength(1);
+	expect(spans[0].project).toBe("cuenv-cli");
+	expect(spans[0].instance).toBe("");
+	expect(spans[0].attributes).not.toContain("user_agent.original");
+	expect(spans[0].attributes).not.toContain("jane.doe");
+
+	// Browser POST echoes exact Origin and Vary: Origin.
+	const now = Date.now();
+	const webRes = await ingestOtlp(
+		new Request("https://telemetry.rawkode.tools/v1/traces", {
+			method: "POST",
+			headers: {
+				"x-telemetry-key": webKey,
+				"cf-connecting-ip": "198.51.100.55",
+				origin: originA,
+				"content-type": "application/json",
+			},
+			body: JSON.stringify({
+				resourceSpans: [
+					{
+						resource: { attributes: [attr("service.name", "web"), attr("service.instance.id", "browser-1")] },
+						scopeSpans: [
+							{
+								spans: [
+									{
+										traceId: "a".repeat(32),
+										spanId: "b".repeat(16),
+										startTimeUnixNano: nanos(now),
+										endTimeUnixNano: nanos(now + 10),
+										attributes: Array.from({ length: 20 }, (_, i) => attr(`k${i}`, `v${i}`)),
+										events: Array.from({ length: 6 }, (_, i) => ({ name: `e${i}`, timeUnixNano: nanos(now) })),
+									},
+								],
+							},
+						],
+					},
+				],
+			}),
+		}),
+		env,
+	);
+	expect(webRes.status).toBe(200);
+	expect(webRes.headers.get("access-control-allow-origin")).toBe(originA);
+	expect(webRes.headers.get("vary")).toBe("Origin");
+	expect(spans[1].instance).toBe("");
+	expect(Object.keys(JSON.parse(spans[1].attributes))).toHaveLength(16);
+	expect(JSON.parse(spans[1].events)).toHaveLength(4);
+
+	// Public 65-span batch -> 413.
+	const spans65 = {
+		resourceSpans: [
+			{
+				scopeSpans: [
+					{
+						spans: Array.from({ length: 65 }, (_, i) => ({
+							traceId: "a".repeat(32),
+							spanId: (i + 1).toString(16).padStart(16, "0"),
+							startTimeUnixNano: nanos(now),
+							endTimeUnixNano: nanos(now),
+						})),
+					},
+				],
+			},
+		],
+	};
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/v1/traces", {
+					method: "POST",
+					headers: {
+						"x-telemetry-key": cliKey,
+						"cf-connecting-ip": "198.51.100.55",
+						"content-type": "application/json",
+					},
+					body: JSON.stringify(spans65),
+				}),
+				env,
+			)
+		).status,
+	).toBe(413);
+
+	// Public /v1/metrics -> 403 for active key, 401 for revoked key.
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/v1/metrics", {
+					method: "POST",
+					headers: { "x-telemetry-key": cliKey, "content-type": "application/json" },
+					body: "{}",
+				}),
+				env,
+			)
+		).status,
+	).toBe(403);
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/v1/metrics", {
+					method: "POST",
+					headers: { "x-telemetry-key": revokedKey, "content-type": "application/json" },
+					body: "{}",
+				}),
+				env,
+			)
+		).status,
+	).toBe(401);
+
+	// Mutual exclusivity across Authorization, X-CF-Telemetry-Token, X-Telemetry-Key -> 401.
+	const oidcTok = await token();
+	const conflictHeaders: Array<Record<string, string>> = [
+		{ authorization: `Bearer ${oidcTok}`, "x-telemetry-key": cliKey },
+		{ authorization: `Bearer ${oidcTok}`, "x-cf-telemetry-token": "cf-tok" },
+		{ "x-telemetry-key": cliKey, "x-cf-telemetry-token": "cf-tok" },
+	];
+	for (const headers of conflictHeaders) {
+		expect(
+			(
+				await ingestOtlp(
+					new Request("https://telemetry.rawkode.tools/v1/traces", {
+						method: "POST",
+						headers: { "content-type": "application/json", ...headers },
+						body: "{}",
+					}),
+					env,
+				)
+			).status,
+		).toBe(401);
+	}
+
+	// Browser POST /v1/traces 401 (missing or conflicting auth) echoes exact Origin and Vary: Origin.
+	const missingAuthBrowser = await ingestOtlp(
+		new Request("https://telemetry.rawkode.tools/v1/traces", {
+			method: "POST",
+			headers: { origin: originA, "content-type": "application/json" },
+			body: "{}",
+		}),
+		env,
+	);
+	expect(missingAuthBrowser.status).toBe(401);
+	expect(missingAuthBrowser.headers.get("access-control-allow-origin")).toBe(originA);
+	expect(missingAuthBrowser.headers.get("vary")).toBe("Origin");
+
+	const conflictAuthBrowser = await ingestOtlp(
+		new Request("https://telemetry.rawkode.tools/v1/traces", {
+			method: "POST",
+			headers: {
+				origin: originB,
+				authorization: `Bearer ${oidcTok}`,
+				"x-telemetry-key": webKey,
+				"content-type": "application/json",
+			},
+			body: "{}",
+		}),
+		env,
+	);
+	expect(conflictAuthBrowser.status).toBe(401);
+	expect(conflictAuthBrowser.headers.get("access-control-allow-origin")).toBe(originB);
+	expect(conflictAuthBrowser.headers.get("vary")).toBe("Origin");
+
+	const disallowedOrigin401 = await ingestOtlp(
+		new Request("https://telemetry.rawkode.tools/v1/traces", {
+			method: "POST",
+			headers: { origin: "https://evil.example", "content-type": "application/json" },
+			body: "{}",
+		}),
+		env,
+	);
+	expect(disallowedOrigin401.status).toBe(401);
+	expect(disallowedOrigin401.headers.get("access-control-allow-origin")).toBeNull();
+	expect(disallowedOrigin401.headers.get("vary")).toBeNull();
+});
+
+test("Phase 5: cf-otlp dual-secret auth, empty handshake, mixed batch, and dedicated allowlist", async () => {
+	const quotaKeys: string[] = [];
+	const { spans, env } = setup({
+		CF_WORKER_PROJECTS: { "star-catcher": "star-catcher" },
+		CF_OTLP_TOKENS: JSON.stringify(["old-secret-token", "new-secret-token"]),
+		QUOTA: {
+			limit: async ({ key }) => {
+				quotaKeys.push(key);
+				return { success: true };
+			},
+		},
+	});
+	const postCf = (body: unknown, tok = "new-secret-token", ct = "application/json", overrideEnv = env) =>
+		ingestOtlp(
+			new Request("https://telemetry.rawkode.tools/v1/traces", {
+				method: "POST",
+				headers: { "x-cf-telemetry-token": tok, "content-type": ct },
+				body: typeof body === "string" ? body : JSON.stringify(body),
+			}),
+			overrideEnv,
+		);
+
+	// Bad token -> 401; protobuf -> 415; invalid CF_OTLP_TOKENS -> 503.
+	expect((await postCf({ resourceSpans: [] }, "wrong-token")).status).toBe(401);
+	expect((await postCf({ resourceSpans: [] }, "new-secret-token", "application/x-protobuf")).status).toBe(415);
+	expect((await postCf({ resourceSpans: [] }, "new-secret-token", "application/json", { ...env, CF_OTLP_TOKENS: "bad" })).status).toBe(503);
+
+	// Empty verification handshake with BOTH old and new tokens -> 200 {}.
+	for (const tok of ["old-secret-token", "new-secret-token"]) {
+		const res = await postCf({ resourceSpans: [] }, tok);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({});
+	}
+	expect(quotaKeys).toEqual(["cf-otlp:ingest", "cf-otlp:ingest"]);
+
+	// All-unlisted non-empty batch -> 403.
+	const unlistedOnly = buildCloudflareOtlpFixture(Date.now(), { serviceName: "rogue-worker" }).payload;
+	expect((await postCf(unlistedOnly)).status).toBe(403);
+	expect(spans).toHaveLength(0);
+
+	// Mixed batch: listed star-catcher stored, unlisted rogue-worker dropped and logged with project: "unknown".
+	const listed = buildCloudflareOtlpFixture(Date.now(), { serviceName: "star-catcher" });
+	const mixed = { resourceSpans: [...listed.payload.resourceSpans, ...unlistedOnly.resourceSpans] };
+	const logged: string[] = [];
+	const spy = spyOn(console, "info").mockImplementation((msg) => void logged.push(String(msg)));
+	let res: Response;
+	try {
+		res = await postCf(mixed);
+	} finally {
+		spy.mockRestore();
+	}
+	expect(res.status).toBe(200);
+	expect(await res.json()).toEqual({});
+	expect(spans).toHaveLength(1);
+
+	const parsedLogs = logged.map((l) => JSON.parse(l) as DiagnosticLog);
+	expect(parsedLogs.some((l) => l.project === "unknown" && l.reason === "unlisted_worker")).toBe(true);
+	expect(logged.join("\n")).not.toContain("rogue-worker");
+
+	const stored = spans[0];
+	const storedJson = JSON.stringify(stored);
+	const attrs = JSON.parse(stored.attributes) as Record<string, unknown>;
+	const events = JSON.parse(stored.events) as Array<{ name: string; attributes: Record<string, unknown> }>;
+
+	expect(stored.project).toBe("star-catcher");
+	expect(stored.release).toBe("0f9e8d7c-1111-4222-8333-444455556666");
+	expect(attrs["network.protocol.name"]).toBe("http");
+	expect(attrs["cloudflare.ray_id"]).toBe(listed.rayId);
+	expect(attrs["faas.invocation_id"]).toBe(listed.invocationId);
+	expect(attrs["url.path"]).toBe("/repos/:id/stars");
+	expect(events[0]!.attributes["exception.type"]).toBe("SyntaxError");
+	expect(events[0]!.attributes["exception.message"]).toBe("bad json for [email] cookie=[redacted]");
+	expect("exception.stacktrace" in events[0]!.attributes).toBe(false);
+	expect("db.statement" in events[0]!.attributes).toBe(false);
+
+	for (const forbidden of [
+		"jane.doe@example.com",
+		"203.0.113.77",
+		"s3cr3t-session-cookie",
+		"SECRET_SQL_VALUE",
+		"SECRET_STACK",
+		"http.request.header",
+		"db.statement",
+		"kv.key",
+		"r2.key",
+		"url.full",
+		"url.query",
+		"client.address",
+		"network.peer.address",
+		"net.peer.ip",
+		"user_agent.original",
+	]) {
+		expect(storedJson).not.toContain(forbidden);
+	}
+
+	// Sink outage on mixed batch must return 503 with ZERO contradictory status: 200 unlisted_worker logs.
+	const outageLogs: string[] = [];
+	const infoSpy = spyOn(console, "info").mockImplementation((msg) => void outageLogs.push(String(msg)));
+	const errSpy = spyOn(console, "error").mockImplementation((msg) => void outageLogs.push(String(msg)));
+	let outageRes: Response;
+	try {
+		outageRes = await postCf(mixed, "new-secret-token", "application/json", {
+			...env,
+			SPANS: { send: async () => { throw new Error("sink down"); } },
+		});
+	} finally {
+		infoSpy.mockRestore();
+		errSpy.mockRestore();
+	}
+	expect(outageRes.status).toBe(503);
+	const parsedOutageLogs = outageLogs.map((l) => JSON.parse(l) as DiagnosticLog);
+	expect(parsedOutageLogs.some((l) => l.status === 200 && l.reason === "unlisted_worker")).toBe(false);
+	expect(parsedOutageLogs.some((l) => l.status === 503)).toBe(true);
+});
+
+test("hostile ToPrimitive JSON objects never throw or trigger 503 in OTLP paths", async () => {
+	const hostile = { toString: 1, valueOf: 2 };
+	const nullProto = Object.create(null) as Record<string, unknown>;
+	nullProto.a = 1;
+	const now = Date.now();
+	const body = {
+		resourceSpans: [
+			{
+				resource: { attributes: [{ key: "service.name", value: { stringValue: hostile } }] },
+				scopeSpans: [
+					{
+						spans: [
+							{
+								traceId: hostile,
+								spanId: nullProto,
+								parentSpanId: hostile,
+								name: hostile,
+								kind: hostile,
+								startTimeUnixNano: hostile,
+								endTimeUnixNano: nullProto,
+								status: { code: hostile, message: hostile },
+							},
+						],
+					},
+				],
+			},
+		],
+	};
+	expect(spanRows(body, "tartan", now).dropped).toBe(1);
+	expect(cfSpanRows(body, { "star-catcher": "star-catcher" }, now).unlistedWorkers).toBe(1);
+	expect((await metricRows({ resourceMetrics: [{ resource: hostile, scopeMetrics: [{ scope: { name: hostile }, metrics: [{ name: hostile, sum: { dataPoints: [{ asInt: hostile, timeUnixNano: nullProto }] } }] }] }] }, "tartan", now)).dropped).toBe(1);
 });

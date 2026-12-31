@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
+import * as Sentry from "@sentry/cloudflare";
 import type { ErrorEvent, Log } from "@sentry/cloudflare";
-import { scrubEvent, scrubLog } from "./index";
+import { buildTelemetryOptions, scrubEvent, scrubLog } from "./index";
 import { normalizeDebugId, safeAttributes, scrubText, templatePath } from "./scrub";
 
 // Seeded fake personal data. None of it may survive any scrubber.
@@ -169,6 +170,131 @@ test("scrubEvent attaches validated debug_id before templating and deletes debug
 	expect(frames[1]?.debug_id).toBe("abcdef0123456789");
 	expect(frames[2]?.debug_id).toBe("11111111-2222-3333-4444-555555555555");
 	expect("debug_id" in frames[3]!).toBe(false);
+});
+
+test("scrubText redacts secrets immediately following non-sensitive word: or word= prefixes", () => {
+	const cases: Array<[string, string, string]> = [
+		["TypeError: password=hunter2hunter2", "TypeError: password=[redacted]", "hunter2hunter2"],
+		["Error: token=mysecret123", "Error: token=[redacted]", "mysecret123"],
+		["failed: api_key=xyz987654", "failed: api_key=[redacted]", "xyz987654"],
+		["reason: session_id=s3cr3tval", "reason: session_id=[redacted]", "s3cr3tval"],
+		["prefix:secret=topsecret", "prefix:secret=[redacted]", "topsecret"],
+		["foo=bar:password=hunter2hunter2", "foo=bar:password=[redacted]", "hunter2hunter2"],
+		['Error: "password=hunter2hunter2"', 'Error: "password=[redacted]', "hunter2hunter2"],
+		["msg: 'token=mysecret123'", "msg: 'token=[redacted]", "mysecret123"],
+		["err: auth_token: abcdef12345", "err: auth_token=[redacted]", "abcdef12345"],
+		['AuthError: api_key="sk_custom_12345"', "AuthError: api_key=[redacted]", "sk_custom_12345"],
+	];
+	for (const [input, expected, secret] of cases) {
+		const out = scrubText(input);
+		expect(out).toBe(expected);
+		expect(out).not.toContain(secret);
+		expect(scrubText(out)).toBe(expected);
+	}
+});
+
+test("safeAttributes drops forbidden prototype-pollution keys", () => {
+	const input = JSON.parse('{"__proto__":"x","constructor":"y","prototype":"z","ok":"1"}');
+	const out = safeAttributes(input);
+	expect(out).toEqual({ ok: "1" });
+	expect(Object.keys(out)).toEqual(["ok"]);
+});
+
+test("buildTelemetryOptions omits tracesSampleRate and tracesSampler when TELEMETRY is bound", () => {
+	expect(buildTelemetryOptions({})).toBeUndefined();
+	const opts = buildTelemetryOptions({
+		TELEMETRY: { fetch: async () => new Response(null, { status: 202 }) },
+		CF_VERSION_METADATA: { id: "0f9e8d7c-1111-4222-8333-444455556666" },
+		ENVIRONMENT: "staging",
+	});
+	expect(opts).toBeDefined();
+	expect("tracesSampleRate" in opts!).toBe(false);
+	expect("tracesSampler" in opts!).toBe(false);
+	expect(opts!.dataCollection).toEqual({
+		userInfo: false,
+		cookies: false,
+		httpHeaders: false,
+		httpBodies: [],
+		urlQueryParams: false,
+		graphQL: { document: false, variables: false },
+		genAI: { inputs: false, outputs: false },
+		mcp: { inputs: false, outputs: false },
+		databaseQueryData: false,
+		queues: false,
+		stackFrameVariables: false,
+		frameContextLines: 0,
+	});
+	expect(opts!.beforeSend).toBe(scrubEvent);
+
+	// Confirm via Sentry's own resolveDataCollectionOptions path that every category is disabled.
+	const client = Sentry._INTERNAL_init(opts!);
+	try {
+		expect(client).toBeDefined();
+		const resolved = client!.getDataCollectionOptions();
+		expect(resolved).toEqual({
+			userInfo: false,
+			cookies: false,
+			httpHeaders: { request: false, response: false },
+			httpBodies: [],
+			urlQueryParams: false,
+			graphQL: { document: false, variables: false },
+			genAI: { inputs: false, outputs: false },
+			mcp: { inputs: false, outputs: false },
+			databaseQueryData: false,
+			queues: false,
+			stackFrameVariables: false,
+			frameContextLines: 0,
+		});
+		const assertAllDisabled = (value: unknown) => {
+			if (Array.isArray(value)) {
+				expect(value).toHaveLength(0);
+			} else if (value && typeof value === "object") {
+				for (const v of Object.values(value)) assertAllDisabled(v);
+			} else {
+				expect(value === false || value === 0).toBe(true);
+			}
+		};
+		assertAllDisabled(resolved);
+	} finally {
+		client?.dispose();
+	}
+});
+
+test("scrubEvent preserves contexts.trace and drops other contexts", () => {
+	const trace = {
+		trace_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		span_id: "bbbbbbbbbbbbbbbb",
+	};
+	const scrubbed = scrubEvent({
+		event_id: "c".repeat(32),
+		contexts: {
+			trace,
+			device: { name: "laptop" },
+			os: { name: "linux" },
+		},
+	} as unknown as ErrorEvent);
+	expect(scrubbed.contexts).toEqual({ trace });
+});
+
+test("scrubText, templatePath, and safeAttributes meet 50ms ReDoS ceiling on 64 KiB inputs", () => {
+	const adversarial = [
+		"token.".repeat(10922),
+		"a".repeat(65536),
+		"1:".repeat(32768),
+		"/ab".repeat(21845),
+		"a.".repeat(32768) + "!",
+		"https://".repeat(8192),
+		"https://a.b/".repeat(5461),
+	];
+	for (const input of adversarial) {
+		const t0 = performance.now();
+		scrubText(input);
+		scrubText(input, 65536);
+		templatePath(input);
+		safeAttributes({ ["k".repeat(48)]: input });
+		const elapsed = performance.now() - t0;
+		expect(elapsed).toBeLessThan(50);
+	}
 });
 
 test("scrubLog handles hostile non-primitive message without throwing", () => {

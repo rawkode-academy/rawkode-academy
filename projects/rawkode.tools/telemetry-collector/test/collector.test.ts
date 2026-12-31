@@ -1,5 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
+import { exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
+import { audience, type Issuer, type PublicProject } from "../src/auth";
 import { ingest, ingestOtlp, type DiagnosticLog, type Env } from "../src/collector";
+import { parse, read, Reject } from "../src/envelope";
 import { errorRow, logRow } from "../src/rows";
 
 const event_id = "b".repeat(32);
@@ -495,14 +498,39 @@ test("GET /status validates core and conditional bindings/secrets with no-store"
 	}
 
 	// Non-empty PUBLIC_PROJECTS gates public quotas and IP_HASH_SALT.
+	const validPublicProject: PublicProject = {
+		project: "cuenv-cli",
+		sentry_project_id: "2",
+		keys: [{ id: "cuenv-1", value: "a".repeat(32), active: true }],
+		signals: ["traces"],
+		allow_browser: false,
+		origins: [],
+	};
 	const pubEnv = {
-		PUBLIC_PROJECTS: [{ project: "cuenv-cli" }],
+		PUBLIC_PROJECTS: [validPublicProject],
 		PUBLIC_IP_QUOTA: { limit: async () => ({ success: true }) },
 		PUBLIC_IP_GLOBAL_QUOTA: { limit: async () => ({ success: true }) },
 		PUBLIC_PROJECT_QUOTA: { limit: async () => ({ success: true }) },
 		IP_HASH_SALT: "salt-value",
 	};
 	expect((await getStatus(fullEnv(pubEnv))).status).toBe(200);
+	// Invalid PUBLIC_PROJECTS shapes (overlapping project, reserved :id="1", bad key, wildcard origin).
+	for (const badProject of [
+		{ ...validPublicProject, project: "tartan" },
+		{ ...validPublicProject, sentry_project_id: "1" },
+		{ ...validPublicProject, keys: [{ id: "bad", value: "UPPER_NOT_ALLOWED", active: true }] },
+		{ ...validPublicProject, allow_browser: true, origins: ["https://*.example.com"] },
+		{ ...validPublicProject, allow_browser: true, origins: ["http://app.example.com"] },
+	]) {
+		const res = await getStatus(
+			fullEnv({
+				...pubEnv,
+				OTLP_ISSUERS: [{ issuer: "https://forge.test", project: "tartan", subjects: ["s"] }],
+				PUBLIC_PROJECTS: [badProject],
+			}),
+		);
+		expect(res.status).toBe(503);
+	}
 	for (const missing of [
 		{ PUBLIC_IP_QUOTA: undefined },
 		{ PUBLIC_IP_GLOBAL_QUOTA: undefined },
@@ -674,7 +702,7 @@ test("GET /status rejects malformed env shapes, >2 CF tokens, and HEAD", async (
 		ingestOtlp(new Request("https://telemetry.rawkode.tools/status", { method }), env);
 
 	for (const badPublic of ["[]", null, {}]) {
-		const res = await getStatus(fullEnv({ PUBLIC_PROJECTS: badPublic as unknown as readonly unknown[] }));
+		const res = await getStatus(fullEnv({ PUBLIC_PROJECTS: badPublic as unknown as readonly PublicProject[] }));
 		expect(res.status).toBe(503);
 		expect(res.headers.get("cache-control")).toBe("no-store");
 		expect(await res.json()).toEqual({ status: "degraded" });
@@ -766,4 +794,642 @@ test("native ASLR rel_addr enforces half-open intervals, valid sizes/addrs, and 
 		Date.now(),
 	);
 	expect(JSON.parse(exactMax!.frames)[0]).toMatchObject({ rel_addr: "0x0", debug_id: "dddddddddddddddd" });
+});
+
+async function makeOidcFixtures() {
+	const pair = await generateKeyPair("ES256");
+	const jwk: JWK = { ...(await exportJWK(pair.publicKey)), kid: "e1", alg: "ES256" };
+	const issuer = "https://forge.test";
+	const sign = (sub: string) => {
+		const now = Math.floor(Date.now() / 1000);
+		return new SignJWT({})
+			.setProtectedHeader({ alg: "ES256", kid: "e1" })
+			.setIssuer(issuer)
+			.setSubject(sub)
+			.setAudience(audience)
+			.setIssuedAt(now)
+			.setExpirationTime(now + 600)
+			.sign(pair.privateKey);
+	};
+	const issuers: Issuer[] = [
+		{
+			issuer,
+			project: "tartan",
+			subjects: ["tartan-telemetry"],
+			signals: ["metrics", "traces"],
+			keys: { keys: [jwk] },
+		},
+		{
+			issuer,
+			project: "tartan",
+			subjects: ["tartan-errors"],
+			signals: ["errors"],
+			keys: { keys: [jwk] },
+		},
+	];
+	return { issuers, sign };
+}
+
+test("Phase 3: OIDC POST /api/1/envelope/ accepts dedicated errors sub, rejects OTLP sub, and handles media/quotas", async () => {
+	const { issuers, sign } = await makeOidcFixtures();
+	const errors: any[] = [];
+	const quotaKeys: string[] = [];
+	const env = fullEnv({
+		OTLP_ISSUERS: issuers,
+		ERRORS: { send: async (batch) => void errors.push(...batch.map((r) => r.value)) },
+		QUOTA: {
+			limit: async ({ key }) => {
+				quotaKeys.push(key);
+				return { success: true };
+			},
+		},
+	});
+	const errToken = await sign("tartan-errors");
+	const otlpToken = await sign("tartan-telemetry");
+	const dashedId = "0F9E8D7C-1111-4222-8333-444455556666";
+	const expectedId = "0f9e8d7c111142228333444455556666";
+
+	const payload = envelope(
+		[
+			[{ type: "log" }, { items: [{ timestamp: Date.now() / 1000, level: "info", body: "ignored" }] }],
+			[
+				{ type: "event" },
+				{
+					event_id: dashedId,
+					timestamp: Date.now() / 1000,
+					platform: "rust",
+					environment: "staging",
+					release: "tartan@1.0.0+abc",
+					fingerprint: ["gateway", "upstream-502"],
+					contexts: {
+						service: { name: "tartan-gateway" },
+						response: { status_code: 502 },
+						trace: { trace_id: "a".repeat(32), span_id: "b".repeat(16) },
+					},
+					exception: {
+						values: [
+							{
+								type: "BadGateway",
+								value: "upstream 502",
+								stacktrace: {
+									frames: [{ function: "<tartan::Layer as tower::Service<Req>>::call", in_app: true }],
+								},
+							},
+						],
+					},
+				},
+			],
+		],
+		{ event_id: dashedId },
+	);
+
+	// Gzipped application/x-sentry-envelope with trailing slash.
+	const ok = await ingestOtlp(
+		new Request("https://telemetry.rawkode.tools/api/1/envelope/", {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${errToken}`,
+				"content-type": "application/x-sentry-envelope; charset=utf-8",
+				"content-encoding": "gzip",
+			},
+			body: Bun.gzipSync(Buffer.from(payload)),
+		}),
+		env,
+	);
+	expect(ok.status).toBe(202);
+	expect(ok.headers.get("content-type")).toBe("application/json");
+	expect(await ok.json()).toEqual({ id: expectedId });
+	expect(quotaKeys).toEqual(["oidc-errors:tartan"]);
+	expect(errors).toHaveLength(1);
+	expect(errors[0]).toMatchObject({
+		event_id: expectedId,
+		project: "tartan",
+		service: "tartan-gateway",
+		platform: "rust",
+		http_status: "502",
+		trace_id: "a".repeat(32),
+		span_id: "b".repeat(16),
+	});
+
+	// text/plain and absent Content-Type accepted; no trailing slash accepted.
+	for (const ct of ["text/plain; charset=utf-8", null]) {
+		const headers: Record<string, string> = { authorization: `Bearer ${errToken}` };
+		if (ct) headers["content-type"] = ct;
+		const res = await ingestOtlp(
+			new Request("https://telemetry.rawkode.tools/api/1/envelope", { method: "POST", headers, body: payload }),
+			env,
+		);
+		expect(res.status).toBe(202);
+	}
+
+	// Unsupported Content-Type / Content-Encoding -> 415.
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/1/envelope/", {
+					method: "POST",
+					headers: { authorization: `Bearer ${errToken}`, "content-type": "application/json" },
+					body: payload,
+				}),
+				env,
+			)
+		).status,
+	).toBe(415);
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/1/envelope/", {
+					method: "POST",
+					headers: { authorization: `Bearer ${errToken}`, "content-encoding": "br" },
+					body: payload,
+				}),
+				env,
+			)
+		).status,
+	).toBe(415);
+
+	// OTLP subject lacking "errors" signal -> 403.
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/1/envelope/", {
+					method: "POST",
+					headers: { authorization: `Bearer ${otlpToken}`, "content-type": "text/plain" },
+					body: payload,
+				}),
+				env,
+			)
+		).status,
+	).toBe(403);
+
+	// Log-only envelope on HTTP -> logs dropped -> 422.
+	const logOnly = envelope([[{ type: "log" }, { items: [{ body: "only log" }] }]]);
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/1/envelope/", {
+					method: "POST",
+					headers: { authorization: `Bearer ${errToken}` },
+					body: logOnly,
+				}),
+				env,
+			)
+		).status,
+	).toBe(422);
+
+	// Mixing X-Sentry-Auth or ?sentry_key= with Bearer on /api/1/envelope/ -> 401.
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/1/envelope/", {
+					method: "POST",
+					headers: {
+						authorization: `Bearer ${errToken}`,
+						"x-sentry-auth": `Sentry sentry_key=${"a".repeat(32)}`,
+					},
+					body: payload,
+				}),
+				env,
+			)
+		).status,
+	).toBe(401);
+
+	// Quota hit -> 429 with Retry-After: 60.
+	const limited = await ingestOtlp(
+		new Request("https://telemetry.rawkode.tools/api/1/envelope/", {
+			method: "POST",
+			headers: { authorization: `Bearer ${errToken}` },
+			body: payload,
+		}),
+		{ ...env, QUOTA: { limit: async () => ({ success: false }) } },
+	);
+	expect(limited.status).toBe(429);
+	expect(limited.headers.get("retry-after")).toBe("60");
+});
+
+test("Phase 3: event_id 3x3 precedence matrix, custom fingerprint validation, and binding log-only unaffected", async () => {
+	const idA = "1".repeat(32);
+	const idB = "2".repeat(32);
+	const dashedA = "11111111-1111-1111-1111-111111111111";
+	const enc = (s: string) => new TextEncoder().encode(s);
+	const makeEnv = (header: object, ev: object) => enc(envelope([[{ type: "event" }, ev]], header));
+
+	// Both valid and equal (dashed vs hex) -> normalized lowercase 32-hex.
+	expect(parse(makeEnv({ event_id: dashedA }, { event_id: idA, message: "ok" })).events[0]!.event_id).toBe(idA);
+	// Header only valid, payload absent -> header wins.
+	expect(parse(makeEnv({ event_id: idA }, { message: "ok" })).events[0]!.event_id).toBe(idA);
+	// Payload only valid, header absent -> payload wins.
+	expect(parse(makeEnv({}, { event_id: idB, message: "ok" })).events[0]!.event_id).toBe(idB);
+	// Differing valid IDs -> 400.
+	expect(() => parse(makeEnv({ event_id: idA }, { event_id: idB, message: "ok" }))).toThrow(Reject);
+	// Valid header + malformed payload (and vice versa) -> 400.
+	for (const bad of ["not-a-uuid", "", null, "0".repeat(32)]) {
+		try {
+			parse(makeEnv({ event_id: idA }, { event_id: bad, message: "ok" }));
+			throw new Error("expected 400");
+		} catch (e) {
+			expect((e as Reject).status).toBe(400);
+		}
+		try {
+			parse(makeEnv({ event_id: bad }, { event_id: idA, message: "ok" }));
+			throw new Error("expected 400");
+		} catch (e) {
+			expect((e as Reject).status).toBe(400);
+		}
+	}
+	// Neither valid -> event_id set to "" so errorRow returns null (-> 422).
+	const neither = parse(makeEnv({ event_id: "bad" }, { event_id: "0".repeat(32), message: "ok" }));
+	expect(neither.events[0]!.event_id).toBe("");
+	expect(await errorRow(neither.events[0]!, "tartan", Date.now())).toBeNull();
+
+	// Private Ingest log-only envelope unaffected by absent/malformed header event_id.
+	const { post, rows } = setup();
+	const logRes = await post(
+		envelope([[{ type: "log" }, { items: [{ body: "private log" }] }]], { event_id: "not-a-uuid" }),
+	);
+	expect(logRes.status).toBe(202);
+	expect(rows.logs).toHaveLength(1);
+
+	// Custom fingerprint: valid 1-8 tokens vs empty [], >8, "{{ default }}", and public ignored.
+	const now = Date.now();
+	const base = { event_id: idA, exception: { values: [{ type: "Err", value: "boom" }] } };
+	const derived = await errorRow(base, "tartan", now);
+	const emptyFp = await errorRow({ ...base, fingerprint: [] }, "tartan", now);
+	const tooManyFp = await errorRow({ ...base, fingerprint: Array(9).fill("a") }, "tartan", now);
+	const defaultMix = await errorRow({ ...base, fingerprint: ["{{ default }}", "a"] }, "tartan", now);
+	const custom = await errorRow({ ...base, fingerprint: ["gw", "502"] }, "tartan", now);
+	const publicIgnored = await errorRow(
+		{ ...base, fingerprint: ["gw", "502"] },
+		"tartan",
+		now,
+		{ allowCustomFingerprint: false },
+	);
+	expect(emptyFp!.fingerprint).toBe(derived!.fingerprint);
+	expect(tooManyFp!.fingerprint).toBe(derived!.fingerprint);
+	expect(defaultMix!.fingerprint).toBe(derived!.fingerprint);
+	expect(custom!.fingerprint).not.toBe(derived!.fingerprint);
+	expect(publicIgnored!.fingerprint).toBe(derived!.fingerprint);
+});
+
+test("Phase 4: streaming read() enforces compressed/unpacked caps and ignores spoofed content-length", async () => {
+	// Spoofed small content-length with body exceeding cap -> 413.
+	const over = new Uint8Array(2048).fill(65);
+	const spoofed = new Request("https://t.test/", {
+		method: "POST",
+		headers: { "content-length": "10" },
+		body: over,
+	});
+	try {
+		await read(spoofed, 1024, false, 1024);
+		throw new Error("expected 413");
+	} catch (e) {
+		expect((e as Reject).status).toBe(413);
+	}
+
+	// Spoofed large content-length -> fast-fail 413.
+	try {
+		await read(
+			new Request("https://t.test/", {
+				method: "POST",
+				headers: { "content-length": "99999" },
+				body: "small",
+			}),
+			1024,
+			false,
+			1024,
+		);
+		throw new Error("expected 413");
+	} catch (e) {
+		expect((e as Reject).status).toBe(413);
+	}
+
+	// Empty gzip body -> 400.
+	try {
+		await read(new Request("https://t.test/", { method: "POST", body: new Uint8Array(0) }), 1024, true, 1024);
+		throw new Error("expected 400");
+	} catch (e) {
+		expect((e as Reject).status).toBe(400);
+	}
+});
+
+test("Phase 4: public-key error intake, :id regex, auth grammar, 3 quotas, fail-closed salt/IP, and CORS", async () => {
+	const appKey = "a".repeat(32);
+	const browserKey = "b".repeat(32);
+	const revokedKey = "c".repeat(32);
+	const otherKey = "d".repeat(32);
+	const allowedOrigin = "https://app.rawkode.academy";
+	const publicProjects: PublicProject[] = [
+		{
+			project: "cuenv-cli",
+			sentry_project_id: "2",
+			keys: [
+				{ id: "active", value: appKey, active: true },
+				{ id: "revoked", value: revokedKey, active: false },
+			],
+			signals: ["errors"],
+			allow_browser: false,
+			origins: [],
+		},
+		{
+			project: "academy-web",
+			sentry_project_id: "3",
+			keys: [{ id: "web", value: browserKey, active: true }],
+			signals: ["errors", "traces"],
+			allow_browser: true,
+			origins: [allowedOrigin],
+		},
+		{
+			project: "traces-only",
+			sentry_project_id: "10",
+			keys: [{ id: "tr", value: otherKey, active: true }],
+			signals: ["traces"],
+			allow_browser: false,
+			origins: [],
+		},
+	];
+	const errors: any[] = [];
+	const seenKeys: string[] = [];
+	const env = fullEnv({
+		PUBLIC_PROJECTS: publicProjects,
+		IP_HASH_SALT: "test-salt-value",
+		ERRORS: { send: async (batch) => void errors.push(...batch.map((r) => r.value)) },
+		PUBLIC_IP_GLOBAL_QUOTA: {
+			limit: async ({ key }) => {
+				seenKeys.push(key);
+				return { success: true };
+			},
+		},
+		PUBLIC_IP_QUOTA: {
+			limit: async ({ key }) => {
+				seenKeys.push(key);
+				return { success: true };
+			},
+		},
+		PUBLIC_PROJECT_QUOTA: {
+			limit: async ({ key }) => {
+				seenKeys.push(key);
+				return { success: true };
+			},
+		},
+	});
+	const body = envelope([
+		[
+			{ type: "event" },
+			{
+				event_id: "e".repeat(32),
+				fingerprint: ["caller", "spoof"],
+				exception: {
+					values: [
+						{
+							type: "Error",
+							value: "boom",
+							stacktrace: { frames: Array.from({ length: 40 }, (_, i) => ({ function: `f${i}` })) },
+						},
+					],
+				},
+			},
+		],
+	]);
+
+	// Non-numeric / leading-zero :id -> 404.
+	for (const badPath of ["/api/0/envelope/", "/api/01/envelope/", "/api/02/envelope/", "/api/abc/envelope/"]) {
+		expect((await ingestOtlp(new Request(`https://telemetry.rawkode.tools${badPath}`, { method: "POST", body }), env)).status).toBe(404);
+	}
+	// Reserved :id="1" with public key -> 401; Bearer on :id="2" -> 401.
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/1/envelope/", {
+					method: "POST",
+					headers: { "x-sentry-auth": `Sentry sentry_key=${appKey}`, "cf-connecting-ip": "198.51.100.9" },
+					body,
+				}),
+				env,
+			)
+		).status,
+	).toBe(401);
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+					method: "POST",
+					headers: { authorization: "Bearer some.jwt.token", "cf-connecting-ip": "198.51.100.9" },
+					body,
+				}),
+				env,
+			)
+		).status,
+	).toBe(401);
+
+	// Valid non-browser report on /api/2/envelope/ with X-Sentry-Auth -> 202, 30 frames max, salted quotas, ignored fingerprint.
+	const ok = await ingestOtlp(
+		new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+			method: "POST",
+			headers: {
+				"x-sentry-auth": `Sentry sentry_version=7, sentry_key=${appKey}`,
+				"cf-connecting-ip": "198.51.100.9",
+				"content-type": "text/plain",
+			},
+			body,
+		}),
+		env,
+	);
+	expect(ok.status).toBe(202);
+	expect(await ok.json()).toEqual({ id: "e".repeat(32) });
+	expect(ok.headers.get("access-control-allow-origin")).toBeNull();
+	expect(errors).toHaveLength(1);
+	expect(JSON.parse(errors[0].frames)).toHaveLength(30);
+	const expectedDerived = await errorRow(
+		{
+			event_id: "e".repeat(32),
+			exception: {
+				values: [{ type: "Error", value: "boom", stacktrace: { frames: Array.from({ length: 40 }, (_, i) => ({ function: `f${i}` })) } }],
+			},
+		},
+		"cuenv-cli",
+		Date.now(),
+		{ maxFrames: 30, allowCustomFingerprint: false },
+	);
+	expect(errors[0].fingerprint).toBe(expectedDerived!.fingerprint);
+	expect(seenKeys.every((k) => !k.includes("198.51.100.9"))).toBe(true);
+	expect(seenKeys[0]).toMatch(/^ipg:[0-9a-f]{32}$/);
+	expect(seenKeys[1]).toMatch(/^ip:[0-9a-f]{32}:cuenv-cli:errors$/);
+	expect(seenKeys[2]).toBe("pub:cuenv-cli:errors");
+
+	// Duplicate/conflicting sentry_key, revoked key -> 401; wrong :id / wrong signal -> 403.
+	for (const init of [
+		{ url: undefined, headers: { "x-sentry-auth": `Sentry sentry_key=${appKey}, sentry_key=${appKey}`, "cf-connecting-ip": "198.51.100.9" } as Record<string, string> },
+		{ url: `/api/2/envelope/?sentry_key=${browserKey}`, headers: { "x-sentry-auth": `Sentry sentry_key=${appKey}`, "cf-connecting-ip": "198.51.100.9" } as Record<string, string> },
+		{ url: `/api/2/envelope/?sentry_key=${appKey}&sentry_key=${appKey}`, headers: { "cf-connecting-ip": "198.51.100.9" } as Record<string, string> },
+		{ url: undefined, headers: { "x-sentry-auth": `Sentry sentry_key=${revokedKey}`, "cf-connecting-ip": "198.51.100.9" } as Record<string, string> },
+	]) {
+		expect(
+			(
+				await ingestOtlp(
+					new Request(`https://telemetry.rawkode.tools${init.url ?? "/api/2/envelope/"}`, {
+						method: "POST",
+						headers: init.headers,
+						body,
+					}),
+					env,
+				)
+			).status,
+		).toBe(401);
+	}
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+					method: "POST",
+					headers: { "x-sentry-auth": `Sentry sentry_key=${browserKey}`, "cf-connecting-ip": "198.51.100.9" },
+					body,
+				}),
+				env,
+			)
+		).status,
+	).toBe(403);
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/10/envelope/", {
+					method: "POST",
+					headers: { "x-sentry-auth": `Sentry sentry_key=${otherKey}`, "cf-connecting-ip": "198.51.100.9" },
+					body,
+				}),
+				env,
+			)
+		).status,
+	).toBe(403);
+
+	// Fail-closed IP_HASH_SALT (503) and cf-connecting-ip (403).
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+					method: "POST",
+					headers: { "x-sentry-auth": `Sentry sentry_key=${appKey}`, "cf-connecting-ip": "198.51.100.9" },
+					body,
+				}),
+				{ ...env, IP_HASH_SALT: undefined },
+			)
+		).status,
+	).toBe(503);
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+					method: "POST",
+					headers: { "x-sentry-auth": `Sentry sentry_key=${appKey}` },
+					body,
+				}),
+				env,
+			)
+		).status,
+	).toBe(403);
+
+	// Origin on non-browser key -> 403.
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+					method: "POST",
+					headers: {
+						"x-sentry-auth": `Sentry sentry_key=${appKey}`,
+						"cf-connecting-ip": "198.51.100.9",
+						origin: allowedOrigin,
+					},
+					body,
+				}),
+				env,
+			)
+		).status,
+	).toBe(403);
+
+	// Unauthenticated OPTIONS preflight (204 with exact CORS headers vs 403).
+	const preflightOk = await ingestOtlp(
+		new Request("https://telemetry.rawkode.tools/api/3/envelope/", {
+			method: "OPTIONS",
+			headers: { origin: allowedOrigin },
+		}),
+		env,
+	);
+	expect(preflightOk.status).toBe(204);
+	expect(preflightOk.headers.get("access-control-allow-origin")).toBe(allowedOrigin);
+	expect(preflightOk.headers.get("vary")).toBe("Origin");
+	expect(preflightOk.headers.get("access-control-allow-methods")).toBe("POST, OPTIONS");
+	expect(preflightOk.headers.get("access-control-allow-headers")).toBe(
+		"Content-Type, Content-Encoding, X-Telemetry-Key, X-Sentry-Auth",
+	);
+	expect(preflightOk.headers.get("access-control-max-age")).toBe("600");
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/3/envelope/", {
+					method: "OPTIONS",
+					headers: { origin: "https://evil.example" },
+				}),
+				env,
+			)
+		).status,
+	).toBe(403);
+
+	// Browser POST echoes exact ACAO + Vary on both 202 and 4xx.
+	const browserPost = await ingestOtlp(
+		new Request("https://telemetry.rawkode.tools/api/3/envelope/", {
+			method: "POST",
+			headers: {
+				"x-sentry-auth": `Sentry sentry_key=${browserKey}`,
+				"cf-connecting-ip": "198.51.100.9",
+				origin: allowedOrigin,
+			},
+			body,
+		}),
+		env,
+	);
+	expect(browserPost.status).toBe(202);
+	expect(browserPost.headers.get("access-control-allow-origin")).toBe(allowedOrigin);
+	expect(browserPost.headers.get("vary")).toBe("Origin");
+	const browserBad = await ingestOtlp(
+		new Request("https://telemetry.rawkode.tools/api/3/envelope/", {
+			method: "POST",
+			headers: {
+				"x-sentry-auth": `Sentry sentry_key=${browserKey}`,
+				"cf-connecting-ip": "198.51.100.9",
+				origin: allowedOrigin,
+			},
+			body: "x".repeat(65 * 1024),
+		}),
+		env,
+	);
+	expect(browserBad.status).toBe(413);
+	expect(browserBad.headers.get("access-control-allow-origin")).toBe(allowedOrigin);
+	expect(browserBad.headers.get("vary")).toBe("Origin");
+
+	// Each of the 3 public quotas enforces 429 + Retry-After: 60.
+	for (const quotaBinding of ["PUBLIC_IP_GLOBAL_QUOTA", "PUBLIC_IP_QUOTA", "PUBLIC_PROJECT_QUOTA"] as const) {
+		const res = await ingestOtlp(
+			new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+				method: "POST",
+				headers: { "x-sentry-auth": `Sentry sentry_key=${appKey}`, "cf-connecting-ip": "198.51.100.9" },
+				body,
+			}),
+			{ ...env, [quotaBinding]: { limit: async () => ({ success: false }) } },
+		);
+		expect(res.status).toBe(429);
+		expect(res.headers.get("retry-after")).toBe("60");
+	}
+	// Max 5 dropped items on public error envelopes.
+	const sixDropped = envelope(Array.from({ length: 6 }, () => [{ type: "session" }, {}]));
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/api/2/envelope/", {
+					method: "POST",
+					headers: { "x-sentry-auth": `Sentry sentry_key=${appKey}`, "cf-connecting-ip": "198.51.100.9" },
+					body: sixDropped,
+				}),
+				env,
+			)
+		).status,
+	).toBe(413);
 });

@@ -2,7 +2,10 @@ import { expect, spyOn, test } from "bun:test";
 import fc from "fast-check";
 import { normalizeDebugId, templatePath } from "@rawkodeacademy/worker-telemetry/scrub";
 import { ingest, ingestOtlp, type Env } from "../src/collector";
+import { cfSpanRows, metricRows, spanRows } from "../src/otlp";
+import { decodeOtlpMetricsProto, decodeOtlpTracesProto } from "../src/otlp-proto";
 import { errorRow, logRow, normalizeRelease } from "../src/rows";
+import { encodeOtlpMetricsProto, encodeOtlpTracesProto } from "./otlp-proto-encoder";
 
 const SEED = 20261231;
 const NUM_RUNS = 200;
@@ -17,6 +20,19 @@ const ERROR_COLUMNS = [
 const LOG_COLUMNS = [
 	"log_id", "project", "environment", "release", "level", "logged_at",
 	"received_at", "message", "trace_id", "attributes",
+].sort();
+
+const METRIC_COLUMNS = [
+	"point_id", "project", "service", "instance", "environment", "release",
+	"metric", "kind", "unit", "temporality", "started_at", "observed_at",
+	"received_at", "value", "count", "total", "min", "max", "bounds",
+	"buckets", "attributes",
+].sort();
+
+const SPAN_COLUMNS = [
+	"trace_id", "span_id", "parent_span_id", "project", "service", "instance",
+	"environment", "release", "name", "kind", "started_at", "received_at",
+	"duration_ms", "status", "status_message", "attributes", "events",
 ].sort();
 
 const ALLOWED_PLATFORMS = new Set(["javascript", "rust", "native", "node", "python", "go", "other"]);
@@ -44,6 +60,17 @@ const SEEDED_PII_FORMAT = fc.constantFrom(
 	SEEDED_PII[6]!,
 	`cookie: sid=${SEEDED_PII[7]!}`,
 	`password=${SEEDED_PII[8]!}`,
+	`token=${SEEDED_PII[8]!}`,
+	`"password=${SEEDED_PII[8]!}"`,
+	`'token=${SEEDED_PII[8]!}'`,
+	`api_key=${SEEDED_PII[8]!}`,
+);
+
+const NON_SENSITIVE_PREFIX = fc.oneof(
+	fc.constantFrom("", "Error: ", "TypeError: ", "failed: ", "reason: ", "prefix:", "foo=bar:"),
+	fc.tuple(fc.stringMatching(/^[A-Za-z]{1,12}$/), fc.constantFrom(": ", "=", ":")).map(
+		([word, delim]) => `${word}${delim}`,
+	),
 );
 
 test("property: ErrorRow and LogRow enforce strict column allowlists and frame constraints", async () => {
@@ -171,11 +198,12 @@ test("property: seeded PII never survives rows or captured diagnostic logs", asy
 		await fc.assert(
 			fc.asyncProperty(
 				HEX32,
+				NON_SENSITIVE_PREFIX,
 				SEEDED_PII_FORMAT,
 				fc.stringMatching(/^[a-z0-9 ]{0,24}$/),
-				async (eventId, secret, noise) => {
+				async (eventId, prefix, secret, noise) => {
 					captured.length = 0;
-					const text = `${noise} ${secret} password=${SEEDED_PII[8]} cookie: sid=${SEEDED_PII[7]}`;
+					const text = `${prefix}${secret} ${noise} ${prefix}password=${SEEDED_PII[8]} ${prefix}cookie: sid=${SEEDED_PII[7]}`;
 					const row = await errorRow(
 						{
 							event_id: eventId,
@@ -322,6 +350,236 @@ test("property: parseDebugImages and ASLR rel_addr obey half-open interval invar
 					expect(/^0x[0-9a-f]{1,16}$/.test(String(frame.rel_addr))).toBe(true);
 					expect(typeof frame.debug_id).toBe("string");
 				}
+			},
+		),
+		{ seed: SEED, numRuns: NUM_RUNS },
+	);
+});
+
+test("property: MetricRow and SpanRow (oidc, public, cf-otlp) enforce strict column allowlists and dedup idempotency", async () => {
+	const received = Date.now();
+	const startNs = BigInt(received - 1_000) * 1_000_000n;
+	await fc.assert(
+		fc.asyncProperty(
+			HEX32,
+			fc.stringMatching(/^[0-9a-f]{16}$/).filter((s) => !/^0+$/.test(s)),
+			fc.string({ maxLength: 80 }),
+			fc.integer({ min: 0, max: 500_000 }),
+			fc.dictionary(fc.string({ minLength: 1, maxLength: 20 }), fc.string({ maxLength: 40 }), { maxKeys: 6 }),
+			async (traceId, spanId, spanName, deltaNs, extraAttrs) => {
+				const endNs = startNs + BigInt(deltaNs);
+				const spanBody = {
+					resourceSpans: [
+						{
+							resource: { attributes: [{ key: "service.name", value: { stringValue: "star-catcher" } }] },
+							scopeSpans: [
+								{
+									spans: [
+										{
+											traceId,
+											spanId,
+											name: spanName,
+											startTimeUnixNano: startNs.toString(),
+											endTimeUnixNano: endNs.toString(),
+											attributes: Object.entries(extraAttrs).map(([key, v]) => ({
+												key,
+												value: { stringValue: v },
+											})),
+										},
+									],
+								},
+							],
+						},
+					],
+				};
+				const oidcA = spanRows(spanBody, "tartan", received, { mode: "oidc" });
+				const oidcB = spanRows(spanBody, "tartan", received, { mode: "oidc" });
+				const pub = spanRows(spanBody, "cuenv-cli", received, { mode: "public" });
+				const cf = cfSpanRows(spanBody, { "star-catcher": "star-catcher" }, received);
+				for (const r of [oidcA.rows[0]!, oidcB.rows[0]!, pub.rows[0]!, cf.rows[0]!]) {
+					expect(Object.keys(r).sort()).toEqual(SPAN_COLUMNS);
+				}
+				expect(oidcA.rows[0]!.trace_id).toBe(oidcB.rows[0]!.trace_id);
+				expect(oidcA.rows[0]!.span_id).toBe(oidcB.rows[0]!.span_id);
+				expect(pub.rows[0]!.instance).toBe("");
+
+				const metricBody = {
+					resourceMetrics: [
+						{
+							resource: { attributes: [{ key: "service.name", value: { stringValue: "svc" } }] },
+							scopeMetrics: [
+								{
+									metrics: [
+										{
+											name: "req.count",
+											sum: {
+												aggregationTemporality: 2,
+												dataPoints: [{ timeUnixNano: endNs.toString(), asInt: "7" }],
+											},
+										},
+									],
+								},
+							],
+						},
+					],
+				};
+				const mA = await metricRows(metricBody, "tartan", received);
+				const mB = await metricRows(metricBody, "tartan", received);
+				expect(Object.keys(mA.rows[0]!).sort()).toEqual(METRIC_COLUMNS);
+				expect(mA.rows[0]!.point_id).toBe(mB.rows[0]!.point_id);
+			},
+		),
+		{ seed: SEED, numRuns: NUM_RUNS },
+	);
+});
+
+test("property: JSON and protobuf OTLP decoding yield identical rows, point_id, and BigInt duration_ms", async () => {
+	const received = Date.now();
+	const startNs = BigInt(received - 5_000) * 1_000_000n;
+	await fc.assert(
+		fc.asyncProperty(
+			HEX32,
+			fc.stringMatching(/^[0-9a-f]{16}$/).filter((s) => !/^0+$/.test(s)),
+			fc.stringMatching(/^[A-Za-z0-9 _./:-]{1,40}$/),
+			fc.bigInt({ min: 0n, max: 10_000_000_000n }),
+			fc.bigInt({ min: -1_000_000_000_000n, max: 1_000_000_000_000n }),
+			fc.bigInt({ min: -1000n, max: 1000n }),
+			fc.boolean(),
+			async (traceId, spanId, name, spanDelta, asInt, attrInt, packed) => {
+				const endNs = startNs + spanDelta;
+				const traceJson = {
+					resourceSpans: [
+						{
+							resource: { attributes: [{ key: "service.name", value: { stringValue: "prop-svc" } }] },
+							scopeSpans: [
+								{
+									spans: [
+										{
+											traceId,
+											spanId,
+											name,
+											startTimeUnixNano: startNs.toString(),
+											endTimeUnixNano: endNs.toString(),
+											attributes: [{ key: "count", value: { intValue: attrInt.toString() } }],
+										},
+									],
+								},
+							],
+						},
+					],
+				};
+				const traceProto = encodeOtlpTracesProto({
+					resourceSpans: [
+						{
+							resource: { attributes: [{ key: "service.name", value: { stringValue: "prop-svc" } }] },
+							scopeSpans: [
+								{
+									spans: [
+										{
+											traceId: traceId.toLowerCase(),
+											spanId: spanId.toLowerCase(),
+											name,
+											startTimeUnixNano: startNs,
+											endTimeUnixNano: endNs,
+											attributes: [{ key: "count", value: { intValue: attrInt } }],
+										},
+									],
+								},
+							],
+						},
+					],
+				});
+				expect(spanRows(decodeOtlpTracesProto(traceProto, 10), "tartan", received)).toEqual(
+					spanRows(traceJson, "tartan", received),
+				);
+
+				const metricJson = {
+					resourceMetrics: [
+						{
+							resource: { attributes: [{ key: "service.name", value: { stringValue: "prop-svc" } }] },
+							scopeMetrics: [
+								{
+									metrics: [
+										{
+											name: "prop.sum",
+											sum: {
+												aggregationTemporality: 2,
+												dataPoints: [
+													{
+														timeUnixNano: endNs.toString(),
+														asInt: asInt.toString(),
+														attributes: [{ key: "k", value: { intValue: attrInt.toString() } }],
+													},
+												],
+											},
+										},
+										{
+											name: "prop.hist",
+											histogram: {
+												aggregationTemporality: 1,
+												dataPoints: [
+													{
+														timeUnixNano: endNs.toString(),
+														count: "3",
+														explicitBounds: [1, 5],
+														bucketCounts: ["1", "1", "1"],
+														attributes: [],
+													},
+												],
+											},
+										},
+									],
+								},
+							],
+						},
+					],
+				};
+				const metricProto = encodeOtlpMetricsProto(
+					{
+						resourceMetrics: [
+							{
+								resource: { attributes: [{ key: "service.name", value: { stringValue: "prop-svc" } }] },
+								scopeMetrics: [
+									{
+										metrics: [
+											{
+												name: "prop.sum",
+												sum: {
+													aggregationTemporality: 2,
+													dataPoints: [
+														{
+															timeUnixNano: endNs,
+															asInt,
+															attributes: [{ key: "k", value: { intValue: attrInt } }],
+														},
+													],
+												},
+											},
+											{
+												name: "prop.hist",
+												histogram: {
+													aggregationTemporality: 1,
+													dataPoints: [
+														{
+															timeUnixNano: endNs,
+															count: 3n,
+															explicitBounds: [1, 5],
+															bucketCounts: [1n, 1n, 1n],
+														},
+													],
+												},
+											},
+										],
+									},
+								],
+							},
+						],
+					},
+					{ packed },
+				);
+				expect(await metricRows(decodeOtlpMetricsProto(metricProto, 10), "tartan", received)).toEqual(
+					await metricRows(metricJson, "tartan", received),
+				);
 			},
 		),
 		{ seed: SEED, numRuns: NUM_RUNS },

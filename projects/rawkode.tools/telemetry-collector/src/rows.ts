@@ -69,7 +69,15 @@ const name = (value: unknown, fallback: string, max = 64) =>
 		? value
 		: fallback;
 
-function normalizeEventId(value: unknown): string | null {
+const customFingerprintToken = /^[A-Za-z0-9_.:/-]{1,64}$/;
+const maxCustomFingerprint = 8;
+
+export interface ErrorRowOptions {
+	maxFrames?: number;
+	allowCustomFingerprint?: boolean;
+}
+
+export function normalizeEventId(value: unknown): string | null {
 	if (typeof value !== "string") return null;
 	let lower: string;
 	if (dashedUuid.test(value)) lower = value.toLowerCase().replace(/-/g, "");
@@ -167,6 +175,7 @@ export async function errorRow(
 	event: Obj,
 	project: string,
 	received: number,
+	options: ErrorRowOptions = {},
 ): Promise<ErrorRow | null> {
 	const event_id = normalizeEventId(event.event_id);
 	if (!event_id || !hex32.test(event_id)) return null;
@@ -174,9 +183,10 @@ export async function errorRow(
 	const entry = Array.isArray(values) ? obj(values[values.length - 1]) : {};
 	const message = typeof event.message === "string" ? event.message : obj(event.logentry).formatted;
 	if (!Object.keys(entry).length && typeof message !== "string") return null;
+	const frameLimit = options.maxFrames ?? maxFrames;
 	const { nativeImages, jsImages } = parseDebugImages(event);
 	const rawFrames = obj(entry.stacktrace).frames;
-	const frames = (Array.isArray(rawFrames) ? rawFrames : []).slice(-maxFrames).map((raw) => {
+	const frames = (Array.isArray(rawFrames) ? rawFrames : []).slice(-frameLimit).map((raw) => {
 		const frame = obj(raw);
 		let debug_id: string | undefined;
 		let rel_addr: string | undefined;
@@ -206,12 +216,23 @@ export async function errorRow(
 	});
 	const exception_type = entry.type === undefined ? "Message" : name(entry.type, "Error");
 	const exception_value = scrubText(entry.value ?? message, 1024);
-	// Grouping: type, message with its numbers masked, and the names of the top
-	// three in-app functions. No line numbers or files, so a deploy does not
-	// split a group. Bundled frames are anonymous until source maps resolve
-	// them, which makes the message the main discriminator for now.
-	const top = frames.filter((f) => f.in_app).slice(-3);
-	const key = (top.length ? top : frames.slice(-3)).map((f) => f.fn).join("|");
+	// Grouping: authenticated senders may supply 1-8 validated custom tokens;
+	// empty [] or invalid arrays fall back to derived grouping. Public callers
+	// never control grouping.
+	let fingerprintSource: string;
+	if (
+		options.allowCustomFingerprint !== false &&
+		Array.isArray(event.fingerprint) &&
+		event.fingerprint.length >= 1 &&
+		event.fingerprint.length <= maxCustomFingerprint &&
+		event.fingerprint.every((token) => typeof token === "string" && customFingerprintToken.test(token))
+	) {
+		fingerprintSource = `${project}|custom|${event.fingerprint.join("|")}`;
+	} else {
+		const top = frames.filter((f) => f.in_app).slice(-3);
+		const key = (top.length ? top : frames.slice(-3)).map((f) => f.fn).join("|");
+		fingerprintSource = `${project}|${exception_type}|${exception_value.replace(/[0-9a-f]*\d[0-9a-f]*/gi, "#")}|${key}`;
+	}
 	const request = obj(event.request);
 	const method = typeof request.method === "string" ? request.method.toUpperCase() : "";
 	const contexts = obj(event.contexts);
@@ -228,9 +249,7 @@ export async function errorRow(
 		received_at: new Date(received).toISOString(),
 		exception_type,
 		exception_value,
-		fingerprint: await digest(
-			`${project}|${exception_type}|${exception_value.replace(/[0-9a-f]*\d[0-9a-f]*/gi, "#")}|${key}`,
-		),
+		fingerprint: await digest(fingerprintSource),
 		trace_id: normalizeTraceId(trace.trace_id),
 		span_id: normalizeSpanId(trace.span_id),
 		service: normalizeService(obj(contexts.service).name),
