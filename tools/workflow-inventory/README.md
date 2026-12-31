@@ -225,8 +225,8 @@ applies and Tartan publication.
    only one task ran. A different task cannot fill its place.
    Only after review, clear the blocker to `-` and set removal to `removed`.
    The audit matches the recorded project, pipeline, task and source revision.
-   A pull check needs both a topic branch and an approved proposal under
-   `refs/pulls/*/checks`. A raw proposal head does not prove approval.
+   A pull check needs a non-`main` topic branch push or an approved proposal
+   under `refs/pulls/*/checks`. A raw proposal head does not prove approval.
    The audit also checks for a schedule, manual start, release tag or main
    push where applicable. Humans verify the exact
    event, path and input coverage, identity, platform, recovery, approvals

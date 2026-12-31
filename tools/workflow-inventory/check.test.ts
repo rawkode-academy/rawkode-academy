@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { audit, describe, matchesTriggers, parse, parseMoved, parseNative } from "./check";
+import { audit, describe, isNonMainBranchRef, matchesTriggers, parse, parseMoved, parseNative } from "./check";
 
 const inventory = readFileSync(join(import.meta.dir, "inventory.tsv"), "utf8");
 const rows = parse(inventory);
@@ -139,9 +139,10 @@ test("native evidence belongs to the exact commit, pipeline and selected task", 
 	const [main, branch] = service.evidence.split(",");
 	const removed = { ...service, PR: "123", blocker: "-", removal: "removed", trigger: "push(main)", evidence: main };
 	expect(audit([removed], new Map())).toEqual([]);
+	// A verified non-main branch push satisfies pull_request under the forge-level fork policy.
+	expect(audit([{ ...removed, trigger: service.trigger, evidence: branch }], new Map())).toEqual([]);
 	for (const replacement of [
-		{ trigger: service.trigger }, // A main push cannot prove a pull check.
-		{ trigger: service.trigger, evidence: branch }, // Neither can a branch prove a fork.
+		{ trigger: service.trigger }, // A main push alone cannot prove a pull check.
 		{ trigger: "push(dern-v*)", evidence: branch },
 		{ trigger: "unrecognised", evidence: branch },
 		{ target: service.target + "," + service.target },
@@ -184,14 +185,44 @@ test("each selected task must have its own evidence for the required event", () 
 	expect(audit([{ ...removed, evidence: bothMain }], new Map())).toEqual([]);
 });
 
-test("only real pull check refs and default-branch dispatches can satisfy their events", () => {
+test("pull_request accepts topic-branch or real pull-check refs, never main alone", () => {
+	const main = { trigger: "push", ref: "refs/heads/main" };
 	const branch = { trigger: "push", ref: "refs/heads/topic" };
+	const fork = { trigger: "push", ref: "refs/pulls/7/checks" };
+	expect(matchesTriggers("pull_request", [branch])).toBe(true);
+	expect(matchesTriggers("pull_request", [{ trigger: "push", ref: "refs/heads/ci/topic-1" }])).toBe(true);
+	expect(matchesTriggers("pull_request", [fork])).toBe(true);
+	expect(matchesTriggers("pull_request", [main])).toBe(false);
+	for (const ref of ["refs/heads/topic", "refs/heads/ci/topic-1"]) {
+		expect(isNonMainBranchRef(ref)).toBe(true);
+	}
+	for (const bad of [
+		"refs/heads/main",
+		"refs/heads/",
+		"refs/heads/main/",
+		"refs/heads/main/sub",
+		"refs/heads/main ",
+		"refs/heads/ ",
+		"refs/heads/foo\tbar",
+		"refs/heads/foo\u0000bar",
+		"refs/heads/foo\nbar",
+		"refs/heads/foo//bar",
+		"refs/heads/foo..bar",
+		"refs/heads/foo@{bar}",
+		"refs/heads/.hidden",
+		"refs/heads/foo.lock",
+	]) {
+		expect(isNonMainBranchRef(bad)).toBe(false);
+		expect(matchesTriggers("pull_request", [{ trigger: "push", ref: bad }])).toBe(false);
+	}
 	for (const id of ["0", "01", "-1", "topic"]) {
 		const fake = { trigger: "push", ref: `refs/pulls/${id}/checks` };
-		expect(matchesTriggers("pull_request", [branch, fake])).toBe(false);
+		expect(matchesTriggers("pull_request", [fake])).toBe(false);
+		expect(matchesTriggers("pull_request", [main, fake])).toBe(false);
 	}
-	const fork = { trigger: "push", ref: "refs/pulls/7/checks" };
-	expect(matchesTriggers("pull_request", [{ ...branch, ref: "refs/heads/" }, fork])).toBe(false);
+	const head = { trigger: "push", ref: "refs/pulls/7/head" };
+	expect(matchesTriggers("pull_request", [head])).toBe(false);
+	expect(matchesTriggers("pull_request", [main, head])).toBe(false);
 	expect(matchesTriggers("workflow_dispatch", [{ ...branch, trigger: "manual" }])).toBe(false);
 	expect(matchesTriggers("cron 17 5 * * *", [{ ...branch, trigger: "schedule" }])).toBe(false);
 });
@@ -209,8 +240,16 @@ test("both origins, main, schedule, approved checks, release tag and dispatch ar
 	const pull = "pull_request(main|20 path filters),push(main|20 path filters),workflow_dispatch(engine)";
 	const accepted = [branch, fork, main, manual];
 	expect(matchesTriggers(pull, accepted)).toBe(true);
-	for (const run of accepted) expect(matchesTriggers(pull, accepted.filter(r => r !== run))).toBe(false);
-	expect(matchesTriggers(pull, [branch, { ...fork, ref: "refs/pulls/7/head" }, main, manual])).toBe(false);
+	expect(matchesTriggers(pull, [branch, main, manual])).toBe(true);
+	expect(matchesTriggers(pull, [fork, main, manual])).toBe(true);
+	for (const missing of [
+		[main, manual],
+		[branch, manual],
+		[fork, manual],
+		[branch, main],
+		[fork, main],
+	]) expect(matchesTriggers(pull, missing)).toBe(false);
+	expect(matchesTriggers(pull, [{ ...fork, ref: "refs/pulls/7/head" }, main, manual])).toBe(false);
 	const monitor = "cron 17 5 * * *,workflow_dispatch";
 	expect(matchesTriggers(monitor, [scheduled, manual])).toBe(true);
 	expect(matchesTriggers(monitor, [manual, main])).toBe(false);

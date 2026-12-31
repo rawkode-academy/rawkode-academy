@@ -19,7 +19,12 @@ test("the native job selects the complete validation with no deployment grant", 
 	const { tasks, ...config } = ci.check;
 	expect(config).toEqual({
 		providers: ["tartan"],
-		when: { branch: ["main"], pullRequest: true, manual: true },
+		when: {
+			branch: ["main"],
+			pullRequest: true,
+			manual: true,
+			scheduled: "7 2 * * *",
+		},
 	});
 	expect(tasks).toHaveLength(1);
 	const task = tasks[0];
@@ -43,13 +48,12 @@ test("the native job selects the complete validation with no deployment grant", 
 	expect(script).not.toMatch(
 		/deploy|--remote|sudo|--provision|--with-deps chromium/,
 	);
-	for (const original of [ci.default, ci.pullRequest]) {
-		expect(original.tasks).toHaveLength(1);
-		expect(original.tasks[0].cuenvRef.name).toBe("validate");
-		expect(task.inputs).toEqual(
-			expect.arrayContaining(original.tasks[0].inputs),
-		);
-	}
+	expect(ci.pullRequest).toBeUndefined();
+	expect(ci.default.tasks).toHaveLength(1);
+	expect(ci.default.tasks[0].cuenvRef.name).toBe("validate");
+	expect(task.inputs).toEqual(
+		expect.arrayContaining(ci.default.tasks[0].inputs),
+	);
 	expect(task.inputs).toContain("ci-browsers.nix");
 }, 30_000);
 

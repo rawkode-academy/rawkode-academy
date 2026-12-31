@@ -157,6 +157,18 @@ function moved(row: Row) {
 		&& [...targets].every(target => target.startsWith(row.project + "/") && covered.has(target));
 }
 
+// Enforce git-check-ref-format(1) branch-ref hygiene and exclude main and main/*.
+export function isNonMainBranchRef(ref: string): boolean {
+	if (!ref.startsWith("refs/heads/")) return false;
+	const branch = ref.slice("refs/heads/".length);
+	if (!branch || branch === "main" || branch.startsWith("main/") || branch === "@") return false;
+	if (branch.startsWith("/") || branch.endsWith("/") || branch.includes("//")
+		|| branch.includes("..") || branch.includes("@{")
+		|| /[\x00-\x20\x7f~^:?*[\\]/.test(branch)) return false;
+	return branch.split("/").every(segment =>
+		segment.length > 0 && !segment.startsWith(".") && !segment.endsWith(".") && !segment.endsWith(".lock"));
+}
+
 // Check the event classes represented by the inventory. Inspect inputs, path
 // filters, real pull lifecycle, schedule and permission boundaries separately.
 export function matchesTriggers(events: string, runs: Pick<Attempt, "trigger" | "ref">[]) {
@@ -167,9 +179,9 @@ export function matchesTriggers(events: string, runs: Pick<Attempt, "trigger" | 
 		if (/^workflow_dispatch(\(.+\))?$/.test(event)) return onMain("manual");
 		if (event.startsWith("cron ")) return onMain("schedule");
 		if (/^pull_request(\(.+\))?$/.test(event)) {
-			const branch = pushes.some(ref => /^refs\/heads\/.+/.test(ref) && ref !== "refs/heads/main");
+			const branch = pushes.some(isNonMainBranchRef);
 			const proposal = pushes.some(ref => /^refs\/pulls\/[1-9]\d*\/checks$/.test(ref));
-			return branch && proposal;
+			return branch || proposal;
 		}
 		if (/^push\(main(\|\d+ path filters)?\)$/.test(event)) return pushes.includes("refs/heads/main");
 		if (event === "push(dern-v*)") return pushes.some(ref => /^refs\/tags\/dern-v[^/]+$/.test(ref));

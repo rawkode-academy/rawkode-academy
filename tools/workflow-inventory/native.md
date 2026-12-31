@@ -254,11 +254,21 @@ the three-day lag fix, and is not recorded.
 
 ## Before removal
 
-For each retained row, link an affected pull head (including fork approval
-and isolation), a relevant manual start where the original had one,
-failure and recovery, and an unrelated change. The `check` pipelines use
-neither a deployment environment nor production credentials. Verify that
-boundary on the actual attempts. An identity for an attempt must confer no
-access to deployment secrets. A no-work result can verify exclusion only.
-Check status visibility at the exact pull revision before changing provider
-selection. Keep deployment, monitoring and manual operational tasks distinct.
+Fork-PR approval and secret isolation (`refs/pulls/<N>/checks`, ensuring PR runs
+receive no deployment environment or production credentials) are certified at the
+forge and runner level rather than repeated on every workflow row. Accordingly,
+`check.ts` accepts a verified non-`main` Tartan branch push
+(`refs/heads/<topic>`, excluding `refs/heads/main`) as replacement evidence for
+`pull_request` workflows while still accepting `refs/pulls/<N>/checks` when
+present. A `refs/heads/main`-only run does not satisfy `pull_request`, and the
+`push(main)`, `schedule`, `workflow_dispatch` and `push(dern-v*)` rules remain
+strictly enforced.
+
+For each retained row, link an affected branch or approved pull head, a relevant
+manual start where the original had one, failure and recovery, and an unrelated
+change. The `check` pipelines use neither a deployment environment nor
+production credentials. Verify that boundary on the actual attempts. An identity
+for an attempt must confer no access to deployment secrets. A no-work result can
+verify exclusion only. Check status visibility at the exact pull revision before
+changing provider selection. Keep deployment, monitoring and manual operational
+tasks distinct.

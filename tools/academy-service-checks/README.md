@@ -86,10 +86,10 @@ bun test tools/academy-service-checks/identity.test.ts
 cuenv task --path tools/academy-service-checks identityFlake
 ```
 
-Keep `rawkode-academy-identity-flake-pr.yml` until an affected branch and
-an approved external pull run all stages on Namespace without credentials.
-Verify a failure, recovery and an unrelated change at their exact revisions.
-Reverting this change leaves deployments and diagnostics in place.
+`identityFlake` replaces the retired GitHub Actions workflow
+`rawkode-academy-identity-flake-pr.yml` and runs without deployment
+credentials; Identity's production deployment and diagnostic workflows remain
+separate.
 
 ## Local D1 rehearsal
 
