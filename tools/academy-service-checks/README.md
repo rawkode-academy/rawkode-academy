@@ -141,10 +141,24 @@ reads the checked-in project commands and allows only the following scripts.
 | site-dev | Rawkode.dev | check preview bindings, replay local migrations, build, bundle locally |
 | site-klustered | Klustered | check, build |
 | site-studio | Studio | check, test, build, deploy:dry-run |
+| site-website | Academy | shell, interaction and SSR tests, build, local Worker bundle |
+
+The Academy website runs with Bun and Node from the root flake (its D2 diagrams
+are pre-rendered SVGs on the content CDN). Its build
+checks the application shell, server rendering and interactions. Wrangler
+bundles the result in a temporary directory. Keep the GitHub preview
+until a separate trusted job can publish and revoke exactly the reviewed
+artifact without exposing credentials to the build.
 
 Studio also watches its notifications and code generation dependencies.
-The dry run bundles the Worker locally. None of these tasks selects an
-environment, requests a cloud login, creates a preview or publishes a site.
+The dry run bundles the Worker locally. None of these tasks requests a cloud
+login, creates a preview or publishes a site. Only the website runs in an
+environment: `site-build` (root `tartan.cue`), which has no secrets and adds
+the two hosts its build needs: the API gateway it prerenders from and the
+content CDN its cover images, pre-rendered D2 SVGs, and English VTT captions
+(`watch/[...slug].astro`) come from. Its fonts come from installed
+packages. It has its own `website` pipeline, so the other sites keep the
+default hosts.
 
 Rawkode.dev checks that the preview D1, KV and R2 references differ from
 production. It replays the installed Alteran SQL against a fresh local D1
@@ -169,6 +183,7 @@ cuenv sync -A
 bash tools/academy-service-checks/sites/workspace.test.sh
 bun test tools/academy-service-checks/
 cuenv ci --pipeline sites --path tools/academy-service-checks --all
+cuenv ci --pipeline website --path tools/academy-service-checks --all
 ```
 
 Keep the GitHub pull checks and the design system's main and manual

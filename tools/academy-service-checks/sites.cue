@@ -24,12 +24,29 @@ ci: pipelines: sites: {
 	tasks:           [_siteTasks."site-design", _siteTasks."site-dev", _siteTasks."site-klustered", _siteTasks."site-studio"]
 }
 
+// The website prerenders from the API gateway and fetches remote cover
+// images, pre-rendered D2 SVGs, and English VTT captions (watch/[...slug].astro)
+// from the content CDN, so it runs in the site-build environment (root
+// tartan.cue): api.rawkode.academy and content.rawkode.academy, with no
+// secrets. A failing build fails the run.
+ci: pipelines: website: {
+	providers:   ["tartan"]
+	environment: "site-build"
+	when: {
+		branch:      ["main"]
+		pullRequest: true
+		manual:      true
+	}
+	tasks: [_siteTasks."site-website"]
+}
+
 // The root flake already supplies Bun and Node. Use the same package scripts
 // the projects run, without resolving a second, unpinned nixpkgs channel.
 // A changed project command outside this allowlist must be reviewed first.
 let _prefix = "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c "
 let _devBuild = "bash \"$(git rev-parse --show-toplevel)/tools/academy-service-checks/sites/dev.sh\""
-#SiteScript: _devBuild | "bun run check" | "bun run build" | "bun run test" | "bun run deploy:dry-run"
+let _websiteBuild = "bash \"$(git rev-parse --show-toplevel)/tools/academy-service-checks/sites/website.sh\""
+#SiteScript: _websiteBuild | _devBuild | "bun run check" | "bun run build" | "bun run test" | "bun run deploy:dry-run"
 
 _sites: [string]: {
 	root:    string
@@ -78,6 +95,28 @@ _sites: {
 			"projects/env.cue", ".github/workflows/\(studioProject.name)-pullrequest.yml",
 			"projects/rawkode.academy/platform/notifications/\(check_inputs.#Code)",
 			"projects/rawkode.academy/codegen/\(check_inputs.#Code)",
+		]
+	}
+	website: {
+		root:    "projects/rawkode.academy/website"
+		scripts: [_websiteBuild]
+		inputs: [
+			"projects/env.cue",
+			// Each cuenv file glob must match. The parent still exists
+			// after the verified mirror workflow is retired.
+			"{projects/rawkode.academy/env.cue,.github/workflows/rawkode-academy-website-pullrequest.yml}",
+			"projects/rawkode.academy/website/src/webcontainer-demos/**",
+			"content/articles/**", "content/series/**",
+			"packages/design-system/\(check_inputs.#Code)", "packages/guest-scope/\(check_inputs.#Code)", "packages/live-viewer/\(check_inputs.#Code)", "packages/rich-text/\(check_inputs.#Code)",
+			"projects/rawkode.academy/codegen/\(check_inputs.#Code)",
+			"projects/rawkode.academy/platform/email-preferences/\(check_inputs.#Code)",
+			"projects/rawkode.academy/platform/notifications/\(check_inputs.#Code)",
+			"projects/rawkode.academy/games/secrets-of-kubernetes/achievements/\(check_inputs.#Code)",
+			"projects/rawkode.academy/games/secrets-of-kubernetes/constants/\(check_inputs.#Code)",
+			"projects/rawkode.academy/games/secrets-of-kubernetes/leaderboard/\(check_inputs.#Code)",
+			"projects/rawkode.academy/games/secrets-of-kubernetes/player-learned-phrases/\(check_inputs.#Code)",
+			"projects/rawkode.academy/games/secrets-of-kubernetes/player-stats/\(check_inputs.#Code)",
+			"projects/rawkode.academy/games/secrets-of-kubernetes/share-cards/\(check_inputs.#Code)",
 		]
 	}
 }

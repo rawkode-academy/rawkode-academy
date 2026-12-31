@@ -392,6 +392,7 @@ test("a thumbnail test does not select another Worker", () => {
 const checks = [
 	["tools/academy-service-checks", "check"],
 	["tools/academy-service-checks", "bundles"],
+	["tools/academy-service-checks", "website"],
 	["tools/knip", "check"],
 	["projects/collab.rawkode.academy", "check"],
 	["projects/rawkode.academy/platform/video-processing", "check"],
@@ -474,15 +475,42 @@ const allSites = [
 	"site-dev",
 	"site-klustered",
 	"site-studio",
+	"site-website",
 ];
 for (const [file, expected] of [
 	[undefined, allSites],
 	["projects/rawkode.studio/src/probe.ts", ["site-studio"]],
 	[
 		"projects/rawkode.academy/platform/notifications/src/probe.ts",
-		["site-studio"],
+		["site-studio", "site-website"],
 	],
-	["packages/design-system/src/probe.ts", ["site-design"]],
+	["packages/design-system/src/probe.ts", ["site-design", "site-website"]],
+	["content/articles/probe.mdx", ["site-website"]],
+	["content/series/probe.mdx", ["site-website"]],
+	["projects/rawkode.academy/website/src/probe.ts", ["site-website"]],
+	["projects/rawkode.academy/website/tsconfig.json", ["site-website"]],
+	[
+		"projects/rawkode.academy/website/worker-configuration.d.ts",
+		["site-website"],
+	],
+	["packages/guest-scope/index.ts", ["site-website"]],
+	[
+		"projects/rawkode.academy/games/secrets-of-kubernetes/constants/insults.ts",
+		["site-website"],
+	],
+	[
+		"projects/rawkode.academy/games/secrets-of-kubernetes/player-stats/http/probe.ts",
+		["site-website"],
+	],
+	[
+		".github/workflows/rawkode-academy-website-pullrequest.yml",
+		["site-website"],
+	],
+	[
+		"projects/rawkode.academy/website/src/webcontainer-demos/complete-guide-zitadel/oauth-pkce-app/README.md",
+		["site-website"],
+	],
+	["projects/rawkode.academy/website/README.md", []],
 	["projects/klustered.dev/src/probe.ts", ["site-klustered"]],
 	["projects/rawkode.news/src/probe.ts", []],
 	["projects/rawkode.dev/src/probe.ts", ["site-dev"]],
@@ -499,6 +527,13 @@ for (const [file, expected] of [
 	["projects/rawkode.studio/README.md", []],
 ] as const) {
 	test(`site selection for ${file ?? "a manual run"}`, () => {
-		expect(selected(file, "tools/academy-service-checks", "sites")).toEqual(expected);
-	}, 130_000);
+		// The website builds in its own pipeline, in the site-build environment.
+		const project = "tools/academy-service-checks";
+		expect(
+			[
+				...selected(file, project, "sites"),
+				...selected(file, project, "website"),
+			].sort(),
+		).toEqual([...expected].sort());
+	}, 260_000);
 }

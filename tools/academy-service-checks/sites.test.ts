@@ -42,6 +42,7 @@ function project() {
 }
 
 const sites = {
+	website: ["projects/rawkode.academy/website", []],
 	design: ["packages/design-system", ["check"]],
 	dev: ["projects/rawkode.dev", []],
 	klustered: ["projects/klustered.dev", ["check", "build"]],
@@ -59,6 +60,7 @@ test("Tartan can discover the check on pushes and pulls without deployment acces
 		"bundles",
 		"check",
 		"sites",
+		"website",
 	]);
 	const { tasks: selected, ...config } = ci.pipelines.sites;
 	expect(config).toEqual({
@@ -68,9 +70,18 @@ test("Tartan can discover the check on pushes and pulls without deployment acces
 	});
 	expect(selected.map((task) => task.cuenvRef.name).sort()).toEqual(
 		Object.keys(sites)
+			.filter((name) => name !== "website")
 			.map((name) => `site-${name}`)
 			.sort(),
 	);
+	// The website needs its API host. A failing build fails the run.
+	const { tasks: website, ...websiteConfig } = ci.pipelines.website;
+	expect(websiteConfig).toEqual({
+		providers: ["tartan"],
+		environment: "site-build",
+		when: { branch: ["main"], pullRequest: true, manual: true },
+	});
+	expect(website.map((task) => task.cuenvRef.name)).toEqual(["site-website"]);
 }, 30_000);
 
 test("the frozen workspace and task lists cover each site", () => {
@@ -112,9 +123,9 @@ test("the frozen workspace and task lists cover each site", () => {
 		expect(check.labels ?? []).toEqual([]);
 		expect(check.args[3].split("\n")).toEqual([
 			`cd "$(git rev-parse --show-toplevel)/${path}"`,
-			...(name === "dev"
+			...(name === "dev" || name === "website"
 				? [
-						'bash "$(git rev-parse --show-toplevel)/tools/academy-service-checks/sites/dev.sh"',
+						`bash "$(git rev-parse --show-toplevel)/tools/academy-service-checks/sites/${name}.sh"`,
 					]
 				: scripts.map((script) => `bun run ${script}`)),
 		]);

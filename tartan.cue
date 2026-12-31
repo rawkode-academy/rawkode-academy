@@ -161,18 +161,13 @@ extensions: "environments.tartan.rawkode.academy": {
 			// The website's daily deploy monitor reads Tartan's public /-/ci/checks endpoint.
 			"code.rawkode.dev",
 		]
-		// The website build prerenders its pages from the API gateway and fetches its
-		// fonts from Google and Fontsource. No secrets. Pull requests may run it.
+		// The website build prerenders its pages from the API gateway, and fetches
+		// remote cover images, pre-rendered D2 SVGs, and English VTT captions
+		// (watch/[...slug].astro) from the content CDN. Its fonts come from
+		// packages it already installs. No secrets. Pull requests may run it.
 		"site-build": {
 			branches: ["*"]
-			hosts: [
-				"api.rawkode.academy",
-				"fonts.googleapis.com",
-				"fonts.gstatic.com",
-				"api.fontsource.org",
-				"cdn.jsdelivr.net",
-				"data.jsdelivr.com",
-			]
+			hosts:    ["api.rawkode.academy", "content.rawkode.academy"]
 		}
 		infrastructure: hosts: _infrastructureHosts
 		"infrastructure-plan": {

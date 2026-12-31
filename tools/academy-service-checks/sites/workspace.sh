@@ -12,7 +12,9 @@ installed() {
 		-x projects/rawkode.dev/node_modules/.bin/wrangler &&
 		-d projects/rawkode.dev/node_modules/@alteran-social/astro/migrations &&
 		-x projects/rawkode.studio/node_modules/.bin/astro &&
-		-x projects/rawkode.studio/node_modules/.bin/wrangler ]]
+		-x projects/rawkode.studio/node_modules/.bin/wrangler &&
+		-x projects/rawkode.academy/website/node_modules/.bin/astro &&
+		-x projects/rawkode.academy/website/node_modules/.bin/wrangler ]]
 }
 if [[ $(cat "$stamp" 2>/dev/null || true) == "$revision" ]] && installed; then
 	exit 0
