@@ -252,6 +252,52 @@ six, analytics once a day) because the sources change that slowly. The first
 manual drift run failed on the previous day's reconciliation, which predated
 the three-day lag fix, and is not recorded.
 
+## Website deploy
+
+Production website deployment is split across two Tartan pipelines in
+`tools/website-deploy/env.cue` that share `tasks.deploy`:
+`rawkode-academy-website-deploy/deploy` handles `push(main)` and `manual`
+deploys, while `rawkode-academy-website-deploy/daily` runs the `17 5 * * *`
+UTC schedule and `manual` starts. Keeping `daily` separate ensures unrelated
+`push(main)` commits never overwrite its check row with `passed_no_work` or
+auto-close a scheduled failure issue.
+
+The first post-cutover `push(main)` deploy after #447 landed at
+`19363aec080964f2b5269004afda5c7b47b1b2c9` in
+`run_01mb6pynkww9gefdszpg6gwkgr`, attempt `att_01mb6pynkzwz17mrkws9rr157x`
+(`2026-12-31T19:02:12.165Z`). Tartan recorded the run and attempt as `passed`
+with `exit_code: 0` and summary `1 task(s) passed`. In the task-stream view,
+`gaps` is `0` (`incomplete: false`, `missing_lines: 0`), but `finished` is
+`false` and both `tartan:cuenv` (3,276 lines) and `deploy` (3,267 lines)
+remain `running` with no recorded duration, task exit code or runner memory
+summary. The `deploy` log records `Uploaded rawkode-academy-website`,
+`Deployed rawkode-academy-website triggers`, Worker Version
+`d1d5453f-eee5-482a-a28e-10856bb4442d` and Wrangler's telemetry line before
+stopping prior to the cache-purge line and task-completion events. A manual
+`rawkode-academy-website-deploy/daily` run on the same commit
+(`run_01mb6qsxn0tdahemrf19nms87j`, attempt `att_01mb6qsxn0qqvefswkhbpmddjg`,
+`2026-12-31T19:12:03.972Z`) completed with `finished: true`, `exit_code: 0`,
+`oom_kills: 0`, `gaps: 0`, `minimum_available_kib: 4586356`, Worker Version
+`7e37e48c-9d38-4615-9cc1-29a38c93f130` and cache purge
+`generation: 1798744272204`.
+
+The first post-cutover scheduled runs both passed with complete task streams
+and are recorded in `native.tsv`:
+
+- `rawkode-academy-website-deploy/daily`: `run_01mb7tw3kxy44nntyk6g9wj3q2`,
+  attempt `att_01mb7tw3kxs1989sstb57b7k7k` on
+  `3b043a242bf3065d080917a3ad010232b4547cda` (`2027-01-01T05:23:57.292Z`,
+  `exit_code: 0`, `oom_kills: 0`, `gaps: 0`,
+  `minimum_available_kib: 4601308`, Worker Version
+  `ded71bb1-276a-433a-8a80-e0bcfb5daecc`, cache purged
+  `generation: 1798780985574`).
+- `rawkode-academy-website-deploy-monitor/monitor`:
+  `run_01mb7wk1b2pm1wvqhps99ndjj0`, attempt `att_01mb7wk1b2bg1ywxyq61wfwfpk`
+  on `193a5b4c9f0fa59656a254676304cacaebeb6c2d` (`2027-01-01T05:48:55.211Z`,
+  `exit_code: 0`, `oom_kills: 0`, `gaps: 0`,
+  `minimum_available_kib: 6729040`; confirmed `run_01mb7tw3kxy44nntyk6g9wj3q2`
+  healthy and Tartan issue #2187 stayed closed).
+
 ## Before removal
 
 Fork-PR approval and secret isolation (`refs/pulls/<N>/checks`, ensuring PR runs
