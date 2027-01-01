@@ -190,7 +190,7 @@ extensions: "environments.tartan.rawkode.academy": {
 
 _infrastructureHosts: [
 	"api.cloudflare.com",
-	"0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com",
+	"cuenv-state.0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com",
 	"registry.terraform.io",
 	"releases.hashicorp.com",
 ]
