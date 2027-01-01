@@ -17,9 +17,11 @@ import (
 	pipeline_stream "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_pipeline_stream"
 	pipeline_sink "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_pipeline_sink"
 	pipeline "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_pipeline"
+	cloudflare_ruleset "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_ruleset"
 	random_bytes "registry.terraform.io/hashicorp/random/resources/random_bytes"
 	infisical_secret "registry.terraform.io/infisical/infisical/resources/infisical_secret"
 	permission_groups "registry.terraform.io/cloudflare/cloudflare/data/cloudflare_account_api_token_permission_groups_list"
+	cloudflare_zone "registry.terraform.io/cloudflare/cloudflare/data/cloudflare_zone"
 )
 
 // The analytics lake: an R2 bucket with Basin Catalog, the stream the
@@ -162,6 +164,15 @@ infrastructure: {
 					name:       n
 				}
 				outputs: result: type: "list"
+			}
+		}
+
+		rawkode_tools_zone: cloudflare_zone.#DataSource & {
+			configuration: filter: {
+				account: id: _account
+				match:  "all"
+				name:   "rawkode.tools"
+				status: "active"
 			}
 		}
 	}
@@ -554,6 +565,36 @@ infrastructure: {
 						"\"]",
 					]
 				}
+			}
+		}
+
+		// Free-plan IP-only WAF rate-limiting entrypoint ruleset for rawkode.tools.
+		// Free-plan http_ratelimit rules only support http.request.uri.path (not
+		// http.host), so this rule applies zone-wide across rawkode.tools and uses
+		// the zone's single Free-plan rate-limiting rule. Provides edge
+		// defense-in-depth ahead of per-colo Workers rate-limit bindings while
+		// excluding /status and /v1/metrics and avoiding overlap with
+		// mcp.rawkode.tools (/mcp, /health, /oauth/*).
+		telemetry_collector_waf_ratelimit: cloudflare_ruleset.#Resource & {
+			configuration: {
+				zone_id:     infrastructure.data.rawkode_tools_zone.outputs.id
+				kind:        "zone"
+				phase:       "http_ratelimit"
+				name:        "rawkode.tools HTTP rate limiting"
+				description: "Zone HTTP rate-limiting rules for rawkode.tools telemetry intake paths"
+				rules: [{
+					ref:         "telemetry_collector_ratelimit"
+					action:      "block"
+					enabled:     true
+					description: "Rate-limit /api/* and /v1/traces intake paths on rawkode.tools (30 req / 10s / IP)"
+					expression:  "(starts_with(http.request.uri.path, \"/api/\") or http.request.uri.path eq \"/v1/traces\")"
+					ratelimit: {
+						characteristics:     ["cf.colo.id", "ip.src"]
+						period:              10
+						requests_per_period: 30
+						mitigation_timeout:  10
+					}
+				}]
 			}
 		}
 	}
