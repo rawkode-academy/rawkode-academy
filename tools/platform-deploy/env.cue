@@ -21,6 +21,19 @@ import (
 	svc_leaderboard "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/leaderboard:cuenv"
 	svc_news "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/news:cuenv"
 	svc_people "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/people:cuenv"
+	svc_people_biographies "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/people-biographies:cuenv"
+	svc_people_links "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/people-links:cuenv"
+	svc_show_hosts "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/show-hosts:cuenv"
+	svc_show_seasons "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/show-seasons:cuenv"
+	svc_shows "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/shows:cuenv"
+	svc_supporters "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/supporters:cuenv"
+	svc_technologies "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/technologies:cuenv"
+	svc_testimonials "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/testimonials:cuenv"
+	svc_transcription_terms "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/transcription-terms:cuenv"
+	svc_video_channels "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/video-channels:cuenv"
+	svc_video_guests "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/video-guests:cuenv"
+	svc_video_technologies "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/video-technologies:cuenv"
+	svc_videos "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/videos:cuenv"
 	svc_watch_history "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/watch-history:cuenv"
 )
 
@@ -29,11 +42,15 @@ schema.#Project
 name:        "rawkode-academy-platform-deploy"
 displayName: "Platform deploy"
 
-// Manual-only production deploy trials on Tartan for #PlatformService Workers
-// (`content`, `brackets`, `video-collaborations`, plus Batch 1: `achievements`,
-// `adrs`, `casting-credits`, `changelog`, `chapters`, `collaboration-reviews`,
-// `courses`, `email-preferences`, `emoji-reactions`, `episodes`, `leaderboard`,
-// `news`, `people`, and `watch-history`).
+// Manual-only production deploy trials on Tartan for all 30 #PlatformService
+// Workers (`content`, `brackets`, `video-collaborations`, Batch 1's 14
+// services: `achievements`, `adrs`, `casting-credits`, `changelog`, `chapters`,
+// `collaboration-reviews`, `courses`, `email-preferences`, `emoji-reactions`,
+// `episodes`, `leaderboard`, `news`, `people`, and `watch-history`, plus
+// Batch 2's final 13 read-model services: `people-biographies`, `people-links`,
+// `show-hosts`, `show-seasons`, `shows`, `supporters`, `technologies`,
+// `testimonials`, `transcription-terms`, `video-channels`, `video-guests`,
+// `video-technologies`, and `videos`).
 // Lives outside projects/rawkode.academy/ because projects/rawkode.academy/env.cue
 // binds 1Password references in `environment: production`, which Tartan jobs
 // cannot read; Tartan deploy tasks read Infisical with their own token instead
@@ -68,6 +85,23 @@ displayName: "Platform deploy"
 //  - `adrs`, `changelog`, `courses`, and `news` import
 //    `@rawkodeacademy/rich-text` (`workspace:*`) and pass
 //    `ALSO_INSTALL: "packages/rich-text"`.
+//
+// Batch 2 services (final 13 read-model D1 services under
+// projects/rawkode.academy/platform/, completing all 30 #PlatformService
+// Workers; none require ALSO_INSTALL):
+//  - `people-biographies` (`6ae3c7be-86f1-4385-9d07-629969b0f950`)
+//  - `people-links` (`a9fd441c-34f3-4f1d-a4c0-875d2716e694`)
+//  - `show-hosts` (`e5252389-4324-4745-a70d-d18e0f03ccff`)
+//  - `show-seasons` (`bc6ea90b-bda4-495a-83ab-c92be2310e43`)
+//  - `shows` (`533025e2-2267-41e8-bf38-ad171a0d9de4`)
+//  - `supporters` (`e1527293-b2d5-4c7f-8d23-5e8bac24f206`)
+//  - `technologies` (`4671b796-cdc8-4a4e-aa58-4e10eb24b67d`)
+//  - `testimonials` (`403fd630-ebee-4fd5-8a26-00336319895a`)
+//  - `transcription-terms` (`0466023a-da45-4b6e-8aed-d638c790be62`)
+//  - `video-channels` (`00e10bc1-5c76-45ac-9b4d-a2f14dcbfd15`)
+//  - `video-guests` (`97e8a081-fec7-42fe-bf2f-9d7527654bff`)
+//  - `video-technologies` (`fcbbfbca-d078-49a5-b9cb-edf6b17592a0`)
+//  - `videos` (`0e96020b-eb03-456c-a593-fa73f2e845d4`)
 //
 // Rollback:
 //  - Re-run each service's active GitHub Actions `*-default.yml` workflow while
@@ -113,6 +147,15 @@ ci: pipelines: {
 		tasks: [_t."video-collaborations"]
 	}
 	for name, _ in _batch1 {
+		(name): {
+			providers:   ["tartan"]
+			environment: "production"
+			// Manual only for the trial: landing this change starts no deploy.
+			when: manual: true
+			tasks: [_t[name]]
+		}
+	}
+	for name, _ in _batch2 {
 		(name): {
 			providers:   ["tartan"]
 			environment: "production"
@@ -276,6 +319,30 @@ tasks: {
 					_commonInputs,
 					svc.extraInputs,
 					[for file in svc.files {"projects/rawkode.academy/platform/\(name)/\(file)"}],
+				])
+			}]
+		}
+	}
+
+	for name, svc in _batch2 {
+		(name): schema.#Task & {
+			description: "Apply D1 migrations and deploy platform-\(name)-read-model to Cloudflare Workers"
+			command:     "sh"
+			args: [
+				"-euc",
+				"""
+					root=$(git rev-parse --show-toplevel)
+					cd "$root/projects/rawkode.academy/platform/\(name)"
+					exec sh "$root/infrastructure/deploys/in-workspace.sh" sh -ec "$1"
+					""",
+				name,
+				svc.deploy.args[1],
+			]
+			env: _workerEnv
+			inputs: [schema.#ModuleFiles & {
+				paths: list.Concat([
+					_commonInputs,
+					[for file in _batch2ReadOnlyFiles {"projects/rawkode.academy/platform/\(name)/\(file)"}],
 				])
 			}]
 		}
@@ -501,4 +568,32 @@ let _batch1 = {
 			"write-model/*.ts",
 		]
 	}
+}
+
+let _batch2ReadOnlyFiles = [
+	"data-model/client.ts",
+	"data-model/migrations/**",
+	"data-model/schema.ts",
+	"env.cue",
+	"read-model/schema.ts",
+	"service.cue",
+]
+
+// Batch 2 #PlatformService trials (final 13 read-model D1 services). Each entry
+// unifies directly against its generated `tasks.ciDeploy` so any command change
+// fails `cue vet`.
+let _batch2 = {
+	"people-biographies":  {deploy: svc_people_biographies.tasks.ciDeploy & {command: "sh", args: ["-c", _d1ReadCmd]}}
+	"people-links":        {deploy: svc_people_links.tasks.ciDeploy & {command: "sh", args: ["-c", _d1ReadCmd]}}
+	"show-hosts":          {deploy: svc_show_hosts.tasks.ciDeploy & {command: "sh", args: ["-c", _d1ReadCmd]}}
+	"show-seasons":        {deploy: svc_show_seasons.tasks.ciDeploy & {command: "sh", args: ["-c", _d1ReadCmd]}}
+	shows:                 {deploy: svc_shows.tasks.ciDeploy & {command: "sh", args: ["-c", _d1ReadCmd]}}
+	supporters:            {deploy: svc_supporters.tasks.ciDeploy & {command: "sh", args: ["-c", _d1ReadCmd]}}
+	technologies:          {deploy: svc_technologies.tasks.ciDeploy & {command: "sh", args: ["-c", _d1ReadCmd]}}
+	testimonials:          {deploy: svc_testimonials.tasks.ciDeploy & {command: "sh", args: ["-c", _d1ReadCmd]}}
+	"transcription-terms": {deploy: svc_transcription_terms.tasks.ciDeploy & {command: "sh", args: ["-c", _d1ReadCmd]}}
+	"video-channels":      {deploy: svc_video_channels.tasks.ciDeploy & {command: "sh", args: ["-c", _d1ReadCmd]}}
+	"video-guests":        {deploy: svc_video_guests.tasks.ciDeploy & {command: "sh", args: ["-c", _d1ReadCmd]}}
+	"video-technologies":  {deploy: svc_video_technologies.tasks.ciDeploy & {command: "sh", args: ["-c", _d1ReadCmd]}}
+	videos:                {deploy: svc_videos.tasks.ciDeploy & {command: "sh", args: ["-c", _d1ReadCmd]}}
 }
