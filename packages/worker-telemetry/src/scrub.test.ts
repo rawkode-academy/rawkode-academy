@@ -208,6 +208,7 @@ test("buildTelemetryOptions omits tracesSampleRate and tracesSampler when TELEME
 		ENVIRONMENT: "staging",
 	});
 	expect(opts).toBeDefined();
+	expect(opts!.cacheClient).toBe(false);
 	expect("tracesSampleRate" in opts!).toBe(false);
 	expect("tracesSampler" in opts!).toBe(false);
 	expect(opts!.dataCollection).toEqual({
@@ -257,6 +258,53 @@ test("buildTelemetryOptions omits tracesSampleRate and tracesSampler when TELEME
 		assertAllDisabled(resolved);
 	} finally {
 		client?.dispose();
+	}
+});
+
+test("buildTelemetryOptions disables client caching so consecutive invocations use their own TELEMETRY fetcher and metadata", async () => {
+	const fetch1Calls: string[] = [];
+	const fetch2Calls: string[] = [];
+	const opts1 = buildTelemetryOptions({
+		TELEMETRY: {
+			fetch: async (input) => {
+				fetch1Calls.push(String(input));
+				return new Response(null, { status: 202 });
+			},
+		},
+		CF_VERSION_METADATA: { id: "rel-1" },
+		ENVIRONMENT: "staging",
+	});
+	const opts2 = buildTelemetryOptions({
+		TELEMETRY: {
+			fetch: async (input) => {
+				fetch2Calls.push(String(input));
+				return new Response(null, { status: 202 });
+			},
+		},
+		CF_VERSION_METADATA: { id: "rel-2" },
+		ENVIRONMENT: "production",
+	});
+	expect(opts1).toBeDefined();
+	expect(opts2).toBeDefined();
+
+	const client1 = Sentry._INTERNAL_init(opts1!);
+	const client2 = Sentry._INTERNAL_init(opts2!);
+	try {
+		expect(client1).toBeDefined();
+		expect(client2).toBeDefined();
+		expect(client1).not.toBe(client2);
+		expect(client1!.isCachedClient).toBe(false);
+		expect(client2!.isCachedClient).toBe(false);
+		expect(client2!.getOptions().environment).toBe("production");
+		expect(client2!.getOptions().release).toBe("rel-2");
+
+		client2!.captureException(new Error("boom"));
+		await client2!.flush(2000);
+		expect(fetch2Calls.length).toBeGreaterThanOrEqual(1);
+		expect(fetch1Calls).toHaveLength(0);
+	} finally {
+		await client1?.dispose();
+		await client2?.dispose();
 	}
 });
 

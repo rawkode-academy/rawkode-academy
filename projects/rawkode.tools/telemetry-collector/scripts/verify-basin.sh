@@ -183,14 +183,48 @@ PY
 	env -u BASIN_SQL_TOKEN python3 -c "$parser_code" "$name" "$check_zero_hits"
 }
 
+LAST_QUERY_OUTPUT=""
+
+is_schema_error_result() {
+	local json_line="${1:-}"
+	printf '%s' "$json_line" | env -u BASIN_SQL_TOKEN python3 -c '
+import json, re, sys
+
+SCHEMA_RE = re.compile(
+    r"no field named|schema error|unknown (?:column|field)|(?:column|field)[^.\n]*(?:not found|does not exist)|invalid (?:column|field)",
+    re.IGNORECASE,
+)
+
+raw = sys.stdin.read()
+try:
+    data = json.loads(raw)
+except ValueError:
+    sys.exit(1)
+
+if not isinstance(data, dict):
+    sys.exit(1)
+if data.get("ok") is not False:
+    sys.exit(1)
+if data.get("http_status") != 400:
+    sys.exit(1)
+errors = data.get("errors")
+if not isinstance(errors, list):
+    sys.exit(1)
+if any(isinstance(entry, str) and SCHEMA_RE.search(entry) for entry in errors):
+    sys.exit(0)
+sys.exit(1)
+'
+}
+
 run_query() {
 	local endpoint="$1"
 	local token="$2"
 	local name="$3"
 	local sql="$4"
 	local check_zero_hits="${5:-0}"
+	LAST_QUERY_OUTPUT=""
 	local payload
-	payload="$(env -u BASIN_SQL_TOKEN python3 -c 'import json, sys; print(json.dumps({"query": sys.argv[1]}))' "$sql")"
+	payload="$(env -u BASIN_SQL_TOKEN python3 -c 'import json, sys; print(json.dumps({"query": sys.argv[1]}))' "$sql")" || return 1
 
 	local response
 	local curl_rc=0
@@ -201,11 +235,19 @@ run_query() {
 	fi
 
 	if [[ "$curl_rc" -ne 0 ]]; then
-		env -u BASIN_SQL_TOKEN python3 -c 'import json, sys; print(json.dumps({"query": sys.argv[1], "ok": False, "curl_exit": int(sys.argv[2])}))' "$name" "$curl_rc"
+		LAST_QUERY_OUTPUT="$(env -u BASIN_SQL_TOKEN python3 -c 'import json, sys; print(json.dumps({"query": sys.argv[1], "ok": False, "curl_exit": int(sys.argv[2])}))' "$name" "$curl_rc")" || return 1
+		printf '%s\n' "$LAST_QUERY_OUTPUT"
 		return 1
 	fi
 
-	printf '%s' "$response" | parse_response "$name" "$check_zero_hits"
+	local parse_rc=0
+	if LAST_QUERY_OUTPUT="$(printf '%s' "$response" | parse_response "$name" "$check_zero_hits")"; then
+		parse_rc=0
+	else
+		parse_rc=$?
+	fi
+	printf '%s\n' "$LAST_QUERY_OUTPUT"
+	return "$parse_rc"
 }
 
 main() {
@@ -237,6 +279,13 @@ main() {
 FROM telemetry.errors
 WHERE project = 'star-catcher' AND environment = 'staging'
 ORDER BY received_at DESC
+LIMIT 20"
+
+	# Read-only base-column diagnostic fallback run only when q1 fails with an HTTP 400 schema error.
+	local q1_fallback="SELECT project, environment, COUNT(*) AS n, MAX(received_at) AS last_seen
+FROM telemetry.errors
+GROUP BY project, environment
+ORDER BY project, environment
 LIMIT 20"
 
 	# 2) Correlated telemetry.spans join on (project, trace_id) + real CF OTLP attributes
@@ -319,12 +368,21 @@ WHERE project IN ('star-catcher', 'tartan', 'cuenv-cli')
 FROM telemetry.errors
 GROUP BY project
 UNION ALL
+SELECT 'logs' AS tbl, project, COUNT(*) AS n, MAX(received_at) AS last_seen
+FROM telemetry.logs
+GROUP BY project
+UNION ALL
 SELECT 'spans' AS tbl, project, COUNT(*) AS n, MAX(received_at) AS last_seen
 FROM telemetry.spans
 GROUP BY project
 ORDER BY tbl, project"
 
-	run_query "$endpoint" "$token" "errors_staging_19col" "$q1" || failures=$((failures + 1))
+	if ! run_query "$endpoint" "$token" "errors_staging_19col" "$q1"; then
+		failures=$((failures + 1))
+		if is_schema_error_result "$LAST_QUERY_OUTPUT"; then
+			run_query "$endpoint" "$token" "errors_schema_fallback" "$q1_fallback" || true
+		fi
+	fi
 	run_query "$endpoint" "$token" "spans_correlated_join" "$q2" || failures=$((failures + 1))
 	run_query "$endpoint" "$token" "logs_staging" "$q3" || failures=$((failures + 1))
 	run_query "$endpoint" "$token" "zero_pii_marker_scan" "$q4" 1 || failures=$((failures + 1))

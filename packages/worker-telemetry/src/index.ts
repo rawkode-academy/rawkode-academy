@@ -156,6 +156,10 @@ export function buildTelemetryOptions(
 		},
 		release,
 		environment,
+		// Each Worker invocation receives its own env.TELEMETRY service-binding
+		// Fetcher plus release/environment metadata; disable cross-invocation
+		// client caching so warm isolates never reuse stale closures.
+		cacheClient: false,
 		dataCollection: noPiiDataCollection,
 		maxBreadcrumbs: 0,
 		integrations: [
