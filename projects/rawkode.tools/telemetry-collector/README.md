@@ -56,7 +56,7 @@ Failed credentials never fall back across modes, and sending more than one auth 
 | Public `POST /api/:id/envelope/` (`:id >= 2`) | Public key (`^[a-z0-9]{32}$`, `X-Sentry-Auth` or `?sentry_key=`) | `identity`/`gzip`, 64 KiB, 1 event, 30 frames, 5 dropped | `PUBLIC_IP_GLOBAL_QUOTA`, `PUBLIC_IP_QUOTA`, `PUBLIC_PROJECT_QUOTA` | Errors only (`log` items dropped) |
 | Public `OPTIONS /api/:id/envelope/` (`:id >= 2`) | Unauth CORS preflight | Exact `Origin` match (`allow_browser: true` + `"errors"`) | — | Preflight (`204`) |
 | Public `POST /v1/traces` | OIDC JWT (`signals: ["traces"]`) | JSON or proto3, `identity`/`gzip`, 4 MiB, 2,000 spans | `QUOTA` (`otlp:<project>`) | Traces |
-| Public `POST /v1/traces` | `cf-otlp` (`X-CF-Telemetry-Token`, 1–2 secret rotation) | JSON only, `identity`/`gzip`, 4 MiB, 2,000 spans | `QUOTA` (`cf-otlp:ingest`) | Traces |
+| Public `POST /v1/traces` | `cf-otlp` (`X-CF-Telemetry-Token`, 1–2 secret rotation) | JSON only, `identity`/`gzip`, 4 MiB, 2,000 spans (empty `{}`/`{"resourceSpans": []}` and all-unlisted batches drop unlisted spans and return `200 {}`) | `QUOTA` (`cf-otlp:ingest`) | Traces |
 | Public `POST /v1/traces` | Public key (`X-Telemetry-Key`) | JSON or proto3, `identity`/`gzip`, 128 KiB compressed / 256 KiB unpacked, 64 spans, 16 attrs, 4 events | `PUBLIC_IP_GLOBAL_QUOTA`, `PUBLIC_IP_QUOTA`, `PUBLIC_PROJECT_QUOTA` | Traces |
 | Public `OPTIONS /v1/traces` | Unauth CORS preflight | Exact `Origin` match across union of `allow_browser: true` + `"traces"` entries | — | Preflight (`204`) |
 | Public `POST /v1/metrics` | OIDC JWT (`signals: ["metrics"]`) | JSON or proto3, `identity`/`gzip`, 4 MiB, 10,000 points | `QUOTA` (`otlp:<project>`) | Metrics (valid active `X-Telemetry-Key` / `cf-otlp` → `403`; invalid/revoked → `401`) |
@@ -73,12 +73,12 @@ Default rate limits (`wrangler.jsonc`, per colo):
 
 HTTP status codes:
 
-- `200`: OTLP accepted (`{}` JSON or empty `application/x-protobuf`), empty `cf-otlp` handshake, healthy `/status`.
+- `200`: OTLP accepted (`{}` JSON or empty `application/x-protobuf`), empty `{}`/`{"resourceSpans": []}` `cf-otlp` handshake, authenticated all-unlisted `cf-otlp` batches (dropped with zero rows written), healthy `/status`.
 - `202`: Sentry envelope accepted (`Content-Type: application/json`, `{"id":"<event_id>"}` on HTTP; empty body on binding).
 - `204`: Valid unauthenticated `OPTIONS` CORS preflight (exact `Origin` echoed, `Vary: Origin`, `Access-Control-Max-Age: 600`).
 - `400`: Malformed envelope, JSON, proto3 wire input (field `0`, wire types `3`/`4`/`6`/`7`, truncated/overflow varints, invalid UTF-8, depth > 16), gzip stream, or conflicting `event_id`.
 - `401`: Missing, invalid, expired, revoked, wrong-audience, conflicting auth headers, or public key on `/api/1/envelope/`.
-- `403`: Missing signal permission, wrong `:id`, all non-empty `cf-otlp` entries unlisted, disallowed `Origin` (or `Origin` on non-browser key), or missing `cf-connecting-ip`.
+- `403`: Missing signal permission, wrong `:id`, disallowed `Origin` (or `Origin` on non-browser key), or missing `cf-connecting-ip`.
 - `404`: Unknown path (including `/v1/logs`), non-numeric or leading-zero `:id`.
 - `405`: Disallowed HTTP method.
 - `413`: Compressed/unpacked body (including gzip bombs across `TransformStream` -> `DecompressionStream`), frame/item/span/point/attr/dropped cap exceeded, or proto3 empty-merge flood.
@@ -110,7 +110,7 @@ HTTP status codes:
 4. For native Workers traces (`cf-otlp`):
    - Add `"<worker-service-name>": "<basin-project>"` to `CF_WORKER_PROJECTS` in `telemetry-collector`'s `wrangler.jsonc`.
    - Provision `CF_OTLP_TOKENS` (JSON array of 1–2 high-entropy secrets for zero-downtime dual-secret rotation, verified in constant time via SHA-256 + `timingSafeEqual`).
-   - Point Cloudflare's `basin-traces` OTLP/JSON destination at `https://telemetry.rawkode.tools/v1/traces` with `X-CF-Telemetry-Token`. Empty `{"resourceSpans": []}` handshakes return `200 {}`.
+   - Point Cloudflare's `basin-traces` OTLP/JSON destination at `https://telemetry.rawkode.tools/v1/traces` with `X-CF-Telemetry-Token`. Empty `{}` / `{"resourceSpans": []}` handshakes and authenticated all-unlisted batches (including Cloudflare's synthetic preflight test span) drop unlisted spans with zero rows written, emit an `unlisted_worker` diagnostic log (`project: "unknown"`), and return `200 {}`.
    - Configure each Worker with `observability.traces: { enabled: true, persist: false, head_sampling_rate: ..., destinations: ["basin-traces"] }`. Recommended sampling rates: `0.1` HTTP, `1.0` cron/staging, `0.01–0.05` high-volume edge.
    - **Allowlist:** `cf-otlp` bypasses `safeAttributes()` and uses an explicit allowlist preserving `network.protocol.name`, validating `faas.invocation_id`/`cloudflare.ray_id` via bounded regexes (not `[hex]`), templating `url.path`/`http.route` (deriving from `url.full` when absent), and keeping only `exception.type` and scrubbed `exception.message` on `span.events[].attributes`. Everything else (`db.statement`, `kv.key`, `r2.key`, request headers, raw URLs, client IPs) is dropped.
    - **Head-sampling trade-off & fallback:** Head sampling drops 90%–99% of HTTP Worker error spans. If full error-trace coverage is required or same-account export is blocked, fall back to Sentry `transaction` items over `TELEMETRY` (`tracesSampleRate: 0.1`).
@@ -322,7 +322,7 @@ Deploys and Basin infrastructure applies run on **Tartan** (`rawkode-tools-obser
    - Smoke-test uncompressed `cuenv` protobuf trace intake and browser `OPTIONS` + `POST` CORS if enabling public keys.
 5. **Task `5.3` — `basin-traces` handshake, real CF payload verification & `star-catcher` cutover:**
    - Set `CF_OTLP_TOKENS` (1–2 active secrets) and add `"star-catcher": "star-catcher"` to `CF_WORKER_PROJECTS`.
-   - Provision the Cloudflare `basin-traces` OTLP/JSON destination pointing at `https://telemetry.rawkode.tools/v1/traces` with `X-CF-Telemetry-Token`, and confirm the empty `{"resourceSpans": []}` handshake returns `200 {}`.
+   - Provision the Cloudflare `basin-traces` OTLP/JSON destination pointing at `https://telemetry.rawkode.tools/v1/traces` with `X-CF-Telemetry-Token`, and confirm empty `{}`/`{"resourceSpans": []}` handshakes and Cloudflare's synthetic preflight test span return `200 {}` with zero rows written.
    - Capture one real Cloudflare Workers Traces OTLP export fixture and confirm resource/span attribute names (`cloudflare.script_version.id`, `faas.version`, `network.protocol.name`, `cloudflare.ray_id`, `faas.invocation_id`, `url.path`/`url.full`).
    - Run the `star-catcher` staging correlation proof at `head_sampling_rate: 1.0`, verifying `telemetry.errors.trace_id = telemetry.spans.trace_id`.
    - Retire `star-catcher`'s `grafana-traces` and `grafana-logs` destinations (`observability.traces: { persist: false, destinations: ["basin-traces"] }`, `observability.logs.destinations: []`).

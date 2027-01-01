@@ -24,11 +24,11 @@ The protobuf decoder SHALL be static, zero-`eval` pure TypeScript supporting wir
 - **THEN** the collector returns `400` (malformed/depth/UTF-8) or `413` (preserving `Reject(413)` across `TransformStream` -> `DecompressionStream`) with zero rows written
 
 ### Requirement: Ingest Cloudflare Workers native OTLP in two phases
-`cf-otlp` on `POST /v1/traces` SHALL verify constant-time `X-CF-Telemetry-Token`, `cf-otlp:ingest` quota, `application/json`, and 4 MiB cap pre-body. Post-parse, it SHALL answer `{"resourceSpans": []}` with `200 {}`, map `project` per `resourceSpans` via `CF_WORKER_PROJECTS[service.name]`, drop unlisted entries (`403` only if all non-empty entries unlisted), and use a dedicated allowlist bypassing `safeAttributes()`.
+`cf-otlp` on `POST /v1/traces` SHALL verify constant-time `X-CF-Telemetry-Token`, `cf-otlp:ingest` quota, `application/json`, and 4 MiB cap pre-body. Post-parse, it SHALL answer `{}` and `{"resourceSpans": []}` with `200 {}`, map `project` per `resourceSpans` via `CF_WORKER_PROJECTS[service.name]`, drop unlisted entries with `unlisted_worker` logging (`project: "unknown"`) and `200 {}`, and apply a dedicated allowlist bypassing `safeAttributes()`.
 
 #### Scenario: Destination handshake and mixed multi-Worker batch
-- **WHEN** Cloudflare sends `{"resourceSpans": []}` during setup, or a batch containing one listed Worker and one unlisted Worker with a valid `X-CF-Telemetry-Token`
-- **THEN** the empty handshake returns `200 {}` with zero rows, and the mixed batch stores only the listed Worker's spans while counting and dropping the unlisted entry without poisoning the batch
+- **WHEN** Cloudflare sends `{}` or `{"resourceSpans": []}` during setup, a create-time preflight test span or all-unlisted batch, or a batch containing one listed Worker and one unlisted Worker with a valid `X-CF-Telemetry-Token`
+- **THEN** empty handshakes return `200 {}` with zero rows, all-unlisted batches (including synthetic preflight test spans) write zero rows, emit `unlisted_worker` with `project: "unknown"`, and return `200 {}`, and the mixed batch stores only the listed Worker's spans while counting and dropping the unlisted entry without poisoning the batch
 
 #### Scenario: Explicit CF span-attribute and event allowlist scrubbing
 - **WHEN** a Cloudflare span contains `network.protocol.name`, 32-hex `cloudflare.ray_id` and `faas.invocation_id`, `http.request.header.cf-connecting-ip`, `http.request.header.referer`, `db.statement`, `kv.key`, `r2.key`, `url.full`, `client.address`, `url.path` with IDs/query, and `span.events[].attributes`

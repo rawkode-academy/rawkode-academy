@@ -583,13 +583,17 @@ export async function ingestOtlp(request: Request, env: Env, now = Date.now()) {
 				try {
 					const bytes = await read(request, maxOtlp, encoding === "gzip", maxOtlp);
 					body = parseJsonObject(bytes);
-					if (!Array.isArray(body.resourceSpans)) throw new Reject(400);
+					if (body.resourceSpans !== undefined) {
+						if (!Array.isArray(body.resourceSpans)) throw new Reject(400);
+					} else if (Object.keys(body).length > 0) {
+						throw new Reject(400);
+					}
 				} catch (e) {
 					return e instanceof Reject
 						? reply(e.status, reasonForStatus(e.status), 0, e.dropped)
 						: reply(400);
 				}
-				if (body.resourceSpans.length === 0) {
+				if (!body.resourceSpans || (body.resourceSpans as unknown[]).length === 0) {
 					label = "cf-otlp";
 					return reply(200, "handshake", 0, 0, {
 						body: "{}",
@@ -605,7 +609,11 @@ export async function ingestOtlp(request: Request, env: Env, now = Date.now()) {
 						: reply(400);
 				}
 				if (result.listedWorkers === 0) {
-					return reply(403, "unlisted_worker", 0, result.dropped);
+					label = "unknown";
+					return reply(200, "unlisted_worker", 0, result.dropped, {
+						body: "{}",
+						contentType: "application/json",
+					});
 				}
 				await sendAll(env.SPANS, result.rows);
 				if (result.unlistedWorkers > 0) {

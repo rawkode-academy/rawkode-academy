@@ -64,7 +64,7 @@ Every request enters exactly one auth mode determined strictly by entrypoint, pa
 | Public `POST /api/:id/envelope/` (`:id >= 2`) | Public key | Reject if `Authorization: Bearer` present (`401`). Parse `X-Sentry-Auth` / `?sentry_key=`, match active key in `PUBLIC_PROJECTS` (`sentry_project_id === :id`), check `"errors"` signal, `Origin`/CORS, `IP_HASH_SALT`/`cf-connecting-ip`, 3 public quotas, `Content-Type`, `Content-Encoding`, 64 KiB cap | `PUBLIC_PROJECTS[].project`; ignore caller `fingerprint`; drop `log` items | Errors only |
 | Public `OPTIONS /api/:id/envelope/` (`:id >= 2`) | Unauth CORS preflight | Exact `Origin` match against `PUBLIC_PROJECTS` entry `:id` where `allow_browser: true && signals.includes("errors")` | `204` + full CORS headers; `403` otherwise | Preflight only |
 | Public `POST /v1/traces` | OIDC JWT | Mutually exclusive auth headers (`401` if >1 present). Verify JWT, `"traces"` signal, `otlp:<project>` quota, `Content-Type`, `Content-Encoding`, 4 MiB cap | `OTLP_ISSUERS[].project`; max 2,000 spans | Traces (JSON & proto) |
-| Public `POST /v1/traces` | Cloudflare native (`cf-otlp`) | Constant-time `X-CF-Telemetry-Token`, token-scoped `cf-otlp:ingest` quota on `QUOTA`, `Content-Type: application/json`, `identity`/`gzip`, 4 MiB cap | Empty `{"resourceSpans": []}` → `200 {}` (handshake). Else resolve `project` **per `resourceSpans`** via `CF_WORKER_PROJECTS[resource["service.name"]]`; drop unlisted entries (`unlisted_worker` counter, `project: "unknown"`); return `403` only if non-empty batch has zero listed entries. Max 2,000 spans. | Traces (JSON only) |
+| Public `POST /v1/traces` | Cloudflare native (`cf-otlp`) | Constant-time `X-CF-Telemetry-Token`, token-scoped `cf-otlp:ingest` quota on `QUOTA`, `Content-Type: application/json`, `identity`/`gzip`, 4 MiB cap | Empty `{}` or `{"resourceSpans": []}` → `200 {}` (handshake). Else resolve `project` **per `resourceSpans`** via `CF_WORKER_PROJECTS[resource["service.name"]]`; drop unlisted entries (`unlisted_worker` counter, `project: "unknown"`, zero rows written) and return `200 {}` even when all entries are unlisted (including Cloudflare's create-time preflight test span). Max 2,000 spans. | Traces (JSON only) |
 | Public `POST /v1/traces` | Public key | `X-Telemetry-Key`, `"traces"` signal, `Origin`/CORS, `IP_HASH_SALT`/`cf-connecting-ip`, 3 public quotas, `Content-Type`, `Content-Encoding`, 128 KiB compressed / 256 KiB unpacked cap | `PUBLIC_PROJECTS[].project`; drop `service.instance.id` & `user_agent.original`; max 64 spans | Traces (JSON & proto) |
 | Public `OPTIONS /v1/traces` | Unauth CORS preflight | Exact `Origin` match against union of `origins` across `PUBLIC_PROJECTS` entries where `allow_browser: true && signals.includes("traces")` | `204` + full CORS headers; `403` otherwise | Preflight only |
 | Public `POST /v1/metrics` | OIDC JWT | Verify JWT, `"metrics"` signal, `otlp:<project>` quota, `Content-Type`, `Content-Encoding`, 4 MiB cap (public keys return `403`) | `OTLP_ISSUERS[].project`; max 10,000 data points | Metrics (JSON & proto) |
@@ -92,7 +92,7 @@ Mutual exclusivity and namespace separation:
 
 - **`OTLP_ISSUERS` (extended):** Add optional `signals?: Array<"metrics" | "traces" | "errors">`. Existing entries without `signals` default to `["metrics", "traces"]`. To enforce `tartan#118`'s rule that an existing OTLP audience confers no new permission, error intake requires a **separate entry with a dedicated `sub`** (e.g., `subjects: ["tartan-errors"]`, `signals: ["errors"]`), keeping `tartan-telemetry` and `system:serviceaccount:tartan:tartan-collector` scoped strictly to `["metrics", "traces"]`.
 - **`CF_OTLP_TOKENS` (Worker secret):** JSON array of 1-2 active high-entropy secrets (zero-downtime dual-secret rotation via Infisical), verified by SHA-256 hashing both sides and calling `crypto.subtle.timingSafeEqual`.
-- **`CF_WORKER_PROJECTS` (`wrangler.jsonc` var):** Explicit map from Cloudflare Worker `service.name` to Basin `project` label. Unlisted entries in a batch are dropped (`unlisted_worker` counter).
+- **`CF_WORKER_PROJECTS` (`wrangler.jsonc` var):** Explicit map from Cloudflare Worker `service.name` to Basin `project` label. Unlisted entries in a batch (including all-unlisted batches and Cloudflare's create-time preflight test span) are dropped with zero rows written, logged as `unlisted_worker` (`project: "unknown"`), and answered with `200 {}`.
 - **`PUBLIC_PROJECTS` (`wrangler.jsonc` var):**
   ```jsonc
   {
@@ -179,12 +179,12 @@ Mutual exclusivity and namespace separation:
 
 | Status | Meaning | `Retry-After` | Retryable? |
 | --- | --- | --- | --- |
-| `200` | OTLP batch accepted (`{}` JSON or empty `application/x-protobuf`; also empty `cf-otlp` handshake and healthy `/status`) | — | — |
+| `200` | OTLP batch accepted (`{}` JSON or empty `application/x-protobuf`; also empty `{}`/`{"resourceSpans": []}` `cf-otlp` handshake, authenticated all-unlisted `cf-otlp` batches dropped with zero rows written, and healthy `/status`) | — | — |
 | `202` | Sentry envelope accepted (`Content-Type: application/json`, `{"id":"<event_id>"}` on HTTP; empty on binding) | — | — |
 | `204` | Valid unauthenticated browser CORS `OPTIONS` preflight (exact `Origin` echoed) | — | — |
 | `400` | Malformed envelope, JSON, proto3 (wire `3`/`4`/`6`/`7`, field `0`, truncated/overflow varint, invalid UTF-8, depth > 16), gzip stream, or conflicting header/event `event_id` | — | No |
 | `401` | Missing, invalid, expired, wrong-audience, revoked, conflicting auth headers, or public key on `/api/1/envelope/` | — | No |
-| `403` | Valid credential lacking signal, wrong `:id`, all non-empty `cf-otlp` entries unlisted, disallowed `Origin`, `Origin` on non-browser key, or missing `cf-connecting-ip` | — | No |
+| `403` | Valid credential lacking signal, wrong `:id`, disallowed `Origin`, `Origin` on non-browser key, or missing `cf-connecting-ip` | — | No |
 | `404` | Unknown path (including `/v1/logs` on public host) | — | No |
 | `405` | Disallowed HTTP method (`GET` on `/status`, `POST`/`OPTIONS` on CORS routes, `POST` elsewhere) | — | No |
 | `413` | Compressed/unpacked body, frame/item/span/point/attr/event/dropped count over cap (including `TransformStream` gzip bomb overflow) | — | No |

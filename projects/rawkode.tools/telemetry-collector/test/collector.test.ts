@@ -1766,33 +1766,38 @@ test("Task 7.1: diagnostic logs force project unknown and omit keys/tokens/IPs o
 				)
 			).status,
 		).toBe(401);
-		// cf-otlp all-unlisted -> 403.
-		expect(
-			(
-				await ingestOtlp(
-					new Request("https://telemetry.rawkode.tools/v1/traces", {
-						method: "POST",
-						headers: { "x-cf-telemetry-token": cfToken, "content-type": "application/json" },
-						body: JSON.stringify({
-							resourceSpans: [
-								{ resource: { attributes: [{ key: "service.name", value: { stringValue: "evil-worker" } }] }, scopeSpans: [] },
-							],
-						}),
-					}),
-					env,
-				)
-			).status,
-		).toBe(403);
+		// cf-otlp all-unlisted -> 200 {} with project: "unknown" and reason: "unlisted_worker".
+		const unlistedRes = await ingestOtlp(
+			new Request("https://telemetry.rawkode.tools/v1/traces", {
+				method: "POST",
+				headers: { "x-cf-telemetry-token": cfToken, "content-type": "application/json" },
+				body: JSON.stringify({
+					resourceSpans: [
+						{ resource: { attributes: [{ key: "service.name", value: { stringValue: "evil-worker" } }] }, scopeSpans: [] },
+					],
+				}),
+			}),
+			env,
+		);
+		expect(unlistedRes.status).toBe(200);
+		expect(unlistedRes.headers.get("content-type")).toBe("application/json");
+		expect(await unlistedRes.json()).toEqual({});
 	} finally {
 		infoSpy.mockRestore();
 	}
 
 	const entries = lines.map((line) => JSON.parse(line) as DiagnosticLog);
 	expect(entries).toHaveLength(6);
-	for (const entry of entries) {
+	for (const entry of entries.slice(0, 5)) {
 		expect([401, 403]).toContain(entry.status);
 		expect(entry.project).toBe("unknown");
 	}
+	expect(entries[5]).toMatchObject({
+		status: 200,
+		reason: "unlisted_worker",
+		project: "unknown",
+		rows: 0,
+	});
 	const joined = lines.join("\n");
 	for (const forbidden of [
 		revokedKey,

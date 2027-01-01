@@ -579,7 +579,15 @@ try {
 		413,
 	);
 
-	// Phase 5 in workerd: cf-otlp handshake + mixed listed/unlisted batch + allowlist scrubbing.
+	// Phase 5 in workerd: cf-otlp handshakes ({} and {"resourceSpans": []}), synthetic preflight span, mixed batch + allowlist scrubbing.
+	const cfEmptyObj = await collector.fetch("https://telemetry.rawkode.tools/v1/traces", {
+		method: "POST",
+		headers: { "x-cf-telemetry-token": cfToken, "content-type": "application/json" },
+		body: "{}",
+	});
+	assert.equal(cfEmptyObj.status, 200);
+	assert.equal(cfEmptyObj.headers.get("content-type"), "application/json");
+	assert.deepEqual(await cfEmptyObj.json(), {});
 	const cfHandshake = await collector.fetch("https://telemetry.rawkode.tools/v1/traces", {
 		method: "POST",
 		headers: { "x-cf-telemetry-token": cfToken, "content-type": "application/json" },
@@ -587,6 +595,16 @@ try {
 	});
 	assert.equal(cfHandshake.status, 200);
 	assert.deepEqual(await cfHandshake.json(), {});
+	const cfPreflight = buildCloudflareOtlpFixture(Date.now(), { serviceName: "cf-preflight-probe" });
+	cfPreflight.payload.resourceSpans[0].scopeSpans[0].spans[0].name = "Hello from Cloudflare (basin-traces)";
+	const cfPreflightRes = await collector.fetch("https://telemetry.rawkode.tools/v1/traces", {
+		method: "POST",
+		headers: { "x-cf-telemetry-token": cfToken, "content-type": "application/json" },
+		body: JSON.stringify(cfPreflight.payload),
+	});
+	assert.equal(cfPreflightRes.status, 200);
+	assert.equal(cfPreflightRes.headers.get("content-type"), "application/json");
+	assert.deepEqual(await cfPreflightRes.json(), {});
 	const cfListed = buildCloudflareOtlpFixture(Date.now(), {
 		serviceName: "star-catcher",
 		email: secrets[0],
@@ -604,7 +622,7 @@ try {
 
 	await until(() => runtimeLogs.some((l) => l.includes('"reason":"unauthorized"')));
 	const preBoomStdio = runtimeLogs.join("\n");
-	for (const secret of [...secrets, token, errorsToken, cfToken, "rogue-unlisted-worker"]) {
+	for (const secret of [...secrets, token, errorsToken, cfToken, "rogue-unlisted-worker", "cf-preflight-probe"]) {
 		assert(!preBoomStdio.includes(secret), `${secret} leaked into star-catcher/collector runtime stdio`);
 	}
 
@@ -644,6 +662,7 @@ try {
 	assert(rows.spans.some((s) => s.value.project === "cuenv-cli" && s.value.trace_id === cuenv.traceId));
 	assert(rows.spans.some((s) => s.value.project === "star-catcher" && JSON.parse(s.value.attributes)["network.protocol.name"] === "http"));
 	assert(!rows.spans.some((s) => s.value.service === "rogue-unlisted-worker"));
+	assert(!rows.spans.some((s) => s.value.service === "cf-preflight-probe"));
 	assert.deepEqual(Object.keys(error).sort(), ERROR_COLUMNS);
 	assert.deepEqual(Object.keys(starJsonError).sort(), ERROR_COLUMNS);
 	assert.deepEqual(Object.keys(starFetchError).sort(), ERROR_COLUMNS);

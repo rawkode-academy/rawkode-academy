@@ -562,10 +562,31 @@ test("Phase 5: cf-otlp dual-secret auth, empty handshake, mixed batch, and dedic
 	}
 	expect(quotaKeys).toEqual(["cf-otlp:ingest", "cf-otlp:ingest"]);
 
-	// All-unlisted non-empty batch -> 403.
+	// All-unlisted non-empty batch -> 200 {}, zero rows written, unlisted_worker log with project: "unknown".
 	const unlistedOnly = buildCloudflareOtlpFixture(Date.now(), { serviceName: "rogue-worker" }).payload;
-	expect((await postCf(unlistedOnly)).status).toBe(403);
+	const unlistedLogs: string[] = [];
+	const unlistedSpy = spyOn(console, "info").mockImplementation((msg) => void unlistedLogs.push(String(msg)));
+	let unlistedRes: Response;
+	try {
+		unlistedRes = await postCf(unlistedOnly);
+	} finally {
+		unlistedSpy.mockRestore();
+	}
+	expect(unlistedRes.status).toBe(200);
+	expect(unlistedRes.headers.get("content-type")).toBe("application/json");
+	expect(await unlistedRes.json()).toEqual({});
 	expect(spans).toHaveLength(0);
+	const parsedUnlistedLogs = unlistedLogs.map((l) => JSON.parse(l) as DiagnosticLog);
+	expect(parsedUnlistedLogs).toEqual([
+		expect.objectContaining({
+			project: "unknown",
+			status: 200,
+			reason: "unlisted_worker",
+			rows: 0,
+			dropped: 1,
+		}),
+	]);
+	expect(unlistedLogs.join("\n")).not.toContain("rogue-worker");
 
 	// Mixed batch: listed star-catcher stored, unlisted rogue-worker dropped and logged with project: "unknown".
 	const listed = buildCloudflareOtlpFixture(Date.now(), { serviceName: "star-catcher" });
@@ -640,6 +661,124 @@ test("Phase 5: cf-otlp dual-secret auth, empty handshake, mixed batch, and dedic
 	const parsedOutageLogs = outageLogs.map((l) => JSON.parse(l) as DiagnosticLog);
 	expect(parsedOutageLogs.some((l) => l.status === 200 && l.reason === "unlisted_worker")).toBe(false);
 	expect(parsedOutageLogs.some((l) => l.status === 503)).toBe(true);
+});
+
+test("cf-otlp accepts empty {} and drops synthetic preflight test spans with 200 {} and zero sink calls", async () => {
+	const sendCalls: number[] = [];
+	const baseEnv = setup({
+		CF_WORKER_PROJECTS: {},
+		CF_OTLP_TOKENS: JSON.stringify(["cf-preflight-secret"]),
+		SPANS: {
+			send: async (batch) => {
+				sendCalls.push(batch.length);
+			},
+		},
+	}).env;
+
+	const postCf = (body: unknown, overrideEnv = baseEnv, tok = "cf-preflight-secret") =>
+		ingestOtlp(
+			new Request("https://telemetry.rawkode.tools/v1/traces", {
+				method: "POST",
+				headers: { "x-cf-telemetry-token": tok, "content-type": "application/json" },
+				body: typeof body === "string" ? body : JSON.stringify(body),
+			}),
+			overrideEnv,
+		);
+
+	// Empty proto3-JSON {} handshake -> 200 {}, zero sink calls.
+	const emptyLogs: string[] = [];
+	const emptySpy = spyOn(console, "info").mockImplementation((msg) => void emptyLogs.push(String(msg)));
+	let emptyRes: Response;
+	try {
+		emptyRes = await postCf({});
+	} finally {
+		emptySpy.mockRestore();
+	}
+	expect(emptyRes.status).toBe(200);
+	expect(emptyRes.headers.get("content-type")).toBe("application/json");
+	expect(await emptyRes.json()).toEqual({});
+	expect(sendCalls).toHaveLength(0);
+	expect(emptyLogs.map((l) => JSON.parse(l) as DiagnosticLog)).toEqual([
+		expect.objectContaining({
+			project: "cf-otlp",
+			status: 200,
+			reason: "handshake",
+			rows: 0,
+			dropped: 0,
+		}),
+	]);
+
+	// Synthetic Cloudflare preflight test span against both empty and populated CF_WORKER_PROJECTS.
+	const preflightSpan = {
+		resourceSpans: [
+			{
+				resource: {
+					attributes: [{ key: "service.name", value: { stringValue: "cf-preflight-probe" } }],
+				},
+				scopeSpans: [
+					{
+						spans: [
+							{
+								traceId: "11111111111111111111111111111111",
+								spanId: "2222222222222222",
+								name: "Hello from Cloudflare (basin-traces)",
+								startTimeUnixNano: String(BigInt(Date.now()) * 1_000_000n),
+								endTimeUnixNano: String(BigInt(Date.now() + 1) * 1_000_000n),
+							},
+						],
+					},
+				],
+			},
+		],
+	};
+
+	const workerConfigs: Array<Readonly<Record<string, string>>> = [
+		{},
+		{ "star-catcher": "star-catcher" },
+	];
+	for (const workerProjects of workerConfigs) {
+		const logs: string[] = [];
+		const spy = spyOn(console, "info").mockImplementation((msg) => void logs.push(String(msg)));
+		let res: Response;
+		try {
+			res = await postCf(preflightSpan, { ...baseEnv, CF_WORKER_PROJECTS: workerProjects });
+		} finally {
+			spy.mockRestore();
+		}
+		expect(res.status).toBe(200);
+		expect(res.headers.get("content-type")).toBe("application/json");
+		expect(await res.json()).toEqual({});
+		expect(sendCalls).toHaveLength(0);
+		expect(logs.map((l) => JSON.parse(l) as DiagnosticLog)).toEqual([
+			expect.objectContaining({
+				project: "unknown",
+				status: 200,
+				reason: "unlisted_worker",
+				rows: 0,
+				dropped: 1,
+			}),
+		]);
+		expect(logs.join("\n")).not.toContain("cf-preflight-probe");
+		expect(logs.join("\n")).not.toContain("Hello from Cloudflare");
+	}
+
+	// Malformed resourceSpans and unknown non-empty objects stay 400; bad token stays 401; /v1/metrics stays 403.
+	expect((await postCf({ resourceSpans: "bad" })).status).toBe(400);
+	expect((await postCf({ content: "test" })).status).toBe(400);
+	expect((await postCf({}, baseEnv, "wrong-secret")).status).toBe(401);
+	expect(
+		(
+			await ingestOtlp(
+				new Request("https://telemetry.rawkode.tools/v1/metrics", {
+					method: "POST",
+					headers: { "x-cf-telemetry-token": "cf-preflight-secret", "content-type": "application/json" },
+					body: JSON.stringify({ resourceMetrics: [] }),
+				}),
+				baseEnv,
+			)
+		).status,
+	).toBe(403);
+	expect(sendCalls).toHaveLength(0);
 });
 
 test("hostile ToPrimitive JSON objects never throw or trigger 503 in OTLP paths", async () => {
