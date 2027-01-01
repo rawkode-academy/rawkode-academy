@@ -1,0 +1,221 @@
+package cuenv
+
+import (
+	"list"
+
+	"github.com/cuenv/cuenv/schema"
+	"github.com/rawkode-academy/rawkode-academy/infrastructure/deploys"
+	content "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/content:cuenv"
+	brackets "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/brackets:cuenv"
+	video_collaborations "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/platform/video-collaborations:cuenv"
+)
+
+schema.#Project
+
+name:        "rawkode-academy-platform-deploy"
+displayName: "Platform deploy"
+
+// Manual-only production deploy trials on Tartan for special-binding
+// #PlatformService Workers (`content`, `brackets`, and `video-collaborations`).
+// Lives outside projects/rawkode.academy/ because projects/rawkode.academy/env.cue
+// binds 1Password references in `environment: production`, which Tartan jobs
+// cannot read; Tartan deploy tasks read Infisical with their own token instead
+// (deploys.#Worker).
+//
+// No branch trigger and no schedule are enabled here, so landing this project
+// deploys nothing until supervised manual runs pass and cutover PRs retire the
+// corresponding GitHub Actions `*-default.yml` and `*-pullrequest.yml`
+// workflows.
+//
+// Services:
+//  - `content`: projects/rawkode.academy/content (`platform-content-rpc`, R2
+//    `rawkode-academy-content`, custom domain `content.rawkode.academy`, no D1
+//    migrations).
+//  - `brackets`: projects/rawkode.academy/platform/brackets
+//    (`platform-brackets-read-model` and `platform-brackets-write-model`, D1
+//    `platform-brackets` / `d8241042-0b2b-4d7a-881f-eff9df812c62`, Cloudflare
+//    Workflows `generate-bracket` and `record-result`).
+//  - `video-collaborations`: projects/rawkode.academy/platform/video-collaborations
+//    (`platform-video-collaborations-read-model`, D1
+//    `platform-video-collaborations` / `4f2f882e-1a7f-4873-b5d6-9fc85f9efd4d`,
+//    KV `ANALYTICS_SNAPSHOT` / `28d816db99f34b06b48db5fec83bc06d`, imports
+//    `packages/guest-scope/partner.ts`).
+//
+// Rollback:
+//  - Re-run each service's active GitHub Actions `*-default.yml` workflow while
+//    it remains active prior to cutover, or roll back the Worker with
+//    `bun x wrangler rollback --name <worker>` from the service directory with
+//    CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set.
+//  - D1 migrations applied by `wrangler d1 migrations apply` for `brackets`
+//    (`platform-brackets`) and `video-collaborations`
+//    (`platform-video-collaborations`) are forward-only; rolling back Worker
+//    code does not revert applied schema or data migrations.
+
+let _t = tasks
+
+// Deployed by Tartan: credentials come from Infisical, not 1Password.
+_ownEnvironment:     true
+_ownCloudflareToken: true
+
+env: {
+	CLOUDFLARE_ACCOUNT_ID: "0aeb879de8e3cdde5fb3d413025222ce"
+	environment: production: deploys.#Worker
+}
+
+ci: pipelines: {
+	content: {
+		providers:   ["tartan"]
+		environment: "production"
+		// Manual only for the trial: landing this change starts no deploy.
+		when: manual: true
+		tasks: [_t.content]
+	}
+	brackets: {
+		providers:   ["tartan"]
+		environment: "production"
+		// Manual only for the trial: landing this change starts no deploy.
+		when: manual: true
+		tasks: [_t.brackets]
+	}
+	"video-collaborations": {
+		providers:   ["tartan"]
+		environment: "production"
+		// Manual only for the trial: landing this change starts no deploy.
+		when: manual: true
+		tasks: [_t."video-collaborations"]
+	}
+}
+
+tasks: [string]: hermetic: false
+
+let _workerEnv = {
+	WRANGLER_SEND_METRICS:                 "false"
+	WRANGLER_LOAD_DOT_ENV:                 "false"
+	CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: "false"
+	CLOUDFLARE_CF_FETCH_ENABLED:           "false"
+}
+
+let _commonInputs = list.Concat([deploys.#WorkspaceFiles, [
+	"cue.mod/module.cue",
+	"env.cue",
+	"infrastructure/deploys/deploys.cue",
+	"projects/rawkode.academy/codegen/platform-service.cue",
+	"tools/platform-deploy/env.cue",
+]])
+
+// Unify directly against each service's generated `tasks.ciDeploy` so any
+// migration or deploy command change in platform-service.cue or service.cue
+// fails `cue vet`.
+let _contentDeploy = content.tasks.ciDeploy & {
+	command: "sh"
+	args:    ["-c", "bun x cf deploy -m http --no-provision"]
+}
+let _contentDeployCmd = _contentDeploy.args[1]
+
+let _bracketsDeploy = brackets.tasks.ciDeploy & {
+	command: "sh"
+	args:    ["-c", "bun x wrangler d1 migrations apply DB --remote --config ./data-model/wrangler.jsonc\nbun x cf deploy -m read-model --no-provision\nbun x cf deploy -m write-model --no-provision"]
+}
+let _bracketsDeployCmd = _bracketsDeploy.args[1]
+
+let _videoCollaborationsDeploy = video_collaborations.tasks.ciDeploy & {
+	command: "sh"
+	args:    ["-c", "bun x wrangler d1 migrations apply DB --remote --config ./data-model/wrangler.jsonc\nbun x cf deploy -m read-model --no-provision"]
+}
+let _videoCollaborationsDeployCmd = _videoCollaborationsDeploy.args[1]
+
+// Every path or glob below matches tracked files only, avoiding gitignored
+// codegen outputs (package.json, cloudflare.config.ts, data-model/wrangler.jsonc,
+// http/main.ts, read-model/main.ts, read-model/publish.ts, read-model/schema.gql,
+// write-model/wrangler.jsonc).
+let _contentInputs = schema.#ModuleFiles & {
+	paths: list.Concat([_commonInputs, [
+		"projects/rawkode.academy/content/env.cue",
+		"projects/rawkode.academy/content/http/cache-policy.ts",
+		"projects/rawkode.academy/content/http/content-handler.ts",
+		"projects/rawkode.academy/content/http/http-service.ts",
+		"projects/rawkode.academy/content/http/public-key-policy.ts",
+		"projects/rawkode.academy/content/http/worker-configuration.d.ts",
+		"projects/rawkode.academy/content/service.cue",
+	]])
+}
+
+let _bracketsInputs = schema.#ModuleFiles & {
+	paths: list.Concat([_commonInputs, [
+		"projects/rawkode.academy/platform/brackets/data-model/client.ts",
+		"projects/rawkode.academy/platform/brackets/data-model/integrations/**",
+		"projects/rawkode.academy/platform/brackets/data-model/migrations/**",
+		"projects/rawkode.academy/platform/brackets/data-model/schema.ts",
+		"projects/rawkode.academy/platform/brackets/env.cue",
+		"projects/rawkode.academy/platform/brackets/read-model/schema.ts",
+		"projects/rawkode.academy/platform/brackets/service.cue",
+		"projects/rawkode.academy/platform/brackets/write-model/*.ts",
+	]])
+}
+
+// `read-model/schema.ts` imports `packages/guest-scope/partner.ts` directly
+// (zero imports or package.json, so ALSO_INSTALL is not needed).
+let _videoCollaborationsInputs = schema.#ModuleFiles & {
+	paths: list.Concat([_commonInputs, [
+		"packages/guest-scope/partner.ts",
+		"projects/rawkode.academy/platform/video-collaborations/data-model/client.ts",
+		"projects/rawkode.academy/platform/video-collaborations/data-model/migrations/**",
+		"projects/rawkode.academy/platform/video-collaborations/data-model/schema.ts",
+		"projects/rawkode.academy/platform/video-collaborations/env.cue",
+		"projects/rawkode.academy/platform/video-collaborations/read-model/schema.ts",
+		"projects/rawkode.academy/platform/video-collaborations/service.cue",
+	]])
+}
+
+tasks: {
+	content: schema.#Task & {
+		description: "Deploy platform-content-rpc to Cloudflare Workers"
+		command:     "sh"
+		args: [
+			"-euc",
+			"""
+				root=$(git rev-parse --show-toplevel)
+				cd "$root/projects/rawkode.academy/content"
+				exec sh "$root/infrastructure/deploys/in-workspace.sh" sh -ec "$1"
+				""",
+			"content",
+			_contentDeployCmd,
+		]
+		env:    _workerEnv
+		inputs: [_contentInputs]
+	}
+
+	brackets: schema.#Task & {
+		description: "Apply D1 migrations and deploy platform-brackets read-model and write-model to Cloudflare Workers"
+		command:     "sh"
+		args: [
+			"-euc",
+			"""
+				root=$(git rev-parse --show-toplevel)
+				cd "$root/projects/rawkode.academy/platform/brackets"
+				exec sh "$root/infrastructure/deploys/in-workspace.sh" sh -ec "$1"
+				""",
+			"brackets",
+			_bracketsDeployCmd,
+		]
+		env:    _workerEnv
+		inputs: [_bracketsInputs]
+	}
+
+	"video-collaborations": schema.#Task & {
+		description: "Apply D1 migrations and deploy platform-video-collaborations-read-model to Cloudflare Workers"
+		command:     "sh"
+		args: [
+			"-euc",
+			"""
+				root=$(git rev-parse --show-toplevel)
+				cd "$root/projects/rawkode.academy/platform/video-collaborations"
+				exec sh "$root/infrastructure/deploys/in-workspace.sh" sh -ec "$1"
+				""",
+			"video-collaborations",
+			_videoCollaborationsDeployCmd,
+		]
+		env:    _workerEnv
+		inputs: [_videoCollaborationsInputs]
+	}
+}
