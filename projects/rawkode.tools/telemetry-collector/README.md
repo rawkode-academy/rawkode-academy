@@ -114,7 +114,7 @@ HTTP status codes:
    - Configure each Worker with `observability.traces: { enabled: true, persist: false, head_sampling_rate: ..., destinations: ["basin-traces"] }`. Recommended sampling rates: `0.1` HTTP, `1.0` cron/staging, `0.01–0.05` high-volume edge.
    - **Allowlist:** `cf-otlp` bypasses `safeAttributes()` and uses an explicit allowlist preserving `network.protocol.name`, validating `faas.invocation_id`/`cloudflare.ray_id` via bounded regexes (not `[hex]`), templating `url.path`/`http.route` (deriving from `url.full` when absent), and keeping only `exception.type` and scrubbed `exception.message` on `span.events[].attributes`. Everything else (`db.statement`, `kv.key`, `r2.key`, request headers, raw URLs, client IPs) is dropped.
    - **Head-sampling trade-off & fallback:** Head sampling drops 90%–99% of HTTP Worker error spans. If full error-trace coverage is required or same-account export is blocked, fall back to Sentry `transaction` items over `TELEMETRY` (`tracesSampleRate: 0.1`).
-5. **Verify:** Check `telemetry.errors` and `telemetry.spans` filtered by `(project, trace_id)` with `environment = 'staging'`.
+5. **Verify:** Query `telemetry.errors` and `telemetry.spans` filtered by `(project, trace_id)` with `environment = 'staging'` (see [Checking your project's data](#checking-your-projects-data)).
 
 ### 2. External OIDC services (Tartan, `rawkode.cloud`)
 
@@ -132,7 +132,7 @@ There is no shared secret. Callers present an `ES256`/`RS256` JWT with `aud: "ht
   - Accepts OTLP/HTTP `application/json` and `application/x-protobuf` (`identity` or `gzip`) up to 4 MiB unpacked (10,000 metric data points or 2,000 spans).
   - Proto3 decoding is pure static TypeScript (zero `eval`), supporting packed/unpacked `fixed64`/`double`, `sfixed64` `as_int`, signed `int64` `AnyValue.int_value`, canonical decimal strings for 64-bit integer fields, canonicalized `point.attributes` for cross-transport `point_id` parity, and `BigInt` span `duration_ms` across both JSON and protobuf.
   - Send metrics with delta temporality where appropriate (delta zero points are dropped; cumulative points are all kept). Keep only `service.name`, `service.instance.id`, `service.version`, and `deployment.environment.name` on resources.
-- **Verify:** Query `telemetry.errors` joined to `telemetry.spans` using `WHERE project = 'tartan' AND trace_id = '...'`.
+- **Verify:** Query `telemetry.errors` joined to `telemetry.spans` using `WHERE project = 'tartan' AND trace_id = '...'` (see [Checking your project's data](#checking-your-projects-data)).
 
 ### 3. Installed apps and CLIs (`cuenv`, desktop, mobile)
 
@@ -176,6 +176,28 @@ Rows are at least once: deduplicate on `event_id`, `log_id`, `point_id`, and `(t
 All trace lookups in `basin/queries.sql` filter by **`(project, trace_id)`** so untrusted public-key
 traces cannot pollute another project's trace view. `basin/test_retention.py` enforces both the
 19-column `telemetry.errors` Arrow schema and the `(project, trace_id)` SQL query contract.
+
+### Checking your project's data
+
+Query the `telemetry.*` tables in the `rawkode-analytics` lake using either `rawkode-tools-mcp` or the Cloudflare Basin SQL API directly (see `basin/queries.sql` for ready-made queries):
+
+- **Via `rawkode-tools-mcp` (`https://mcp.rawkode.tools/mcp`, OAuth scope `analytics:read`):** Call `describe_analytics` to inspect schemas or `query_analytics` with one read-only `SELECT`/`WITH` statement (up to 500 rows; backed by the read-only `BASIN_SQL_TOKEN`).
+- **Via Cloudflare Basin SQL (`BASIN_SQL_TOKEN`):** `../observability-collector/infrastructure.cue` provisions the read-only `BASIN_SQL_TOKEN` into Infisical (`production`) for `/projects/rawkode-tools/observability-collector`, `/projects/rawkode-tools/mcp`, `/projects/rawkode-academy/website`, and `/projects/rawkode-academy/platform/youtube-control`. Run a scoped verification query:
+
+```sh
+SQL="SELECT event_id, project, environment, release, exception_type, trace_id, span_id, http_status
+FROM telemetry.errors
+WHERE project = '<project>' AND trace_id = '<trace_id>'
+ORDER BY received_at DESC LIMIT 20"
+
+curl -fsS "https://api.sql.cloudflarestorage.com/api/v1/accounts/0aeb879de8e3cdde5fb3d413025222ce/basin-sql/query/rawkode-analytics" \
+  -H "Authorization: Bearer ${BASIN_SQL_TOKEN:?}" \
+  -H "Content-Type: application/json" \
+  --data "$(jq -n --arg query "$SQL" '{query: $query}')" \
+  | jq '.result.rows // .rows // .'
+```
+
+To verify trace correlation across `telemetry.errors` and `telemetry.spans`, filter `telemetry.spans` by the same `(project, trace_id)` pair (`WHERE project = '<project>' AND trace_id = '<trace_id>'`).
 
 ## Source maps and native debug symbols
 
@@ -280,21 +302,16 @@ days. `basin/test_retention.py` proves the cutoffs and checks on a disposable SQ
 removal is Cloudflare's and is checked after deploy.
 **Never put an R2 lifecycle rule on `rawkode-analytics`.**
 
-## Live rollout runbook (deferred live ops)
+## Live rollout runbook
 
-After Gate 2 PRs `#446`, `#448`, and PR 3 (`#450`) merge to `main`, note the post-merge CI/deploy blast radius before executing deferred live tasks in order:
+Deploys and Basin infrastructure applies run on **Tartan** (`rawkode-tools-observability-collector` `default`, `maintenance`, and `infrastructure-apply`, plus `rawkode-tools-telemetry-collector / default`, `rawkode-tools-star-catcher / default`, and `rawkode-tools-telemetry-collector-monitor / monitor`). `rawkode-tools-observability-collector / infrastructure-apply` runs in the approval-gated `infrastructure` environment (`https://code.rawkode.dev/rawkode-academy/monorepo/-/x/environments`).
 
-- **9 GitHub Actions workflows** triggered on merge to `main`: `rawkode-academy-api-default.yml`, `rawkode-academy-platform-collaboration-publisher-default.yml`, `rawkode-academy-platform-studio-recording-ingest-default.yml`, `rawkode-academy-studio-default.yml`, `rawkode-academy-design-system-default.yml`, `rawkode-arcade-default.yml`, `rawkode-tools-observability-collector-default.yml`, `rawkode-tools-observability-collector-maintenance.yml`, and reviewer-gated `rawkode-tools-observability-collector-infrastructure-apply.yml`.
-- **4 Tartan `production` pipelines** triggered on merge to `main`: `rawkode-tools-telemetry-collector / default`, `rawkode-tools-star-catcher / default`, `rawkode-academy-website-deploy / deploy`, and `rawkode-chat / default`.
-
-1. **Task `6.1` (live apply) — Symbols R2 bucket & Infisical folder:**
-   - **Ordering gate:** Do **NOT** approve the queued `rawkode-tools-observability-collector-infrastructure-apply` run until manual `cuenv infrastructure apply --path infrastructure/bootstrap` completes first to create `/projects/rawkode-tools/telemetry-symbols`.
-   - Review the `infrastructure-plan` diff and then approve `rawkode-tools-observability-collector-infrastructure-apply` (note: approving it applies **both** `rawkode-telemetry-symbols` for `6.1` and PR `#446`'s 19-column `telemetry_errors_pipeline` for `1.3`). Verify `r2.dev` is disabled, the 180-day `cloudflare_r2_bucket_lifecycle` is attached, the 4 `SYMBOLS_*` Infisical secrets exist, and `rawkode-analytics` still has zero lifecycle rules.
+1. **Task `6.1` (provisioned) — Symbols R2 bucket, Infisical folder & 19-column `telemetry_errors_pipeline`:**
+   - `infrastructure/bootstrap` (`/projects/rawkode-tools/telemetry-symbols`) and `rawkode-tools-observability-collector / infrastructure-apply` have converged the private `rawkode-telemetry-symbols` R2 bucket (`r2.dev` disabled, 180-day `cloudflare_r2_bucket_lifecycle`), scoped read/write Cloudflare tokens, the 4 `SYMBOLS_*` Infisical secrets, and the 19-column `telemetry_errors_pipeline` (`rawkode-analytics` remains free of R2 lifecycle rules).
+   - For future infrastructure changes, run `cuenv infrastructure plan --path projects/rawkode.tools/observability-collector` locally before merging, then approve `rawkode-tools-observability-collector / infrastructure-apply` on `https://code.rawkode.dev/rawkode-academy/monorepo/-/x/environments`.
 2. **Task `1.3` — 19-column `telemetry.errors` creation & `star-catcher` staging probe:**
-   - Confirm `telemetry.errors` is empty/uncreated and that the `observability-collector` apply updated `telemetry_errors_pipeline` to all 19 columns.
-   - Deploy `rawkode-tools-telemetry-collector` and `star-catcher`.
-   - Trigger an ephemeral `environment = "staging"` error probe from `star-catcher` with synthetic non-real PII markers.
-   - Wait for the Basin sink roll (up to 5 minutes). Verify all 19 columns (`span_id`, `service`, nullable `http_status` `INT`, `platform`, `release`, `frames`), zero seeded PII, and disabled stream HTTP endpoints.
+   - With `telemetry_errors_pipeline` on all 19 columns and `rawkode-tools-telemetry-collector` deployed, trigger an ephemeral `environment = "staging"` error probe from `star-catcher` with synthetic non-real PII markers.
+   - Wait for the Basin sink roll (up to 5 minutes). Using the Basin SQL query steps above, verify all 19 columns (`span_id`, `service`, nullable `http_status` `INT`, `platform`, `release`, `frames`), zero seeded PII, and disabled stream HTTP endpoints.
    - Remove the probe immediately and record sanitized evidence in issue `#1`.
 3. **Task `2.2` (live alerts) — Cloudflare Workers Issues/Log alerts & monitor check:**
    - Confirm `tools/telemetry-collector-monitor` runs green on schedule (`*/15 * * * *`) against `GET https://telemetry.rawkode.tools/status` (`200 {"status":"ok"}`, `Cache-Control: no-store`).
