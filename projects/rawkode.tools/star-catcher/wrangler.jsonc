@@ -2,13 +2,15 @@
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "star-catcher",
 	"main": "src/index.ts",
-	"compatibility_date": "2025-04-05",
+	"compatibility_date": "2025-05-01",
 	"compatibility_flags": ["nodejs_compat"],
 	"upload_source_maps": true,
 	"observability": {
 		"traces": {
 			"enabled": true,
-			"destinations": ["grafana-traces"]
+			"persist": false,
+			"head_sampling_rate": 1.0,
+			"destinations": ["grafana-traces", "basin-traces"]
 		},
 		"logs": {
 			"enabled": true,
@@ -16,7 +18,10 @@
 		}
 	},
 	"triggers": {
-		"crons": ["0 6 * * *"]
+		"crons": ["*/2 * * * *"]
+	},
+	"vars": {
+		"ENVIRONMENT": "staging"
 	},
 	"version_metadata": { "binding": "CF_VERSION_METADATA" },
 	"services": [
