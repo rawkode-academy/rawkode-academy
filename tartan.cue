@@ -126,7 +126,7 @@ projects: extensions: "cuenv-build.tartan.rawkode.academy": {
 // and reaches its hosts besides those every run may. Infisical gives each environment's secrets to
 // the runs in it: see infrastructure/bootstrap.
 extensions: "environments.tartan.rawkode.academy": {
-	version: "0.3.1"
+	version: "0.3.3"
 	settings: environments: {
 		production: hosts: [
 			"api.cloudflare.com",
