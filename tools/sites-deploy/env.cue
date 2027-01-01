@@ -20,7 +20,7 @@ displayName: "Sites deploy"
 
 // Manual-only production deploy trials on Tartan for standalone Worker and
 // Astro-on-Workers sites (`rawkode-link`, `klustered-dev`, `rawkode-studio`,
-// `identity`, and `rawkode-news`). Lives outside projects/rawkode.academy/
+// `identity`, `rawkode-news`, and `rawkode-dev`). Lives outside projects/rawkode.academy/
 // because projects/rawkode.academy/env.cue binds 1Password references in
 // `environment: production`, which Tartan jobs cannot read; Tartan deploy
 // tasks read Infisical with their own token instead (deploys.#Worker).
@@ -47,15 +47,25 @@ displayName: "Sites deploy"
 //    D1 `DB` `rawkode-news` / `e0b5fca4-c343-47ef-a6e6-aa9be75753ea`, no
 //    automatic D1 migrations in `deploy.main`; installs `projects/rawkode.studio`
 //    via ALSO_INSTALL so `@astrojs/check` pairs with `typescript@5.9.3`).
+//  - `rawkode-dev`: projects/rawkode.dev (mirrors `projects/rawkode.dev/env.cue`
+//    and `tools/academy-service-checks/sites/dev.sh` without importing
+//    `projects/rawkode.dev:cuenv`; exports Node's `libstdc++.so.6` dir on
+//    `LD_LIBRARY_PATH` for `sharp`, sets `FONTCONFIG_FILE` with `RedHatText.ttf`
+//    for `scripts/generate-og.mjs`, sets `NODE_OPTIONS=--dns-result-order=ipv4first`,
+//    runs `bun run build`, applies `ALTERAN_DB` migrations with explicit
+//    `--config wrangler.jsonc`, deploys via `bun run deploy`, and verifies
+//    `/health` and `/.well-known/did.json` via `scripts/verify.ts`).
 //
 // Rollback:
 //  - Re-run the service's GitHub Actions `*-default.yml` workflow (including
-//    `rawkode-news-default.yml`) while it remains active prior to cutover, or
-//    roll back the Worker with `bun x wrangler rollback` from the project
-//    directory with CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set.
-//  - D1 migrations in `rawkode-studio` (`rawkode-academy-studio`) and
-//    `identity` (`identity`) are forward-only; rolling back Worker code does
-//    not revert applied schema or data migrations.
+//    `rawkode-news-default.yml` and `rawkode-dev-default.yml`) while it remains
+//    active prior to cutover, or roll back the Worker with
+//    `bun x wrangler rollback` from the project directory with
+//    CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set.
+//  - D1 migrations in `rawkode-studio` (`rawkode-academy-studio`),
+//    `identity` (`identity`), and `rawkode-dev` (`ALTERAN_DB`) are
+//    forward-only; rolling back Worker code does not revert applied schema or
+//    data migrations.
 
 let _t = tasks
 
@@ -103,6 +113,13 @@ ci: pipelines: {
 		// Manual only for the trial: landing this change starts no deploy.
 		when: manual: true
 		tasks: [_t."rawkode-news"]
+	}
+	"rawkode-dev": {
+		providers:   ["tartan"]
+		environment: "production"
+		// Manual only for the trial: landing this change starts no deploy.
+		when: manual: true
+		tasks: [_t."rawkode-dev"]
 	}
 }
 
@@ -216,6 +233,38 @@ let _newsCmd = strings.Join([
 	strings.TrimPrefix(_newsDeploy.args[1], _nixPrefix) & !~"nix shell",
 ], " && ")
 
+// `projects/rawkode.dev:cuenv` is not imported here because its
+// `infrastructure.cue` imports gitignored Terraform provider schemas.
+// Commands mirror `projects/rawkode.dev/env.cue` and
+// `tools/academy-service-checks/sites/dev.sh`; explicit `--config wrangler.jsonc`
+// prevents Wrangler from following `.wrangler/deploy/config.json` after build.
+let _rawkodeDevCmd = strings.Join([
+	"env -u CLOUDFLARE_API_TOKEN bun run build",
+	"bun x wrangler d1 migrations apply ALTERAN_DB --remote --config wrangler.jsonc",
+	"bun run deploy",
+	"env -u CLOUDFLARE_API_TOKEN bun run scripts/verify.ts",
+], " && ")
+
+let _rawkodeDevScript = #"""
+	root=$(git rev-parse --show-toplevel)
+	work=$(mktemp -d)
+	trap 'rm -rf -- "$work"' EXIT
+	# Sharp loads libstdc++ through Bun. The Linux pilot ships Node's pinned
+	# library without a system copy or default fonts for SVG text.
+	if [ "$(uname -s)" = Linux ]; then
+		cxx=$(node -p 'process.report.getReport().sharedObjects.find(p => p.endsWith("/libstdc++.so.6")) ?? ""')
+		if [ -n "$cxx" ]; then
+			export LD_LIBRARY_PATH="${cxx%/*}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+		fi
+	fi
+	mkdir -m 700 "$work/fonts" "$work/cache"
+	cp "$root/projects/rawkode.academy/mobile/assets/fonts/RedHatText.ttf" "$work/fonts/"
+	export XDG_CACHE_HOME="$work/cache"
+	export FONTCONFIG_FILE="$work/fonts.conf"
+	printf '%s\n' '<fontconfig><dir prefix="relative">fonts</dir><cachedir prefix="xdg">fontconfig</cachedir></fontconfig>' >"$FONTCONFIG_FILE"
+	sh -ec "$1"
+	"""#
+
 let _rawkodeLinkInputs = schema.#ModuleFiles & {
 	paths: list.Concat([_commonInputs, [
 		"projects/rawkode.link/cloudflare.config.ts",
@@ -283,6 +332,26 @@ let _newsInputs = schema.#ModuleFiles & {
 		"projects/rawkode.news/tsconfig.json",
 		"projects/rawkode.news/worker-configuration.d.ts",
 		"projects/rawkode.news/wrangler.jsonc",
+	]])
+}
+
+let _rawkodeDevInputs = schema.#ModuleFiles & {
+	paths: list.Concat([_commonInputs, [
+		"projects/rawkode.academy/mobile/assets/fonts/RedHatText.ttf",
+		"projects/rawkode.dev/astro.config.mjs",
+		"projects/rawkode.dev/env.cue",
+		"projects/rawkode.dev/ids.cue",
+		"projects/rawkode.dev/infrastructure.cue",
+		"projects/rawkode.dev/package.json",
+		"projects/rawkode.dev/panda.config.ts",
+		"projects/rawkode.dev/patches/**",
+		"projects/rawkode.dev/postcss.config.cjs",
+		"projects/rawkode.dev/public/**",
+		"projects/rawkode.dev/scripts/generate-og.mjs",
+		"projects/rawkode.dev/scripts/verify.ts",
+		"projects/rawkode.dev/src/**",
+		"projects/rawkode.dev/tsconfig.json",
+		"projects/rawkode.dev/wrangler.cue",
 	]])
 }
 
@@ -388,5 +457,23 @@ tasks: {
 			ALSO_INSTALL: "projects/rawkode.studio"
 		}
 		inputs: [_newsInputs]
+	}
+
+	"rawkode-dev": schema.#Task & {
+		description: "Build, migrate, deploy, and verify rawkode.dev on Cloudflare Workers"
+		command:     "sh"
+		args: [
+			"-euc",
+			"""
+				root=$(git rev-parse --show-toplevel)
+				cd "$root/projects/rawkode.dev"
+				exec sh "$root/infrastructure/deploys/in-workspace.sh" sh -euc "$1" rawkode-dev "$2"
+				""",
+			"rawkode-dev",
+			_rawkodeDevScript,
+			_rawkodeDevCmd,
+		]
+		env:    _astroWorkerEnv
+		inputs: [_rawkodeDevInputs]
 	}
 }

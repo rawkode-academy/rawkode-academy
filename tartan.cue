@@ -144,6 +144,8 @@ extensions: "environments.tartan.rawkode.academy": {
 			"api.sql.cloudflarestorage.com",
 			"rawkode-academy-youtube-analytics.rawkodeacademy.workers.dev",
 			"rawkode-academy-youtube-sync.rawkodeacademy.workers.dev",
+			// rawkode-dev post-deploy verification checks /health and /.well-known/did.json.
+			"rawkode.dev",
 		]
 		// For building images, which gets no secrets: Go modules and Ubuntu packages.
 		images: hosts: [
