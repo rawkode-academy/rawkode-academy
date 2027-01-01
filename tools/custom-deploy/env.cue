@@ -28,12 +28,13 @@ displayName: "Custom deploy"
 // cannot read; Tartan deploy tasks read Infisical with their own token instead
 // (deploys.#Worker / deploys.#Secret).
 //
-// `email-service`, `collaboration-publisher`, `image-service`, `video-thumbnails`,
-// `transcriptions`, `video-updates`, `studio-recording-ingest`, and
-// `rawkode-tools-mcp` run on pushes to `main` and manual dispatch in `production`,
-// replacing their retired GitHub Actions workflows. `notifications` remains
-// manual-only until `rawkode-academy-studio-default.yml` (which watches
-// `projects/rawkode.academy/platform/notifications/**`) is retired.
+// All 9 Worker deploy pipelines (`email-service`, `collaboration-publisher`,
+// `image-service`, `notifications`, `video-thumbnails`, `transcriptions`,
+// `video-updates`, `studio-recording-ingest`, and `rawkode-tools-mcp`) run on
+// pushes to `main` and manual dispatch in `production`, replacing their retired
+// GitHub Actions workflows. `rawkode-tools-mcp-preview` runs on manual dispatch
+// in `production`, replacing the retired `rawkode-tools-mcp-preview.yml`
+// workflow.
 //
 // Pipelines:
 //  - `email-service`: projects/rawkode.academy/platform/email-service
@@ -59,21 +60,18 @@ displayName: "Custom deploy"
 //    outside the Bun workspace; reads `BASIN_SQL_TOKEN` from Infisical
 //    `/projects/rawkode-tools/mcp`, granted to `ci_identity` via `ci_role` in
 //    `infrastructure/bootstrap/infrastructure.cue`).
-//  - `rawkode-tools-mcp-preview`: manual-only read-only trial pipeline for
+//  - `rawkode-tools-mcp-preview`: manual-only read-only preview pipeline for
 //    `projects/rawkode.tools/mcp/scripts/preview-guest.ts` (reads
 //    `BASIN_SQL_TOKEN` from `/projects/rawkode-tools/mcp`, scrubs
-//    `CLOUDFLARE_API_TOKEN` from both `npm ci` and the preview script;
-//    `rawkode-tools-mcp-preview.yml` remains active until a supervised manual
-//    run passes).
+//    `CLOUDFLARE_API_TOKEN` from both `npm ci` and the preview script; replaces
+//    `rawkode-tools-mcp-preview.yml`).
 //
 // Rollback:
-//  - For active pipelines, roll back the Worker with
-//    `bun x wrangler rollback --name <worker>` (or `npx wrangler rollback` for
-//    `rawkode-tools-mcp`) from the service directory with CLOUDFLARE_ACCOUNT_ID
-//    and CLOUDFLARE_API_TOKEN set, or `git revert` the cutover commit and run a
-//    manual GitHub deploy.
-//  - For `notifications`, re-run `rawkode-academy-platform-notifications-default.yml`
-//    while it remains active prior to cutover.
+//  - Roll back any Worker with `bun x wrangler rollback --name <worker>` (or
+//    `npx wrangler rollback` for `rawkode-tools-mcp`) from the service
+//    directory with CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set, or
+//    `git revert` the cutover commit and run a manual GitHub deploy.
+//  - `rawkode-tools-mcp-preview` is read-only and requires no rollback.
 //  - D1 migrations applied by `wrangler d1 migrations apply` for
 //    `notifications` (`platform-notifications`) and `studio-recording-ingest`
 //    (`platform-studio-recording-ingest`) are forward-only; rolling back Worker
@@ -124,7 +122,11 @@ ci: pipelines: {
 	notifications: {
 		providers:   ["tartan"]
 		environment: "production"
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t.notifications]
 	}
 	"video-thumbnails": {
@@ -180,7 +182,7 @@ ci: pipelines: {
 	"rawkode-tools-mcp-preview": {
 		providers:   ["tartan"]
 		environment: "production"
-		// Manual only for the trial: landing this change starts no run.
+		// Manual-only read-only preview pipeline (replaces rawkode-tools-mcp-preview.yml).
 		when: manual: true
 		tasks: [_t."rawkode-tools-mcp-preview"]
 	}

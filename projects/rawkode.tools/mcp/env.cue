@@ -81,14 +81,6 @@ tasks: standalone: schema.#Task & {
 	}]
 }
 
-// Run by hand from Actions: prints what a guest's GitHub username would see
-// (their episodes and which have YouTube numbers), read-only.
-ci: pipelines: preview: {
-	environment: "production"
-	when: manual: true
-	tasks: [_t.preview]
-}
-
 tasks: [string]: hermetic: false
 
 tasks: {

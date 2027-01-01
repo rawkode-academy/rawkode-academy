@@ -1766,6 +1766,7 @@ describe("Studio operations", () => {
 		);
 		expect(packageJson.scripts).toMatchObject({
 			deploy: "bun x wrangler deploy",
+			"deploy:dry-run": "bun x wrangler deploy --dry-run",
 			migrate: "bun x wrangler d1 migrations apply rawkode-academy-studio --remote",
 			"verify:live": "bun run scripts/verify-live.ts",
 		});
@@ -1778,18 +1779,49 @@ describe("Studio operations", () => {
 		expect(rootEnvCue).toMatch(
 			/workload: environment: production: CLOUDFLARE_API_TOKEN: schema\.#OnePasswordRef & \{\s*ref: "op:\/\/sa\.rawkode\.academy\/cloudflare\/api-tokens\/workers"/,
 		);
-		const defaultTasks = envCue.match(/default:\s*\{[\s\S]*?tasks:\s*\[([^\]]*)\]/)?.[1];
-		// Main runs check, test, dry run, the remote migrations, then the deploy:
-		// deploy.main depends on migrations.remote, which depends on the dry run.
-		expect(defaultTasks).toBe("_t.check, _t.test, _t.deploy.main");
-		expect(envCue).toMatch(/default:\s*\{\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*environment: "production"/);
+		expect(envCue).not.toContain("ci: pipelines:");
 		expect(envCue).toContain("dependsOn: [_t.build, _t.migrations.remote]");
 		expect(envCue).toContain('dependsOn: [_t.deploy."dry-run"]');
-		// Pull requests only validate: a preview cannot sign in through identity.
-		expect(envCue).toMatch(/pullRequest:\s*\{[\s\S]*?tasks:\s*\[_t\.check, _t\.test, _t\.deploy\."dry-run"\]/);
-		expect(envCue).toContain('args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run migrate"]');
-		expect(envCue).toContain('args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run deploy:dry-run"]');
+		expect(envCue).toMatch(/args:\s+\["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run check"\]/);
+		expect(envCue).toMatch(/args:\s+\["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run test"\]/);
+		expect(envCue).toMatch(/args:\s+\["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run build"\]/);
+		expect(envCue).toMatch(/args:\s+\["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run deploy:dry-run"\]/);
+		expect(envCue).toMatch(/args:\s+\["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run migrate"\]/);
+		expect(envCue).toMatch(/args:\s+\["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run deploy"\]/);
 		expect(envCue).toContain("env: PATH: _taskPath");
+		// Tartan runs production deploys via tools/sites-deploy/env.cue, chaining
+		// check, test, build, dry-run, remote D1 migrations, and deploy in order.
+		const sitesDeployCue = readFileSync(
+			new URL("../../../../tools/sites-deploy/env.cue", import.meta.url),
+			"utf8",
+		);
+		const studioDeployPipeline = sitesDeployCue.slice(
+			sitesDeployCue.indexOf('"rawkode-studio": {'),
+			sitesDeployCue.indexOf("identity: {"),
+		);
+		expect(studioDeployPipeline).toMatch(/providers:\s+\["tartan"\]/);
+		expect(studioDeployPipeline).toMatch(/environment:\s+"production"/);
+		expect(studioDeployPipeline).toMatch(/branch:\s+\["main"\]/);
+		expect(studioDeployPipeline).toMatch(/defaultBranch:\s+true/);
+		expect(studioDeployPipeline).toMatch(/manual:\s+true/);
+		expect(studioDeployPipeline).toContain('tasks: [_t."rawkode-studio"]');
+		expect(sitesDeployCue).toContain("let _studioCheck = rawkode_studio.tasks.check & {");
+		expect(sitesDeployCue).toContain("let _studioTest = rawkode_studio.tasks.test & {");
+		expect(sitesDeployCue).toContain("let _studioBuild = rawkode_studio.tasks.build & {");
+		expect(sitesDeployCue).toContain('let _studioDryRun = rawkode_studio.tasks.deploy."dry-run" & {');
+		expect(sitesDeployCue).toContain("let _studioMigrate = rawkode_studio.tasks.migrations.remote & {");
+		expect(sitesDeployCue).toContain("let _studioDeploy = rawkode_studio.tasks.deploy.main & {");
+		const studioDeployCmdStart = sitesDeployCue.indexOf("let _studioCmd = strings.Join([");
+		const studioDeployCmd = sitesDeployCue.slice(
+			studioDeployCmdStart,
+			sitesDeployCue.indexOf('], " && ")', studioDeployCmdStart),
+		);
+		expect(studioDeployCmd).toMatch(
+			/_studioCheck\.args\[1\][\s\S]*_studioTest\.args\[1\][\s\S]*_studioBuild\.args\[1\][\s\S]*_studioDryRun\.args\[1\][\s\S]*_studioMigrate\.args\[1\][\s\S]*_studioDeploy\.args\[1\]/,
+		);
+		expect(sitesDeployCue).toContain("environment: production: deploys.#Worker");
+		expect(sitesDeployCue).not.toContain("OP_SERVICE_ACCOUNT_TOKEN");
+		expect(sitesDeployCue).toContain('ALSO_INSTALL: "projects/rawkode.academy/platform/notifications"');
 	});
 
 	it("lets RealtimeKit UI Kit own device setup and joining", () => {

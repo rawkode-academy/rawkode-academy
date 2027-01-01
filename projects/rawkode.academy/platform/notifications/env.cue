@@ -15,32 +15,11 @@ env: {
 	SERVICE_NAME: "notifications"
 }
 
-ci: pipelines: {
-	default: {
-		environment: "production"
-		when: {
-			branch: ["main"]
-			defaultBranch: true
-			manual:        true
-		}
-		tasks: [_t.check, _t.test, _t.migrate, _t.deploy.main]
-	}
-
-	// Pull requests run without credentials: no previews or dry runs until a
-	// trusted publisher deploys them.
-	pullRequest: {
-		when: {
-			pullRequest: true
-		}
-		tasks: [_t.check, _t.test]
-	}
-}
-
 tasks: {
 	check: schema.#Task & {
 		hermetic: false
 		command:  "sh"
-		args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run check"]
+		args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run check"]
 		env: PATH: _taskPath
 		inputs: [
 			"package.json",
@@ -54,7 +33,7 @@ tasks: {
 	test: schema.#Task & {
 		hermetic: false
 		command:  "sh"
-		args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run test"]
+		args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run test"]
 		env: PATH: _taskPath
 		inputs: [
 			"package.json",
@@ -67,7 +46,7 @@ tasks: {
 	migrate: schema.#Task & {
 		hermetic: false
 		command:  "sh"
-		args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run migrate"]
+		args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run migrate"]
 		env: PATH: _taskPath
 		inputs: [
 			"data-model/**",
@@ -81,7 +60,7 @@ tasks: {
 		ensure: schema.#Task & {
 			hermetic: false
 			command:  "sh"
-			args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run queues:ensure"]
+			args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run queues:ensure"]
 			env: {
 				PATH:                   _taskPath
 				CLOUDFLARE_QUEUE_NAMES: _queueNames
@@ -99,7 +78,7 @@ tasks: {
 		main: schema.#Task & {
 			hermetic: false
 			command:  "sh"
-			args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run deploy"]
+			args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run deploy"]
 			env: PATH: _taskPath
 			dependsOn: [_t.queues.ensure]
 			inputs: [
@@ -115,7 +94,7 @@ tasks: {
 		"dry-run": schema.#Task & {
 			hermetic: false
 			command:  "sh"
-			args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run deploy:dry-run"]
+			args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run deploy:dry-run"]
 			env: PATH: _taskPath
 			inputs: [
 				"data-model/**",

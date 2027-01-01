@@ -18,16 +18,18 @@ schema.#Project
 name:        "rawkode-academy-sites-deploy"
 displayName: "Sites deploy"
 
-// Manual-only production deploy trials on Tartan for standalone Worker and
+// Production deploy pipelines on Tartan for standalone Worker and
 // Astro-on-Workers sites (`rawkode-link`, `klustered-dev`, `rawkode-studio`,
 // `identity`, `rawkode-news`, and `rawkode-dev`). Lives outside projects/rawkode.academy/
 // because projects/rawkode.academy/env.cue binds 1Password references in
 // `environment: production`, which Tartan jobs cannot read; Tartan deploy
 // tasks read Infisical with their own token instead (deploys.#Worker).
 //
-// No branch trigger and no schedule are enabled here, so landing this project
-// deploys nothing until a supervised manual run passes for each service and a
-// later cutover PR retires its GitHub Actions `*-default.yml` workflow.
+// `rawkode-link`, `klustered-dev`, `rawkode-studio`, and `rawkode-news` run on
+// pushes to `main` and manual dispatch in `production`, replacing their retired
+// GitHub Actions workflows. `identity`, `rawkode-dev`, and `identity-diagnose`
+// remain manual-only trials (`when: manual: true`) while their GitHub Actions
+// workflows remain active.
 //
 // Services:
 //  - `rawkode-link`: projects/rawkode.link (`bun x cf deploy --no-provision`).
@@ -63,11 +65,14 @@ displayName: "Sites deploy"
 //    are printed).
 //
 // Rollback:
-//  - Re-run the service's GitHub Actions `*-default.yml` workflow (including
-//    `rawkode-news-default.yml` and `rawkode-dev-default.yml`) while it remains
-//    active prior to cutover, or roll back the Worker with
-//    `bun x wrangler rollback` from the project directory with
-//    CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set.
+//  - For active pipelines (`rawkode-link`, `klustered-dev`, `rawkode-studio`,
+//    and `rawkode-news`), roll back the Worker with `bun x wrangler rollback`
+//    from the project directory with CLOUDFLARE_ACCOUNT_ID and
+//    CLOUDFLARE_API_TOKEN set, or `git revert` the cutover commit and run a
+//    manual GitHub deploy.
+//  - For trial pipelines (`identity` and `rawkode-dev`), re-run their active
+//    GitHub Actions `*-default.yml` workflow prior to cutover, or roll back the
+//    Worker with `bun x wrangler rollback` from the project directory.
 //  - `identity-diagnose` is read-only and requires no rollback;
 //    `rawkode-academy-identity-diagnose.yml` remains active prior to cutover.
 //  - D1 migrations in `rawkode-studio` (`rawkode-academy-studio`),
@@ -90,22 +95,31 @@ ci: pipelines: {
 	"rawkode-link": {
 		providers:   ["tartan"]
 		environment: "production"
-		// Manual only for the trial: landing this change starts no deploy.
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t."rawkode-link"]
 	}
 	"klustered-dev": {
 		providers:   ["tartan"]
 		environment: "production"
-		// Manual only for the trial: landing this change starts no deploy.
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t."klustered-dev"]
 	}
 	"rawkode-studio": {
 		providers:   ["tartan"]
 		environment: "production"
-		// Manual only for the trial: landing this change starts no deploy.
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t."rawkode-studio"]
 	}
 	identity: {
@@ -118,8 +132,11 @@ ci: pipelines: {
 	"rawkode-news": {
 		providers:   ["tartan"]
 		environment: "production"
-		// Manual only for the trial: landing this change starts no deploy.
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t."rawkode-news"]
 	}
 	"rawkode-dev": {
