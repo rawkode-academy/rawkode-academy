@@ -10,11 +10,11 @@
 			"enabled": true,
 			"persist": false,
 			"head_sampling_rate": 1.0,
-			"destinations": ["grafana-traces", "basin-traces"]
+			"destinations": ["basin-traces"]
 		},
 		"logs": {
 			"enabled": true,
-			"destinations": ["grafana-logs"]
+			"destinations": []
 		}
 	},
 	"triggers": {
