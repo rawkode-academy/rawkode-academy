@@ -15,15 +15,18 @@ schema.#Project
 name:        "rawkode-academy-youtube-deploy"
 displayName: "YouTube deploy"
 
-// Manual-only production deploy and ops trials on Tartan for the YouTube
-// analytics (`youtube-control`) and metadata sync (`youtube-sync`) Workers.
-// Lives outside projects/rawkode.academy/ because projects/rawkode.academy/env.cue
+// Production deploy and ops pipelines on Tartan for the YouTube analytics
+// (`youtube-control`) and metadata sync (`youtube-sync`) Workers. Lives
+// outside projects/rawkode.academy/ because projects/rawkode.academy/env.cue
 // binds 1Password references in `environment: production`, which Tartan jobs
 // cannot read; Tartan tasks read Infisical via deploys.#Worker / deploys.#Secret.
 //
-// No branch trigger and no schedule are enabled here, so landing this project
-// deploys nothing and runs no ops jobs until supervised manual runs pass and
-// follow-up cutover PRs retire the corresponding GitHub Actions workflows.
+// `youtube-control-deploy` and `youtube-sync-deploy` run on pushes to `main`
+// and manual dispatch in `production`, replacing their retired GitHub Actions
+// workflows. `youtube-control-verify`, `youtube-control-inspect`,
+// `youtube-sync-plan`, and `youtube-sync-apply` run on manual dispatch in
+// `production`, replacing their retired GitHub Actions `workflow_dispatch`
+// workflows.
 //
 // Pipelines:
 //  - `youtube-control-deploy`: projects/rawkode.academy/platform/youtube-control
@@ -52,10 +55,9 @@ displayName: "YouTube deploy"
 //  - `backfill` in `youtube-control` is a parameterized local-only task.
 //
 // Rollback:
-//  - Re-run the active GitHub Actions `rawkode-academy-platform-youtube-*-default.yml`
-//    workflow while it remains active prior to cutover, or roll back the Worker
-//    with `npx wrangler rollback` from the service directory with
-//    CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set.
+//  - Roll back either Worker with `npx wrangler rollback` from the service
+//    directory with CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set, or
+//    `git revert` the cutover commit and run a manual GitHub deploy.
 //  - D1 migrations applied by `wrangler d1 migrations apply DB --remote` for
 //    `youtube-sync` (`platform-youtube-sync`) are forward-only; rolling back
 //    Worker code does not revert applied schema or data migrations.
@@ -75,7 +77,11 @@ ci: pipelines: {
 	"youtube-control-deploy": {
 		providers:   ["tartan"]
 		environment: "production"
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t."youtube-control-deploy"]
 	}
 	"youtube-control-verify": {
@@ -93,7 +99,11 @@ ci: pipelines: {
 	"youtube-sync-deploy": {
 		providers:   ["tartan"]
 		environment: "production"
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t."youtube-sync-deploy"]
 	}
 	"youtube-sync-plan": {
