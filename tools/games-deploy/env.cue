@@ -23,24 +23,24 @@ displayName: "Games deploy"
 // read; Tartan deploy tasks read Infisical with their own token instead
 // (deploys.#Worker).
 //
-// Pipelines:
+// Pipelines (all 5 Secrets of Kubernetes services active on pushes to `main`
+// and manual dispatch):
 //  - `share-cards` (`games-ski-share-cards-rpc`, stateless HTTP Worker with R2
-//    `rawkode-academy-ugc` and no D1 migrations): active on pushes to `main`
-//    and manual dispatch, replacing
+//    `rawkode-academy-ugc` and no D1 migrations): replacing
 //    rawkode-academy-game-sok-share-cards-{default,pullrequest}.yml.
 //  - `achievements` (`games-ski-achievements-rpc`, HTTP Worker with remote D1
 //    migrations against `games-ski-achievements` / `e2bf9ae1-d84e-4b01-b3dc-5213299b9c3c`):
-//    active on pushes to `main` and manual dispatch, replacing
-//    rawkode-academy-game-sok-achievements-{default,pullrequest}.yml.
-//  - Manual-only trials (`when: manual: true`, GitHub Actions workflows still
-//    active until supervised manual runs pass and cutover retires them):
-//    - `leaderboard` (`games-ski-leaderboard-rpc`, D1 `games-ski-leaderboard` /
-//      `757791da-d31e-476a-a6ab-669ed19d38eb`)
-//    - `player-learned-phrases` (`games-ski-player-learned-phrases-rpc`, D1
-//      `games-ski-player-learned-phrases` / `19c4aaee-cf4b-4d42-8e4b-41219b780590`,
-//      imports `constants/insults.ts`)
-//    - `player-stats` (`games-ski-player-stats-rpc`, D1 `games-ski-player-stats` /
-//      `accba40f-4eae-4cbc-866d-8e28062edafe`)
+//    replacing rawkode-academy-game-sok-achievements-{default,pullrequest}.yml.
+//  - `leaderboard` (`games-ski-leaderboard-rpc`, D1 `games-ski-leaderboard` /
+//    `757791da-d31e-476a-a6ab-669ed19d38eb`): replacing
+//    rawkode-academy-game-sok-leaderboard-{default,pullrequest}.yml.
+//  - `player-learned-phrases` (`games-ski-player-learned-phrases-rpc`, D1
+//    `games-ski-player-learned-phrases` / `19c4aaee-cf4b-4d42-8e4b-41219b780590`,
+//    imports `constants/insults.ts`): replacing
+//    rawkode-academy-game-sok-player-learned-phrases-{default,pullrequest}.yml.
+//  - `player-stats` (`games-ski-player-stats-rpc`, D1 `games-ski-player-stats` /
+//    `accba40f-4eae-4cbc-866d-8e28062edafe`): replacing
+//    rawkode-academy-game-sok-player-stats-{default,pullrequest}.yml.
 //
 // Each game service gets its own task and pipeline in this project so all
 // Secrets of Kubernetes services share one deploy project without changing
@@ -53,12 +53,9 @@ displayName: "Games deploy"
 //       bun x wrangler rollback --name games-ski-<service>-rpc
 //     (Note: D1 schema migrations applied by `wrangler d1 migrations apply` are
 //     forward-only and are not reverted by `wrangler rollback`.)
-//  2. For `share-cards` and `achievements`, `git revert` the cutover commit
-//     (restoring `rawkode-academy-game-sok-{share-cards,achievements}-default.yml`)
-//     and trigger a manual GitHub deploy. For `leaderboard`,
-//     `player-learned-phrases`, and `player-stats`, re-run their active GitHub
-//     Actions `*-default.yml` workflows while they remain active prior to
-//     cutover.
+//  2. `git revert` the cutover commit (restoring
+//     `rawkode-academy-game-sok-<service>-default.yml`) and trigger a manual
+//     GitHub deploy.
 
 let _t = tasks
 
@@ -92,12 +89,15 @@ ci: pipelines: {
 		}
 		tasks: [_t.achievements]
 	}
-	for name, _ in _trialGames {
+	for name, _ in _d1Games {
 		(name): {
 			providers:   ["tartan"]
 			environment: "production"
-			// Manual only for the trial: landing this change starts no deploy.
-			when: manual: true
+			when: {
+				branch:        ["main"]
+				defaultBranch: true
+				manual:        true
+			}
 			tasks: [_t[name]]
 		}
 	}
@@ -195,7 +195,7 @@ tasks: achievements: schema.#Task & {
 	inputs: [_achievementsInputs]
 }
 
-let _trialGames = {
+let _d1Games = {
 	leaderboard: {
 		service:    svc_leaderboard
 		dir:        "projects/rawkode.academy/games/secrets-of-kubernetes/leaderboard"
@@ -219,7 +219,7 @@ let _trialGames = {
 	}
 }
 
-for name, cfg in _trialGames {
+for name, cfg in _d1Games {
 	let _deploy = cfg.service.tasks.ciDeploy & {
 		command: "sh"
 		args:    ["-c", _d1HttpDeployCmd]

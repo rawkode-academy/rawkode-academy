@@ -59,6 +59,12 @@ displayName: "Custom deploy"
 //    outside the Bun workspace; reads `BASIN_SQL_TOKEN` from Infisical
 //    `/projects/rawkode-tools/mcp`, granted to `ci_identity` via `ci_role` in
 //    `infrastructure/bootstrap/infrastructure.cue`).
+//  - `rawkode-tools-mcp-preview`: manual-only read-only trial pipeline for
+//    `projects/rawkode.tools/mcp/scripts/preview-guest.ts` (reads
+//    `BASIN_SQL_TOKEN` from `/projects/rawkode-tools/mcp`, scrubs
+//    `CLOUDFLARE_API_TOKEN` from both `npm ci` and the preview script;
+//    `rawkode-tools-mcp-preview.yml` remains active until a supervised manual
+//    run passes).
 //
 // Rollback:
 //  - For active pipelines, roll back the Worker with
@@ -170,6 +176,13 @@ ci: pipelines: {
 			manual:        true
 		}
 		tasks: [_t."rawkode-tools-mcp"]
+	}
+	"rawkode-tools-mcp-preview": {
+		providers:   ["tartan"]
+		environment: "production"
+		// Manual only for the trial: landing this change starts no run.
+		when: manual: true
+		tasks: [_t."rawkode-tools-mcp-preview"]
 	}
 }
 
@@ -346,6 +359,13 @@ let _mcpDeploy = rawkode_tools_mcp.tasks.deploy & {
 }
 let _mcpParts = strings.Split(_mcpDeploy.args[1], " && ")
 
+let _mcpPreviewExpectedCmd = "npm ci --workspaces=false --no-audit --no-fund >/dev/null && node --experimental-transform-types scripts/preview-guest.ts icepuma"
+let _mcpPreview = rawkode_tools_mcp.tasks.preview & {
+	command: "sh"
+	args:    ["-c", _mcpPreviewExpectedCmd]
+}
+let _mcpPreviewParts = strings.Split(_mcpPreview.args[1], " && ")
+
 // Sibling services whose D1 migrations video-updates/test/env.ts replays.
 let _videoUpdatesMigrationServices = [
 	"videos",
@@ -478,6 +498,18 @@ let _mcpInputs = schema.#ModuleFiles & {
 		"projects/rawkode.tools/mcp/test/**",
 		"projects/rawkode.tools/mcp/tsconfig.json",
 		"projects/rawkode.tools/mcp/wrangler.jsonc",
+	]])
+}
+
+let _mcpPreviewInputs = schema.#ModuleFiles & {
+	paths: list.Concat([_mcpCommonInputs, [
+		"packages/guest-scope/index.ts",
+		"projects/rawkode.tools/mcp/env.cue",
+		"projects/rawkode.tools/mcp/package-lock.json",
+		"projects/rawkode.tools/mcp/package.json",
+		"projects/rawkode.tools/mcp/scripts/preview-guest.ts",
+		"projects/rawkode.tools/mcp/src/**",
+		"projects/rawkode.tools/mcp/tsconfig.json",
 	]])
 }
 
@@ -647,5 +679,28 @@ tasks: {
 			BASIN_SQL_TOKEN: deploys.#Secret & {#folder: "/projects/rawkode-tools/mcp", #name: "BASIN_SQL_TOKEN"}
 		}
 		inputs: [_mcpInputs]
+	}
+
+	"rawkode-tools-mcp-preview": schema.#Task & {
+		description: "Install npm deps and run read-only rawkode-tools-mcp guest preview with BASIN_SQL_TOKEN from Infisical"
+		command:     "sh"
+		args: [
+			"-euc",
+			"""
+				root=$(git rev-parse --show-toplevel)
+				cd "$root/projects/rawkode.tools/mcp"
+				export npm_config_offline=false
+				export npm_config_cache="${TMPDIR:-$HOME/.cache}/npm"
+				env -u CLOUDFLARE_API_TOKEN -u BASIN_SQL_TOKEN sh -ec "$1"
+				exec env -u CLOUDFLARE_API_TOKEN sh -ec "$2"
+				""",
+			"rawkode-tools-mcp-preview",
+			_mcpPreviewParts[0],
+			_mcpPreviewParts[1],
+		]
+		env: {
+			BASIN_SQL_TOKEN: deploys.#Secret & {#folder: "/projects/rawkode-tools/mcp", #name: "BASIN_SQL_TOKEN"}
+		}
+		inputs: [_mcpPreviewInputs]
 	}
 }

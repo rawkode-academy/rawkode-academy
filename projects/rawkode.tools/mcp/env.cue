@@ -71,8 +71,9 @@ tasks: standalone: schema.#Task & {
 		""", "standalone", _t.check.args[1], _t.test.args[1]]
 	inputs: [check_inputs.#Code, schema.#ModuleFiles & {
 		paths: [
-			".github/workflows/rawkode-tools-mcp-checks.yml",
-			"projects/rawkode.tools/env.cue",
+			// Each cuenv file glob must match. The parent still exists after the
+			// verified mirror workflow is retired.
+			"{projects/rawkode.tools/env.cue,.github/workflows/rawkode-tools-mcp-checks.yml}",
 			"env.cue", "projects/env.cue", "cue.mod/**", "cuenv.lock", "flakes/node/**",
 			for path in check_inputs.#Install {path},
 			"packages/guest-scope/\(check_inputs.#Code)",

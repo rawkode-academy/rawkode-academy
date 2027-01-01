@@ -7,6 +7,5 @@ schema.#Project
 name:        "rawkode-academy-game-sok-leaderboard"
 displayName: "Leaderboard"
 
-ci:      _service.ci
 tasks:   _service.tasks
 codegen: _service.codegen
