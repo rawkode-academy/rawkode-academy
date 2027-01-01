@@ -30,14 +30,6 @@ export default withTelemetry<Env, ExportedHandler<Env>>({
 		env: Env,
 		ctx: ExecutionContext,
 	): Promise<void> {
-		if (env.ENVIRONMENT === "staging") {
-			console.error(
-				"staging probe jane.doe@example.com 203.0.113.77 password=hunter2hunter2",
-			);
-			throw new Error(
-				"staging probe jane.doe@example.com https://probe.invalid/p?cookie=s3cr3t-session-cookie&token=s3cr3tval",
-			);
-		}
 		for (const repo of REPOSITORIES) {
 			const stars = await fetchStarCount(repo, env.GITHUB_TOKEN);
 			if (stars !== null) {
