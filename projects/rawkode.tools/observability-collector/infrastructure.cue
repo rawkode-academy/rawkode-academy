@@ -335,17 +335,18 @@ infrastructure: {
 			}
 		}
 
-		// Errors, logs, metrics and spans: one stream, sink and pipeline each, in
-		// the `telemetry` namespace. Rows are at least once: deduplicate on
-		// event_id, log_id, point_id and span_id. Retention (errors 180 days, logs
-		// 7, metrics 90, spans 14) is the telemetry collector's retention task,
-		// which deletes rows; this catalog's snapshot expiry then removes the files.
-		for t, _query in {
-			errors:  _telemetryErrorsSql
-			logs:    _telemetryLogsSql
-			metrics: _telemetryMetricsSql
-			spans:   _telemetrySpansSql
-		} {
+		// Errors, logs, metrics and spans: one stream each in the `telemetry`
+		// namespace. Rows are at least once: deduplicate on event_id, log_id,
+		// point_id and span_id. Retention (errors 180 days, logs 7, metrics 90,
+		// spans 14) is the telemetry collector's retention task, which deletes
+		// rows; this catalog's snapshot expiry then removes the files.
+		//
+		// telemetry_errors_stream stays intact so wrangler.jsonc's stream ID
+		// never changes. telemetry_errors_sink and telemetry_errors_pipeline are
+		// omitted temporarily while the empty legacy 16-column telemetry.errors
+		// table is dropped before recreating them with the 19-column SQL in
+		// basin/telemetry_errors.sql.
+		for t in ["errors", "logs", "metrics", "spans"] {
 			"telemetry_\(t)_stream": pipeline_stream.#Resource & {
 				configuration: {
 					account_id: _account
@@ -364,7 +365,13 @@ infrastructure: {
 					}
 				}
 			}
+		}
 
+		for t, _query in {
+			logs:    _telemetryLogsSql
+			metrics: _telemetryMetricsSql
+			spans:   _telemetrySpansSql
+		} {
 			"telemetry_\(t)_sink": pipeline_sink.#Resource & {
 				configuration: _icebergSink & {
 					name: "telemetry_\(t)_sink"
