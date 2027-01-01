@@ -55,6 +55,12 @@ displayName: "Sites deploy"
 //    runs `bun run build`, applies `ALTERAN_DB` migrations with explicit
 //    `--config wrangler.jsonc`, deploys via `bun run deploy`, and verifies
 //    `/health` and `/.well-known/did.json` via `scripts/verify.ts`).
+//  - `identity-diagnose`: manual-only read-only diagnostic trial for
+//    projects/rawkode.academy/identity (runs the 6 read-only D1 queries from
+//    `scripts/diagnose-operator.sh` via `bun x wrangler d1 execute identity
+//    --remote --json` directly without the local NixOS wrapper; only opaque
+//    IDs, provider names, GitHub numeric ID `145816`, roles, and timestamps
+//    are printed).
 //
 // Rollback:
 //  - Re-run the service's GitHub Actions `*-default.yml` workflow (including
@@ -62,6 +68,8 @@ displayName: "Sites deploy"
 //    active prior to cutover, or roll back the Worker with
 //    `bun x wrangler rollback` from the project directory with
 //    CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set.
+//  - `identity-diagnose` is read-only and requires no rollback;
+//    `rawkode-academy-identity-diagnose.yml` remains active prior to cutover.
 //  - D1 migrations in `rawkode-studio` (`rawkode-academy-studio`),
 //    `identity` (`identity`), and `rawkode-dev` (`ALTERAN_DB`) are
 //    forward-only; rolling back Worker code does not revert applied schema or
@@ -120,6 +128,13 @@ ci: pipelines: {
 		// Manual only for the trial: landing this change starts no deploy.
 		when: manual: true
 		tasks: [_t."rawkode-dev"]
+	}
+	"identity-diagnose": {
+		providers:   ["tartan"]
+		environment: "production"
+		// Manual only for the trial: landing this change starts no run.
+		when: manual: true
+		tasks: [_t."identity-diagnose"]
 	}
 }
 
@@ -219,6 +234,31 @@ let _identityCmd = strings.Join([
 	strings.Join(list.Concat([["bun"], _identityMigrate.args]), " "),
 	strings.Join(list.Concat([["bun"], _identityDeploy.args]), " "),
 ], " && ")
+
+// `projects/rawkode.academy/identity/scripts/diagnose-operator.sh` invokes
+// the local NixOS flake wrapper; on Tartan the root flake.nix devShell
+// supplies bun directly. Unify against `identity.tasks.diagnose` so changes
+// to the task entrypoint fail `cue vet`.
+let _identityDiagnose = identity.tasks.diagnose & {
+	command: "bash"
+	args:    ["scripts/diagnose-operator.sh"]
+}
+
+let _identityDiagnoseScript = #"""
+	q() { echo "== $1"; bun x wrangler d1 execute identity --remote --json --command "$2"; }
+	q "accounts per provider (id type, lengths)" \
+		"SELECT provider_id, typeof(account_id) AS id_type, count(*) AS n, min(length(account_id)) AS min_len, max(length(account_id)) AS max_len FROM account GROUP BY provider_id, typeof(account_id)"
+	q "accounts for GitHub 145816" \
+		"SELECT user_id, provider_id, account_id, typeof(account_id) AS id_type FROM account WHERE account_id IN ('145816', 145816) OR account_id LIKE '%145816%'"
+	q "rawkode-tools-mcp access assignments" \
+		"SELECT user_id, role, reason, expires_at, created_at FROM access_assignment WHERE client_id = 'rawkode-tools-mcp'"
+	q "recent rawkode-tools-mcp tokens" \
+		"SELECT user_id, scopes, created_at FROM oauth_access_token WHERE client_id = 'rawkode-tools-mcp' ORDER BY created_at DESC LIMIT 5"
+	q "recent rawkode-tools-mcp consents" \
+		"SELECT user_id, scopes, consent_given, created_at FROM oauth_consent WHERE client_id = 'rawkode-tools-mcp' ORDER BY created_at DESC LIMIT 5"
+	q "applied migrations (last 3)" \
+		"SELECT name, applied_at FROM d1_migrations ORDER BY id DESC LIMIT 3"
+	"""#
 
 let _newsBuild = rawkode_news.tasks.build & {
 	command: "sh"
@@ -355,6 +395,15 @@ let _rawkodeDevInputs = schema.#ModuleFiles & {
 	]])
 }
 
+let _identityDiagnoseInputs = schema.#ModuleFiles & {
+	paths: list.Concat([_commonInputs, [
+		"projects/rawkode.academy/identity/env.cue",
+		"projects/rawkode.academy/identity/package.json",
+		"projects/rawkode.academy/identity/\(_identityDiagnose.args[0])",
+		"projects/rawkode.academy/identity/wrangler.jsonc",
+	]])
+}
+
 tasks: {
 	"rawkode-link": schema.#Task & {
 		description: "Deploy rawkode.link to Cloudflare Workers"
@@ -475,5 +524,22 @@ tasks: {
 		]
 		env:    _astroWorkerEnv
 		inputs: [_rawkodeDevInputs]
+	}
+
+	"identity-diagnose": schema.#Task & {
+		description: "Run read-only production operator diagnostics against the identity D1 database"
+		command:     "sh"
+		args: [
+			"-euc",
+			"""
+				root=$(git rev-parse --show-toplevel)
+				cd "$root/projects/rawkode.academy/identity"
+				exec sh "$root/infrastructure/deploys/in-workspace.sh" sh -euc "$1"
+				""",
+			"identity-diagnose",
+			_identityDiagnoseScript,
+		]
+		env:    _workerEnv
+		inputs: [_identityDiagnoseInputs]
 	}
 }
