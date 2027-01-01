@@ -288,3 +288,4 @@ whether to remove both folders with these three named as lost.
   PR checks run without production credentials; build, typecheck, and bundle
   verification remain covered by `academy-service-checks/website (site-website)`
   (`#355`).
+- `loss-observability-collector-infra-plan` covers rawkode-tools-observability-collector-infrastructure-plan.yml. Local `cuenv infrastructure plan` replaces the retired GitHub Actions PR plan workflow because `read_only_identity` has no CI OIDC login; live apply runs on `main` via approval-gated `rawkode-tools-observability-collector/infrastructure-apply` (accepted by @rawkode on 2027-01-01).

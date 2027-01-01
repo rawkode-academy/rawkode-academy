@@ -95,6 +95,16 @@ ci: pipelines: {
 		}
 		tasks: [_t.retention]
 	}
+
+	// Manual-only read-only Basin SQL verification for telemetry.* tables.
+	// Uses environment: "production" (restricted to refs/heads/main in Tartan)
+	// and omits branch triggers so pushes never run it automatically.
+	verify: {
+		providers:   ["tartan"]
+		environment: "production"
+		when: manual: true
+		tasks: [_t.verify]
+	}
 }
 
 tasks: {
@@ -117,6 +127,7 @@ tasks: {
 		// test/e2e.mjs sends its events through Star Catcher.
 		env: ALSO_INSTALL: "projects/rawkode.tools/star-catcher"
 		inputs: list.Concat([_deployInputs, [
+			"scripts/verify-basin.sh",
 			"scripts/wrangler-deploy.test.ts",
 			"test/**",
 			"tools/symbolicate/**",
@@ -199,6 +210,27 @@ tasks: {
 		args:     ["basin/summarise.py"]
 		inputs:   ["basin/summarise.py", "basin/listed.py"]
 		env: BASIN_CATALOG_TOKEN: _catalogToken
+	}
+
+	verify: schema.#Task & {
+		hermetic: false
+		command:  "bash"
+		args:     ["scripts/verify-basin.sh"]
+		inputs: [
+			"scripts/verify-basin.sh",
+			"flake.nix",
+			"flake.lock",
+			schema.#ModuleFiles & {
+				paths: [
+					"infrastructure/deploys/deploys.cue",
+					"infrastructure/login-check/infisical-secret.sh",
+				]
+			},
+		]
+		env: BASIN_SQL_TOKEN: deploys.#Secret & {
+			#folder: "/projects/rawkode-tools/observability-collector"
+			#name:   "BASIN_SQL_TOKEN"
+		}
 	}
 
 	typegen: schema.#Task & {
