@@ -8,6 +8,7 @@ import (
 	"github.com/rawkode-academy/rawkode-academy/tools/check-inputs:check_inputs"
 	designProject "github.com/rawkode-academy/rawkode-academy/packages/design-system:cuenv"
 	klusteredProject "github.com/rawkode-academy/rawkode-academy/projects/klustered.dev:cuenv"
+	newsProject "github.com/rawkode-academy/rawkode-academy/projects/rawkode.news:cuenv"
 	studioProject "github.com/rawkode-academy/rawkode-academy/projects/rawkode.studio:cuenv"
 )
 
@@ -21,7 +22,7 @@ ci: pipelines: sites: {
 		manual:      true
 	}
 	continueOnError: true
-	tasks:           [_siteTasks."site-design", _siteTasks."site-dev", _siteTasks."site-klustered", _siteTasks."site-studio"]
+	tasks:           [_siteTasks."site-design", _siteTasks."site-dev", _siteTasks."site-klustered", _siteTasks."site-news", _siteTasks."site-studio"]
 }
 
 // The website prerenders from the API gateway and fetches remote cover
@@ -82,6 +83,13 @@ _sites: {
 			strings.TrimPrefix(klusteredProject.tasks.build.args[1], _prefix),
 		]
 		inputs: ["{projects/env.cue,.github/workflows/\(klusteredProject.name)-pullrequest.yml}"]
+	}
+	news: {
+		root: "projects/rawkode.news"
+		scripts: [
+			strings.TrimPrefix(newsProject.tasks.build.args[1], _prefix),
+		]
+		inputs: ["{projects/env.cue,.github/workflows/\(newsProject.name)-pullrequest.yml}"]
 	}
 	studio: {
 		root: "projects/rawkode.studio"

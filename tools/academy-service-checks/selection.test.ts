@@ -484,6 +484,7 @@ const allSites = [
 	"site-design",
 	"site-dev",
 	"site-klustered",
+	"site-news",
 	"site-studio",
 	"site-website",
 ];
@@ -522,7 +523,8 @@ for (const [file, expected] of [
 	],
 	["projects/rawkode.academy/website/README.md", []],
 	["projects/klustered.dev/src/probe.ts", ["site-klustered"]],
-	["projects/rawkode.news/src/probe.ts", []],
+	["projects/rawkode.news/src/probe.ts", ["site-news"]],
+	[".github/workflows/rawkode-news-pullrequest.yml", ["site-news"]],
 	["projects/rawkode.dev/src/probe.ts", ["site-dev"]],
 	[".github/workflows/rawkode-dev-pullrequest.yml", ["site-dev"]],
 	[".github/workflows/rawkode-dev-default.yml", ["site-dev"]],

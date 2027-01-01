@@ -9,6 +9,7 @@ import (
 	klustered_dev "github.com/rawkode-academy/rawkode-academy/projects/klustered.dev:cuenv"
 	identity "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/identity:cuenv"
 	rawkode_link "github.com/rawkode-academy/rawkode-academy/projects/rawkode.link:cuenv"
+	rawkode_news "github.com/rawkode-academy/rawkode-academy/projects/rawkode.news:cuenv"
 	rawkode_studio "github.com/rawkode-academy/rawkode-academy/projects/rawkode.studio:cuenv"
 )
 
@@ -19,8 +20,8 @@ displayName: "Sites deploy"
 
 // Manual-only production deploy trials on Tartan for standalone Worker and
 // Astro-on-Workers sites (`rawkode-link`, `klustered-dev`, `rawkode-studio`,
-// and `identity`). Lives outside projects/rawkode.academy/ because
-// projects/rawkode.academy/env.cue binds 1Password references in
+// `identity`, and `rawkode-news`). Lives outside projects/rawkode.academy/
+// because projects/rawkode.academy/env.cue binds 1Password references in
 // `environment: production`, which Tartan jobs cannot read; Tartan deploy
 // tasks read Infisical with their own token instead (deploys.#Worker).
 //
@@ -34,18 +35,24 @@ displayName: "Sites deploy"
 //    wrapper from `build` and `deploy.main`).
 //  - `rawkode-studio`: projects/rawkode.studio (strips the GitHub `nix shell`
 //    wrapper across `check`, `test`, `build`, `deploy:dry-run`, `migrate`, and
-//    `deploy`, installing the workspace `notifications` package via
-//    ALSO_INSTALL).
+//    `deploy`, installing `notifications` via ALSO_INSTALL and linking the root
+//    workspace `--filter=rawkodeacademy` for `@types/node`).
 //  - `identity`: projects/rawkode.academy/identity (runs the `build`,
 //    `migrations.remote`, and `deploy` args with `bun` directly instead of the
 //    local NixOS `identity-bun` wrapper, because Tartan already activates the
 //    root flake.nix devShell with bun and nodejs_24).
+//  - `rawkode-news`: projects/rawkode.news (strips the GitHub `nix shell`
+//    wrapper from `build` and `deploy.main` — Worker `rawkode-news`, custom
+//    domain `rawkode.news`, KV `SESSION` `43609d841c1f451481ffe836b3979eb9`,
+//    D1 `DB` `rawkode-news` / `e0b5fca4-c343-47ef-a6e6-aa9be75753ea`, no
+//    automatic D1 migrations in `deploy.main`; installs `projects/rawkode.studio`
+//    via ALSO_INSTALL so `@astrojs/check` pairs with `typescript@5.9.3`).
 //
 // Rollback:
-//  - Re-run the service's GitHub Actions `*-default.yml` workflow while it
-//    remains active prior to cutover, or roll back the Worker with
-//    `bun x wrangler rollback` from the project directory with
-//    CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set.
+//  - Re-run the service's GitHub Actions `*-default.yml` workflow (including
+//    `rawkode-news-default.yml`) while it remains active prior to cutover, or
+//    roll back the Worker with `bun x wrangler rollback` from the project
+//    directory with CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set.
 //  - D1 migrations in `rawkode-studio` (`rawkode-academy-studio`) and
 //    `identity` (`identity`) are forward-only; rolling back Worker code does
 //    not revert applied schema or data migrations.
@@ -89,6 +96,13 @@ ci: pipelines: {
 		// Manual only for the trial: landing this change starts no deploy.
 		when: manual: true
 		tasks: [_t.identity]
+	}
+	"rawkode-news": {
+		providers:   ["tartan"]
+		environment: "production"
+		// Manual only for the trial: landing this change starts no deploy.
+		when: manual: true
+		tasks: [_t."rawkode-news"]
 	}
 }
 
@@ -189,6 +203,19 @@ let _identityCmd = strings.Join([
 	strings.Join(list.Concat([["bun"], _identityDeploy.args]), " "),
 ], " && ")
 
+let _newsBuild = rawkode_news.tasks.build & {
+	command: "sh"
+	args:    ["-lc", strings.HasPrefix(_nixPrefix)]
+}
+let _newsDeploy = rawkode_news.tasks.deploy.main & {
+	command: "sh"
+	args:    ["-lc", strings.HasPrefix(_nixPrefix)]
+}
+let _newsCmd = strings.Join([
+	strings.TrimPrefix(_newsBuild.args[1], _nixPrefix) & !~"nix shell",
+	strings.TrimPrefix(_newsDeploy.args[1], _nixPrefix) & !~"nix shell",
+], " && ")
+
 let _rawkodeLinkInputs = schema.#ModuleFiles & {
 	paths: list.Concat([_commonInputs, [
 		"projects/rawkode.link/cloudflare.config.ts",
@@ -243,6 +270,22 @@ let _identityInputs = schema.#ModuleFiles & {
 	]])
 }
 
+let _newsInputs = schema.#ModuleFiles & {
+	paths: list.Concat([_commonInputs, [
+		"projects/rawkode.news/astro.config.ts",
+		"projects/rawkode.news/components.json",
+		"projects/rawkode.news/drizzle.config.ts",
+		"projects/rawkode.news/drizzle/**",
+		"projects/rawkode.news/env.cue",
+		"projects/rawkode.news/package.json",
+		"projects/rawkode.news/public/**",
+		"projects/rawkode.news/src/**",
+		"projects/rawkode.news/tsconfig.json",
+		"projects/rawkode.news/worker-configuration.d.ts",
+		"projects/rawkode.news/wrangler.jsonc",
+	]])
+}
+
 tasks: {
 	"rawkode-link": schema.#Task & {
 		description: "Deploy rawkode.link to Cloudflare Workers"
@@ -286,7 +329,15 @@ tasks: {
 			"""
 				root=$(git rev-parse --show-toplevel)
 				cd "$root/projects/rawkode.studio"
-				exec sh "$root/infrastructure/deploys/in-workspace.sh" sh -ec "$1"
+				exec sh "$root/infrastructure/deploys/in-workspace.sh" sh -ec '
+					root=$(git rev-parse --show-toplevel)
+					# Studio tests reference @types/node from the root workspace package.json;
+					# link the root workspace alongside studio and notifications (matching
+					# tools/academy-service-checks/sites/workspace.sh) without altering
+					# infrastructure/deploys/in-workspace.sh for unrelated deploy pipelines.
+					(cd "$root" && env -u CLOUDFLARE_API_TOKEN bun install --frozen-lockfile --ignore-scripts --filter=rawkodeacademy)
+					exec sh -ec "$1"
+				' rawkode-studio "$1"
 				""",
 			"rawkode-studio",
 			_studioCmd,
@@ -312,5 +363,30 @@ tasks: {
 		]
 		env:    _astroWorkerEnv
 		inputs: [_identityInputs]
+	}
+
+	"rawkode-news": schema.#Task & {
+		description: "Build and deploy rawkode.news to Cloudflare Workers"
+		command:     "sh"
+		args: [
+			"-euc",
+			"""
+				root=$(git rev-parse --show-toplevel)
+				cd "$root/projects/rawkode.news"
+				exec sh "$root/infrastructure/deploys/in-workspace.sh" sh -ec "$1"
+				""",
+			"rawkode-news",
+			_newsCmd,
+		]
+		env: _astroWorkerEnv & {
+			// `projects/rawkode.news` declares typescript@^6.0.2 without listing
+			// `"bun"` in `tsconfig.json`'s `compilerOptions.types`. Installing
+			// `projects/rawkode.studio` alongside it links the hoisted
+			// `@astrojs/check` peer against `typescript@5.9.3` (matching GitHub
+			// Actions' full workspace install and sites/workspace.sh), so
+			// `astro check` resolves `@types/bun` for `bun:test` imports.
+			ALSO_INSTALL: "projects/rawkode.studio"
+		}
+		inputs: [_newsInputs]
 	}
 }

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
 	cpSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -55,6 +56,7 @@ const sites = {
 	design: ["packages/design-system", ["check"]],
 	dev: ["projects/rawkode.dev", []],
 	klustered: ["projects/klustered.dev", ["check", "build"]],
+	news: ["projects/rawkode.news", ["build"]],
 	studio: [
 		"projects/rawkode.studio",
 		["check", "test", "build", "deploy:dry-run"],
@@ -172,6 +174,8 @@ test("site workflow inputs use retirement-safe brace globs", () => {
 			"{projects/env.cue,.github/workflows/rawkode-dev-default.yml,.github/workflows/rawkode-dev-pullrequest.yml}",
 		"site-klustered":
 			"{projects/env.cue,.github/workflows/klustered-dev-pullrequest.yml}",
+		"site-news":
+			"{projects/env.cue,.github/workflows/rawkode-news-pullrequest.yml}",
 		"site-studio":
 			"{projects/env.cue,.github/workflows/rawkode-academy-studio-pullrequest.yml}",
 		"site-website":
@@ -247,18 +251,41 @@ test("sites and website pipelines survive removal of their mirror workflows", ()
 		]);
 		git("checkout", "-q", "-b", "probe");
 		copyGenerated(join(root, "cue.mod/gen"), join(checkout, "cue.mod/gen"));
-		git(
-			"rm",
-			"-q",
-			"--",
-			".github/workflows/rawkode-academy-design-system-default.yml",
-			".github/workflows/rawkode-academy-design-system-pullrequest.yml",
-			".github/workflows/rawkode-dev-default.yml",
-			".github/workflows/rawkode-dev-pullrequest.yml",
-			".github/workflows/klustered-dev-pullrequest.yml",
-			".github/workflows/rawkode-academy-studio-pullrequest.yml",
-			".github/workflows/rawkode-academy-website-pullrequest.yml",
+		const mirrorWorkflows: readonly (readonly [string, string, string])[] = [
+			[
+				".github/workflows/rawkode-academy-design-system-default.yml",
+				"sites",
+				"site-design",
+			],
+			[
+				".github/workflows/rawkode-academy-design-system-pullrequest.yml",
+				"sites",
+				"site-design",
+			],
+			[".github/workflows/rawkode-dev-default.yml", "sites", "site-dev"],
+			[".github/workflows/rawkode-dev-pullrequest.yml", "sites", "site-dev"],
+			[
+				".github/workflows/klustered-dev-pullrequest.yml",
+				"sites",
+				"site-klustered",
+			],
+			[".github/workflows/rawkode-news-pullrequest.yml", "sites", "site-news"],
+			[
+				".github/workflows/rawkode-academy-studio-pullrequest.yml",
+				"sites",
+				"site-studio",
+			],
+			[
+				".github/workflows/rawkode-academy-website-pullrequest.yml",
+				"website",
+				"site-website",
+			],
+		];
+		const existing = mirrorWorkflows.filter(([path]) =>
+			existsSync(join(checkout, path)),
 		);
+		expect(existing.length).toBeGreaterThan(0);
+		git("rm", "-q", "--", ...existing.map(([path]) => path));
 		git(
 			"-c",
 			"commit.gpgsign=false",
@@ -271,13 +298,22 @@ test("sites and website pipelines survive removal of their mirror workflows", ()
 			"-m",
 			"retire site workflows",
 		);
-		expect(dryRun("sites")).toEqual([
-			"site-design",
-			"site-dev",
-			"site-klustered",
-			"site-studio",
-		]);
-		expect(dryRun("website")).toEqual(["site-website"]);
+		const expectedSites = [
+			...new Set(
+				existing
+					.filter(([, pipeline]) => pipeline === "sites")
+					.map(([, , task]) => task),
+			),
+		].sort();
+		const expectedWebsite = [
+			...new Set(
+				existing
+					.filter(([, pipeline]) => pipeline === "website")
+					.map(([, , task]) => task),
+			),
+		].sort();
+		expect(dryRun("sites")).toEqual(expectedSites);
+		expect(dryRun("website")).toEqual(expectedWebsite);
 
 		writeFileSync(
 			join(checkout, "README.md"),
