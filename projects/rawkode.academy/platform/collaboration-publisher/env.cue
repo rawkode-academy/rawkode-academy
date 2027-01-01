@@ -33,47 +33,30 @@ let _sources = [
 	"wrangler.jsonc",
 ]
 
-ci: pipelines: {
-	default: {
-		environment: "production"
-		when: {
-			branch: ["main"]
-			defaultBranch: true
-			manual:        true
-		}
-		tasks: [_t.deploy]
-	}
-
-	pullRequest: {
-		when: pullRequest: true
-		tasks: [_t.test]
-	}
-}
-
 tasks: [string]: hermetic: false
 
 tasks: {
 	check: schema.#Task & {
 		command: "sh"
-		args: ["-lc", _bun + "bun run check"]
+		args:    ["-lc", _bun + "bun run check"]
 		env: PATH: _taskPath
 		inputs: list.Concat([_sources, ["tests/**"]])
 	}
 
 	test: schema.#Task & {
 		command: "sh"
-		args: ["-lc", _bun + "bun run test"]
+		args:    ["-lc", _bun + "bun run test"]
 		env: PATH: _taskPath
 		dependsOn: [_t.check]
-		inputs: list.Concat([_sources, ["tests/**"]])
+		inputs:    list.Concat([_sources, ["tests/**"]])
 	}
 
 	// The first deploy creates the collaboration-review-publish Workflow.
 	deploy: schema.#Task & {
 		command: "sh"
-		args: ["-lc", _bun + "bun run test && " + _bun + "bun x wrangler deploy"]
+		args:    ["-lc", _bun + "bun run test && " + _bun + "bun x wrangler deploy"]
 		env: PATH: _taskPath
 		dependsOn: [_t.check]
-		inputs: list.Concat([_sources, ["env.cue", "tests/**"]])
+		inputs:    list.Concat([_sources, ["env.cue", "tests/**"]])
 	}
 }

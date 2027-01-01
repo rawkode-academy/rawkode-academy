@@ -31,11 +31,11 @@ env: {
 	// cuenv withholds Infisical credentials from providers unless the project
 	// passes them explicitly. In CI the Infisical OIDC contributor sets them.
 	INFISICAL_AUTH_JWT: {
-		value: schema.#ExecSecret & {command: "printenv", args: ["INFISICAL_AUTH_JWT"]}
+		value:    schema.#ExecSecret & {command: "printenv", args: ["INFISICAL_AUTH_JWT"]}
 		policies: _infrastructure
 	}
 	INFISICAL_MACHINE_IDENTITY_ID: {
-		value: schema.#ExecSecret & {command: "printenv", args: ["INFISICAL_MACHINE_IDENTITY_ID"]}
+		value:    schema.#ExecSecret & {command: "printenv", args: ["INFISICAL_MACHINE_IDENTITY_ID"]}
 		policies: _infrastructure
 	}
 }
@@ -80,16 +80,6 @@ tasks: standalone: schema.#Task & {
 	}]
 }
 
-ci: pipelines: default: {
-	environment: "production"
-	when: {
-		branch: ["main"]
-		defaultBranch: true
-		manual:        true
-	}
-	tasks: [_t.deploy]
-}
-
 // Run by hand from Actions: prints what a guest's GitHub username would see
 // (their episodes and which have YouTube numbers), read-only.
 ci: pipelines: preview: {
@@ -103,30 +93,30 @@ tasks: [string]: hermetic: false
 tasks: {
 	check: schema.#Task & {
 		command: "sh"
-		args: ["-c", _npm + "npm run check --workspaces=false"]
-		inputs: list.Concat([_sources, ["test/**", "tsconfig.json", "secrets.d.ts"]])
+		args:    ["-c", _npm + "npm run check --workspaces=false"]
+		inputs:  list.Concat([_sources, ["test/**", "tsconfig.json", "secrets.d.ts"]])
 	}
 	test: schema.#Task & {
 		command: "sh"
-		args: ["-c", _npm + "npm test --workspaces=false"]
-		inputs: list.Concat([_sources, ["test/**"]])
+		args:    ["-c", _npm + "npm test --workspaces=false"]
+		inputs:  list.Concat([_sources, ["test/**"]])
 	}
 
 	// CI on main: tests, then deploys the Worker with its secret from
 	// Infisical.
 	deploy: schema.#Task & {
 		command: "sh"
-		args: ["-c", _npm + "npm test --workspaces=false && npx --no-install wrangler deploy --secrets-file secrets.env"]
-		inputs: list.Concat([_sources, ["env.cue", "test/**"]])
-		labels: ["infisical"]
+		args:    ["-c", _npm + "npm test --workspaces=false && npx --no-install wrangler deploy --secrets-file secrets.env"]
+		inputs:  list.Concat([_sources, ["env.cue", "test/**"]])
+		labels:  ["infisical"]
 		env: BASIN_SQL_TOKEN: _secret & {secretName: "BASIN_SQL_TOKEN"}
 	}
 
 	preview: schema.#Task & {
 		command: "sh"
-		args: ["-c", _npm + "node --experimental-transform-types scripts/preview-guest.ts icepuma"]
-		inputs: list.Concat([_sources, ["scripts/preview-guest.ts"]])
-		labels: ["infisical"]
+		args:    ["-c", _npm + "node --experimental-transform-types scripts/preview-guest.ts icepuma"]
+		inputs:  list.Concat([_sources, ["scripts/preview-guest.ts"]])
+		labels:  ["infisical"]
 		env: BASIN_SQL_TOKEN: _secret & {secretName: "BASIN_SQL_TOKEN"}
 	}
 }

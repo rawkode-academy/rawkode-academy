@@ -12,35 +12,11 @@ let _taskPath = "/home/runner/.bun/bin:/Users/rawkode/.bun/bin:/run/current-syst
 let _queueName = "platform-studio-recording-ingest"
 let _contentBucket = "rawkode-academy-content"
 
-ci: pipelines: {
-	// Main applies the D1 migrations and deploys, like every other service.
-	// Recording ingest used to be rolled out by hand because Cloud Run
-	// executions could be in flight; transcoding is now platform/video-processing,
-	// which this Worker only calls through a service binding, and starting a
-	// job twice is harmless (the recording's token is the job id).
-	default: {
-		environment: "production"
-		when: {
-			branch: ["main"]
-			defaultBranch: true
-			manual:        true
-		}
-		tasks: [_t.check, _t.test, _t.deploy.main]
-	}
-
-	pullRequest: {
-		when: {
-			pullRequest: true
-		}
-		tasks: [_t.check, _t.test, _t.deploy."dry-run"]
-	}
-}
-
 tasks: {
 	check: schema.#Task & {
 		hermetic: false
 		command:  "sh"
-		args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run check"]
+		args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run check"]
 		env: PATH: _taskPath
 		inputs: [
 			schema.#ModuleFiles & {paths: ["bun.lock"]},
@@ -57,7 +33,7 @@ tasks: {
 	test: schema.#Task & {
 		hermetic: false
 		command:  "sh"
-		args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run test"]
+		args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run test"]
 		env: PATH: _taskPath
 		dependsOn: [_t.check]
 		inputs: [
@@ -76,7 +52,7 @@ tasks: {
 		remote: schema.#Task & {
 			hermetic: false
 			command:  "sh"
-			args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun x wrangler d1 migrations apply \(_queueName) --remote"]
+			args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun x wrangler d1 migrations apply \(_queueName) --remote"]
 			env: PATH: _taskPath
 			dependsOn: [_t.deploy."dry-run"]
 			inputs: [
@@ -93,7 +69,7 @@ tasks: {
 		main: schema.#Task & {
 			hermetic: false
 			command:  "sh"
-			args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun x wrangler deploy --config ./wrangler.jsonc"]
+			args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun x wrangler deploy --config ./wrangler.jsonc"]
 			env: PATH: _taskPath
 			dependsOn: [_t.migrations.remote]
 			inputs: [
@@ -108,7 +84,7 @@ tasks: {
 		"dry-run": schema.#Task & {
 			hermetic: false
 			command:  "sh"
-			args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run deploy:dry-run"]
+			args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run deploy:dry-run"]
 			env: PATH: _taskPath
 			dependsOn: [_t.test]
 			inputs: [
@@ -126,7 +102,7 @@ tasks: {
 		create: schema.#Task & {
 			hermetic: false
 			command:  "sh"
-			args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun x wrangler queues create \(_queueName) && bun x wrangler queues create \(_queueName)-dlq"]
+			args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun x wrangler queues create \(_queueName) && bun x wrangler queues create \(_queueName)-dlq"]
 			env: PATH: _taskPath
 		}
 	}
@@ -136,14 +112,14 @@ tasks: {
 		create: schema.#Task & {
 			hermetic: false
 			command:  "sh"
-			args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun x wrangler r2 bucket notification create \(_contentBucket) --event-type object-create --queue \(_queueName) --prefix \"studio/recordings/\" --suffix \"/ready.json\""]
+			args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun x wrangler r2 bucket notification create \(_contentBucket) --event-type object-create --queue \(_queueName) --prefix \"studio/recordings/\" --suffix \"/ready.json\""]
 			env: PATH: _taskPath
 		}
 
 		list: schema.#Task & {
 			hermetic: false
 			command:  "sh"
-			args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun x wrangler r2 bucket notification list \(_contentBucket)"]
+			args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun x wrangler r2 bucket notification list \(_contentBucket)"]
 			env: PATH: _taskPath
 		}
 	}

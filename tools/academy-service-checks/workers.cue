@@ -69,8 +69,8 @@ _workers: {
 			strings.TrimPrefix(ingest.tasks.test.args[1], _runtime),
 			strings.TrimPrefix(ingest.tasks.deploy."dry-run".args[1], _runtime),
 		]
-		// tests/contracts.test.ts reads both workflows.
-		extra: [".github/workflows/\(ingest.name)-default.yml"]
+		// tests/contracts.test.ts verifies deploy wiring in tools/custom-deploy/env.cue.
+		extra: ["tools/custom-deploy/env.cue"]
 	}
 	"video-thumbnails": {
 		project: thumbnails.name

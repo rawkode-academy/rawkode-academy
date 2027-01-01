@@ -236,17 +236,17 @@ describe("studio recording ingest contracts", () => {
 			"utf8",
 		);
 		const envCue = readFileSync("env.cue", "utf8");
-		const defaultWorkflow = readFileSync(
-			"../../../../.github/workflows/rawkode-academy-platform-studio-recording-ingest-default.yml",
+		const customDeployCue = readFileSync(
+			"../../../../tools/custom-deploy/env.cue",
 			"utf8",
 		);
-		const pullRequestWorkflow = readFileSync(
-			"../../../../.github/workflows/rawkode-academy-platform-studio-recording-ingest-pullrequest.yml",
-			"utf8",
+		const customDeployPipeline = customDeployCue.slice(
+			customDeployCue.indexOf('"studio-recording-ingest": {'),
+			customDeployCue.indexOf('"rawkode-tools-mcp": {'),
 		);
-		const defaultPipeline = envCue.slice(
-			envCue.indexOf("default: {"),
-			envCue.indexOf("pullRequest: {"),
+		const customDeployInputs = customDeployCue.slice(
+			customDeployCue.indexOf("let _ingestInputs ="),
+			customDeployCue.indexOf("let _mcpInputs ="),
 		);
 
 		expect(wrangler.services).toEqual([
@@ -304,27 +304,31 @@ describe("studio recording ingest contracts", () => {
 		expect(processingLeaseMigration).toContain(
 			"studio_recording_vod_claims_dispatch_token_idx",
 		);
-		expect(defaultPipeline).toContain(
-			"tasks: [_t.check, _t.test, _t.deploy.main]",
-		);
-		expect(defaultPipeline).toContain('environment: "production"');
-		expect(envCue).toContain('deploy: schema.#TaskGroup');
-		expect(envCue).toContain('migrations: schema.#TaskGroup');
-		expect(envCue).toContain('queues: schema.#TaskGroup');
-		expect(envCue).toContain('notify: schema.#TaskGroup');
-		expect(envCue).toContain('dependsOn: [_t.migrations.remote]');
+		expect(envCue).not.toContain("ci: pipelines:");
+		expect(envCue).toContain("deploy: schema.#TaskGroup");
+		expect(envCue).toContain("migrations: schema.#TaskGroup");
+		expect(envCue).toContain("queues: schema.#TaskGroup");
+		expect(envCue).toContain("notify: schema.#TaskGroup");
+		expect(envCue).toContain("dependsOn: [_t.migrations.remote]");
 		expect(envCue).toContain('schema.#ModuleFiles & {paths: ["bun.lock"]}');
-		expect(defaultWorkflow).toContain("environment: production");
-		expect(defaultWorkflow).toContain("bun.lock");
-		expect(defaultWorkflow).toContain(
+		expect(customDeployPipeline).toMatch(/providers:\s+\["tartan"\]/);
+		expect(customDeployPipeline).toMatch(/environment:\s+"production"/);
+		expect(customDeployPipeline).toMatch(/branch:\s+\["main"\]/);
+		expect(customDeployPipeline).toContain(
+			'tasks: [_t."studio-recording-ingest"]',
+		);
+		expect(customDeployCue).toContain(
+			"bun run check && bun run test && bun run deploy:dry-run && bun x wrangler d1 migrations apply platform-studio-recording-ingest --remote && bun x wrangler deploy --config ./wrangler.jsonc",
+		);
+		expect(customDeployCue).toContain("deploys.#WorkspaceFiles");
+		expect(customDeployInputs).toContain(
 			"projects/rawkode.academy/platform/studio-recording-ingest/data-model/**",
 		);
-		expect(defaultWorkflow).toContain(
+		expect(customDeployInputs).toContain(
 			"projects/rawkode.academy/platform/studio-recording-ingest/scripts/**",
 		);
-		expect(pullRequestWorkflow).not.toContain("environment: production");
-		expect(pullRequestWorkflow).not.toContain("OP_SERVICE_ACCOUNT_TOKEN");
-		expect(pullRequestWorkflow).not.toContain("CUENV_ENVIRONMENT");
+		expect(customDeployCue).not.toContain("OP_SERVICE_ACCOUNT_TOKEN");
+		expect(customDeployCue).not.toContain("CUENV_ENVIRONMENT");
 		expect(packageJson.scripts?.["notify:create"]).toContain(
 			"--event-type object-create",
 		);

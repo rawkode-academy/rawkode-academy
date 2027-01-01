@@ -7,40 +7,17 @@ schema.#Project
 name:        "rawkode-academy-platform-video-thumbnails"
 displayName: "Video Thumbnails"
 
-let _t = tasks
 let _taskPath = "/home/runner/.bun/bin:/Users/rawkode/.bun/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
 env: {
 	SERVICE_NAME: "video-thumbnails"
 }
 
-ci: pipelines: {
-	default: {
-		environment: "production"
-		when: {
-			branch: ["main"]
-			defaultBranch: true
-			manual:        true
-		}
-		tasks: [_t.check, _t.test, _t.deploy.main, _t."schedule-missing"]
-	}
-
-	// Pull requests run without credentials: no previews or dry runs until a
-	// trusted publisher deploys them.
-	pullRequest: {
-		when: {
-			pullRequest: true
-		}
-		tasks: [_t.check, _t.test]
-	}
-
-}
-
 tasks: {
 	check: schema.#Task & {
 		hermetic: false
 		command:  "sh"
-		args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run check"]
+		args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run check"]
 		env: PATH: _taskPath
 		inputs: [
 			"package.json",
@@ -55,7 +32,7 @@ tasks: {
 	test: schema.#Task & {
 		hermetic: false
 		command:  "sh"
-		args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run test"]
+		args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run test"]
 		env: PATH: _taskPath
 		inputs: [
 			"package.json",
@@ -71,7 +48,7 @@ tasks: {
 		main: schema.#Task & {
 			hermetic: false
 			command:  "sh"
-			args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run deploy"]
+			args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run deploy"]
 			env: PATH: _taskPath
 			inputs: [
 				"env.cue",
@@ -84,7 +61,7 @@ tasks: {
 		"dry-run": schema.#Task & {
 			hermetic: false
 			command:  "sh"
-			args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run deploy:dry-run"]
+			args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run deploy:dry-run"]
 			env: PATH: _taskPath
 			inputs: [
 				"env.cue",
@@ -98,7 +75,7 @@ tasks: {
 	"check-missing": schema.#Task & {
 		hermetic: false
 		command:  "sh"
-		args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run trigger:missing:dry-run"]
+		args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run trigger:missing:dry-run"]
 		env: PATH: _taskPath
 		inputs: [
 			"env.cue",
@@ -112,7 +89,7 @@ tasks: {
 	"schedule-missing": schema.#Task & {
 		hermetic: false
 		command:  "sh"
-		args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run trigger:missing"]
+		args:     ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun run trigger:missing"]
 		env: PATH: _taskPath
 		inputs: [
 			"env.cue",

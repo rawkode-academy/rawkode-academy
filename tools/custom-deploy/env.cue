@@ -22,16 +22,18 @@ schema.#Project
 name:        "rawkode-academy-custom-deploy"
 displayName: "Custom deploy"
 
-// Manual-only production deploy trials on Tartan for custom Cloudflare Workers.
+// Production deploy pipelines on Tartan for custom Cloudflare Workers.
 // Lives outside projects/rawkode.academy/ because projects/rawkode.academy/env.cue
 // binds 1Password references in `environment: production`, which Tartan jobs
 // cannot read; Tartan deploy tasks read Infisical with their own token instead
 // (deploys.#Worker / deploys.#Secret).
 //
-// No branch trigger and no schedule are enabled here, so landing this project
-// deploys nothing until supervised manual runs pass and follow-up cutover PRs
-// retire the corresponding GitHub Actions workflows (including `workers.cue`
-// and `contracts.test.ts` updates for `studio-recording-ingest`).
+// `email-service`, `collaboration-publisher`, `image-service`, `video-thumbnails`,
+// `transcriptions`, `video-updates`, `studio-recording-ingest`, and
+// `rawkode-tools-mcp` run on pushes to `main` and manual dispatch in `production`,
+// replacing their retired GitHub Actions workflows. `notifications` remains
+// manual-only until `rawkode-academy-studio-default.yml` (which watches
+// `projects/rawkode.academy/platform/notifications/**`) is retired.
 //
 // Pipelines:
 //  - `email-service`: projects/rawkode.academy/platform/email-service
@@ -59,11 +61,13 @@ displayName: "Custom deploy"
 //    `infrastructure/bootstrap/infrastructure.cue`).
 //
 // Rollback:
-//  - Re-run each service's active GitHub Actions `*-default.yml` workflow while
-//    it remains active prior to cutover, or roll back the Worker with
+//  - For active pipelines, roll back the Worker with
 //    `bun x wrangler rollback --name <worker>` (or `npx wrangler rollback` for
 //    `rawkode-tools-mcp`) from the service directory with CLOUDFLARE_ACCOUNT_ID
-//    and CLOUDFLARE_API_TOKEN set.
+//    and CLOUDFLARE_API_TOKEN set, or `git revert` the cutover commit and run a
+//    manual GitHub deploy.
+//  - For `notifications`, re-run `rawkode-academy-platform-notifications-default.yml`
+//    while it remains active prior to cutover.
 //  - D1 migrations applied by `wrangler d1 migrations apply` for
 //    `notifications` (`platform-notifications`) and `studio-recording-ingest`
 //    (`platform-studio-recording-ingest`) are forward-only; rolling back Worker
@@ -84,19 +88,31 @@ ci: pipelines: {
 	"email-service": {
 		providers:   ["tartan"]
 		environment: "production"
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t."email-service"]
 	}
 	"collaboration-publisher": {
 		providers:   ["tartan"]
 		environment: "production"
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t."collaboration-publisher"]
 	}
 	"image-service": {
 		providers:   ["tartan"]
 		environment: "production"
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t."image-service"]
 	}
 	notifications: {
@@ -108,31 +124,51 @@ ci: pipelines: {
 	"video-thumbnails": {
 		providers:   ["tartan"]
 		environment: "production"
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t."video-thumbnails"]
 	}
 	transcriptions: {
 		providers:   ["tartan"]
 		environment: "production"
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t.transcriptions]
 	}
 	"video-updates": {
 		providers:   ["tartan"]
 		environment: "production"
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t."video-updates"]
 	}
 	"studio-recording-ingest": {
 		providers:   ["tartan"]
 		environment: "production"
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t."studio-recording-ingest"]
 	}
 	"rawkode-tools-mcp": {
 		providers:   ["tartan"]
 		environment: "production"
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t."rawkode-tools-mcp"]
 	}
 }
