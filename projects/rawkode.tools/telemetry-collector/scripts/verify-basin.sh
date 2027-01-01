@@ -9,6 +9,7 @@ set -euo pipefail
 parse_response() {
 	local name="$1"
 	local check_zero_hits="${2:-0}"
+	local expected_tables="${3-errors,logs,spans}"
 	local parser_code
 	IFS= read -r -d '' parser_code <<'PY' || true
 import json
@@ -18,11 +19,11 @@ import sys
 
 name = sys.argv[1]
 check_zero_hits = sys.argv[2] == "1"
+expected_tables = {t.strip() for t in sys.argv[3].split(",") if t.strip()}
 raw = sys.stdin.read()
 
 CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 UINT_RE = re.compile(r"[0-9]+")
-EXPECTED_TABLES = {"errors", "logs", "spans"}
 
 
 def sanitize(value):
@@ -142,6 +143,8 @@ summary = {
 
 exit_code = 0
 if check_zero_hits:
+    if not expected_tables:
+        fail(http_status, ["expected_tables must not be empty"])
     validation_errors = []
     seen_tables = set()
     total_hits = 0
@@ -150,7 +153,7 @@ if check_zero_hits:
             validation_errors.append(f"row {idx} is not an object")
             continue
         tbl = row.get("tbl")
-        if not isinstance(tbl, str) or tbl not in EXPECTED_TABLES:
+        if not isinstance(tbl, str) or tbl not in expected_tables:
             validation_errors.append(f"row {idx} has unexpected tbl: {tbl!r}")
         elif tbl in seen_tables:
             validation_errors.append(f"duplicate tbl row: {tbl}")
@@ -165,7 +168,7 @@ if check_zero_hits:
             continue
         total_hits += parsed_hits
 
-    missing_tables = sorted(EXPECTED_TABLES - seen_tables)
+    missing_tables = sorted(expected_tables - seen_tables)
     if missing_tables:
         validation_errors.append(f"missing expected tbl rows: {', '.join(missing_tables)}")
 
@@ -180,7 +183,7 @@ if check_zero_hits:
 print(json.dumps(summary, separators=(",", ":")))
 sys.exit(exit_code)
 PY
-	env -u BASIN_SQL_TOKEN python3 -c "$parser_code" "$name" "$check_zero_hits"
+	env -u BASIN_SQL_TOKEN python3 -c "$parser_code" "$name" "$check_zero_hits" "$expected_tables"
 }
 
 LAST_QUERY_OUTPUT=""
@@ -222,6 +225,7 @@ run_query() {
 	local name="$3"
 	local sql="$4"
 	local check_zero_hits="${5:-0}"
+	local expected_tables="${6-errors,logs,spans}"
 	LAST_QUERY_OUTPUT=""
 	local payload
 	payload="$(env -u BASIN_SQL_TOKEN python3 -c 'import json, sys; print(json.dumps({"query": sys.argv[1]}))' "$sql")" || return 1
@@ -241,7 +245,7 @@ run_query() {
 	fi
 
 	local parse_rc=0
-	if LAST_QUERY_OUTPUT="$(printf '%s' "$response" | parse_response "$name" "$check_zero_hits")"; then
+	if LAST_QUERY_OUTPUT="$(printf '%s' "$response" | parse_response "$name" "$check_zero_hits" "$expected_tables")"; then
 		parse_rc=0
 	else
 		parse_rc=$?
@@ -377,6 +381,197 @@ FROM telemetry.spans
 GROUP BY project
 ORDER BY tbl, project"
 
+	# 6) Chinstrap staging errors check
+	local q6="SELECT event_id, occurred_at, received_at, project, environment, release,
+       platform, level, handled, exception_type, exception_value,
+       trace_id, span_id, service, frames
+FROM telemetry.errors
+WHERE project = 'chinstrap' AND environment = 'staging'
+ORDER BY received_at DESC
+LIMIT 10"
+
+	# 7) Chinstrap staging spans check
+	local q7="SELECT trace_id, span_id, parent_span_id, project, service, environment,
+       release, name, kind, started_at, received_at, duration_ms,
+       status, status_message, attributes, events
+FROM telemetry.spans
+WHERE project = 'chinstrap' AND environment = 'staging'
+ORDER BY received_at DESC
+LIMIT 20"
+
+	# 8) Chinstrap Never-send / PII scan across errors and spans (fail-closed)
+	# Includes synthetic staging probe and selftest Never-send markers.
+	# Excludes bare 'transcript' so legitimate span name transcription.job does not false-positive.
+	# JSON-encoded columns (frames, attributes, events) match both single- and JSON-escaped Windows paths.
+	local q8="SELECT 'errors' AS tbl, COUNT(*) AS hits
+FROM telemetry.errors
+WHERE project = 'chinstrap'
+  AND (
+    exception_type LIKE '%/home/%'
+    OR exception_type LIKE '%/Users/%'
+    OR exception_type LIKE '%C:\\\\Users\\\\%'
+    OR exception_type LIKE '%/build/source%'
+    OR exception_type LIKE '%@%'
+    OR exception_type LIKE '%Bearer %'
+    OR exception_type LIKE '%X-Sentry-Auth%'
+    OR exception_type LIKE '%X-Telemetry-Key%'
+    OR exception_type LIKE '%secret-token-probe%'
+    OR exception_type LIKE '%198.51.100.42%'
+    OR exception_type LIKE '%window\\_title%'
+    OR exception_type LIKE '%glossary%'
+    OR exception_type LIKE '%screenshot%'
+    OR exception_type LIKE '%jane.doe@example.com%'
+    OR exception_type LIKE '%203.0.113.77%'
+    OR exception_type LIKE '%hunter2hunter2%'
+    OR exception_type LIKE '%s3cr3t-session-cookie%'
+    OR exception_type LIKE '%s3cr3tval%'
+    OR exception_type LIKE '%Secret Window Title%'
+    OR exception_type LIKE '%private-recording-folder%'
+    OR exception_type LIKE '%secret glossary term%'
+    OR exception_type LIKE '%private transcript words%'
+    OR exception_value LIKE '%/home/%'
+    OR exception_value LIKE '%/Users/%'
+    OR exception_value LIKE '%C:\\\\Users\\\\%'
+    OR exception_value LIKE '%/build/source%'
+    OR exception_value LIKE '%@%'
+    OR exception_value LIKE '%Bearer %'
+    OR exception_value LIKE '%X-Sentry-Auth%'
+    OR exception_value LIKE '%X-Telemetry-Key%'
+    OR exception_value LIKE '%secret-token-probe%'
+    OR exception_value LIKE '%198.51.100.42%'
+    OR exception_value LIKE '%window\\_title%'
+    OR exception_value LIKE '%glossary%'
+    OR exception_value LIKE '%screenshot%'
+    OR exception_value LIKE '%jane.doe@example.com%'
+    OR exception_value LIKE '%203.0.113.77%'
+    OR exception_value LIKE '%hunter2hunter2%'
+    OR exception_value LIKE '%s3cr3t-session-cookie%'
+    OR exception_value LIKE '%s3cr3tval%'
+    OR exception_value LIKE '%Secret Window Title%'
+    OR exception_value LIKE '%private-recording-folder%'
+    OR exception_value LIKE '%secret glossary term%'
+    OR exception_value LIKE '%private transcript words%'
+    OR frames LIKE '%/home/%'
+    OR frames LIKE '%/Users/%'
+    OR frames LIKE '%C:\\\\Users\\\\%'
+    OR frames LIKE '%C:\\\\\\\\Users\\\\\\\\%'
+    OR frames LIKE '%/build/source%'
+    OR frames LIKE '%@%'
+    OR frames LIKE '%Bearer %'
+    OR frames LIKE '%X-Sentry-Auth%'
+    OR frames LIKE '%X-Telemetry-Key%'
+    OR frames LIKE '%secret-token-probe%'
+    OR frames LIKE '%198.51.100.42%'
+    OR frames LIKE '%window\\_title%'
+    OR frames LIKE '%glossary%'
+    OR frames LIKE '%screenshot%'
+    OR frames LIKE '%jane.doe@example.com%'
+    OR frames LIKE '%203.0.113.77%'
+    OR frames LIKE '%hunter2hunter2%'
+    OR frames LIKE '%s3cr3t-session-cookie%'
+    OR frames LIKE '%s3cr3tval%'
+    OR frames LIKE '%Secret Window Title%'
+    OR frames LIKE '%private-recording-folder%'
+    OR frames LIKE '%secret glossary term%'
+    OR frames LIKE '%private transcript words%'
+  )
+UNION ALL
+SELECT 'spans' AS tbl, COUNT(*) AS hits
+FROM telemetry.spans
+WHERE project = 'chinstrap'
+  AND (
+    name LIKE '%/home/%'
+    OR name LIKE '%/Users/%'
+    OR name LIKE '%C:\\\\Users\\\\%'
+    OR name LIKE '%/build/source%'
+    OR name LIKE '%@%'
+    OR name LIKE '%Bearer %'
+    OR name LIKE '%X-Sentry-Auth%'
+    OR name LIKE '%X-Telemetry-Key%'
+    OR name LIKE '%secret-token-probe%'
+    OR name LIKE '%198.51.100.42%'
+    OR name LIKE '%window\\_title%'
+    OR name LIKE '%glossary%'
+    OR name LIKE '%screenshot%'
+    OR name LIKE '%jane.doe@example.com%'
+    OR name LIKE '%203.0.113.77%'
+    OR name LIKE '%hunter2hunter2%'
+    OR name LIKE '%s3cr3t-session-cookie%'
+    OR name LIKE '%s3cr3tval%'
+    OR name LIKE '%Secret Window Title%'
+    OR name LIKE '%private-recording-folder%'
+    OR name LIKE '%secret glossary term%'
+    OR name LIKE '%private transcript words%'
+    OR attributes LIKE '%/home/%'
+    OR attributes LIKE '%/Users/%'
+    OR attributes LIKE '%C:\\\\Users\\\\%'
+    OR attributes LIKE '%C:\\\\\\\\Users\\\\\\\\%'
+    OR attributes LIKE '%/build/source%'
+    OR attributes LIKE '%@%'
+    OR attributes LIKE '%Bearer %'
+    OR attributes LIKE '%X-Sentry-Auth%'
+    OR attributes LIKE '%X-Telemetry-Key%'
+    OR attributes LIKE '%secret-token-probe%'
+    OR attributes LIKE '%198.51.100.42%'
+    OR attributes LIKE '%window\\_title%'
+    OR attributes LIKE '%glossary%'
+    OR attributes LIKE '%screenshot%'
+    OR attributes LIKE '%jane.doe@example.com%'
+    OR attributes LIKE '%203.0.113.77%'
+    OR attributes LIKE '%hunter2hunter2%'
+    OR attributes LIKE '%s3cr3t-session-cookie%'
+    OR attributes LIKE '%s3cr3tval%'
+    OR attributes LIKE '%Secret Window Title%'
+    OR attributes LIKE '%private-recording-folder%'
+    OR attributes LIKE '%secret glossary term%'
+    OR attributes LIKE '%private transcript words%'
+    OR events LIKE '%/home/%'
+    OR events LIKE '%/Users/%'
+    OR events LIKE '%C:\\\\Users\\\\%'
+    OR events LIKE '%C:\\\\\\\\Users\\\\\\\\%'
+    OR events LIKE '%/build/source%'
+    OR events LIKE '%@%'
+    OR events LIKE '%Bearer %'
+    OR events LIKE '%X-Sentry-Auth%'
+    OR events LIKE '%X-Telemetry-Key%'
+    OR events LIKE '%secret-token-probe%'
+    OR events LIKE '%198.51.100.42%'
+    OR events LIKE '%window\\_title%'
+    OR events LIKE '%glossary%'
+    OR events LIKE '%screenshot%'
+    OR events LIKE '%jane.doe@example.com%'
+    OR events LIKE '%203.0.113.77%'
+    OR events LIKE '%hunter2hunter2%'
+    OR events LIKE '%s3cr3t-session-cookie%'
+    OR events LIKE '%s3cr3tval%'
+    OR events LIKE '%Secret Window Title%'
+    OR events LIKE '%private-recording-folder%'
+    OR events LIKE '%secret glossary term%'
+    OR events LIKE '%private transcript words%'
+    OR status_message LIKE '%/home/%'
+    OR status_message LIKE '%/Users/%'
+    OR status_message LIKE '%C:\\\\Users\\\\%'
+    OR status_message LIKE '%/build/source%'
+    OR status_message LIKE '%@%'
+    OR status_message LIKE '%Bearer %'
+    OR status_message LIKE '%X-Sentry-Auth%'
+    OR status_message LIKE '%X-Telemetry-Key%'
+    OR status_message LIKE '%secret-token-probe%'
+    OR status_message LIKE '%198.51.100.42%'
+    OR status_message LIKE '%window\\_title%'
+    OR status_message LIKE '%glossary%'
+    OR status_message LIKE '%screenshot%'
+    OR status_message LIKE '%jane.doe@example.com%'
+    OR status_message LIKE '%203.0.113.77%'
+    OR status_message LIKE '%hunter2hunter2%'
+    OR status_message LIKE '%s3cr3t-session-cookie%'
+    OR status_message LIKE '%s3cr3tval%'
+    OR status_message LIKE '%Secret Window Title%'
+    OR status_message LIKE '%private-recording-folder%'
+    OR status_message LIKE '%secret glossary term%'
+    OR status_message LIKE '%private transcript words%'
+  )"
+
 	if ! run_query "$endpoint" "$token" "errors_staging_19col" "$q1"; then
 		failures=$((failures + 1))
 		if is_schema_error_result "$LAST_QUERY_OUTPUT"; then
@@ -387,6 +582,9 @@ ORDER BY tbl, project"
 	run_query "$endpoint" "$token" "logs_staging" "$q3" || failures=$((failures + 1))
 	run_query "$endpoint" "$token" "zero_pii_marker_scan" "$q4" 1 || failures=$((failures + 1))
 	run_query "$endpoint" "$token" "sender_class_coverage" "$q5" || failures=$((failures + 1))
+	run_query "$endpoint" "$token" "chinstrap_errors_staging" "$q6" || failures=$((failures + 1))
+	run_query "$endpoint" "$token" "chinstrap_correlated_spans" "$q7" || failures=$((failures + 1))
+	run_query "$endpoint" "$token" "chinstrap_never_send_scan" "$q8" 1 "errors,spans" || failures=$((failures + 1))
 
 	if [[ "$failures" -ne 0 ]]; then
 		exit 1
