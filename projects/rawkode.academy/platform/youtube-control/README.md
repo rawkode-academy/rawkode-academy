@@ -23,13 +23,13 @@ Dates are YouTube's `America/Los_Angeles` reporting days. YouTube revises recent
 - **Daily sync.** A cron at 08:17 UTC starts the `youtube-analytics-sync` Workflow (instance `sync-<UTC date>`), which collects the last 28 days of `daily`, `daily_traffic`, `top_videos`, `traffic` and `summary`, then lists the Academy's videos that have a YouTube ID (the `video-channels` service, read through its service binding, so course videos are included; YouTube-only uploads are not collected), sends the `video` catalogue (Academy titles where the video is a Video; blank for course videos), and collects the last 28 days of `video_daily` and `video_traffic` for every video in batches of 200. One retried step per report and batch. Re-sending recent days also repairs a day a failed run missed. If YouTube refuses the per-video traffic query, that step is skipped rather than failing the sync.
 - **History.** The first cron after deploy also starts `youtube-analytics-backfill` once for the channel (instance `backfill-initial`: `daily` and `daily_traffic`) and once for videos (instance `backfill-videos-3`: `video_daily` for every video in that list), from `YOUTUBE_HISTORY_SINCE` (2015-01-01) in 30-day steps. `cuenv task backfill -e production` starts another (`SCOPE=videos` for per-video history); it is safe to repeat.
 - **Credentials.** `YOUTUBE_CLIENT_ID`, `YOUTUBE_CLIENT_SECRET` and `YOUTUBE_REFRESH_TOKEN` live in Infisical at `/projects/rawkode-academy/platform/youtube-control` (production). `cuenv task consent` writes them; nothing else does. The YouTube Analytics API doesn't accept service accounts, so a channel owner's refresh token is unavoidable.
-- **Deploy.** CI on `main` (`rawkode-academy-platform-youtube-control-default`) runs the tests and `wrangler deploy --secrets-file secrets.env`, with the three secrets read from Infisical as the `github-actions` identity and the Workers token from the root `env.cue`. Nothing is deployed from a laptop.
+- **Deploy.** Tartan on `main` (`rawkode-academy-youtube-deploy / youtube-control-deploy`) runs the tests and `wrangler deploy --secrets-file secrets.env`, reading the three secrets and the Workers token from Infisical. Nothing is deployed from a laptop.
 - **Alerts.** The Tartan `monitor` pipeline (`scripts/run-monitor.ts sync`, 10:47 UTC daily) reads `GET /status`. If today's sync didn't complete (or the initial backfill failed) it exits 1, and Tartan opens an issue "Scheduled pipeline rawkode-academy-platform-youtube-control / monitor is failing" that closes itself when the pipeline next passes. A revoked or expired grant (`invalid_grant`) stops the sync without retries and the issue says to run `cuenv task consent`.
 
 ## Going live
 
 1. In Google Cloud, create a project with **YouTube Data API v3** and **YouTube Analytics API** enabled, an OAuth consent screen that is **Internal** (Workspace) or **published to Production** (in Testing, refresh tokens die after seven days), and a **Desktop app** OAuth client. Store its client ID and secret in 1Password at `op://Employee/565nub77bcoxqd5a77kbdets3q/youtube-control/client-id` and `.../client-secret`.
-2. `cuenv task consent` in this directory. It reads the OAuth client from 1Password, opens Google consent (pick the Rawkode Academy channel), checks the grant is for exactly that channel, writes the client ID, client secret and refresh token to Infisical as the bootstrap machine identity (also from 1Password), and starts the deploy workflow if it's on `main`.
+2. `cuenv task consent` in this directory. It reads the OAuth client from 1Password, opens Google consent (pick the Rawkode Academy channel), checks the grant is for exactly that channel, writes the client ID, client secret and refresh token to Infisical as the bootstrap machine identity (also from 1Password), and prints instructions to start the `rawkode-academy-youtube-deploy / youtube-control-deploy` pipeline in Tartan Builds.
 3. Merge. CI deploys; the next 08:17 UTC cron runs the first sync and starts the backfill.
 
 When the alert says the grant was revoked, repeat step 2.
@@ -41,7 +41,7 @@ When the alert says the grant was revoked, repeat step 2.
 | `GET /health` | Process health only. |
 | `GET /status` | Today's (or yesterday's) sync instance and the initial backfill: `status` and `error` only. |
 
-To run today's sync (and the initial backfill, if it hasn't started) now and see what reached the lake, run the `rawkode-academy-platform-youtube-control-verify` workflow from Actions.
+To run today's sync (and the initial backfill, if it hasn't started) now and see what reached the lake, start the `rawkode-academy-youtube-deploy / youtube-control-verify` pipeline in Tartan Builds.
 
 ## Tartan checks
 

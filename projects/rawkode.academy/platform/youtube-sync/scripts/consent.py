@@ -5,14 +5,15 @@ from nixpkgs, and the Google OAuth client and Infisical machine identity from
 1Password. It opens Google
 consent in the browser, checks the grant is for exactly the Academy channel,
 writes the OAuth client and refresh token to Infisical (/projects/rawkode-academy/platform/youtube-sync), and
-starts the deploy workflow that uploads them to the Worker. Nothing is written
+prints instructions to start the Tartan deploy pipeline
+(rawkode-academy-youtube-deploy/youtube-sync-deploy) so the Worker uploads
+them. Nothing is written
 to disk. Run it again whenever the alert says the grant was revoked.
 """
 import contextlib
 import json
 import secrets
 import os
-import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -29,7 +30,7 @@ INFISICAL_ENVIRONMENT = "production"
 SECRET_NAMES = ("YOUTUBE_SYNC_CLIENT_ID", "YOUTUBE_SYNC_CLIENT_SECRET", "YOUTUBE_SYNC_REFRESH_TOKEN")
 ADMIN_TOKEN = "SYNC_ADMIN_TOKEN"
 INFISICAL_PATH = "/projects/rawkode-academy/platform/youtube-sync"
-DEPLOY_WORKFLOW = "rawkode-academy-platform-youtube-sync-default.yml"
+TARTAN_DEPLOY_PIPELINE = "rawkode-academy-youtube-deploy/youtube-sync-deploy"
 
 
 def client_config() -> dict:
@@ -101,18 +102,17 @@ def store(values: tuple[str, str, str]):
     print(f"Saved the client ID, client secret and refresh token to Infisical {INFISICAL_PATH}.", file=sys.stderr)
 
 
-def deploy():
-    try:
-        subprocess.run(["gh", "workflow", "run", DEPLOY_WORKFLOW, "--repo", "rawkode-academy/rawkode-academy", "--ref", "main"], check=True, stdout=subprocess.DEVNULL)
-        print("Started the deploy workflow; it uploads the new credential to the Worker.", file=sys.stderr)
-    except (OSError, subprocess.CalledProcessError):
-        print(f"Couldn't start {DEPLOY_WORKFLOW} (not on main yet, or gh isn't signed in). The next deploy from main uploads the credential.", file=sys.stderr)
+def print_deploy_instructions():
+    print(
+        f"Start the Tartan pipeline `{TARTAN_DEPLOY_PIPELINE}` on `main` in Tartan Builds to upload the new credential to the Worker.",
+        file=sys.stderr,
+    )
 
 
 def main():
     credentials = consent(client_config())
     store((credentials.client_id, credentials.client_secret, credentials.refresh_token))
-    deploy()
+    print_deploy_instructions()
 
 
 if __name__ == "__main__":

@@ -21,11 +21,11 @@ The site owns the video. Studio text never wins: whatever the site generates is 
 
 Every change goes through a plan you can read first.
 
-1. **Plan** (`POST /plan`, daily at 09:47 UTC, or run the `rawkode-academy-platform-youtube-sync-plan` workflow). The daily run also queues up to `AUTO_APPLY_LIMIT` (80, in `wrangler.jsonc`) of the plan's changes for writing, which is about a day's quota, so a site change reaches YouTube within a day or two with no one running anything. `0` makes the cron plan-only. Reads the live snippets (1 quota unit per 50 videos), compares them to what the site wants, and stores a plan in D1 with a diff per video. The report is in the workflow's job summary and at `GET /plans/<id>/report`. Nothing is written to YouTube. Each video is one of:
+1. **Plan** (`POST /plan`, daily at 09:47 UTC, or start the `rawkode-academy-youtube-deploy / youtube-sync-plan` pipeline in Tartan Builds). The daily run also queues up to `AUTO_APPLY_LIMIT` (80, in `wrangler.jsonc`) of the plan's changes for writing, which is about a day's quota, so a site change reaches YouTube within a day or two with no one running anything. `0` makes the cron plan-only. Reads the live snippets (1 quota unit per 50 videos), compares them to what the site wants, and stores a plan in D1 with a diff per video. The report is in the pipeline output and at `GET /plans/<id>/report`. Nothing is written to YouTube. Each video is one of:
    - `CHANGE`: the live title, description or thumbnail differs from what the site wants. If someone edited it in Studio since the last sync, the reason says it will be overwritten.
    - `NOOP`, `SKIP` (not listed, course-only, unmapped, private or deleted), `ERROR` (cannot be sent as is).
    The job summary also shows the full, untruncated change for the first video named in `apply.json` (else the first in the plan), and `GET /plans/<id>/videos/<slug>` returns any video's.
-2. **Apply** (the `rawkode-academy-platform-youtube-sync-apply` workflow). Queues `CHANGE` items from the latest plan, as `apply.json` allows. Before each write it re-reads the live fields and refuses the video if they changed since the plan (`stale`), so the diff you reviewed is the diff that is written.
+2. **Apply** (the `rawkode-academy-youtube-deploy / youtube-sync-apply` pipeline in Tartan Builds). Queues `CHANGE` items from the latest plan, as `apply.json` allows. Before each write it re-reads the live fields and refuses the video if they changed since the plan (`stale`), so the diff you reviewed is the diff that is written.
 3. **Rollback** (`POST /rollback`). Puts back the logged before values for a plan or one video, unless the field was edited after the sync wrote it.
 
 ### The daily schedule, and `apply.json`
@@ -72,7 +72,7 @@ Apply doesn't write inline. It puts one message per video on the Cloudflare Queu
 - **Transient error** (network, timeout, 408, 429, 5xx): retried with exponential backoff, 30 s, 1 m, 2 m ... capped at 15 m, up to `max_retries: 6`, then it goes to the dead-letter queue `platform-youtube-sync-dlq`.
 - **An error retrying can't fix** (a rejected image, a permission 403, bad input): recorded straight away.
 
-Anything the queue gives up on is recorded in D1 (`youtube_sync_dead`), logged with `"operation":"queue"` to Grafana, and counted in `GET /status` as `deadLetters`. The hourly `youtube-sync-monitor` workflow opens a GitHub issue while `deadLetters` is above zero (dead letters of the update-event queues `platform-video-updated-dlq` and `platform-youtube-sync-dlq` are recorded too); it clears itself once that video is written successfully. A redelivered message is safe: a video already written is skipped, and a thumbnail already pushed is not pushed again (which would also overwrite its saved before-image).
+Anything the queue gives up on is recorded in D1 (`youtube_sync_dead`), logged with `"operation":"queue"` to Grafana, and counted in `GET /status` as `deadLetters`. The Tartan `rawkode-academy-platform-youtube-sync / monitor` pipeline opens a Tartan issue while `deadLetters` is above zero (dead letters of the update-event queues `platform-video-updated-dlq` and `platform-youtube-sync-dlq` are recorded too); it clears itself once that video is written successfully. A redelivered message is safe: a video already written is skipped, and a thumbnail already pushed is not pushed again (which would also overwrite its saved before-image).
 
 Both queues are created by the CI deploy if missing, and the bindings and consumers are in `wrangler.jsonc`. Rollback stays synchronous (it is one deliberate batch).
 
@@ -87,8 +87,8 @@ Every write attempt is a row in `youtube_sync_log` with the full before and afte
 ## Going live (once)
 
 1. Apply `infrastructure/bootstrap` (`cuenv infrastructure apply`): it creates the Infisical folder and lets the CI identity read it.
-2. `cuenv task consent` in this directory. Google consent in the browser: pick the Rawkode Academy channel. It checks the grant is for exactly that channel, writes the four secrets (and creates the admin token once), and starts the deploy. The OAuth consent screen must be Internal or published to Production, or refresh tokens die after seven days. It reuses the Desktop OAuth client from `youtube-control`, so that client's project needs YouTube Data API v3 enabled, which it already has.
-3. Merge. CI applies the D1 migration and deploys. Run the plan workflow and read the report.
+2. `cuenv task consent` in this directory. Google consent in the browser: pick the Rawkode Academy channel. It checks the grant is for exactly that channel, writes the four secrets (and creates the admin token once), and prints instructions to start the `rawkode-academy-youtube-deploy / youtube-sync-deploy` pipeline in Tartan Builds. The OAuth consent screen must be Internal or published to Production, or refresh tokens die after seven days. It reuses the Desktop OAuth client from `youtube-control`, so that client's project needs YouTube Data API v3 enabled, which it already has.
+3. Merge. Tartan applies the D1 migration and deploys (`rawkode-academy-youtube-deploy / youtube-sync-deploy`). Start the `rawkode-academy-youtube-deploy / youtube-sync-plan` pipeline and read the report.
 4. Walk `apply.json` up as above.
 
 When the monitor issue or a log says `reauthorization_required`, repeat step 2.
