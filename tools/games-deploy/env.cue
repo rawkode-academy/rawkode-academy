@@ -20,15 +20,15 @@ displayName: "Games deploy"
 // read; Tartan deploy tasks read Infisical with their own token instead
 // (deploys.#Worker).
 //
-// Manual-only trials cover:
+// Pipelines:
 //  - `share-cards` (`games-ski-share-cards-rpc`, stateless HTTP Worker with R2
-//    `rawkode-academy-ugc` and no D1 migrations)
+//    `rawkode-academy-ugc` and no D1 migrations): active on pushes to `main`
+//    and manual dispatch, replacing
+//    rawkode-academy-game-sok-share-cards-{default,pullrequest}.yml.
 //  - `achievements` (`games-ski-achievements-rpc`, HTTP Worker with remote D1
-//    migrations against `games-ski-achievements` / `e2bf9ae1-d84e-4b01-b3dc-5213299b9c3c`)
-//
-// No branch trigger and no schedule are enabled here, so landing this project
-// deploys nothing until supervised manual runs pass and cutover retires the
-// corresponding GitHub Actions `*-default.yml` workflows in the same change.
+//    migrations against `games-ski-achievements` / `e2bf9ae1-d84e-4b01-b3dc-5213299b9c3c`):
+//    manual-only trial until a supervised manual run passes and cutover retires
+//    rawkode-academy-game-sok-achievements-default.yml.
 //
 // Each game service gets its own task and pipeline in this project so the
 // remaining Secrets of Kubernetes services can join without changing existing
@@ -42,8 +42,11 @@ displayName: "Games deploy"
 //       bun x wrangler rollback --name games-ski-achievements-rpc
 //     (Note: D1 schema migrations applied by `wrangler d1 migrations apply` are
 //     forward-only and are not reverted by `wrangler rollback`.)
-//  2. Or re-run `rawkode-academy-game-sok-{share-cards,achievements}-default.yml`
-//     while they remain active prior to cutover.
+//  2. For `share-cards`, `git revert` the cutover commit (restoring
+//     rawkode-academy-game-sok-share-cards-default.yml) and trigger a manual
+//     GitHub deploy; for `achievements`, re-run
+//     `rawkode-academy-game-sok-achievements-default.yml` while it remains
+//     active prior to cutover.
 
 let _t = tasks
 
@@ -60,8 +63,11 @@ ci: pipelines: {
 	"share-cards": {
 		providers:   ["tartan"]
 		environment: "production"
-		// Manual only for the trial: landing this change starts no deploy.
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t."share-cards"]
 	}
 	achievements: {

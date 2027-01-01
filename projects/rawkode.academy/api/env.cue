@@ -13,22 +13,10 @@ let _t = tasks
 // task spawn cannot find bare commands like `bun`).
 tasks: [string]: hermetic: false
 
-ci: pipelines: {
-	default: {
-		environment: "production"
-		when: {
-			branch: ["main"]
-			defaultBranch: true
-			manual:        true
-		}
-		tasks: [_t.deploy]
-	}
-}
-
 tasks: {
 	collectSchemas: schema.#Task & {
 		command: "bun"
-		args: ["run", "scripts/collect-schemas.ts"]
+		args:    ["run", "scripts/collect-schemas.ts"]
 
 		inputs: [
 			"scripts/collect-schemas.ts",
@@ -41,8 +29,8 @@ tasks: {
 		]
 	}
 	compose: schema.#Task & {
-		command: "bun"
-		args: ["run", "scripts/compose.ts"]
+		command:   "bun"
+		args:      ["run", "scripts/compose.ts"]
 		dependsOn: [_t.collectSchemas]
 
 		inputs: [
@@ -57,7 +45,7 @@ tasks: {
 		// Wrangler needs Node.js 22 or newer and the runner's default is 20, so
 		// take the toolchain from Nix, as the website's deploy does.
 		command: "sh"
-		args: ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun x wrangler deploy"]
+		args:    ["-lc", "nix shell nixpkgs#bun nixpkgs#nodejs_24 -c bun x wrangler deploy"]
 		env: PATH: "/home/runner/.bun/bin:/Users/rawkode/.bun/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 		dependsOn: [_t.compose]
 

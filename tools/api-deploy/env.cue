@@ -14,8 +14,8 @@ schema.#Project
 name:        "rawkode-academy-api-deploy"
 displayName: "API deploy"
 
-// Production API gateway deploy on Tartan, trialling the replacement for
-// GitHub Actions' rawkode-academy-api-default.yml. Lives outside
+// Production API gateway deploy on Tartan, replacing GitHub Actions'
+// rawkode-academy-api-default.yml. Lives outside
 // projects/rawkode.academy/ because projects/rawkode.academy/env.cue binds
 // 1Password references in `environment: production`, which Tartan jobs cannot
 // read; Tartan deploy tasks read Infisical with their own token instead
@@ -25,16 +25,14 @@ displayName: "API deploy"
 // the GitHub-only `nix shell nixpkgs#...` prefix stripped via CUE unification)
 // so command drift fails `cue vet`.
 //
-// Manual only for the trial: no branch trigger and no schedule are enabled, so
-// landing this project deploys nothing until a supervised manual run succeeds
-// and cutover removes rawkode-academy-api-default.yml in the same change.
+// Runs on pushes to `main` and manual dispatch in the `production` environment.
 //
 // Rollback:
 //  1. From `projects/rawkode.academy/api` with CLOUDFLARE_ACCOUNT_ID and
 //     CLOUDFLARE_API_TOKEN set:
 //       bun x wrangler rollback --name platform-api-gateway
-//  2. Or re-run `rawkode-academy-api-default.yml` while it remains active
-//     prior to cutover.
+//  2. Or `git revert` the cutover commit (restoring
+//     rawkode-academy-api-default.yml) and trigger a manual GitHub deploy.
 
 let _t = tasks
 
@@ -51,8 +49,11 @@ ci: pipelines: {
 	deploy: {
 		providers:   ["tartan"]
 		environment: "production"
-		// Manual only for the trial: landing this change starts no deploy.
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t.deploy]
 	}
 }
