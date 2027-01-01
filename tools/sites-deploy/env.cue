@@ -25,11 +25,12 @@ displayName: "Sites deploy"
 // `environment: production`, which Tartan jobs cannot read; Tartan deploy
 // tasks read Infisical with their own token instead (deploys.#Worker).
 //
-// `rawkode-link`, `klustered-dev`, `rawkode-studio`, and `rawkode-news` run on
-// pushes to `main` and manual dispatch in `production`, replacing their retired
-// GitHub Actions workflows. `identity`, `rawkode-dev`, and `identity-diagnose`
-// remain manual-only trials (`when: manual: true`) while their GitHub Actions
-// workflows remain active.
+// `rawkode-link`, `klustered-dev`, `rawkode-studio`, `identity`, and
+// `rawkode-news` run on pushes to `main` and manual dispatch in `production`,
+// replacing their retired GitHub Actions workflows. `identity-diagnose` runs
+// on manual dispatch in `production`, replacing its retired GitHub Actions
+// `workflow_dispatch` workflow. `rawkode-dev` remains a manual-only trial
+// (`when: manual: true`) while its GitHub Actions workflow remains active.
 //
 // Services:
 //  - `rawkode-link`: projects/rawkode.link (`bun x cf deploy --no-provision`).
@@ -57,7 +58,7 @@ displayName: "Sites deploy"
 //    runs `bun run build`, applies `ALTERAN_DB` migrations with explicit
 //    `--config wrangler.jsonc`, deploys via `bun run deploy`, and verifies
 //    `/health` and `/.well-known/did.json` via `scripts/verify.ts`).
-//  - `identity-diagnose`: manual-only read-only diagnostic trial for
+//  - `identity-diagnose`: manual-only read-only diagnostic pipeline for
 //    projects/rawkode.academy/identity (runs the 6 read-only D1 queries from
 //    `scripts/diagnose-operator.sh` via `bun x wrangler d1 execute identity
 //    --remote --json` directly without the local NixOS wrapper; only opaque
@@ -66,15 +67,14 @@ displayName: "Sites deploy"
 //
 // Rollback:
 //  - For active pipelines (`rawkode-link`, `klustered-dev`, `rawkode-studio`,
-//    and `rawkode-news`), roll back the Worker with `bun x wrangler rollback`
-//    from the project directory with CLOUDFLARE_ACCOUNT_ID and
-//    CLOUDFLARE_API_TOKEN set, or `git revert` the cutover commit and run a
-//    manual GitHub deploy.
-//  - For trial pipelines (`identity` and `rawkode-dev`), re-run their active
-//    GitHub Actions `*-default.yml` workflow prior to cutover, or roll back the
+//    `identity`, and `rawkode-news`), roll back the Worker with
+//    `bun x wrangler rollback` from the project directory with
+//    CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set, or `git revert` the
+//    cutover commit and run a manual GitHub deploy.
+//  - For the trial pipeline (`rawkode-dev`), re-run its active GitHub Actions
+//    `rawkode-dev-default.yml` workflow prior to cutover, or roll back the
 //    Worker with `bun x wrangler rollback` from the project directory.
-//  - `identity-diagnose` is read-only and requires no rollback;
-//    `rawkode-academy-identity-diagnose.yml` remains active prior to cutover.
+//  - `identity-diagnose` is read-only and requires no rollback.
 //  - D1 migrations in `rawkode-studio` (`rawkode-academy-studio`),
 //    `identity` (`identity`), and `rawkode-dev` (`ALTERAN_DB`) are
 //    forward-only; rolling back Worker code does not revert applied schema or
@@ -125,8 +125,11 @@ ci: pipelines: {
 	identity: {
 		providers:   ["tartan"]
 		environment: "production"
-		// Manual only for the trial: landing this change starts no deploy.
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t.identity]
 	}
 	"rawkode-news": {
@@ -149,7 +152,6 @@ ci: pipelines: {
 	"identity-diagnose": {
 		providers:   ["tartan"]
 		environment: "production"
-		// Manual only for the trial: landing this change starts no run.
 		when: manual: true
 		tasks: [_t."identity-diagnose"]
 	}

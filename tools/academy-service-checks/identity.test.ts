@@ -16,6 +16,15 @@ import { projectJSON } from "./test-project";
 
 const path = "projects/rawkode.academy/identity";
 const cache = "/opt/tartan-cache/providers";
+const basePath = process.env.PATH ?? "/usr/bin:/bin";
+const cue = Bun.which("cue");
+if (!cue) throw new Error("Install cue to check the Academy pipelines");
+const codeGlob = JSON.parse(
+	execFileSync(cue, ["export", "../check-inputs", "-e", "#Code"], {
+		cwd: import.meta.dir,
+		encoding: "utf8",
+	}),
+) as string;
 const config = JSON.parse(projectJSON).ci.pipelines;
 const { tasks, ...pipeline } = config.check;
 const identity = tasks.filter(
@@ -28,7 +37,12 @@ test("Identity keeps all four original path filters and has no deploy environmen
 	expect(pipeline).toEqual({
 		providers: ["tartan"],
 		continueOnError: true,
-		when: { branch: ["main"], pullRequest: true, manual: true },
+		when: {
+			branch: ["main"],
+			pullRequest: true,
+			manual: true,
+			scheduled: "7 1 * * *",
+		},
 	});
 	expect(identity).toHaveLength(1);
 	expect(task.command).toBe("bash");
@@ -44,7 +58,7 @@ test("Identity keeps all four original path filters and has no deploy environmen
 	expect(task.inputs[0].cuenvFiles).toBe("module");
 	expect(task.inputs[0].paths).toEqual(
 		expect.arrayContaining([
-			`${path}/**`,
+			`${path}/${codeGlob}`,
 			"{env.cue,.github/workflows/rawkode-academy-identity-flake-pr.yml}",
 			"bun.lock",
 			"cuenv.lock",
@@ -84,7 +98,7 @@ test("the ordered check fails at each stage and only shows a lock change count",
 			writeFileSync(
 				join(bin, tool),
 				`${[
-					"#!/bin/bash",
+					"#!/usr/bin/env bash",
 					"set -eu",
 					'test "$(git rev-parse --show-toplevel)" != "$ROOT"',
 					'test "$(git rev-parse HEAD)" = "$(git -C "$ROOT" rev-parse HEAD)"',
@@ -104,7 +118,7 @@ test("the ordered check fails at each stage and only shows a lock change count",
 					cwd: join(root, path),
 					encoding: "utf8",
 					env: {
-						PATH: `${bin}:${process.env.PATH}`,
+						PATH: `${bin}:${basePath}`,
 						HOME: root,
 						ROOT: root,
 						FAIL_AT: failed,
