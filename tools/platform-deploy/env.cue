@@ -56,11 +56,10 @@ displayName: "Platform deploy"
 // cannot read; Tartan deploy tasks read Infisical with their own token instead
 // (deploys.#Worker).
 //
-// `content`, `brackets`, `video-collaborations`, and the 14 Batch 1 services
-// run on pushes to `main` and manual dispatch in `production`, replacing their
-// 34 retired GitHub Actions workflows. The 13 Batch 2 read-model services
-// remain manual-only trials until their supervised manual runs pass and a
-// follow-up cutover PR retires their GitHub Actions workflows.
+// All 30 #PlatformService pipelines (`content`, `brackets`,
+// `video-collaborations`, the 14 Batch 1 services, and the 13 Batch 2
+// read-model services) run on pushes to `main` and manual dispatch in
+// `production`, replacing all 60 retired GitHub Actions workflows.
 //
 // Initial special-binding services:
 //  - `content`: projects/rawkode.academy/content (`platform-content-rpc`, R2
@@ -105,14 +104,11 @@ displayName: "Platform deploy"
 //  - `videos` (`0e96020b-eb03-456c-a593-fa73f2e845d4`)
 //
 // Rollback:
-//  - For the 17 active Batch 1 services (`content`, `brackets`,
-//    `video-collaborations`, and `_batch1`), roll back the Worker with
-//    `bun x wrangler rollback --name <worker>` from the service directory with
-//    CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set, or `git revert` the
-//    cutover commit and run a manual GitHub deploy.
-//  - For the 13 Batch 2 trial services (`_batch2`), re-run each service's
-//    active GitHub Actions `*-default.yml` workflow prior to cutover, or roll
-//    back the Worker with `bun x wrangler rollback --name <worker>`.
+//  - For all 30 active #PlatformService pipelines (`content`, `brackets`,
+//    `video-collaborations`, `_batch1`, and `_batch2`), roll back the Worker
+//    with `bun x wrangler rollback --name <worker>` from the service directory
+//    with CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set, or `git revert`
+//    the cutover commit and run a manual GitHub deploy.
 //  - D1 migrations applied by `wrangler d1 migrations apply` for all
 //    D1-backed services (`brackets`, `video-collaborations`, and every Batch 1
 //    and Batch 2 service) are forward-only; rolling back Worker code does not
@@ -176,8 +172,11 @@ ci: pipelines: {
 		(name): {
 			providers:   ["tartan"]
 			environment: "production"
-			// Manual only for the trial: landing this change starts no deploy.
-			when: manual: true
+			when: {
+				branch:        ["main"]
+				defaultBranch: true
+				manual:        true
+			}
 			tasks: [_t[name]]
 		}
 	}
@@ -379,7 +378,7 @@ let _richTextInputs = [
 	"packages/rich-text/src/**",
 ]
 
-// Batch 1 #PlatformService trials. Each entry unifies directly against its
+// Batch 1 #PlatformService pipelines. Each entry unifies directly against its
 // generated `tasks.ciDeploy` so any command change fails `cue vet`. Every path
 // or glob lists tracked files only, avoiding gitignored codegen outputs.
 let _batch1 = {
@@ -596,7 +595,7 @@ let _batch2ReadOnlyFiles = [
 	"service.cue",
 ]
 
-// Batch 2 #PlatformService trials (final 13 read-model D1 services). Each entry
+// Batch 2 #PlatformService pipelines (final 13 read-model D1 services). Each entry
 // unifies directly against its generated `tasks.ciDeploy` so any command change
 // fails `cue vet`.
 let _batch2 = {
