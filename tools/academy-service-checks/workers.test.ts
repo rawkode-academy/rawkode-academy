@@ -1,7 +1,17 @@
 import { expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { projectJSON } from "./test-project";
+
+const cue = Bun.which("cue");
+if (!cue) throw new Error("Install cue to check the Academy pipelines");
+const codeGlob = JSON.parse(
+	execFileSync(cue, ["export", "../check-inputs", "-e", "#Code"], {
+		cwd: import.meta.dir,
+		encoding: "utf8",
+	}),
+) as string;
 
 const root = resolve(import.meta.dir, "../..");
 const checks = {
@@ -53,7 +63,7 @@ test("Worker tasks preserve their checks without deploy credentials or publish c
 		});
 		const inputs = task.inputs[0];
 		expect(inputs.cuenvFiles).toBe("module");
-		expect(inputs.paths).toContain(path + "/**");
+		expect(inputs.paths).toContain(`${path}/${codeGlob}`);
 		expect(inputs.paths).toContain(
 			`{projects/rawkode.academy/platform/env.cue,.github/workflows/rawkode-academy-platform-${name}-pullrequest.yml}`,
 		);

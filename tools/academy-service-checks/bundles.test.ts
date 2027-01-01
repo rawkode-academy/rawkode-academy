@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	mkdirSync,
@@ -17,13 +17,27 @@ import { projectJSON } from "./test-project";
 
 const root = resolve(import.meta.dir, "../..");
 const config = JSON.parse(projectJSON).ci.pipelines.bundles;
+const basePath = process.env.PATH ?? "/usr/bin:/bin";
+const cue = Bun.which("cue");
+if (!cue) throw new Error("Install cue to check the Academy pipelines");
+const codeGlob = JSON.parse(
+	execFileSync(cue, ["export", "../check-inputs", "-e", "#Code"], {
+		cwd: import.meta.dir,
+		encoding: "utf8",
+	}),
+) as string;
 
 test("only the three dry runs and their unprivileged workspace can run", () => {
 	const { tasks, ...pipeline } = config;
 	expect(pipeline).toEqual({
 		providers: ["tartan"],
 		continueOnError: true,
-		when: { branch: ["main"], pullRequest: true, manual: true },
+		when: {
+			branch: ["main"],
+			pullRequest: true,
+			manual: true,
+			scheduled: "37 1 * * *",
+		},
 	});
 	expect(tasks).toHaveLength(3);
 	const expected = [
@@ -60,7 +74,7 @@ test("only the three dry runs and their unprivileged workspace can run", () => {
 			expect(Object.keys(item.env ?? {})).toEqual([]);
 			expect(item.labels ?? []).toEqual([]);
 		}
-		expect(task.inputs[0].paths).toContain(`${path}/**`);
+		expect(task.inputs[0].paths).toContain(`${path}/${codeGlob}`);
 		expect(task.args.slice(0, 3)).toEqual(["-euo", "pipefail", "-c"]);
 		const lines = task.args[3].split("\n").filter(Boolean);
 		expect(lines.slice(0, 3)).toEqual([
@@ -113,7 +127,7 @@ test("share only package caches when isolating the runner's home", () => {
 				{
 					cwd,
 					env: {
-						PATH: "/usr/bin:/bin",
+						PATH: basePath,
 						TMPDIR: cwd,
 						HOME: home,
 						XDG_CONFIG_HOME: config,
@@ -162,7 +176,7 @@ test("clean up read-only CUE modules without changing the task result or shared 
 				],
 				{
 					cwd,
-					env: { PATH: "/usr/bin:/bin", TMPDIR: cwd, HOME: cwd },
+					env: { PATH: basePath, TMPDIR: cwd, HOME: cwd },
 					encoding: "utf8",
 				},
 			);
@@ -180,7 +194,7 @@ test("clean up read-only CUE modules without changing the task result or shared 
 test("refuse ambient credentials and dotenv files before installation and clean up on failure", () => {
 	const cwd = mkdtempSync(join(tmpdir(), "worker-checks-"));
 	const script = join(import.meta.dir, "bundles/isolated.sh");
-	const env = { PATH: "/usr/bin:/bin", TMPDIR: cwd };
+	const env = { PATH: basePath, TMPDIR: cwd };
 	const run = (extra: Record<string, string> = {}) =>
 		spawnSync(
 			"bash",
