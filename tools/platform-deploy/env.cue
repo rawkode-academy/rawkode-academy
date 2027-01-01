@@ -42,9 +42,9 @@ schema.#Project
 name:        "rawkode-academy-platform-deploy"
 displayName: "Platform deploy"
 
-// Manual-only production deploy trials on Tartan for all 30 #PlatformService
-// Workers (`content`, `brackets`, `video-collaborations`, Batch 1's 14
-// services: `achievements`, `adrs`, `casting-credits`, `changelog`, `chapters`,
+// Production deploy pipelines on Tartan for all 30 #PlatformService Workers
+// (`content`, `brackets`, `video-collaborations`, Batch 1's 14 services:
+// `achievements`, `adrs`, `casting-credits`, `changelog`, `chapters`,
 // `collaboration-reviews`, `courses`, `email-preferences`, `emoji-reactions`,
 // `episodes`, `leaderboard`, `news`, `people`, and `watch-history`, plus
 // Batch 2's final 13 read-model services: `people-biographies`, `people-links`,
@@ -56,10 +56,11 @@ displayName: "Platform deploy"
 // cannot read; Tartan deploy tasks read Infisical with their own token instead
 // (deploys.#Worker).
 //
-// No branch trigger and no schedule are enabled here, so landing this project
-// deploys nothing until supervised manual runs pass and cutover PRs retire the
-// corresponding GitHub Actions `*-default.yml` and `*-pullrequest.yml`
-// workflows.
+// `content`, `brackets`, `video-collaborations`, and the 14 Batch 1 services
+// run on pushes to `main` and manual dispatch in `production`, replacing their
+// 34 retired GitHub Actions workflows. The 13 Batch 2 read-model services
+// remain manual-only trials until their supervised manual runs pass and a
+// follow-up cutover PR retires their GitHub Actions workflows.
 //
 // Initial special-binding services:
 //  - `content`: projects/rawkode.academy/content (`platform-content-rpc`, R2
@@ -104,14 +105,18 @@ displayName: "Platform deploy"
 //  - `videos` (`0e96020b-eb03-456c-a593-fa73f2e845d4`)
 //
 // Rollback:
-//  - Re-run each service's active GitHub Actions `*-default.yml` workflow while
-//    it remains active prior to cutover, or roll back the Worker with
+//  - For the 17 active Batch 1 services (`content`, `brackets`,
+//    `video-collaborations`, and `_batch1`), roll back the Worker with
 //    `bun x wrangler rollback --name <worker>` from the service directory with
-//    CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set.
+//    CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set, or `git revert` the
+//    cutover commit and run a manual GitHub deploy.
+//  - For the 13 Batch 2 trial services (`_batch2`), re-run each service's
+//    active GitHub Actions `*-default.yml` workflow prior to cutover, or roll
+//    back the Worker with `bun x wrangler rollback --name <worker>`.
 //  - D1 migrations applied by `wrangler d1 migrations apply` for all
 //    D1-backed services (`brackets`, `video-collaborations`, and every Batch 1
-//    service) are forward-only; rolling back Worker code does not revert
-//    applied schema or data migrations.
+//    and Batch 2 service) are forward-only; rolling back Worker code does not
+//    revert applied schema or data migrations.
 
 let _t = tasks
 
@@ -128,30 +133,42 @@ ci: pipelines: {
 	content: {
 		providers:   ["tartan"]
 		environment: "production"
-		// Manual only for the trial: landing this change starts no deploy.
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t.content]
 	}
 	brackets: {
 		providers:   ["tartan"]
 		environment: "production"
-		// Manual only for the trial: landing this change starts no deploy.
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t.brackets]
 	}
 	"video-collaborations": {
 		providers:   ["tartan"]
 		environment: "production"
-		// Manual only for the trial: landing this change starts no deploy.
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t."video-collaborations"]
 	}
 	for name, _ in _batch1 {
 		(name): {
 			providers:   ["tartan"]
 			environment: "production"
-			// Manual only for the trial: landing this change starts no deploy.
-			when: manual: true
+			when: {
+				branch:        ["main"]
+				defaultBranch: true
+				manual:        true
+			}
 			tasks: [_t[name]]
 		}
 	}

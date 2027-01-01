@@ -11,6 +11,5 @@ env: {
 	SERVICE_NAME: "email-preferences"
 }
 
-ci:      _service.ci
 tasks:   _service.tasks
 codegen: _service.codegen
