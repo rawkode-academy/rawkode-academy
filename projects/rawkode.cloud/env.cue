@@ -7,6 +7,25 @@ _ownEnvironment: true
 // Run by hand with 1Password credentials, like infrastructure/bootstrap.
 _ownCloudflareToken: true
 
+// Keep the cloud workflow's identity selectors as well as the generated
+// clients, dependency lock, patch inputs and toolchain used in the check.
+let _checkInputs = [
+	"**",
+	schema.#ModuleFiles & {
+		paths: [
+			// Every glob must match. Keep the native check runnable after
+			// the mirror workflow is retired.
+			"{env.cue,.github/workflows/rawkode-cloud.yml}",
+			"projects/rawkode.academy/identity/src/**",
+			"projects/rawkode.academy/identity/migrations/**",
+			"projects/rawkode.academy/identity/package.json",
+			"projects/rawkode.dev/patches/**",
+			"projects/env.cue", "cue.mod/**", "cuenv.lock",
+			"package.json", "bun.lock", "flake.nix", "flake.lock", "flakes/**",
+		]
+	},
+]
+
 let _infraActions = [
 	"plan",
 	"apply",
@@ -60,6 +79,16 @@ schema.#Project & {
 		}
 	}
 
+	ci: pipelines: validate: {
+		providers: ["tartan"]
+		when: {
+			branch:      ["main"]
+			pullRequest: true
+			manual:      true
+		}
+		tasks: [_t.validate]
+	}
+
 	// By hand, on main, in Tartan's Builds tab. A run that passes puts the image at
 	// code.rawkode.dev/rawkode-academy/monorepo/cloud-backups, tagged with the commit, and its log
 	// ends with the digest for the jobs. Nothing deploys it. commands-image does the same for
@@ -78,6 +107,13 @@ schema.#Project & {
 	}
 
 	tasks: {
+		validate: schema.#Task & {
+			description: "Validate identity clients, GitOps kustomizations and local Warpgate"
+			hermetic:    false
+			command:     "bash"
+			args:        ["scripts/ci.sh"]
+			inputs:      _checkInputs
+		}
 		"backups-image": _image & {
 			description: "Test and push the image of the backup jobs (Tartan CI only)"
 			args:        ["scripts/publish-image.sh", "backups", "cloud-backups"]
