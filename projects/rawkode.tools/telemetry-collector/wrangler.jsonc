@@ -72,7 +72,9 @@
 			}
 		],
 		"PUBLIC_PROJECTS": [],
-		"CF_WORKER_PROJECTS": {}
+		"CF_WORKER_PROJECTS": {
+			"star-catcher": "star-catcher"
+		}
 	},
 	"pipelines": [
 		{ "binding": "ERRORS", "stream": "2c72947f9a264a78941a3ead4b2723be" },
