@@ -394,6 +394,9 @@ describe("verify-basin.sh CLI config checks and SQL contracts", () => {
 			const { table, columns } = expectedBranches[i];
 			const branch = branches[i];
 			expect(branch).toContain(`FROM ${table}`);
+			expect(branch).toContain(
+				"WHERE project IN ('star-catcher', 'tartan', 'chinstrap')",
+			);
 			for (const col of columns) {
 				for (const marker of markers) {
 					expect(branch).toContain(`${col} LIKE '%${marker}%'`);

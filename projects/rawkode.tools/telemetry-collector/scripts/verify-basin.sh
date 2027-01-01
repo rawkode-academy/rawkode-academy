@@ -312,7 +312,7 @@ LIMIT 20"
 	# 4) Zero-PII marker scan across all 7 text columns in telemetry.errors, telemetry.logs, and telemetry.spans
 	local q4="SELECT 'errors' AS tbl, COUNT(*) AS hits
 FROM telemetry.errors
-WHERE project IN ('star-catcher', 'tartan', 'cuenv-cli')
+WHERE project IN ('star-catcher', 'tartan', 'chinstrap')
   AND (
     exception_value LIKE '%jane.doe@example.com%'
     OR exception_value LIKE '%203.0.113.77%'
@@ -328,7 +328,7 @@ WHERE project IN ('star-catcher', 'tartan', 'cuenv-cli')
 UNION ALL
 SELECT 'logs' AS tbl, COUNT(*) AS hits
 FROM telemetry.logs
-WHERE project = 'star-catcher'
+WHERE project IN ('star-catcher', 'tartan', 'chinstrap')
   AND (
     message LIKE '%jane.doe@example.com%'
     OR message LIKE '%203.0.113.77%'
@@ -344,7 +344,7 @@ WHERE project = 'star-catcher'
 UNION ALL
 SELECT 'spans' AS tbl, COUNT(*) AS hits
 FROM telemetry.spans
-WHERE project IN ('star-catcher', 'tartan', 'cuenv-cli')
+WHERE project IN ('star-catcher', 'tartan', 'chinstrap')
   AND (
     status_message LIKE '%jane.doe@example.com%'
     OR status_message LIKE '%203.0.113.77%'

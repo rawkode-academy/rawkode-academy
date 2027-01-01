@@ -71,7 +71,22 @@
 				}
 			}
 		],
-		"PUBLIC_PROJECTS": [],
+		"PUBLIC_PROJECTS": [
+			{
+				"project": "chinstrap",
+				"sentry_project_id": "2",
+				"keys": [
+					{
+						"id": "chinstrap-1",
+						"value": "7nw1nk3bhmp4hq1ppyqbyvvk20yvlwdd",
+						"active": true
+					}
+				],
+				"signals": ["errors", "traces"],
+				"allow_browser": false,
+				"origins": []
+			}
+		],
 		"CF_WORKER_PROJECTS": {
 			"star-catcher": "star-catcher"
 		}
