@@ -139,6 +139,11 @@ extensions: "environments.tartan.rawkode.academy": {
 			"rawkode.academy",
 			// Prerendered pages pass remote cover images to Astro, which downloads them at build time.
 			"content.rawkode.academy",
+			// YouTube analytics verify/inspect query the analytics lake over Basin SQL,
+			// and verify/plan/apply call the analytics and sync Workers directly.
+			"api.sql.cloudflarestorage.com",
+			"rawkode-academy-youtube-analytics.rawkodeacademy.workers.dev",
+			"rawkode-academy-youtube-sync.rawkodeacademy.workers.dev",
 		]
 		// For building images, which gets no secrets: Go modules and Ubuntu packages.
 		images: hosts: [
