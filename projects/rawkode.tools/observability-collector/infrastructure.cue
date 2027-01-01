@@ -7,6 +7,7 @@ import (
 
 	"github.com/cuenv/cuenv/schema"
 	"registry.terraform.io/cloudflare/cloudflare:cloudflare_provider"
+	"registry.terraform.io/hashicorp/random:random_provider"
 	"registry.terraform.io/infisical/infisical:infisical_provider"
 	r2_bucket "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_bucket"
 	r2_bucket_lifecycle "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_bucket_lifecycle"
@@ -16,6 +17,7 @@ import (
 	pipeline_stream "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_pipeline_stream"
 	pipeline_sink "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_pipeline_sink"
 	pipeline "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_pipeline"
+	random_bytes "registry.terraform.io/hashicorp/random/resources/random_bytes"
 	infisical_secret "registry.terraform.io/infisical/infisical/resources/infisical_secret"
 	permission_groups "registry.terraform.io/cloudflare/cloudflare/data/cloudflare_account_api_token_permission_groups_list"
 )
@@ -141,6 +143,7 @@ infrastructure: {
 
 	providers: {
 		cloudflare: cloudflare_provider.#Provider
+		random:     random_provider.#Provider
 		// OIDC Auth: the identity ID and JWT come from INFISICAL_MACHINE_IDENTITY_ID
 		// and INFISICAL_AUTH_JWT, which env.cue passes through.
 		infisical: infisical_provider.#Provider & {
@@ -507,6 +510,50 @@ infrastructure: {
 			configuration: _symbolsSecret & {
 				name:  "SYMBOLS_WRITE_SECRET_ACCESS_KEY"
 				value: schema.#Sha256 & {of: infrastructure.resources.telemetry_symbols_write_token.outputs.value}
+			}
+		}
+
+		// Telemetry collector Worker secrets written to /projects/rawkode-tools/telemetry-collector.
+		// random_bytes marks outputs.hex sensitive so plan and apply logs mask values; omitting
+		// keepers keeps generated values stable across applies.
+		telemetry_ip_hash_salt_bytes: random_bytes.#Resource & {
+			configuration: length: 32
+		}
+		telemetry_cf_otlp_token_primary_bytes: random_bytes.#Resource & {
+			configuration: length: 32
+		}
+
+		telemetry_ip_hash_salt: infisical_secret.#Resource & {
+			configuration: {
+				workspace_id: _infisicalSecret.projectId
+				env_slug:     _infisicalSecret.environment
+				folder_path:  "/projects/rawkode-tools/telemetry-collector"
+				name:         "IP_HASH_SALT"
+				value:        infrastructure.resources.telemetry_ip_hash_salt_bytes.outputs.hex
+			}
+		}
+		telemetry_cf_otlp_token_primary: infisical_secret.#Resource & {
+			configuration: {
+				workspace_id: _infisicalSecret.projectId
+				env_slug:     _infisicalSecret.environment
+				folder_path:  "/projects/rawkode-tools/telemetry-collector"
+				name:         "CF_OTLP_TOKEN_PRIMARY"
+				value:        infrastructure.resources.telemetry_cf_otlp_token_primary_bytes.outputs.hex
+			}
+		}
+		telemetry_cf_otlp_tokens: infisical_secret.#Resource & {
+			configuration: {
+				workspace_id: _infisicalSecret.projectId
+				env_slug:     _infisicalSecret.environment
+				folder_path:  "/projects/rawkode-tools/telemetry-collector"
+				name:         "CF_OTLP_TOKENS"
+				value: schema.#Format & {
+					parts: [
+						"[\"",
+						infrastructure.resources.telemetry_cf_otlp_token_primary_bytes.outputs.hex,
+						"\"]",
+					]
+				}
 			}
 		}
 	}
