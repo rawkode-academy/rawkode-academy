@@ -22,6 +22,7 @@ let _deployInputs = [
 	"flake.lock",
 	"flake.nix",
 	"package.json",
+	"scripts/wrangler-deploy.ts",
 	"src/**",
 	"tsconfig.json",
 	"wrangler.jsonc",
@@ -40,7 +41,8 @@ _ownEnvironment:     true
 _ownCloudflareToken: true
 
 // Written by the observability collector's infrastructure.cue.
-_catalogToken: deploys.#Secret & {#folder: "/projects/rawkode-tools/telemetry-collector", #name: "BASIN_CATALOG_TOKEN"}
+let _secretFolder = "/projects/rawkode-tools/telemetry-collector"
+_catalogToken: deploys.#Secret & {#folder: _secretFolder, #name: "BASIN_CATALOG_TOKEN"}
 
 // Runs a command with the Bun workspace installed.
 _inWorkspace: "../../../infrastructure/deploys/in-workspace.sh"
@@ -115,6 +117,7 @@ tasks: {
 		// test/e2e.mjs sends its events through Star Catcher.
 		env: ALSO_INSTALL: "projects/rawkode.tools/star-catcher"
 		inputs: list.Concat([_deployInputs, [
+			"scripts/wrangler-deploy.test.ts",
 			"test/**",
 			"tools/symbolicate/**",
 			schema.#ModuleFiles & {
@@ -160,11 +163,15 @@ tasks: {
 
 	deploy: schema.#Task & {
 		hermetic:  false
-		command:   "sh"
-		args:      [_inWorkspace, "bun", "x", "wrangler", "deploy"]
+		command:   "bun"
+		args:      ["scripts/wrangler-deploy.ts"]
 		dependsOn: [_t.test]
 		inputs:    _deployInputs
-		env: CLOUDFLARE_API_TOKEN: deploys.#Worker.CLOUDFLARE_API_TOKEN
+		env: {
+			CLOUDFLARE_API_TOKEN: deploys.#Worker.CLOUDFLARE_API_TOKEN
+			IP_HASH_SALT:         deploys.#Secret & {#folder: _secretFolder, #name: "IP_HASH_SALT"}
+			CF_OTLP_TOKENS:       deploys.#Secret & {#folder: _secretFolder, #name: "CF_OTLP_TOKENS"}
+		}
 	}
 
 	"deploy-dry-run": schema.#Task & {

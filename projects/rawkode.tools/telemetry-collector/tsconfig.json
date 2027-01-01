@@ -9,5 +9,5 @@
 		"skipLibCheck": true,
 		"noEmit": true
 	},
-	"include": ["src", "test/*.ts", "tools/symbolicate/*.ts"]
+	"include": ["src", "scripts/*.ts", "test/*.ts", "tools/symbolicate/*.ts"]
 }
