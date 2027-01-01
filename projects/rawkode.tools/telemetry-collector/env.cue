@@ -70,7 +70,7 @@ ci: pipelines: {
 	check: {
 		providers: ["tartan"]
 		when: branch: ["*telemetry*", "*/*telemetry*"]
-		tasks: [_t.test, _t."retention-test", _t."summaries-test", _t."drop-empty-errors-test", _t."deploy-dry-run"]
+		tasks: [_t.test, _t."retention-test", _t."summaries-test", _t."deploy-dry-run"]
 	}
 
 	// Daily summaries of the metrics in basin/listed.py, an hour before retention. Daily, plus manual.
@@ -104,15 +104,6 @@ ci: pipelines: {
 		environment: "production"
 		when: manual: true
 		tasks: [_t.verify]
-	}
-
-	// Manual-only guarded drop for the empty legacy 16-column telemetry.errors
-	// table before recreating telemetry_errors_sink and telemetry_errors_pipeline.
-	"drop-empty-errors": {
-		providers:   ["tartan"]
-		environment: "production"
-		when: manual: true
-		tasks: [_t."drop-empty-errors"]
 	}
 }
 
@@ -181,13 +172,6 @@ tasks: {
 		inputs:   ["basin/**", "flake.nix", "flake.lock"]
 	}
 
-	"drop-empty-errors-test": schema.#Task & {
-		hermetic: false
-		command:  "python3"
-		args:     ["basin/test_drop_empty_errors.py"]
-		inputs:   ["basin/drop_empty_errors.py", "basin/test_drop_empty_errors.py", "flake.nix", "flake.lock"]
-	}
-
 	deploy: schema.#Task & {
 		hermetic:  false
 		command:   "bun"
@@ -225,14 +209,6 @@ tasks: {
 		command:  "python3"
 		args:     ["basin/summarise.py"]
 		inputs:   ["basin/summarise.py", "basin/listed.py"]
-		env: BASIN_CATALOG_TOKEN: _catalogToken
-	}
-
-	"drop-empty-errors": schema.#Task & {
-		hermetic: false
-		command:  "python3"
-		args:     ["basin/drop_empty_errors.py"]
-		inputs:   ["basin/drop_empty_errors.py", "flake.nix", "flake.lock"]
 		env: BASIN_CATALOG_TOKEN: _catalogToken
 	}
 
