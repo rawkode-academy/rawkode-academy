@@ -194,6 +194,7 @@ _permissionNames: {
 	d1Read:                          "D1 Read"
 	workersScriptsRead:              "Workers Scripts Read"
 	turnstileSitesRead:              "Turnstile Sites Read"
+	zoneWAFRead:                     "Zone WAF Read"
 }
 
 // Permission group IDs by name, read from Cloudflare.
@@ -855,6 +856,7 @@ infrastructure: {
 						{id: _permissions.d1Read},
 						{id: _permissions.workersScriptsRead},
 						{id: _permissions.turnstileSitesRead},
+						{id: _permissions.zoneWAFRead},
 					]
 				}]
 			}
