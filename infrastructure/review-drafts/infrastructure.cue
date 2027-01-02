@@ -86,12 +86,6 @@ infrastructure: {
 		}
 	}
 
-	// Plan (and comment the plan) on pull requests; apply on pushes to main.
-	workflows: {
-		plan: environment:  "infrastructure-plan"
-		apply: environment: "infrastructure"
-	}
-
 	data: {
 		for k, n in _permissionNames {
 			(k): permission_groups.#DataSource & {
