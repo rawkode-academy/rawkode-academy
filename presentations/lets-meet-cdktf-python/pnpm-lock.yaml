@@ -601,8 +601,8 @@ packages:
     resolution: {integrity: sha512-j37dj/h6p6pots1L7pLPPNuABEEu9WP4OYg9pW1g+nYG331j0+3canE9OagtYdytYvdSAMG+2fKU5cxep6LgjA==}
     engines: {node: '>=22.12.0'}
 
-  '@modelcontextprotocol/core@2.5.0':
-    resolution: {integrity: sha512-rnEcZtyZm/TLb0jmeeHpq4vRGFqUWjwx/6Jrlp3Bd41xAIDD6V27h8E+551bI6NjRIBybN74dUA5rWdKlKeD4A==}
+  '@modelcontextprotocol/core@2.6.0':
+    resolution: {integrity: sha512-FQ6rdYfD52Nn+wQCUYi+QpHNvFfiBobEcWyUYsWCo4gbmwHoaDwaTTjRQccRW7d4MtfQgdG1JlNlkGh5OzR5bA==}
     engines: {node: '>=20'}
 
   '@modelcontextprotocol/node@2.1.2':
@@ -611,8 +611,8 @@ packages:
     peerDependencies:
       '@modelcontextprotocol/server': ^2.4.0
 
-  '@modelcontextprotocol/server@2.5.0':
-    resolution: {integrity: sha512-+dFfxiExDbgLF9rvHgEHbgXUwtl2aGjHNcnPZpnlakm8CSqGj6a47tOJhHAvyk2dwiwZurvtszEtmfrfn3iI5g==}
+  '@modelcontextprotocol/server@2.6.0':
+    resolution: {integrity: sha512-pNAHpwuJ7EhB70XxG3EQOiRSe7/LMA70OaHzK38xnoUaSl/tVxTlqE2OR3fHDcwJsPyS6wNqLMlT4pvWiG7iFg==}
     engines: {node: '>=20'}
 
   '@napi-rs/wasm-runtime@1.1.4':
@@ -4652,19 +4652,19 @@ snapshots:
     dependencies:
       '@chevrotain/types': 13.2.0
 
-  '@modelcontextprotocol/core@2.5.0':
+  '@modelcontextprotocol/core@2.6.0':
     dependencies:
       zod: 4.6.7
 
-  '@modelcontextprotocol/node@2.1.2(@modelcontextprotocol/server@2.5.0)':
+  '@modelcontextprotocol/node@2.1.2(@modelcontextprotocol/server@2.6.0)':
     dependencies:
       '@hono/node-server': 2.1.6(hono@4.13.17)
-      '@modelcontextprotocol/server': 2.5.0
+      '@modelcontextprotocol/server': 2.6.0
       hono: 4.13.17
 
-  '@modelcontextprotocol/server@2.5.0':
+  '@modelcontextprotocol/server@2.6.0':
     dependencies:
-      '@modelcontextprotocol/core': 2.5.0
+      '@modelcontextprotocol/core': 2.6.0
       '@opentelemetry/api': 1.9.1
       zod: 4.6.7
 
@@ -5380,8 +5380,8 @@ snapshots:
       '@iconify-json/carbon': 1.2.30
       '@iconify-json/ph': 1.2.2
       '@iconify-json/svg-spinners': 1.2.4
-      '@modelcontextprotocol/node': 2.1.2(@modelcontextprotocol/server@2.5.0)
-      '@modelcontextprotocol/server': 2.5.0
+      '@modelcontextprotocol/node': 2.1.2(@modelcontextprotocol/server@2.6.0)
+      '@modelcontextprotocol/server': 2.6.0
       '@shikijs/magic-move': 4.6.1(shiki@4.6.1)(vue@3.5.47(typescript@6.0.3))
       '@shikijs/markdown-it': 4.6.1
       '@slidev/addon-katex': 53.4.0(@nuxt/kit@3.21.6)(@oxc-project/types@0.162.0)(@vue/compiler-sfc@3.5.47)(cac@7.1.1)(crossws@0.4.17(srvx@1.0.8))(esbuild@0.28.2)(mermaid@12.4.1)(monaco-editor@0.58.0)(rolldown@1.5.0)(rollup@4.68.2)(srvx@1.0.8)(typescript@6.0.3)(vite@8.4.4(@types/node@22.19.19)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
