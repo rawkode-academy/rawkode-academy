@@ -541,11 +541,14 @@ describe("verify-basin.sh CLI config checks and SQL contracts", () => {
 			"q8c",
 			"q8d",
 			"q8e",
+			"q9",
+			"q10",
+			"q11",
 		]) {
 			const match = new RegExp(`local ${qName}="([\\s\\S]*?)"`).exec(script);
 			expect(match, `missing ${qName}`).not.toBeNull();
 			expect(match![1]).not.toContain(";");
-			const boolOps = (match![1].match(/\b(?:AND|OR)\b/gi) ?? []).length;
+			const boolOps = (match![1].match(/\b(?:AND|OR|NOT)\b/gi) ?? []).length;
 			expect(boolOps, `${qName} boolean operator count ${boolOps} exceeds 50`).toBeLessThanOrEqual(50);
 		}
 
@@ -677,6 +680,88 @@ describe("verify-basin.sh CLI config checks and SQL contracts", () => {
 			expect(sql).toContain("WHERE project = 'chinstrap'");
 			expect(sql.toLowerCase()).not.toContain("'%transcript%'");
 			expect(sql).not.toContain("LIKE '%window_title%'");
+		}
+
+		const q9Match = /local q9="([\s\S]*?)"/.exec(script);
+		expect(q9Match).not.toBeNull();
+		const q9 = q9Match![1];
+		expect(q9).toContain("FROM telemetry.errors");
+		expect(q9).toContain("WHERE project = 'tartan' AND environment = 'staging'");
+		expect(q9).toContain("ORDER BY received_at DESC");
+		expect(q9).toContain("LIMIT 10");
+		for (const col of [
+			"event_id",
+			"occurred_at",
+			"received_at",
+			"project",
+			"environment",
+			"release",
+			"platform",
+			"level",
+			"handled",
+			"exception_type",
+			"exception_value",
+			"trace_id",
+			"span_id",
+			"service",
+			"http_status",
+			"method",
+			"url_path",
+			"frames",
+		]) {
+			expect(q9).toContain(col);
+		}
+
+		const q10Match = /local q10="([\s\S]*?)"/.exec(script);
+		expect(q10Match).not.toBeNull();
+		const q10 = q10Match![1];
+		expect(q10).toContain("FROM telemetry.spans s");
+		expect(q10).toContain("INNER JOIN");
+		expect(q10).toContain("FROM telemetry.errors");
+		expect(q10).toContain(
+			"WHERE project = 'tartan' AND environment = 'staging' AND trace_id <> ''",
+		);
+		expect(q10).toContain("ON s.project = e.project AND s.trace_id = e.trace_id");
+		expect(q10).toContain("WHERE s.project = 'tartan'");
+		expect(q10).toContain("ORDER BY s.started_at");
+		expect(q10).toContain("LIMIT 100");
+		for (const col of [
+			"s.trace_id",
+			"s.span_id",
+			"s.parent_span_id",
+			"s.project",
+			"s.service",
+			"s.environment",
+			"s.release",
+			"s.name",
+			"s.kind",
+			"s.started_at",
+			"s.received_at",
+			"s.duration_ms",
+			"s.status",
+			"s.status_message",
+			"s.attributes",
+			"s.events",
+		]) {
+			expect(q10).toContain(col);
+		}
+
+		const q11Match = /local q11="([\s\S]*?)"/.exec(script);
+		expect(q11Match).not.toBeNull();
+		const q11 = q11Match![1];
+		expect(q11).toContain("FROM telemetry.spans");
+		expect(q11).toContain("WHERE project = 'tartan' AND trace_id <> '' AND span_id <> ''");
+		expect(q11).toContain("LIMIT 1");
+		expect(q11.toUpperCase()).not.toContain("ORDER BY");
+		for (const col of [
+			"trace_id",
+			"span_id",
+			"service",
+			"name",
+			"started_at",
+			"received_at",
+		]) {
+			expect(q11).toContain(col);
 		}
 
 		// Verify no PUBLIC_PROJECTS key value from wrangler.jsonc is hardcoded in verify-basin.sh.
@@ -843,7 +928,7 @@ describe("verify-basin.sh main() schema fallback and logs coverage", () => {
 			"q8_mode = os.environ['MOCK_Q8_MODE']",
 			"def emit(body, status):",
 			"    sys.stdout.write(json.dumps(body) + '\\n' + str(status))",
-			"if 'span_id, service, http_status' in sql:",
+			"if 'span_id, service, http_status' in sql and \"project = 'star-catcher'\" in sql:",
 			"    if mode == 'schema_400':",
 			"        emit({'success': False, 'errors': [{'message': \"invalid query: No field named span_id. Did you mean 'telemetry.errors.event_id'?\"}]}, 400)",
 			"    elif mode == 'http_500':",
@@ -852,10 +937,16 @@ describe("verify-basin.sh main() schema fallback and logs coverage", () => {
 			"        emit({'success': False, 'errors': [{'message': 'syntax error near FROM'}]}, 400)",
 			"    else:",
 			"        emit({'success': True, 'result': {'rows': [{'event_id': 'evt-1', 'project': 'star-catcher', 'environment': 'staging'}]}}, 200)",
+			"elif 'span_id, service, http_status' in sql and \"project = 'tartan'\" in sql:",
+			"    emit({'success': True, 'result': {'rows': []}}, 200)",
 			"elif 'GROUP BY project, environment' in sql:",
 			"    emit({'success': True, 'result': {'rows': [{'project': 'star-catcher', 'environment': 'staging', 'n': 1, 'last_seen': '2027-01-01T17:30:00Z'}]}}, 200)",
-			"elif 'INNER JOIN' in sql:",
+			"elif 'INNER JOIN' in sql and \"project = 'star-catcher'\" in sql:",
 			"    emit({'success': True, 'result': {'rows': []}}, 200)",
+			"elif 'INNER JOIN' in sql and \"project = 'tartan'\" in sql:",
+			"    emit({'success': True, 'result': {'rows': []}}, 200)",
+			"elif 'FROM telemetry.spans' in sql and \"project = 'tartan'\" in sql and 'LIMIT 1' in sql and 'ORDER BY' not in sql:",
+			"    emit({'success': True, 'result': {'rows': [{'trace_id': 'a' * 32, 'span_id': 'b' * 16, 'service': 'tartan-gateway', 'name': 'GET /api', 'started_at': '2027-01-02T00:00:00Z', 'received_at': '2027-01-02T00:00:01Z'}]}}, 200)",
 			"elif 'FROM telemetry.logs' in sql and 'WHERE project =' in sql and 'LIKE' not in sql:",
 			"    emit({'success': True, 'result': {'rows': []}}, 200)",
 			"elif 'AS hits' in sql and 'FROM telemetry.errors' in sql and \"project = 'chinstrap'\" in sql and '/home/' in sql:",
@@ -985,6 +1076,9 @@ describe("verify-basin.sh main() schema fallback and logs coverage", () => {
 			"chinstrap_never_send_spans_paths_core",
 			"chinstrap_never_send_spans_paths_json",
 			"chinstrap_never_send_spans_probes",
+			"tartan_errors_staging",
+			"tartan_correlated_spans",
+			"tartan_recent_span_sample",
 		]);
 		const coverage = res.lines.find((row) => row.query === "sender_class_coverage");
 		const rows = coverage?.rows as Array<Record<string, unknown>>;
@@ -999,17 +1093,28 @@ describe("verify-basin.sh main() schema fallback and logs coverage", () => {
 			const qRes = res.lines.find((row) => row.query === qName);
 			expect(qRes).toMatchObject({ ok: true, pii_hits: 0, pii_clean: true });
 		}
+		for (const qName of [
+			"tartan_errors_staging",
+			"tartan_correlated_spans",
+			"tartan_recent_span_sample",
+		]) {
+			const qRes = res.lines.find((row) => row.query === qName);
+			expect(qRes).toMatchObject({ ok: true });
+		}
+		const q11Res = res.lines.find((row) => row.query === "tartan_recent_span_sample");
+		expect(q11Res?.row_count).toBe(1);
 
 		// Permanent guard: every query sent by main() must stay well under Basin SQL's 64-operator cap.
-		expect(res.capturedSql).toHaveLength(12);
+		expect(res.capturedSql).toHaveLength(15);
 		for (let i = 0; i < res.capturedSql.length; i++) {
 			const sql = res.capturedSql[i]!;
-			const boolOps = (sql.match(/\b(?:AND|OR)\b/gi) ?? []).length;
+			const boolOps = (sql.match(/\b(?:AND|OR|NOT)\b/gi) ?? []).length;
 			expect(
 				boolOps,
 				`${names[i]} boolean operator count ${boolOps} exceeds 50`,
 			).toBeLessThanOrEqual(50);
 		}
+		expect(res.capturedSql[14]!.toUpperCase()).not.toContain("ORDER BY");
 
 		// Validate combined runtime q8a-q8e SQL predicates under DataFusion LIKE semantics (backslash escapes).
 		const q8aSql = res.capturedSql[7]!;

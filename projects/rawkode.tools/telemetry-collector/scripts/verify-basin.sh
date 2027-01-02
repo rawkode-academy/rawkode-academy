@@ -591,6 +591,35 @@ WHERE project = 'chinstrap'
     OR status_message LIKE '%private transcript words%'
   )"
 
+	# 9) Tartan staging errors check (exact 19-col telemetry.errors column names)
+	local q9="SELECT event_id, occurred_at, received_at, project, environment, release,
+       platform, level, handled, exception_type, exception_value,
+       trace_id, span_id, service, http_status, method, url_path, frames
+FROM telemetry.errors
+WHERE project = 'tartan' AND environment = 'staging'
+ORDER BY received_at DESC
+LIMIT 10"
+
+	# 10) Correlated Tartan spans join on (project, trace_id)
+	local q10="SELECT s.trace_id, s.span_id, s.parent_span_id, s.project, s.service, s.environment,
+       s.release, s.name, s.kind, s.started_at, s.received_at, s.duration_ms,
+       s.status, s.status_message, s.attributes, s.events
+FROM telemetry.spans s
+INNER JOIN (
+  SELECT DISTINCT project, trace_id
+  FROM telemetry.errors
+  WHERE project = 'tartan' AND environment = 'staging' AND trace_id <> ''
+) e ON s.project = e.project AND s.trace_id = e.trace_id
+WHERE s.project = 'tartan'
+ORDER BY s.started_at
+LIMIT 100"
+
+	# 11) Single persisted Tartan span sample without sorting telemetry.spans
+	local q11="SELECT trace_id, span_id, service, name, started_at, received_at
+FROM telemetry.spans
+WHERE project = 'tartan' AND trace_id <> '' AND span_id <> ''
+LIMIT 1"
+
 	if ! run_query "$endpoint" "$token" "errors_staging_19col" "$q1"; then
 		failures=$((failures + 1))
 		if is_schema_error_result "$LAST_QUERY_OUTPUT"; then
@@ -608,6 +637,9 @@ WHERE project = 'chinstrap'
 	run_query "$endpoint" "$token" "chinstrap_never_send_spans_paths_core" "$q8c" 1 "spans" || failures=$((failures + 1))
 	run_query "$endpoint" "$token" "chinstrap_never_send_spans_paths_json" "$q8d" 1 "spans" || failures=$((failures + 1))
 	run_query "$endpoint" "$token" "chinstrap_never_send_spans_probes" "$q8e" 1 "spans" || failures=$((failures + 1))
+	run_query "$endpoint" "$token" "tartan_errors_staging" "$q9" || failures=$((failures + 1))
+	run_query "$endpoint" "$token" "tartan_correlated_spans" "$q10" || failures=$((failures + 1))
+	run_query "$endpoint" "$token" "tartan_recent_span_sample" "$q11" || failures=$((failures + 1))
 
 	if [[ "$failures" -ne 0 ]]; then
 		exit 1
