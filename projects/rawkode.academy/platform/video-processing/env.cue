@@ -26,27 +26,9 @@ let _sources = ["src/**", "container/**", "scripts/**", "Dockerfile", "package.j
 let _npm = "npm ci --no-audit --no-fund >/dev/null && "
 
 ci: pipelines: {
-	default: {
-		environment: "production"
-		when: {
-			branch: ["main"]
-			defaultBranch: true
-			manual:        true
-		}
-		tasks: [_t.deploy]
-	}
-
-	// Pull requests run the checks and tests and build the container image
-	// (wrangler's dry run needs Docker); nothing is created or deployed.
-	pullRequest: {
-		when: pullRequest: true
-		tasks: [_t.check, _t.test, _t.dryRun]
-	}
-
-	// Secretless Tartan check: flake check, typecheck, unit/ffmpeg tests, and
-	// Worker bundle dry-run (--containers-rollout=none because the Tartan pilot
-	// runner has no Docker daemon; container Dockerfile build stays on GitHub
-	// until BuildKit parity is verified).
+	// Secretless Tartan check: flake check, typecheck, unit/ffmpeg tests,
+	// Worker bundle dry-run (--containers-rollout=none), and a no-push
+	// rootless BuildKit build of the linux/amd64 container image.
 	check: {
 		providers: ["tartan"]
 		when: {
@@ -64,7 +46,7 @@ tasks: [string]: hermetic: false
 
 tasks: {
 	standalone: schema.#Task & {
-		description: "Validate the flake, typecheck, test, and dry-run bundle the video-processing Worker"
+		description: "Validate the flake, typecheck, test, dry-run bundle the video-processing Worker, and build its container image without pushing"
 		command:     "bash"
 		args: ["-euo", "pipefail", "-c", """
 			nix flake check --no-build --no-write-lock-file
@@ -80,10 +62,20 @@ tasks: {
 			trap 'rm -rf "$work"' EXIT
 			npx --no-install wrangler deploy --dry-run --containers-rollout=none --outdir "$work/worker"
 			test -n "$(find "$work/worker" -type f \\( -name '*.js' -o -name '*.mjs' \\) -size +0c -print -quit)"
+			# Verify the linux/amd64 container Dockerfile builds with rootless BuildKit without pushing.
+			export PATH="$PATH:/usr/local/bin"
+			export XDG_RUNTIME_DIR="$work/run"
+			mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+			export BUILDKITD_FLAGS="${BUILDKITD_FLAGS:---oci-worker-no-process-sandbox}"
+			export USER="${USER:-$(id -un)}"
+			buildctl-daemonless.sh build --progress plain --frontend dockerfile.v0 \
+				--local context=. \
+				--local dockerfile=. \
+				--opt platform=linux/amd64
 			"""]
 		inputs: [check_inputs.#Code, schema.#ModuleFiles & {
 			paths: [
-				"{projects/rawkode.academy/platform/env.cue,.github/workflows/rawkode-academy-platform-video-processing-pullrequest.yml}",
+				"projects/rawkode.academy/platform/env.cue",
 				"projects/rawkode.academy/env.cue",
 				"env.cue", "projects/env.cue", "cue.mod/**", "cuenv.lock", "flakes/node/**",
 				for path in check_inputs.#Install {path},
@@ -93,27 +85,27 @@ tasks: {
 
 	check: schema.#Task & {
 		command: "sh"
-		args: ["-c", _npm + "npm run check"]
-		inputs: _sources
+		args:    ["-c", _npm + "npm run check"]
+		inputs:  _sources
 	}
 
 	test: schema.#Task & {
 		command: "sh"
-		args: ["-c", _npm + "npm test"]
-		inputs: list.Concat([_sources, ["test/**"]])
+		args:    ["-c", _npm + "npm test"]
+		inputs:  list.Concat([_sources, ["test/**"]])
 	}
 
 	dryRun: schema.#Task & {
 		command: "sh"
-		args: ["-c", _npm + "npm run types >/dev/null && npm run dry-run"]
-		inputs: _sources
+		args:    ["-c", _npm + "npm run types >/dev/null && npm run dry-run"]
+		inputs:  _sources
 	}
 
 	// Creates the queue and its dead-letter queue if they are missing, then
 	// deploys the Worker, builds the image and rolls the containers out.
 	deploy: schema.#Task & {
 		command: "sh"
-		args: ["-c", _npm + "npm run types >/dev/null && npm run check && npm test && npm run deploy"]
-		inputs: list.Concat([_sources, ["env.cue", "test/**"]])
+		args:    ["-c", _npm + "npm run types >/dev/null && npm run check && npm test && npm run deploy"]
+		inputs:  list.Concat([_sources, ["env.cue", "test/**"]])
 	}
 }
