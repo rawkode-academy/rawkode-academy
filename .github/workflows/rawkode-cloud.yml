@@ -1,19 +1,5 @@
 name: Rawkode Cloud
 on:
-  pull_request:
-    paths: &paths
-      - '.github/workflows/rawkode-cloud.yml'
-      - 'projects/rawkode.cloud/**'
-      - 'projects/rawkode.academy/identity/src/lib/auth.ts'
-      - 'projects/rawkode.academy/identity/src/lib/cloud-clients.test.ts'
-      - 'projects/rawkode.academy/identity/src/lib/access-applications*.ts'
-      - 'projects/rawkode.academy/identity/migrations/00*_warpgate*.sql'
-      - 'projects/rawkode.academy/identity/src/pages/auth/**'
-      - 'projects/rawkode.academy/identity/src/lib/native-pkce*.ts'
-      - 'projects/rawkode.academy/identity/migrations/0031_add_rawkode_cloud_kubectl.sql'
-  push:
-    branches: [main]
-    paths: *paths
   workflow_dispatch:
     inputs:
       publish:
