@@ -117,22 +117,54 @@ buildctl_bin="${BUILDCTL_BIN:-buildctl-daemonless.sh}"
 
 run_wrangler() {
 	if [ -n "${WRANGLER_BIN:-}" ]; then
-		"$WRANGLER_BIN" "$@"
+		exec "$WRANGLER_BIN" "$@"
 	else
-		npx --no-install wrangler "$@"
+		exec npx --no-install wrangler "$@"
 	fi
 }
 
 work="$(mktemp -d)"
 chmod 700 "$work"
 tmp_cfg=""
+child_pid=""
 cleanup() {
-	if [ -n "$tmp_cfg" ]; then
+	if [ -n "${tmp_cfg:-}" ]; then
 		rm -f -- "$tmp_cfg"
+		tmp_cfg=""
 	fi
-	rm -rf -- "$work"
+	if [ -n "${work:-}" ]; then
+		rm -rf -- "$work"
+		work=""
+	fi
+}
+on_signal() {
+	local sig="$1"
+	if [ -n "${child_pid:-}" ]; then
+		kill -s TERM "$child_pid" 2>/dev/null || true
+		wait "$child_pid" 2>/dev/null || true
+		child_pid=""
+	fi
+	cleanup
+	trap - EXIT "$sig"
+	kill -s "$sig" "$$"
+	case "$sig" in
+		INT) exit 130 ;;
+		TERM) exit 143 ;;
+		*) exit 1 ;;
+	esac
 }
 trap cleanup EXIT
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+
+run_interruptible() {
+	"$@" &
+	child_pid=$!
+	local status=0
+	wait "$child_pid" || status=$?
+	child_pid=""
+	return "$status"
+}
 
 creds_file="$work/creds.json"
 docker_dir="$work/docker"
@@ -140,7 +172,7 @@ mkdir -m 700 "$docker_dir"
 
 # Mint short-lived registry credentials without invoking Docker or printing output.
 cd "$project_dir"
-if ! run_wrangler containers registries credentials "$registry" \
+if ! run_interruptible run_wrangler containers registries credentials "$registry" \
 	--push --pull --expiration-minutes 15 --json >"$creds_file" 2>"$work/creds.err"; then
 	echo "failed to obtain Cloudflare container registry credentials for ${registry}" >&2
 	exit 1
@@ -187,7 +219,7 @@ mkdir -p -m 700 "$XDG_RUNTIME_DIR"
 export BUILDKITD_FLAGS="${BUILDKITD_FLAGS:---oci-worker-no-process-sandbox}"
 export USER="${USER:-$(id -un)}"
 
-"$buildctl_bin" build --progress plain --frontend dockerfile.v0 \
+run_interruptible "$buildctl_bin" build --progress plain --frontend dockerfile.v0 \
 	--local "context=${context_abs}" \
 	--local "dockerfile=${dockerfile_abs}" \
 	--opt platform=linux/amd64 \
@@ -274,4 +306,4 @@ if [ -n "$secrets_file" ]; then
 	deploy_args+=(--secrets-file "$secrets_file")
 fi
 
-run_wrangler "${deploy_args[@]}"
+run_interruptible run_wrangler "${deploy_args[@]}"

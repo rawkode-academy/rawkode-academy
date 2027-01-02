@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	cpSync,
@@ -72,6 +72,10 @@ if [ "\${1:-}" = "deploy" ]; then
   if [ -n "$cfg" ] && [ -f "$cfg" ]; then
     cp "$cfg" "$state/deploy-config.json"
   fi
+  if [ -n "\${MOCK_DEPLOY_HOLD_FILE:-}" ]; then
+    printf 'ready\\n' > "$MOCK_DEPLOY_HOLD_FILE"
+    exec sleep 30
+  fi
   if [ -n "\${MOCK_DEPLOY_EXIT:-0}" ] && [ "\${MOCK_DEPLOY_EXIT:-0}" -ne 0 ]; then
     echo "simulated deploy failure" >&2
     exit "$MOCK_DEPLOY_EXIT"
@@ -92,11 +96,16 @@ set -euo pipefail
 state="\${MOCK_STATE_DIR:?}"
 printf '%s\\n' "$*" > "$state/buildctl-args"
 if [ -n "\${DOCKER_CONFIG:-}" ]; then
+  printf '%s' "$DOCKER_CONFIG" > "$state/docker-dir-path"
   stat -c '%a' "$DOCKER_CONFIG" > "$state/docker-dir-mode"
   if [ -f "$DOCKER_CONFIG/config.json" ]; then
     stat -c '%a' "$DOCKER_CONFIG/config.json" > "$state/docker-config-mode"
     cp "$DOCKER_CONFIG/config.json" "$state/docker-config.json"
   fi
+fi
+if [ -n "\${MOCK_BUILDCTL_HOLD_FILE:-}" ]; then
+  printf 'ready\\n' > "$MOCK_BUILDCTL_HOLD_FILE"
+  exec sleep 30
 fi
 meta=""
 prev=""
@@ -156,6 +165,66 @@ function assertNoTempConfigs(dir: string) {
 		name.startsWith(".wrangler-tartan-deploy."),
 	);
 	expect(leftover).toEqual([]);
+}
+
+async function waitForFile(path: string, timeoutMs = 5000) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (existsSync(path)) {
+			return;
+		}
+		await new Promise((r) => setTimeout(r, 20));
+	}
+	throw new Error(`timed out waiting for ${path}`);
+}
+
+function runHelperAsync(
+	fixture: Fixture,
+	args: string[],
+	extraEnv: Record<string, string> = {},
+) {
+	const proc = spawn("bash", [helperScript, ...args], {
+		stdio: ["ignore", "pipe", "pipe"],
+		env: {
+			...process.env,
+			CLOUDFLARE_ACCOUNT_ID: accountId,
+			CLOUDFLARE_API_TOKEN: sentinelToken,
+			WRANGLER_BIN: fixture.wranglerBin,
+			BUILDCTL_BIN: fixture.buildctlBin,
+			BUN_BIN: process.execPath,
+			MOCK_STATE_DIR: fixture.stateDir,
+			MOCK_CREDS_JSON: JSON.stringify({
+				username: "v1",
+				password: sentinelPassword,
+			}),
+			MOCK_META_JSON: JSON.stringify({
+				"containerimage.digest": validDigest,
+			}),
+			...extraEnv,
+		},
+	});
+	let stdout = "";
+	let stderr = "";
+	proc.stdout.setEncoding("utf8");
+	proc.stderr.setEncoding("utf8");
+	proc.stdout.on("data", (chunk) => {
+		stdout += chunk;
+	});
+	proc.stderr.on("data", (chunk) => {
+		stderr += chunk;
+	});
+	const exited = new Promise<{
+		code: number | null;
+		signal: NodeJS.Signals | null;
+		stdout: string;
+		stderr: string;
+	}>((resolveExit, rejectExit) => {
+		proc.on("error", rejectExit);
+		proc.on("close", (code, signal) => {
+			resolveExit({ code, signal, stdout, stderr });
+		});
+	});
+	return { proc, exited };
 }
 
 describe("deploy-container-worker.sh", () => {
@@ -513,4 +582,256 @@ describe("deploy-container-worker.sh", () => {
 			}
 		}
 	});
+
+	test("rewrites real collab fingerprinter wrangler.jsonc in fingerprinter/, derives exact container app name, forwards --secrets-file, and leaks no secrets", () => {
+		const fixture = makeFixture();
+		const draftsSentinels = {
+			DRAFTS_READ_ACCESS_KEY_ID: "drafts-read-id-sentinel-do-not-print",
+			DRAFTS_READ_SECRET_ACCESS_KEY: "drafts-read-secret-sentinel-do-not-print",
+			DRAFTS_WRITE_ACCESS_KEY_ID: "drafts-write-id-sentinel-do-not-print",
+			DRAFTS_WRITE_SECRET_ACCESS_KEY: "drafts-write-secret-sentinel-do-not-print",
+		};
+		try {
+			const projDir = join(fixture.root, "collab-real");
+			const fpDir = join(projDir, "fingerprinter");
+			mkdirSync(fpDir, { recursive: true });
+			const srcConfig = join(
+				repoRoot,
+				"projects/collab.rawkode.academy/fingerprinter/wrangler.jsonc",
+			);
+			const dstConfig = join(fpDir, "wrangler.jsonc");
+			const originalText = readFileSync(srcConfig, "utf8");
+			writeFileSync(dstConfig, originalText);
+			cpSync(
+				join(repoRoot, "projects/collab.rawkode.academy/secrets.env"),
+				join(projDir, "secrets.env"),
+			);
+			writeFileSync(
+				join(fpDir, "Dockerfile"),
+				"FROM docker.io/library/node:24-slim\n",
+			);
+
+			const res = runHelper(
+				fixture,
+				[
+					"--project-dir",
+					projDir,
+					"--config",
+					"fingerprinter/wrangler.jsonc",
+					"--context",
+					".",
+					"--dockerfile",
+					"fingerprinter",
+					"--repo",
+					"rawkode-academy-collab-fingerprinter",
+					"--secrets-file",
+					"secrets.env",
+					"--tag",
+					"collab123456",
+				],
+				draftsSentinels,
+			);
+			expect(res.status).toBe(0);
+			for (const secret of [
+				sentinelPassword,
+				sentinelToken,
+				...Object.values(draftsSentinels),
+			]) {
+				expect(res.stdout).not.toContain(secret);
+				expect(res.stderr).not.toContain(secret);
+			}
+
+			const deployCfgPath = readFileSync(
+				join(fixture.stateDir, "deploy-config-path"),
+				"utf8",
+			);
+			expect(dirname(deployCfgPath)).toBe(fpDir);
+			expect(existsSync(deployCfgPath)).toBe(false);
+			assertNoTempConfigs(fpDir);
+			expect(readFileSync(dstConfig, "utf8")).toBe(originalText);
+
+			const deployArgs = readFileSync(
+				join(fixture.stateDir, "deploy-args"),
+				"utf8",
+			);
+			expect(deployArgs).toContain("--secrets-file secrets.env");
+			expect(
+				readFileSync(join(fixture.stateDir, "deploy-docker-config"), "utf8"),
+			).toBe("__UNSET__");
+
+			const buildctlArgs = readFileSync(
+				join(fixture.stateDir, "buildctl-args"),
+				"utf8",
+			);
+			expect(buildctlArgs).toContain(`--local context=${projDir}`);
+			expect(buildctlArgs).toContain(`--local dockerfile=${fpDir}`);
+			expect(buildctlArgs).toContain(
+				`registry.cloudflare.com/${accountId}/rawkode-academy-collab-fingerprinter:collab123456`,
+			);
+
+			const expectedRef = `registry.cloudflare.com/${accountId}/rawkode-academy-collab-fingerprinter@${validDigest}`;
+			const cfg = JSON.parse(
+				readFileSync(join(fixture.stateDir, "deploy-config.json"), "utf8"),
+			);
+			expect(cfg.name).toBe("rawkode-academy-collab-fingerprinter");
+			expect(cfg.main).toBe("worker.ts");
+			expect(cfg.r2_buckets).toEqual([
+				{ binding: "DRAFTS", bucket_name: "rawkode-academy-review-drafts" },
+			]);
+			expect(cfg.queues.consumers).toHaveLength(1);
+			expect(cfg.durable_objects.bindings).toHaveLength(1);
+			expect(cfg.migrations).toEqual([
+				{ tag: "v1", new_sqlite_classes: ["Fingerprinter"] },
+			]);
+			expect(cfg.vars).toEqual({
+				R2_ACCOUNT_ID: accountId,
+				DRAFTS_BUCKET: "rawkode-academy-review-drafts",
+			});
+			expect(cfg.containers).toEqual([
+				{
+					name: "rawkode-academy-collab-fingerprinter-fingerprinter",
+					class_name: "Fingerprinter",
+					image: expectedRef,
+					instance_type: "basic",
+					max_instances: 5,
+				},
+			]);
+		} finally {
+			fixture.cleanup();
+		}
+	});
+
+	test("cleans up DOCKER_CONFIG/config.json and work dir on SIGTERM during buildctl", async () => {
+		const fixture = makeFixture();
+		try {
+			const projDir = join(fixture.root, "collab-sigterm-build");
+			const fpDir = join(projDir, "fingerprinter");
+			mkdirSync(fpDir, { recursive: true });
+			cpSync(
+				join(
+					repoRoot,
+					"projects/collab.rawkode.academy/fingerprinter/wrangler.jsonc",
+				),
+				join(fpDir, "wrangler.jsonc"),
+			);
+			cpSync(
+				join(repoRoot, "projects/collab.rawkode.academy/secrets.env"),
+				join(projDir, "secrets.env"),
+			);
+			writeFileSync(join(fpDir, "Dockerfile"), "FROM scratch\n");
+			const holdFile = join(fixture.stateDir, "buildctl-ready");
+
+			const { proc, exited } = runHelperAsync(
+				fixture,
+				[
+					"--project-dir",
+					projDir,
+					"--config",
+					"fingerprinter/wrangler.jsonc",
+					"--context",
+					".",
+					"--dockerfile",
+					"fingerprinter",
+					"--repo",
+					"rawkode-academy-collab-fingerprinter",
+					"--secrets-file",
+					"secrets.env",
+					"--tag",
+					"sigtermbuild",
+				],
+				{ MOCK_BUILDCTL_HOLD_FILE: holdFile },
+			);
+
+			await waitForFile(holdFile);
+			const dockerDir = readFileSync(
+				join(fixture.stateDir, "docker-dir-path"),
+				"utf8",
+			);
+			expect(existsSync(join(dockerDir, "config.json"))).toBe(true);
+
+			proc.kill("SIGTERM");
+			const result = await exited;
+			expect(result.code !== 0 || result.signal === "SIGTERM").toBe(true);
+			expect(result.stdout).not.toContain(sentinelPassword);
+			expect(result.stderr).not.toContain(sentinelPassword);
+			expect(result.stdout).not.toContain(sentinelToken);
+			expect(result.stderr).not.toContain(sentinelToken);
+			expect(existsSync(join(dockerDir, "config.json"))).toBe(false);
+			expect(existsSync(dirname(dockerDir))).toBe(false);
+			expect(existsSync(join(fixture.stateDir, "deploy-args"))).toBe(false);
+			assertNoTempConfigs(fpDir);
+		} finally {
+			fixture.cleanup();
+		}
+	});
+
+	for (const sig of ["SIGINT", "SIGTERM"] as const) {
+		test(`cleans up temp wrangler config and work dir on ${sig} during wrangler deploy`, async () => {
+			const fixture = makeFixture();
+			try {
+				const projDir = join(fixture.root, `collab-${sig.toLowerCase()}-deploy`);
+				const fpDir = join(projDir, "fingerprinter");
+				mkdirSync(fpDir, { recursive: true });
+				cpSync(
+					join(
+						repoRoot,
+						"projects/collab.rawkode.academy/fingerprinter/wrangler.jsonc",
+					),
+					join(fpDir, "wrangler.jsonc"),
+				);
+				cpSync(
+					join(repoRoot, "projects/collab.rawkode.academy/secrets.env"),
+					join(projDir, "secrets.env"),
+				);
+				writeFileSync(join(fpDir, "Dockerfile"), "FROM scratch\n");
+				const holdFile = join(fixture.stateDir, "deploy-ready");
+
+				const { proc, exited } = runHelperAsync(
+					fixture,
+					[
+						"--project-dir",
+						projDir,
+						"--config",
+						"fingerprinter/wrangler.jsonc",
+						"--context",
+						".",
+						"--dockerfile",
+						"fingerprinter",
+						"--repo",
+						"rawkode-academy-collab-fingerprinter",
+						"--secrets-file",
+						"secrets.env",
+						"--tag",
+						`sig${sig.toLowerCase()}`,
+					],
+					{ MOCK_DEPLOY_HOLD_FILE: holdFile },
+				);
+
+				await waitForFile(holdFile);
+				const dockerDir = readFileSync(
+					join(fixture.stateDir, "docker-dir-path"),
+					"utf8",
+				);
+				const deployCfgPath = readFileSync(
+					join(fixture.stateDir, "deploy-config-path"),
+					"utf8",
+				);
+				expect(dirname(deployCfgPath)).toBe(fpDir);
+				expect(existsSync(deployCfgPath)).toBe(true);
+
+				proc.kill(sig);
+				const result = await exited;
+				expect(result.code !== 0 || result.signal === sig).toBe(true);
+				expect(result.stdout).not.toContain(sentinelPassword);
+				expect(result.stderr).not.toContain(sentinelPassword);
+				expect(result.stdout).not.toContain(sentinelToken);
+				expect(result.stderr).not.toContain(sentinelToken);
+				expect(existsSync(deployCfgPath)).toBe(false);
+				assertNoTempConfigs(fpDir);
+				expect(existsSync(dirname(dockerDir))).toBe(false);
+			} finally {
+				fixture.cleanup();
+			}
+		});
+	}
 });
