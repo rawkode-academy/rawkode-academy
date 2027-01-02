@@ -51,12 +51,6 @@ infrastructure: {
 		}
 	}
 
-	// Plan (and comment the plan) on pull requests; apply on pushes to main.
-	workflows: {
-		plan: environment:  "infrastructure-plan"
-		apply: environment: "infrastructure"
-	}
-
 	resources: {
 		enquiry_widget: turnstile_widget.#Resource & {
 			configuration: {
