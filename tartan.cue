@@ -146,6 +146,8 @@ extensions: "environments.tartan.rawkode.academy": {
 			"rawkode-academy-youtube-sync.rawkodeacademy.workers.dev",
 			// rawkode-dev post-deploy verification checks /health and /.well-known/did.json.
 			"rawkode.dev",
+			// Cloudflare Containers managed registry for rootless BuildKit image pushes.
+			"registry.cloudflare.com",
 		]
 		// For building images, which gets no secrets: Go modules and Ubuntu packages.
 		images: hosts: [
