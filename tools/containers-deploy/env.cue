@@ -27,21 +27,19 @@ displayName: "Containers deploy"
 //    with rootless BuildKit, pushing to registry.cloudflare.com, and deploying
 //    the Worker and both container applications via a temporary JSON Wrangler
 //    config with @sha256: pinning).
-//  - `collab`: manual-only trial (`when: manual: true`, zero branch or
-//    pullRequest triggers) for projects/collab.rawkode.academy: checks, tests,
-//    builds, and deploys the Astro portal Worker (`rawkode-academy-collab`),
-//    provisions fingerprinter queues and R2 notification, and deploys the
-//    container Worker (`rawkode-academy-collab-fingerprinter`, container app
+//  - `collab`: runs on pushes to `main` and manual dispatch in `production`
+//    for projects/collab.rawkode.academy: checks, tests, builds, and deploys
+//    the Astro portal Worker (`rawkode-academy-collab`), provisions
+//    fingerprinter queues and R2 notification, and deploys the container
+//    Worker (`rawkode-academy-collab-fingerprinter`, container app
 //    `rawkode-academy-collab-fingerprinter-fingerprinter`) with the four
 //    DRAFTS_* secrets from Infisical `/projects/collab-rawkode-academy`.
 //
 // Rollback:
-//  - `video-processing`: re-run
-//    `.github/workflows/rawkode-academy-platform-video-processing-default.yml`
-//    while it remains active, or roll back the Worker with
-//    `npx wrangler rollback` from
-//    projects/rawkode.academy/platform/video-processing with
-//    CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set.
+//  - `video-processing`: roll back the Worker with `npx wrangler rollback`
+//    from projects/rawkode.academy/platform/video-processing with
+//    CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set, or revert the
+//    deploy change on `main`.
 //  - `collab`: prior to cutover, re-run
 //    `.github/workflows/rawkode-academy-collab-default.yml`, or roll back
 //    either Worker (`rawkode-academy-collab` or
@@ -74,8 +72,11 @@ ci: pipelines: {
 	collab: {
 		providers:   ["tartan"]
 		environment: "production"
-		// Manual only for the trial: landing this configuration starts no deploy.
-		when: manual: true
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
 		tasks: [_t.collab]
 	}
 }
@@ -148,6 +149,7 @@ let _collabInputs = schema.#ModuleFiles & {
 		"projects/collab.rawkode.academy/src/**",
 		"projects/collab.rawkode.academy/test/**",
 		"projects/collab.rawkode.academy/tsconfig.json",
+		"projects/collab.rawkode.academy/worker-configuration.d.ts",
 		"projects/collab.rawkode.academy/wrangler.jsonc",
 	]])
 }
