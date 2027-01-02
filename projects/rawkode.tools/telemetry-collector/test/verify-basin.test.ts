@@ -408,6 +408,42 @@ describe("verify-basin.sh response parser", () => {
 		}
 	});
 
+	test.each([
+		["chinstrap_never_send_errors_paths", "errors"],
+		["chinstrap_never_send_spans_paths_core", "spans"],
+	] as const)("passes and fails closed on single-table %s (%s)", (queryName, table) => {
+		const okRes = invokeParser(
+			queryName,
+			"1",
+			JSON.stringify({ success: true, result: { rows: [{ tbl: table, hits: 0 }] } }),
+			200,
+			table,
+		);
+		expect(okRes.exitCode).toBe(0);
+		expect(okRes.json).toMatchObject({ ok: true, pii_hits: 0, pii_clean: true });
+
+		const hitRes = invokeParser(
+			queryName,
+			"1",
+			JSON.stringify({ success: true, result: { rows: [{ tbl: table, hits: 1 }] } }),
+			200,
+			table,
+		);
+		expect(hitRes.exitCode).toBe(1);
+		expect(hitRes.json).toMatchObject({ ok: true, pii_hits: 1, pii_clean: false });
+
+		const wrongTable = table === "errors" ? "spans" : "errors";
+		const badRes = invokeParser(
+			queryName,
+			"1",
+			JSON.stringify({ success: true, result: { rows: [{ tbl: wrongTable, hits: 0 }] } }),
+			200,
+			table,
+		);
+		expect(badRes.exitCode).toBe(1);
+		expect(badRes.json.ok).toBe(false);
+	});
+
 	test("surfaces top-level string error and errors[].message while scrubbing secrets", () => {
 		const topLevel = invokeParser(
 			"sender_class_coverage",
@@ -491,10 +527,26 @@ describe("verify-basin.sh CLI config checks and SQL contracts", () => {
 		expect(script).toContain("-H @-");
 		expect(script).not.toMatch(/\bjq\b/);
 
-		for (const qName of ["q1", "q1_fallback", "q2", "q3", "q4", "q5", "q6", "q7", "q8"]) {
+		for (const qName of [
+			"q1",
+			"q1_fallback",
+			"q2",
+			"q3",
+			"q4",
+			"q5",
+			"q6",
+			"q7",
+			"q8a",
+			"q8b",
+			"q8c",
+			"q8d",
+			"q8e",
+		]) {
 			const match = new RegExp(`local ${qName}="([\\s\\S]*?)"`).exec(script);
 			expect(match, `missing ${qName}`).not.toBeNull();
 			expect(match![1]).not.toContain(";");
+			const boolOps = (match![1].match(/\b(?:AND|OR)\b/gi) ?? []).length;
+			expect(boolOps, `${qName} boolean operator count ${boolOps} exceeds 50`).toBeLessThanOrEqual(50);
 		}
 
 		const fallbackMatch = /local q1_fallback="([\s\S]*?)"/.exec(script);
@@ -609,16 +661,23 @@ describe("verify-basin.sh CLI config checks and SQL contracts", () => {
 			expect(q7).toContain(col);
 		}
 
-		const q8Match = /local q8="([\s\S]*?)"/.exec(script);
-		expect(q8Match).not.toBeNull();
-		const q8 = q8Match![1];
-		expect(q8.toLowerCase()).not.toContain("'%transcript%'");
-		const q8Branches = q8.split(/\nUNION ALL\n/);
-		expect(q8Branches).toHaveLength(2);
-		expect(q8Branches[0]).toContain("FROM telemetry.errors");
-		expect(q8Branches[0]).toContain("WHERE project = 'chinstrap'");
-		expect(q8Branches[1]).toContain("FROM telemetry.spans");
-		expect(q8Branches[1]).toContain("WHERE project = 'chinstrap'");
+		const q8Specs: Array<{ name: string; table: string }> = [
+			{ name: "q8a", table: "telemetry.errors" },
+			{ name: "q8b", table: "telemetry.errors" },
+			{ name: "q8c", table: "telemetry.spans" },
+			{ name: "q8d", table: "telemetry.spans" },
+			{ name: "q8e", table: "telemetry.spans" },
+		];
+		for (const { name, table } of q8Specs) {
+			const match = new RegExp(`local ${name}="([\\s\\S]*?)"`).exec(script);
+			expect(match, `missing ${name}`).not.toBeNull();
+			const sql = match![1];
+			expect(sql).not.toContain("UNION ALL");
+			expect(sql).toContain(`FROM ${table}`);
+			expect(sql).toContain("WHERE project = 'chinstrap'");
+			expect(sql.toLowerCase()).not.toContain("'%transcript%'");
+			expect(sql).not.toContain("LIKE '%window_title%'");
+		}
 
 		// Verify no PUBLIC_PROJECTS key value from wrangler.jsonc is hardcoded in verify-basin.sh.
 		const wranglerPath = join(import.meta.dir, "../wrangler.jsonc");
@@ -731,11 +790,12 @@ describe("verify-basin.sh main() schema fallback and logs coverage", () => {
 	type Q8Mode =
 		| "ok"
 		| "error_home_hit"
+		| "error_probe_hit"
 		| "span_window_title_hit"
-		| "error_at_hit"
+		| "span_probe_hit"
 		| "missing_rows"
 		| "missing_hits"
-		| "missing_spans";
+		| "wrong_table";
 
 	function likePatternToRegExp(sqlPattern: string): RegExp {
 		let re = "^";
@@ -798,21 +858,35 @@ describe("verify-basin.sh main() schema fallback and logs coverage", () => {
 			"    emit({'success': True, 'result': {'rows': []}}, 200)",
 			"elif 'FROM telemetry.logs' in sql and 'WHERE project =' in sql and 'LIKE' not in sql:",
 			"    emit({'success': True, 'result': {'rows': []}}, 200)",
-			"elif 'AS hits' in sql and \"project = 'chinstrap'\" in sql:",
+			"elif 'AS hits' in sql and 'FROM telemetry.errors' in sql and \"project = 'chinstrap'\" in sql and '/home/' in sql:",
 			"    if q8_mode == 'error_home_hit':",
-			"        emit({'success': True, 'result': {'rows': [{'tbl': 'errors', 'hits': 1}, {'tbl': 'spans', 'hits': 0}]}}, 200)",
-			"    elif q8_mode == 'span_window_title_hit':",
-			"        emit({'success': True, 'result': {'rows': [{'tbl': 'errors', 'hits': 0}, {'tbl': 'spans', 'hits': 2}]}}, 200)",
-			"    elif q8_mode == 'error_at_hit':",
-			"        emit({'success': True, 'result': {'rows': [{'tbl': 'errors', 'hits': 1}, {'tbl': 'spans', 'hits': 0}]}}, 200)",
+			"        emit({'success': True, 'result': {'rows': [{'tbl': 'errors', 'hits': 1}]}}, 200)",
 			"    elif q8_mode == 'missing_rows':",
 			"        emit({'success': True, 'result': {}}, 200)",
+			"    else:",
+			"        emit({'success': True, 'result': {'rows': [{'tbl': 'errors', 'hits': 0}]}}, 200)",
+			"elif 'AS hits' in sql and 'FROM telemetry.errors' in sql and \"project = 'chinstrap'\" in sql and 'jane.doe@example.com' in sql:",
+			"    if q8_mode == 'error_probe_hit':",
+			"        emit({'success': True, 'result': {'rows': [{'tbl': 'errors', 'hits': 1}]}}, 200)",
 			"    elif q8_mode == 'missing_hits':",
-			"        emit({'success': True, 'result': {'rows': [{'tbl': 'errors'}, {'tbl': 'spans', 'hits': 0}]}}, 200)",
-			"    elif q8_mode == 'missing_spans':",
+			"        emit({'success': True, 'result': {'rows': [{'tbl': 'errors'}]}}, 200)",
+			"    else:",
+			"        emit({'success': True, 'result': {'rows': [{'tbl': 'errors', 'hits': 0}]}}, 200)",
+			"elif 'AS hits' in sql and 'FROM telemetry.spans' in sql and \"project = 'chinstrap'\" in sql and '/home/' in sql and 'status_message LIKE' in sql:",
+			"    if q8_mode == 'span_window_title_hit':",
+			"        emit({'success': True, 'result': {'rows': [{'tbl': 'spans', 'hits': 2}]}}, 200)",
+			"    else:",
+			"        emit({'success': True, 'result': {'rows': [{'tbl': 'spans', 'hits': 0}]}}, 200)",
+			"elif 'AS hits' in sql and 'FROM telemetry.spans' in sql and \"project = 'chinstrap'\" in sql and '/home/' in sql and 'attributes LIKE' in sql:",
+			"    if q8_mode == 'wrong_table':",
 			"        emit({'success': True, 'result': {'rows': [{'tbl': 'errors', 'hits': 0}]}}, 200)",
 			"    else:",
-			"        emit({'success': True, 'result': {'rows': [{'tbl': 'errors', 'hits': 0}, {'tbl': 'spans', 'hits': 0}]}}, 200)",
+			"        emit({'success': True, 'result': {'rows': [{'tbl': 'spans', 'hits': 0}]}}, 200)",
+			"elif 'AS hits' in sql and 'FROM telemetry.spans' in sql and \"project = 'chinstrap'\" in sql and 'jane.doe@example.com' in sql:",
+			"    if q8_mode == 'span_probe_hit':",
+			"        emit({'success': True, 'result': {'rows': [{'tbl': 'spans', 'hits': 1}]}}, 200)",
+			"    else:",
+			"        emit({'success': True, 'result': {'rows': [{'tbl': 'spans', 'hits': 0}]}}, 200)",
 			"elif 'AS hits' in sql:",
 			"    emit({'success': True, 'result': {'rows': [{'tbl': 'errors', 'hits': 0}, {'tbl': 'logs', 'hits': 0}, {'tbl': 'spans', 'hits': 0}]}}, 200)",
 			"elif \"'logs' AS tbl\" in sql:",
@@ -906,29 +980,58 @@ describe("verify-basin.sh main() schema fallback and logs coverage", () => {
 			"sender_class_coverage",
 			"chinstrap_errors_staging",
 			"chinstrap_correlated_spans",
-			"chinstrap_never_send_scan",
+			"chinstrap_never_send_errors_paths",
+			"chinstrap_never_send_errors_probes",
+			"chinstrap_never_send_spans_paths_core",
+			"chinstrap_never_send_spans_paths_json",
+			"chinstrap_never_send_spans_probes",
 		]);
 		const coverage = res.lines.find((row) => row.query === "sender_class_coverage");
 		const rows = coverage?.rows as Array<Record<string, unknown>>;
 		expect(rows.some((r) => r.tbl === "logs" && r.project === "star-catcher")).toBe(true);
-		const q8Res = res.lines.find((row) => row.query === "chinstrap_never_send_scan");
-		expect(q8Res).toMatchObject({ ok: true, pii_hits: 0, pii_clean: true });
+		for (const qName of [
+			"chinstrap_never_send_errors_paths",
+			"chinstrap_never_send_errors_probes",
+			"chinstrap_never_send_spans_paths_core",
+			"chinstrap_never_send_spans_paths_json",
+			"chinstrap_never_send_spans_probes",
+		]) {
+			const qRes = res.lines.find((row) => row.query === qName);
+			expect(qRes).toMatchObject({ ok: true, pii_hits: 0, pii_clean: true });
+		}
 
-		// Validate runtime q8 SQL predicates under DataFusion LIKE semantics (backslash escapes).
-		const q8Sql = res.capturedSql[7]!;
-		expect(q8Sql.toLowerCase()).not.toContain("'%transcript%'");
-		expect(q8Sql).toContain("LIKE '%window\\_title%'");
-		expect(q8Sql).not.toContain("LIKE '%window_title%'");
-		const q8Branches = q8Sql.split(/\nUNION ALL\n/);
-		expect(q8Branches).toHaveLength(2);
-		const branchCols: Array<{ branch: string; cols: string[]; jsonCols: string[] }> = [
+		// Permanent guard: every query sent by main() must stay well under Basin SQL's 64-operator cap.
+		expect(res.capturedSql).toHaveLength(12);
+		for (let i = 0; i < res.capturedSql.length; i++) {
+			const sql = res.capturedSql[i]!;
+			const boolOps = (sql.match(/\b(?:AND|OR)\b/gi) ?? []).length;
+			expect(
+				boolOps,
+				`${names[i]} boolean operator count ${boolOps} exceeds 50`,
+			).toBeLessThanOrEqual(50);
+		}
+
+		// Validate combined runtime q8a-q8e SQL predicates under DataFusion LIKE semantics (backslash escapes).
+		const q8aSql = res.capturedSql[7]!;
+		const q8bSql = res.capturedSql[8]!;
+		const q8cSql = res.capturedSql[9]!;
+		const q8dSql = res.capturedSql[10]!;
+		const q8eSql = res.capturedSql[11]!;
+		for (const sql of [q8aSql, q8cSql, q8dSql]) {
+			expect(sql).toContain("LIKE '%window\\_title%'");
+		}
+		for (const sql of [q8aSql, q8bSql, q8cSql, q8dSql, q8eSql]) {
+			expect(sql.toLowerCase()).not.toContain("'%transcript%'");
+			expect(sql).not.toContain("LIKE '%window_title%'");
+		}
+		const tableSpecs: Array<{ sqlParts: string[]; cols: string[]; jsonCols: string[] }> = [
 			{
-				branch: q8Branches[0]!,
+				sqlParts: [q8aSql, q8bSql],
 				cols: ["exception_type", "exception_value", "frames"],
 				jsonCols: ["frames"],
 			},
 			{
-				branch: q8Branches[1]!,
+				sqlParts: [q8cSql, q8dSql, q8eSql],
 				cols: ["name", "attributes", "events", "status_message"],
 				jsonCols: ["attributes", "events"],
 			},
@@ -963,14 +1066,16 @@ describe("verify-basin.sh main() schema fallback and logs coverage", () => {
 			"windowXtitle",
 		];
 
-		for (const { branch, cols, jsonCols } of branchCols) {
-			const likeRe = /([a-z_]+) LIKE '([^']*)'/g;
+		for (const { sqlParts, cols, jsonCols } of tableSpecs) {
 			const patternsByCol = new Map<string, RegExp[]>();
-			for (let m = likeRe.exec(branch); m !== null; m = likeRe.exec(branch)) {
-				expect(m[2]!.toLowerCase()).not.toBe("%transcript%");
-				const list = patternsByCol.get(m[1]!) ?? [];
-				list.push(likePatternToRegExp(m[2]!));
-				patternsByCol.set(m[1]!, list);
+			for (const part of sqlParts) {
+				const likeRe = /([a-z_]+) LIKE '([^']*)'/g;
+				for (let m = likeRe.exec(part); m !== null; m = likeRe.exec(part)) {
+					expect(m[2]!.toLowerCase()).not.toBe("%transcript%");
+					const list = patternsByCol.get(m[1]!) ?? [];
+					list.push(likePatternToRegExp(m[2]!));
+					patternsByCol.set(m[1]!, list);
+				}
 			}
 			for (const col of cols) {
 				const regexes = patternsByCol.get(col) ?? [];
@@ -997,27 +1102,30 @@ describe("verify-basin.sh main() schema fallback and logs coverage", () => {
 		}
 	});
 
-	test.each(["error_home_hit", "span_window_title_hit", "error_at_hit"] as const)(
-		"fails closed in main() when chinstrap_never_send_scan reports %s",
-		(mode) => {
-			const res = runMainWithMockCurl("ok", mode);
-			expect(res.exitCode).toBe(1);
-			expect(res.stderr).toBe("");
-			const q8Res = res.lines.find((row) => row.query === "chinstrap_never_send_scan");
-			expect(q8Res?.ok).toBe(true);
-			expect(q8Res?.pii_clean).toBe(false);
-			expect(Number(q8Res?.pii_hits)).toBeGreaterThanOrEqual(1);
-		},
-	);
+	test.each([
+		["error_home_hit", "chinstrap_never_send_errors_paths"],
+		["error_probe_hit", "chinstrap_never_send_errors_probes"],
+		["span_window_title_hit", "chinstrap_never_send_spans_paths_core"],
+		["span_probe_hit", "chinstrap_never_send_spans_probes"],
+	] as const)("fails closed in main() when %s hits %s", (mode, queryName) => {
+		const res = runMainWithMockCurl("ok", mode);
+		expect(res.exitCode).toBe(1);
+		expect(res.stderr).toBe("");
+		const qRes = res.lines.find((row) => row.query === queryName);
+		expect(qRes?.ok).toBe(true);
+		expect(qRes?.pii_clean).toBe(false);
+		expect(Number(qRes?.pii_hits)).toBeGreaterThanOrEqual(1);
+	});
 
-	test.each(["missing_rows", "missing_hits", "missing_spans"] as const)(
-		"fails closed in main() when chinstrap_never_send_scan response has %s",
-		(mode) => {
-			const res = runMainWithMockCurl("ok", mode);
-			expect(res.exitCode).toBe(1);
-			expect(res.stderr).toBe("");
-			const q8Res = res.lines.find((row) => row.query === "chinstrap_never_send_scan");
-			expect(q8Res?.ok).toBe(false);
-		},
-	);
+	test.each([
+		["missing_rows", "chinstrap_never_send_errors_paths"],
+		["missing_hits", "chinstrap_never_send_errors_probes"],
+		["wrong_table", "chinstrap_never_send_spans_paths_json"],
+	] as const)("fails closed in main() when response has %s on %s", (mode, queryName) => {
+		const res = runMainWithMockCurl("ok", mode);
+		expect(res.exitCode).toBe(1);
+		expect(res.stderr).toBe("");
+		const qRes = res.lines.find((row) => row.query === queryName);
+		expect(qRes?.ok).toBe(false);
+	});
 });

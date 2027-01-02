@@ -399,11 +399,12 @@ WHERE project = 'chinstrap' AND environment = 'staging'
 ORDER BY received_at DESC
 LIMIT 20"
 
-	# 8) Chinstrap Never-send / PII scan across errors and spans (fail-closed)
+	# 8a-8e) Chinstrap Never-send / PII scan split into single-table queries (fail-closed)
+	# Each query stays well under Basin SQL's 64 boolean_operators limit (max 40).
 	# Includes synthetic staging probe and selftest Never-send markers.
 	# Excludes bare 'transcript' so legitimate span name transcription.job does not false-positive.
 	# JSON-encoded columns (frames, attributes, events) match both single- and JSON-escaped Windows paths.
-	local q8="SELECT 'errors' AS tbl, COUNT(*) AS hits
+	local q8a="SELECT 'errors' AS tbl, COUNT(*) AS hits
 FROM telemetry.errors
 WHERE project = 'chinstrap'
   AND (
@@ -420,15 +421,6 @@ WHERE project = 'chinstrap'
     OR exception_type LIKE '%window\\_title%'
     OR exception_type LIKE '%glossary%'
     OR exception_type LIKE '%screenshot%'
-    OR exception_type LIKE '%jane.doe@example.com%'
-    OR exception_type LIKE '%203.0.113.77%'
-    OR exception_type LIKE '%hunter2hunter2%'
-    OR exception_type LIKE '%s3cr3t-session-cookie%'
-    OR exception_type LIKE '%s3cr3tval%'
-    OR exception_type LIKE '%Secret Window Title%'
-    OR exception_type LIKE '%private-recording-folder%'
-    OR exception_type LIKE '%secret glossary term%'
-    OR exception_type LIKE '%private transcript words%'
     OR exception_value LIKE '%/home/%'
     OR exception_value LIKE '%/Users/%'
     OR exception_value LIKE '%C:\\\\Users\\\\%'
@@ -442,15 +434,6 @@ WHERE project = 'chinstrap'
     OR exception_value LIKE '%window\\_title%'
     OR exception_value LIKE '%glossary%'
     OR exception_value LIKE '%screenshot%'
-    OR exception_value LIKE '%jane.doe@example.com%'
-    OR exception_value LIKE '%203.0.113.77%'
-    OR exception_value LIKE '%hunter2hunter2%'
-    OR exception_value LIKE '%s3cr3t-session-cookie%'
-    OR exception_value LIKE '%s3cr3tval%'
-    OR exception_value LIKE '%Secret Window Title%'
-    OR exception_value LIKE '%private-recording-folder%'
-    OR exception_value LIKE '%secret glossary term%'
-    OR exception_value LIKE '%private transcript words%'
     OR frames LIKE '%/home/%'
     OR frames LIKE '%/Users/%'
     OR frames LIKE '%C:\\\\Users\\\\%'
@@ -465,6 +448,30 @@ WHERE project = 'chinstrap'
     OR frames LIKE '%window\\_title%'
     OR frames LIKE '%glossary%'
     OR frames LIKE '%screenshot%'
+  )"
+
+	local q8b="SELECT 'errors' AS tbl, COUNT(*) AS hits
+FROM telemetry.errors
+WHERE project = 'chinstrap'
+  AND (
+    exception_type LIKE '%jane.doe@example.com%'
+    OR exception_type LIKE '%203.0.113.77%'
+    OR exception_type LIKE '%hunter2hunter2%'
+    OR exception_type LIKE '%s3cr3t-session-cookie%'
+    OR exception_type LIKE '%s3cr3tval%'
+    OR exception_type LIKE '%Secret Window Title%'
+    OR exception_type LIKE '%private-recording-folder%'
+    OR exception_type LIKE '%secret glossary term%'
+    OR exception_type LIKE '%private transcript words%'
+    OR exception_value LIKE '%jane.doe@example.com%'
+    OR exception_value LIKE '%203.0.113.77%'
+    OR exception_value LIKE '%hunter2hunter2%'
+    OR exception_value LIKE '%s3cr3t-session-cookie%'
+    OR exception_value LIKE '%s3cr3tval%'
+    OR exception_value LIKE '%Secret Window Title%'
+    OR exception_value LIKE '%private-recording-folder%'
+    OR exception_value LIKE '%secret glossary term%'
+    OR exception_value LIKE '%private transcript words%'
     OR frames LIKE '%jane.doe@example.com%'
     OR frames LIKE '%203.0.113.77%'
     OR frames LIKE '%hunter2hunter2%'
@@ -474,9 +481,9 @@ WHERE project = 'chinstrap'
     OR frames LIKE '%private-recording-folder%'
     OR frames LIKE '%secret glossary term%'
     OR frames LIKE '%private transcript words%'
-  )
-UNION ALL
-SELECT 'spans' AS tbl, COUNT(*) AS hits
+  )"
+
+	local q8c="SELECT 'spans' AS tbl, COUNT(*) AS hits
 FROM telemetry.spans
 WHERE project = 'chinstrap'
   AND (
@@ -493,16 +500,26 @@ WHERE project = 'chinstrap'
     OR name LIKE '%window\\_title%'
     OR name LIKE '%glossary%'
     OR name LIKE '%screenshot%'
-    OR name LIKE '%jane.doe@example.com%'
-    OR name LIKE '%203.0.113.77%'
-    OR name LIKE '%hunter2hunter2%'
-    OR name LIKE '%s3cr3t-session-cookie%'
-    OR name LIKE '%s3cr3tval%'
-    OR name LIKE '%Secret Window Title%'
-    OR name LIKE '%private-recording-folder%'
-    OR name LIKE '%secret glossary term%'
-    OR name LIKE '%private transcript words%'
-    OR attributes LIKE '%/home/%'
+    OR status_message LIKE '%/home/%'
+    OR status_message LIKE '%/Users/%'
+    OR status_message LIKE '%C:\\\\Users\\\\%'
+    OR status_message LIKE '%/build/source%'
+    OR status_message LIKE '%@%'
+    OR status_message LIKE '%Bearer %'
+    OR status_message LIKE '%X-Sentry-Auth%'
+    OR status_message LIKE '%X-Telemetry-Key%'
+    OR status_message LIKE '%secret-token-probe%'
+    OR status_message LIKE '%198.51.100.42%'
+    OR status_message LIKE '%window\\_title%'
+    OR status_message LIKE '%glossary%'
+    OR status_message LIKE '%screenshot%'
+  )"
+
+	local q8d="SELECT 'spans' AS tbl, COUNT(*) AS hits
+FROM telemetry.spans
+WHERE project = 'chinstrap'
+  AND (
+    attributes LIKE '%/home/%'
     OR attributes LIKE '%/Users/%'
     OR attributes LIKE '%C:\\\\Users\\\\%'
     OR attributes LIKE '%C:\\\\\\\\Users\\\\\\\\%'
@@ -516,15 +533,6 @@ WHERE project = 'chinstrap'
     OR attributes LIKE '%window\\_title%'
     OR attributes LIKE '%glossary%'
     OR attributes LIKE '%screenshot%'
-    OR attributes LIKE '%jane.doe@example.com%'
-    OR attributes LIKE '%203.0.113.77%'
-    OR attributes LIKE '%hunter2hunter2%'
-    OR attributes LIKE '%s3cr3t-session-cookie%'
-    OR attributes LIKE '%s3cr3tval%'
-    OR attributes LIKE '%Secret Window Title%'
-    OR attributes LIKE '%private-recording-folder%'
-    OR attributes LIKE '%secret glossary term%'
-    OR attributes LIKE '%private transcript words%'
     OR events LIKE '%/home/%'
     OR events LIKE '%/Users/%'
     OR events LIKE '%C:\\\\Users\\\\%'
@@ -539,6 +547,30 @@ WHERE project = 'chinstrap'
     OR events LIKE '%window\\_title%'
     OR events LIKE '%glossary%'
     OR events LIKE '%screenshot%'
+  )"
+
+	local q8e="SELECT 'spans' AS tbl, COUNT(*) AS hits
+FROM telemetry.spans
+WHERE project = 'chinstrap'
+  AND (
+    name LIKE '%jane.doe@example.com%'
+    OR name LIKE '%203.0.113.77%'
+    OR name LIKE '%hunter2hunter2%'
+    OR name LIKE '%s3cr3t-session-cookie%'
+    OR name LIKE '%s3cr3tval%'
+    OR name LIKE '%Secret Window Title%'
+    OR name LIKE '%private-recording-folder%'
+    OR name LIKE '%secret glossary term%'
+    OR name LIKE '%private transcript words%'
+    OR attributes LIKE '%jane.doe@example.com%'
+    OR attributes LIKE '%203.0.113.77%'
+    OR attributes LIKE '%hunter2hunter2%'
+    OR attributes LIKE '%s3cr3t-session-cookie%'
+    OR attributes LIKE '%s3cr3tval%'
+    OR attributes LIKE '%Secret Window Title%'
+    OR attributes LIKE '%private-recording-folder%'
+    OR attributes LIKE '%secret glossary term%'
+    OR attributes LIKE '%private transcript words%'
     OR events LIKE '%jane.doe@example.com%'
     OR events LIKE '%203.0.113.77%'
     OR events LIKE '%hunter2hunter2%'
@@ -548,19 +580,6 @@ WHERE project = 'chinstrap'
     OR events LIKE '%private-recording-folder%'
     OR events LIKE '%secret glossary term%'
     OR events LIKE '%private transcript words%'
-    OR status_message LIKE '%/home/%'
-    OR status_message LIKE '%/Users/%'
-    OR status_message LIKE '%C:\\\\Users\\\\%'
-    OR status_message LIKE '%/build/source%'
-    OR status_message LIKE '%@%'
-    OR status_message LIKE '%Bearer %'
-    OR status_message LIKE '%X-Sentry-Auth%'
-    OR status_message LIKE '%X-Telemetry-Key%'
-    OR status_message LIKE '%secret-token-probe%'
-    OR status_message LIKE '%198.51.100.42%'
-    OR status_message LIKE '%window\\_title%'
-    OR status_message LIKE '%glossary%'
-    OR status_message LIKE '%screenshot%'
     OR status_message LIKE '%jane.doe@example.com%'
     OR status_message LIKE '%203.0.113.77%'
     OR status_message LIKE '%hunter2hunter2%'
@@ -584,7 +603,11 @@ WHERE project = 'chinstrap'
 	run_query "$endpoint" "$token" "sender_class_coverage" "$q5" || failures=$((failures + 1))
 	run_query "$endpoint" "$token" "chinstrap_errors_staging" "$q6" || failures=$((failures + 1))
 	run_query "$endpoint" "$token" "chinstrap_correlated_spans" "$q7" || failures=$((failures + 1))
-	run_query "$endpoint" "$token" "chinstrap_never_send_scan" "$q8" 1 "errors,spans" || failures=$((failures + 1))
+	run_query "$endpoint" "$token" "chinstrap_never_send_errors_paths" "$q8a" 1 "errors" || failures=$((failures + 1))
+	run_query "$endpoint" "$token" "chinstrap_never_send_errors_probes" "$q8b" 1 "errors" || failures=$((failures + 1))
+	run_query "$endpoint" "$token" "chinstrap_never_send_spans_paths_core" "$q8c" 1 "spans" || failures=$((failures + 1))
+	run_query "$endpoint" "$token" "chinstrap_never_send_spans_paths_json" "$q8d" 1 "spans" || failures=$((failures + 1))
+	run_query "$endpoint" "$token" "chinstrap_never_send_spans_probes" "$q8e" 1 "spans" || failures=$((failures + 1))
 
 	if [[ "$failures" -ne 0 ]]; then
 		exit 1
