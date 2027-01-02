@@ -38,6 +38,12 @@ import (
 //   /infrastructure/github-read-only: a Cloudflare token and a state key
 //   that can only read. It also reads the folders projects' infrastructure
 //   writes secrets into, except Tartan's. No CI job can log in as it now.
+// - tartan-read-only, the Infisical identity Tartan `infrastructure-plan`
+//   pipelines log in as via OIDC Auth from trusted branch pushes in the
+//   `infrastructure-plan` environment. It shares `read_only_role` (which
+//   reads /infrastructure/github-read-only and every stack's secret folder
+//   except Tartan's /projects/tartan) and pins `repository_id`,
+//   `environment: "infrastructure-plan"`, and `pipeline: "infrastructure-plan"`.
 // - github-actions, the identity deploys on main log in as, in the
 //   `production` GitHub environment. It reads project secrets only.
 // - sough-release, dern-release, slog-release and tartan-release, the
@@ -47,15 +53,16 @@ import (
 //   rockhopper-release, the identities the Korora Tech websites' deploys log
 //   in as. They read the Workers token and nothing else.
 //
-// Every other pull request job gets no identity and no secrets. Only main can
-// enter the `infrastructure` environment. Tartan's main takes pull requests
-// only, and its mirror moves GitHub's.
+// Trusted branch `infrastructure-plan` runs use tartan-read-only; every other
+// pull request job gets no identity and no secrets. Only main can enter the
+// `infrastructure` environment. Tartan's main takes pull requests only, and
+// its mirror moves GitHub's.
 //
 // github-actions trusts two CIs: GitHub Actions over OIDC Auth, and Tartan over
 // JWT Auth, because an identity holds one configuration of each kind. The
 // GitHub half goes once the deploys have moved to Tartan. github-read-write
-// trusts GitHub Actions only, tartan-read-write trusts Tartan OIDC only, and
-// the releases trust Tartan only.
+// trusts GitHub Actions only, tartan-read-write and tartan-read-only trust
+// Tartan OIDC only, and the releases trust Tartan only.
 //
 // The DNSimple delegations live here too. DNSimple has no read-only tokens,
 // so its token stays in 1Password and only this project, run by hand, holds
@@ -491,6 +498,42 @@ infrastructure: {
 				project_id: _infisical.projectId
 				name:       "github-read-only"
 				roles:      [{role_slug: infrastructure.resources.read_only_role.outputs.slug}]
+			}
+		}
+
+		// Separate identity for Tartan infrastructure plans on trusted branches.
+		// Infisical allows one OIDC Auth configuration per identity, and both
+		// cuenv's Infisical secret resolver and the Infisical Terraform provider
+		// log in through OIDC Auth (INFISICAL_AUTH_JWT + INFISICAL_MACHINE_IDENTITY_ID).
+		// Its non-secret UUID is exposed via `tartan_read_only_identity.outputs.id`
+		// in cuenv state (`cuenv infrastructure state pull --path infrastructure/bootstrap`).
+		tartan_read_only_identity: infisical_project_scoped_identity.#Resource & {
+			configuration: {
+				project_id: _infisical.projectId
+				name:       "tartan-read-only"
+				roles:      [{role_slug: infrastructure.resources.read_only_role.outputs.slug}]
+			}
+		}
+
+		// Only a trusted Tartan run of an `infrastructure-plan` pipeline cleared
+		// for the `infrastructure-plan` environment in tartan.cue receives the
+		// `environment: "infrastructure-plan"` claim and may log in here. `ref` is
+		// intentionally omitted so pull request branches can plan; Tartan's
+		// UNTRUSTED_TIER prevents untrusted contributors and forks from entering
+		// the environment or minting an OIDC token.
+		tartan_read_only_oidc_login: infisical_identity_oidc_auth.#Resource & {
+			configuration: {
+				identity_id:        infrastructure.resources.tartan_read_only_identity.outputs.id
+				oidc_discovery_url: _tartan.issuer
+				bound_issuer:       _tartan.issuer
+				bound_audiences:    [_tartan.audience]
+				bound_claims: {
+					repository_id: _tartan.repositoryId
+					environment:   _github.planEnvironment
+					pipeline:      "infrastructure-plan"
+				}
+				access_token_ttl:     3600
+				access_token_max_ttl: 3600
 			}
 		}
 

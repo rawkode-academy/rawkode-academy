@@ -183,8 +183,14 @@ extensions: "environments.tartan.rawkode.academy": {
 			approval: true
 			hosts:    _infrastructureHosts
 		}
+		// Read-only infrastructure plans on trusted branches. Tartan's trust tier
+		// blocks untrusted contributors and fork pull requests from entering this
+		// environment or minting an OIDC token; the `tartan-read-only` Infisical
+		// identity binds `repository_id`, `environment: "infrastructure-plan"`,
+		// and `pipeline: "infrastructure-plan"`, and `read_only_role` excludes
+		// `/projects/tartan`.
 		"infrastructure-plan": {
-			branches: ["main"]
+			branches: ["*"]
 			hosts:    _infrastructureHosts
 		}
 	}
