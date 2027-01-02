@@ -5,6 +5,7 @@ import (
 
 	"github.com/cuenv/cuenv/schema"
 	"github.com/rawkode-academy/rawkode-academy/infrastructure/deploys"
+	"github.com/rawkode-academy/rawkode-academy/infrastructure/identities"
 )
 
 schema.#Project
@@ -41,6 +42,7 @@ let _infraInputs = [
 		paths: [
 			"cue.mod/**",
 			"infrastructure/deploys/with-tartan-infisical.sh",
+			"infrastructure/identities/identities.cue",
 		]
 	},
 ]
@@ -52,11 +54,9 @@ _ownCloudflareToken: true
 // Runs a command with the Bun workspace installed.
 _inWorkspace: "../../../infrastructure/deploys/in-workspace.sh"
 
-// Non-secret UUID for the tartan-read-write Infisical identity (infrastructure/bootstrap).
-_tartanReadWriteIdentityId: "b558b8f9-8ca1-47e7-a7e4-9b58c40de573"
-
 // Pinned nixpkgs matching infrastructure/deploys/deploys.cue so curl and jq are
-// available inside the infrastructure-apply task regardless of flake.nix.
+// available inside the infrastructure-plan and infrastructure-apply tasks
+// regardless of flake.nix.
 let _nixpkgs = "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c?narHash=sha256-9VCZAHS3oQT7vzDKhjNkBHUmtvBx/83xRaDsR0+qYyc="
 
 let _infrastructure = [{allowInfrastructure: ["plan", "apply", "import", "destroy"]}]
@@ -83,7 +83,7 @@ env: {
 
 	// cuenv withholds Infisical credentials from providers unless the project
 	// passes them explicitly. The Infisical provider logs in with these; in
-	// Tartan infrastructure applies infrastructure/deploys/with-tartan-infisical.sh
+	// Tartan infrastructure plans and applies, infrastructure/deploys/with-tartan-infisical.sh
 	// exchanges the job's workload identity and exports them before execing cuenv.
 	INFISICAL_AUTH_JWT: {
 		value:    schema.#ExecSecret & {command: "printenv", args: ["INFISICAL_AUTH_JWT"]}
@@ -119,6 +119,19 @@ ci: pipelines: {
 			manual:        true
 		}
 		tasks: [_t.maintenance]
+	}
+
+	// Read-only plan on trusted branches. Tartan's trust tier blocks untrusted
+	// contributors and fork pull requests from entering `infrastructure-plan`
+	// or minting an OIDC token; unrelated pushes skip via _infraInputs.
+	"infrastructure-plan": {
+		providers:   ["tartan"]
+		environment: "infrastructure-plan"
+		when: {
+			branch: ["**"]
+			manual: true
+		}
+		tasks: [_t."infrastructure-plan"]
 	}
 
 	// Approval-gated by tartan.cue (environments.infrastructure has approval: true
@@ -177,6 +190,38 @@ tasks: {
 		env: BASIN_CATALOG_TOKEN: _catalogToken
 	}
 
+	// Exchanges the Tartan workload identity for an Infisical-audience JWT
+	// using the read-only identity, unsets CUENV_ENVIRONMENT so state resolves
+	// to the un-env'd stack key, and runs init + plan from the repository root.
+	"infrastructure-plan": schema.#Task & {
+		hermetic: false
+		command:  "nix"
+		args: [
+			"shell",
+			_nixpkgs + "#curl",
+			_nixpkgs + "#jq",
+			"-c",
+			"sh",
+			"../../../infrastructure/deploys/with-tartan-infisical.sh",
+			identities.#TartanReadOnlyIdentityId,
+			"--",
+			"sh",
+			"-eu",
+			"-c",
+			"""
+				unset CUENV_ENVIRONMENT
+				cd "$(git rev-parse --show-toplevel)"
+				cuenv infra init --path projects/rawkode.tools/observability-collector
+				cuenv infrastructure plan --path projects/rawkode.tools/observability-collector
+				""",
+		]
+		env: {
+			TARTAN_ID_TOKEN_URL:    schema.#EnvPassthrough
+			TARTAN_ID_TOKEN_SECRET: schema.#EnvPassthrough
+		}
+		inputs: _infraInputs
+	}
+
 	// Exchanges the Tartan workload identity for an Infisical-audience JWT,
 	// unsets CUENV_ENVIRONMENT so state resolves to the un-env'd stack key,
 	// and runs init + apply from the repository root.
@@ -190,7 +235,7 @@ tasks: {
 			"-c",
 			"sh",
 			"../../../infrastructure/deploys/with-tartan-infisical.sh",
-			_tartanReadWriteIdentityId,
+			identities.#TartanReadWriteIdentityId,
 			"--",
 			"sh",
 			"-eu",
