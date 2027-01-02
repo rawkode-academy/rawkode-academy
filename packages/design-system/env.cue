@@ -7,34 +7,11 @@ schema.#Project
 name:        "rawkode-academy-design-system"
 displayName: "Design System"
 
-let _t = tasks
-
-ci: pipelines: {
-	default: {
-		environment: "production"
-		when: {
-			branch: ["main"]
-			defaultBranch: true
-			manual:        true
-		}
-		tasks: [_t.check]
-	}
-
-	// Pull requests run outside the production environment, so they get no
-	// credentials.
-	pullRequest: {
-		when: {
-			pullRequest: true
-		}
-		tasks: [_t.check]
-	}
-}
-
 tasks: {
 	check: schema.#Task & {
 		hermetic: false
 		command:  "bun"
-		args: ["run", "check"]
+		args:     ["run", "check"]
 
 		inputs: [
 			schema.#ModuleFiles & {paths: ["bun.lock"]},
