@@ -88,6 +88,8 @@ HTTP status codes:
 
 ## Wiring each project kind
 
+Public HTTP endpoints below are served from `https://telemetry.rawkode.tools`.
+
 ### 1. Cloudflare Workers (errors, logs, and native `cf-otlp` traces)
 
 1. Add `"@rawkodeacademy/worker-telemetry": "workspace:*"` in `package.json`.
@@ -120,6 +122,18 @@ HTTP status codes:
 
 There is no shared secret. Callers present an `ES256`/`RS256` JWT with `aud: "https://telemetry.rawkode.tools"` (`maxTokenAge: 24h`, `clockTolerance: 30s`) matching `OTLP_ISSUERS` (`jwks_uri` or static cluster `keys`).
 
+```jsonc
+{
+  "issuer": "https://code.rawkode.academy",
+  "project": "tartan",
+  "subjects": ["tartan-errors"],
+  "signals": ["errors"],
+  "jwks_uri": "https://code.rawkode.academy/-/oidc/jwks.json"
+}
+```
+
+Cluster workloads without a public `jwks_uri` can inline static JWKS via `"keys": { "keys": [...] }` instead (omitting `"signals"` defaults to `["metrics", "traces"]`).
+
 - **Errors (`POST /api/1/envelope/`, optional trailing slash, no `3xx` redirects):**
   - Requires a **dedicated** `sub` (`tartan-errors`) whose `OTLP_ISSUERS` entry explicitly sets `signals: ["errors"]`. Existing OTLP subjects (`tartan-telemetry`, `system:serviceaccount:tartan:tartan-collector`) default to `["metrics", "traces"]` and return `403` on `/api/1/envelope/`.
   - Accepts `application/x-sentry-envelope`, `text/plain`, or absent `Content-Type`; `identity` or `gzip` up to 256 KiB. Drops `log` items (`422` if no event remains).
@@ -136,12 +150,12 @@ There is no shared secret. Callers present an `ES256`/`RS256` JWT with `aud: "ht
 
 ### 3. Installed apps and CLIs (`cuenv`, desktop, mobile)
 
-Shipped keys are **non-secret and revocable** (`^[a-z0-9]{32}$`, no hyphens/underscores). Add an entry to `PUBLIC_PROJECTS` in `wrangler.jsonc` with a unique `sentry_project_id >= 2` (`"1"` is reserved for binding/OIDC), non-overlapping `project`, `allow_browser: false`, and `origins: []`:
+Shipped keys are **non-secret and revocable** (`^[a-z0-9]{32}$`, no hyphens/underscores). Inspect `PUBLIC_PROJECTS` in `wrangler.jsonc` and pick the next unused integer `sentry_project_id >= 2` (`"1"` is reserved for binding/OIDC and `"2"` is allocated to `chinstrap`; duplicate IDs fail validation closed with `503` on public routes and `/status`), with a non-overlapping `project`, `allow_browser: false`, and `origins: []`:
 
 ```jsonc
 {
   "project": "cuenv-cli",
-  "sentry_project_id": "2",
+  "sentry_project_id": "3",
   "keys": [{ "id": "cuenv-2027-01", "value": "a1b2c3d4e5f60718293a4b5c6d7e8f90", "active": true }],
   "signals": ["traces"],
   "allow_browser": false,
@@ -199,11 +213,29 @@ curl -fsS "https://api.sql.cloudflarestorage.com/api/v1/accounts/0aeb879de8e3cdd
 
 To verify trace correlation across `telemetry.errors` and `telemetry.spans`, filter `telemetry.spans` by the same `(project, trace_id)` pair (`WHERE project = '<project>' AND trace_id = '<trace_id>'`).
 
+To confirm synthetic non-real staging PII markers did not land in `telemetry.errors` or `telemetry.spans` for your project (expect `hits = 0` for every table):
+
+```sql
+SELECT 'errors' AS tbl, COUNT(*) AS hits
+FROM telemetry.errors
+WHERE project = '<project>'
+  AND (exception_value LIKE '%jane.doe@example.com%' OR exception_value LIKE '%203.0.113.77%'
+    OR frames LIKE '%jane.doe@example.com%' OR frames LIKE '%203.0.113.77%')
+UNION ALL
+SELECT 'spans' AS tbl, COUNT(*) AS hits
+FROM telemetry.spans
+WHERE project = '<project>'
+  AND (status_message LIKE '%jane.doe@example.com%' OR attributes LIKE '%203.0.113.77%'
+    OR events LIKE '%jane.doe@example.com%' OR events LIKE '%203.0.113.77%');
+```
+
+For full end-to-end read-only checks (19-column schema, correlated joins, sender-class coverage, and fail-closed zero-PII scans without passing `BASIN_SQL_TOKEN` in argv or logs), run the manual `rawkode-tools-telemetry-collector / verify` Tartan pipeline (`scripts/verify-basin.sh`).
+
 ## Source maps and native debug symbols
 
 Stack frames stay raw in Iceberg and are resolved at read time via `tools/symbolicate`:
 
-- **Private R2 bucket:** `rawkode-telemetry-symbols` (`../observability-collector/infrastructure.cue`), with `r2_managed_domain` disabled (`enabled: false`), a **180-day `cloudflare_r2_bucket_lifecycle`** expiry rule matching `telemetry.errors`, read/write bucket-scoped tokens stored in Infisical folder **`/projects/rawkode-tools/telemetry-symbols`** (`infrastructure/bootstrap/infrastructure.cue`). **`rawkode-analytics` MUST NEVER receive an R2 lifecycle rule.**
+- **Private R2 bucket:** `rawkode-telemetry-symbols` (`../observability-collector/infrastructure.cue`), with `cloudflare_r2_managed_domain` disabled (`enabled: false`), a **180-day `cloudflare_r2_bucket_lifecycle`** expiry rule matching `telemetry.errors`, read/write bucket-scoped tokens stored in Infisical folder **`/projects/rawkode-tools/telemetry-symbols`** (`infrastructure/bootstrap/infrastructure.cue`). **`rawkode-analytics` MUST NEVER receive an R2 lifecycle rule.**
 - **Object layout:**
   - `js/<project>/<release>/<debug_id>.map.gz` (`sourcesContent` stripped prior to upload; indexed `sections` stripped recursively)
   - `native/<project>/<release>/<debug_id>.sym.gz` (Breakpad `.sym`, checked for unremapped local host paths)
@@ -306,29 +338,21 @@ removal is Cloudflare's and is checked after deploy.
 
 Deploys and Basin infrastructure applies run on **Tartan** (`rawkode-tools-observability-collector` `default`, `maintenance`, and `infrastructure-apply`, plus `rawkode-tools-telemetry-collector / default`, `rawkode-tools-star-catcher / default`, and `rawkode-tools-telemetry-collector-monitor / monitor`). `rawkode-tools-observability-collector / infrastructure-apply` runs in the approval-gated `infrastructure` environment (`https://code.rawkode.dev/rawkode-academy/monorepo/-/x/environments`).
 
-1. **Task `6.1` (provisioned) — Symbols R2 bucket, Infisical folder & 19-column `telemetry_errors_pipeline`:**
-   - `infrastructure/bootstrap` (`/projects/rawkode-tools/telemetry-symbols`) and `rawkode-tools-observability-collector / infrastructure-apply` have converged the private `rawkode-telemetry-symbols` R2 bucket (`r2.dev` disabled, 180-day `cloudflare_r2_bucket_lifecycle`), scoped read/write Cloudflare tokens, the 4 `SYMBOLS_*` Infisical secrets, and the 19-column `telemetry_errors_pipeline` (`rawkode-analytics` remains free of R2 lifecycle rules).
+1. **Task `6.1` (done) — Symbols R2 bucket, Infisical folder & 19-column `telemetry_errors_pipeline`:**
+   - `infrastructure/bootstrap` (`/projects/rawkode-tools/telemetry-symbols`) and `rawkode-tools-observability-collector / infrastructure-apply` (`run_01mb8jmb2d48p64m7seta5pgq2` / `att_01mb8jmb2eqr68szj6pczc69ra`) converged the private `rawkode-telemetry-symbols` R2 bucket (`r2.dev` disabled, 180-day `cloudflare_r2_bucket_lifecycle`), scoped read/write Cloudflare tokens, the 4 `SYMBOLS_*` Infisical secrets, and the 19-column `telemetry_errors_pipeline` (`rawkode-analytics` remains free of R2 lifecycle rules).
    - For future infrastructure changes, run `cuenv infrastructure plan --path projects/rawkode.tools/observability-collector` locally before merging, then approve `rawkode-tools-observability-collector / infrastructure-apply` on `https://code.rawkode.dev/rawkode-academy/monorepo/-/x/environments`.
-2. **Task `1.3` — 19-column `telemetry.errors` creation & `star-catcher` staging probe:**
-   - With `telemetry_errors_pipeline` on all 19 columns and `rawkode-tools-telemetry-collector` deployed, trigger an ephemeral `environment = "staging"` error probe from `star-catcher` with synthetic non-real PII markers.
-   - Wait for the Basin sink roll (up to 5 minutes). Using the Basin SQL query steps above, verify all 19 columns (`span_id`, `service`, nullable `http_status` `INT`, `platform`, `release`, `frames`), zero seeded PII, and disabled stream HTTP endpoints.
-   - Remove the probe immediately and record sanitized evidence in issue `#1`.
-3. **Task `2.2` (live alerts) — Cloudflare Workers Issues/Log alerts & monitor check:**
-   - Confirm `tools/telemetry-collector-monitor` runs green on schedule (`*/15 * * * *`) against `GET https://telemetry.rawkode.tools/status` (`200 {"status":"ok"}`, `Cache-Control: no-store`).
-   - Configure Cloudflare Workers Issues/Log alerts for uncaught exceptions, `503` spikes, and `401`/`429` spikes.
-4. **Task `4.4` — Public-key secret & Free/Pro IP-only WAF rule:**
-   - Before populating `PUBLIC_PROJECTS`, set the `IP_HASH_SALT` Worker secret (and verify `GET /status` stays `200`).
-   - Provision the Free/Pro-compatible IP-only Cloudflare WAF rate-limit rule on `telemetry.rawkode.tools` (`/api/*`, `/v1/traces`, `30 req / 10s / IP`).
-   - Smoke-test uncompressed `cuenv` protobuf trace intake and browser `OPTIONS` + `POST` CORS if enabling public keys.
-5. **Task `5.3` — `basin-traces` handshake, real CF payload verification & `star-catcher` cutover:**
-   - Set `CF_OTLP_TOKENS` (1–2 active secrets) and add `"star-catcher": "star-catcher"` to `CF_WORKER_PROJECTS`.
-   - Provision the Cloudflare `basin-traces` OTLP/JSON destination pointing at `https://telemetry.rawkode.tools/v1/traces` with `X-CF-Telemetry-Token`, and confirm empty `{}`/`{"resourceSpans": []}` handshakes and Cloudflare's synthetic preflight test span return `200 {}` with zero rows written.
-   - Capture one real Cloudflare Workers Traces OTLP export fixture and confirm resource/span attribute names (`cloudflare.script_version.id`, `faas.version`, `network.protocol.name`, `cloudflare.ray_id`, `faas.invocation_id`, `url.path`/`url.full`).
-   - Run the `star-catcher` staging correlation proof at `head_sampling_rate: 1.0`, verifying `telemetry.errors.trace_id = telemetry.spans.trace_id`.
-   - Retire `star-catcher`'s `grafana-traces` and `grafana-logs` destinations (`observability.traces: { persist: false, destinations: ["basin-traces"] }`, `observability.logs.destinations: []`).
-   - *Fallback if same-account export is blocked:* keep Sentry `transaction` items over `TELEMETRY` (`tracesSampleRate: 0.1`).
-6. **Post-rollout archive & PR `#289` reconciliation (Task `8.2`):**
-   - Once live tasks `1.3`, `2.2`, `4.4`, and `5.3` are complete, open a dedicated post-rollout PR to archive `multi-project-telemetry` and reconcile `telemetry-reception` if PR `#289` (`describe-telemetry-reception`) has archived first.
+2. **Task `1.3` (done) — 19-column `telemetry.errors` creation & `star-catcher` staging probe:**
+   - Verified via Basin SQL (`run_01mb9axa1236g7gcf2j7pnsjq5` / `att_01mb9axa127tr8tr40k5g2ea84`) with all 19 columns present, zero seeded PII, and disabled stream HTTP endpoints (`run_01mb980zxthze7etyb8xj1gx3p` / `att_01mb980zy06abdezszs7mp3n4w`). The temporary staging probe was removed in PR `#499`.
+3. **Task `2.2` (monitor live; Cloudflare dashboard alerts remaining) — External alerting:**
+   - `"telemetry.rawkode.tools"` is listed in root `tartan.cue` `environments.monitoring.hosts`, and `tools/telemetry-collector-monitor` runs green on schedule (`*/15 * * * *`) against `GET https://telemetry.rawkode.tools/status` (`200 {"status":"ok"}`, `Cache-Control: no-store`).
+   - Remaining external step: configure Cloudflare Workers Issues/Log alerts in the Cloudflare dashboard for uncaught exceptions, `503` spikes, and `401`/`429` spikes.
+4. **Task `4.4` (done) — Public-key secret, WAF baseline & installed-app proof:**
+   - `IP_HASH_SALT` is synced via Wrangler secrets (PR `#487`), the Free/Pro IP-only Cloudflare WAF rate-limit rule (`30 req / 10s / IP` on `/api/*` and `/v1/traces`) converged (`run_01mb90wznm5xebw28ar10jc5kq` / `att_01mb90wznn5f4j2jcpy8bh11g7`), and installed-app public-key intake is verified live with `chinstrap` (`sentry_project_id: "2"`, PR `#501`, `run_01mb9z07cgkh4sjh431k2vfbrr` / `att_01mb9z07cgn6ddf2pf2bcxc7t0`).
+5. **Task `5.3` (done) — `basin-traces` handshake, real CF payload verification & `star-catcher` cutover:**
+   - `CF_OTLP_TOKENS` is synced, `star-catcher` is enabled in `CF_WORKER_PROJECTS` and `basin-traces`, live `(project, trace_id)` correlation passed (`run_01mb9axa1236g7gcf2j7pnsjq5` / `att_01mb9axa127tr8tr40k5g2ea84`), and `star-catcher`'s `grafana-traces`/`grafana-logs` destinations were retired (PR `#500`).
+6. **External OIDC status & OpenSpec archive (Task `8.2` resolved no-op):**
+   - External OIDC traces are live (`tartan`, `86,992,099` spans in `run_01mb9z07cgkh4sjh431k2vfbrr` / `att_01mb9z07cgn6ddf2pf2bcxc7t0`). The optional `tartan-errors` staging error probe is deferred while `POST /api/1/envelope/` (with the `tartan-errors` issuer in `wrangler.jsonc`) and `scripts/verify-basin.sh` (`q9`–`q11`) remain deployed and ready.
+   - PR `#289` (`describe-telemetry-reception`) closed unmerged; `multi-project-telemetry` is archived under `openspec/changes/archive/2027-01-02-multi-project-telemetry/` with its four capability specs promoted to `openspec/specs/`.
 
 ### Rollback
 
