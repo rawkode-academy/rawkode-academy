@@ -32,12 +32,6 @@ infrastructure: {
 		cloudflare: cloudflare_provider.#Provider
 	}
 
-	// Plan (and comment the plan) on pull requests; apply on pushes to main.
-	workflows: {
-		plan: environment:  "infrastructure-plan"
-		apply: environment: "infrastructure"
-	}
-
 	resources: {
 		// Show seasons: platform/show-seasons.
 		show_seasons_db: d1_database.#Resource & {
